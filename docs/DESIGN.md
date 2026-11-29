@@ -30,7 +30,7 @@ A message is read soon after it is sent.
 - **Why.** Work that waits for a hand-off cannot go on until the receiver reads the message.
 - **So.** A watcher reacts to file-system events. A timed rescan is only a backup (see [Watcher](#watcher)).
 - **Trade-off with no idle checks.** The inbox, `--to-codex` and `--to-agy` watchers hold new lines for 2 seconds, so a burst of messages costs one turn, not one per message. The inbox and `--to-codex` watchers also keep posts 5 seconds apart. This adds a few seconds of delay.
-- **No target.** The goal has no number. The observed delays are in the README's [support table](../README.md#support-by-agent-and-surface), with the evidence in [Test status](TESTING.md).
+- **No target.** The goal has no number. The observed delays are in the [support table](OVERVIEW.md#support-by-agent-and-surface), with the evidence in [Test status](TESTING.md).
 
 ## CLI and exit codes
 

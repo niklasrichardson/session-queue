@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675" font-family="Segoe UI, -apple-system, Helvetica, Arial, sans-serif">
+  <title>cq: AI coding sessions hand work to each other</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#111c33"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#7dd3fc"/>
+    </marker>
+    <marker id="arrowg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#86efac"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="675" rx="24" fill="url(#bg)"/>
+
+  <!-- Title -->
+  <text x="60" y="92" font-size="56" font-weight="800" fill="#f8fafc" font-family="Consolas, Menlo, monospace">cq</text>
+  <text x="150" y="72" font-size="28" font-weight="700" fill="#f8fafc">Your AI coding sessions hand work to each other.</text>
+  <text x="150" y="106" font-size="22" fill="#94a3b8">Nobody copies and pastes. Claude Code, Codex and Antigravity, on one computer.</text>
+
+  <!-- Lead session -->
+  <rect x="60" y="170" width="290" height="200" rx="18" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+  <text x="205" y="212" font-size="15" font-weight="700" fill="#7dd3fc" text-anchor="middle" letter-spacing="2">SESSION A</text>
+  <text x="205" y="252" font-size="28" font-weight="700" fill="#f8fafc" text-anchor="middle">lead</text>
+  <text x="205" y="290" font-size="18" fill="#cbd5e1" text-anchor="middle">Claude Code</text>
+  <text x="205" y="330" font-size="15" fill="#94a3b8" text-anchor="middle">plans and hands out work</text>
+
+  <!-- Queue folder -->
+  <g transform="translate(455,165)">
+    <path d="M0,30 a145,30 0 0,0 290,0 v150 a145,30 0 0,1 -290,0 z" fill="#0f2a3d" stroke="#38bdf8" stroke-width="2"/>
+    <ellipse cx="145" cy="30" rx="145" ry="30" fill="#13405c" stroke="#38bdf8" stroke-width="2"/>
+    <text x="145" y="36" font-size="15" font-weight="700" fill="#e0f2fe" text-anchor="middle" letter-spacing="2">QUEUE FOLDER</text>
+    <text x="145" y="98" font-size="20" fill="#f8fafc" text-anchor="middle">one JSON file</text>
+    <text x="145" y="124" font-size="20" fill="#f8fafc" text-anchor="middle">per message</text>
+    <text x="145" y="166" font-size="14" fill="#7dd3fc" text-anchor="middle" font-family="Consolas, Menlo, monospace">inbox/ → done/</text>
+  </g>
+
+  <!-- Worker session -->
+  <rect x="850" y="170" width="290" height="200" rx="18" fill="#1e293b" stroke="#334155" stroke-width="2"/>
+  <text x="995" y="212" font-size="15" font-weight="700" fill="#86efac" text-anchor="middle" letter-spacing="2">SESSION B</text>
+  <text x="995" y="252" font-size="28" font-weight="700" fill="#f8fafc" text-anchor="middle">worker</text>
+  <text x="995" y="290" font-size="18" fill="#cbd5e1" text-anchor="middle">Codex or Antigravity</text>
+  <text x="995" y="330" font-size="15" fill="#94a3b8" text-anchor="middle">wakes, claims, works, replies</text>
+
+  <!-- Arrows: task -->
+  <line x1="355" y1="225" x2="450" y2="225" stroke="#7dd3fc" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="402" y="212" font-size="14" fill="#7dd3fc" text-anchor="middle" font-family="Consolas, Menlo, monospace">cq send</text>
+  <line x1="750" y1="225" x2="845" y2="225" stroke="#7dd3fc" stroke-width="3" marker-end="url(#arrow)"/>
+  <text x="797" y="212" font-size="14" fill="#7dd3fc" text-anchor="middle">wakes it</text>
+
+  <!-- Arrows: reply -->
+  <line x1="845" y1="320" x2="750" y2="320" stroke="#86efac" stroke-width="3" marker-end="url(#arrowg)"/>
+  <text x="797" y="345" font-size="14" fill="#86efac" text-anchor="middle" font-family="Consolas, Menlo, monospace">cq done</text>
+  <line x1="450" y1="320" x2="355" y2="320" stroke="#86efac" stroke-width="3" marker-end="url(#arrowg)"/>
+  <text x="402" y="345" font-size="14" fill="#86efac" text-anchor="middle">wakes it</text>
+
+  <!-- Safety rails -->
+  <rect x="60" y="400" width="1080" height="58" rx="14" fill="#172033" stroke="#334155" stroke-width="1.5"/>
+  <text x="84" y="436" font-size="17" font-weight="700" fill="#fbbf24">Safety rails</text>
+  <text x="200" y="436" font-size="17" fill="#e2e8f0">exactly-once claim  ·  hop and rate limits  ·  emergency PAUSE  ·  per-repo task scopes  ·  you approve what matters</text>
+
+  <!-- Stat tiles -->
+  <g font-size="15" fill="#94a3b8">
+    <rect x="60" y="482" width="255" height="120" rx="14" fill="#1e293b"/>
+    <text x="84" y="536" font-size="40" font-weight="800" fill="#f8fafc">0</text>
+    <text x="84" y="566">model turns spent while</text>
+    <text x="84" y="586">a session waits</text>
+
+    <rect x="335" y="482" width="255" height="120" rx="14" fill="#1e293b"/>
+    <text x="359" y="536" font-size="40" font-weight="800" fill="#f8fafc">12 s</text>
+    <text x="359" y="566">median pick-up time</text>
+    <text x="359" y="586">(361 messages, 10 sessions)</text>
+
+    <rect x="610" y="482" width="255" height="120" rx="14" fill="#1e293b"/>
+    <text x="634" y="536" font-size="40" font-weight="800" fill="#f8fafc">0</text>
+    <text x="634" y="566">servers, databases or</text>
+    <text x="634" y="586">network calls</text>
+
+    <rect x="885" y="482" width="255" height="120" rx="14" fill="#1e293b"/>
+    <text x="909" y="536" font-size="40" font-weight="800" fill="#f8fafc">MIT</text>
+    <text x="909" y="566">open source,</text>
+    <text x="909" y="586">written in Rust</text>
+  </g>
+
+  <!-- Footer -->
+  <text x="60" y="645" font-size="17" fill="#7dd3fc" font-family="Consolas, Menlo, monospace">github.com/niklasrichardson/session-queue</text>
+  <text x="1140" y="645" font-size="15" fill="#94a3b8" text-anchor="end">Windows: tested live  ·  macOS: partly  ·  Linux: CI only</text>
+</svg>
