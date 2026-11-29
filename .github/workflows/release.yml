@@ -44,9 +44,10 @@ jobs:
       run:
         shell: bash
     steps:
+      # A full tag ref, so a branch with the same name is never built.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ env.TAG }}
       # rust-toolchain.toml pins the toolchain; add the target to it.
       - name: Add target
         run: rustup target add "$TARGET"
@@ -58,7 +59,21 @@ jobs:
           mkdir "$name"
           ext=""
           if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
-          cp "target/${TARGET}/release/cq${ext}" "target/${TARGET}/release/cq-top${ext}" LICENSE README.md "$name/"
+          cp "target/${TARGET}/release/cq${ext}" "target/${TARGET}/release/cq-top${ext}" LICENSE "$name/"
+          # The repo README links to docs/, which the archive does not hold.
+          # Ship a short README that links to the docs for this tag instead.
+          base="https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}"
+          {
+            echo "cq ${TAG} (${TARGET})"
+            echo
+            echo "cq lets AI coding sessions on one computer hand work to each other."
+            echo "Put cq on your PATH, then follow the setup guide:"
+            echo
+            echo "  README: ${base}/README.md"
+            echo "  Setup:  ${base}/docs/SETUP.md"
+            echo
+            echo "Licence: MIT (see LICENSE)."
+          } > "$name/README.txt"
           if [ "$RUNNER_OS" = "Windows" ]; then
             archive="${name}.zip"
             7z a -tzip "$archive" "$name" > /dev/null

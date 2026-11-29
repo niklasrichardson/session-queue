@@ -34,7 +34,7 @@ What has been tested with each, and its limits, is in the [support table](OVERVI
 
 1. Get the binary, in one of two ways:
 
-   - **Download it.** Each [release](https://github.com/niklasrichardson/session-queue/releases) from v1.17.2 on has an archive per platform: Windows (x86-64), macOS (Apple silicon and Intel) and Linux (x86-64). Each archive holds `cq`, `cq-top`, the licence and the README. A `.sha256` file next to each archive gives its checksum. Unpack it and put `cq` (`cq.exe` on Windows) in a folder on your `PATH`. The binaries are not signed. On macOS, Gatekeeper may block them: remove the download mark with `xattr -d com.apple.quarantine cq cq-top`. Only the Windows binary is tested live (see [Platform status](OVERVIEW.md#platform-status)).
+   - **Download it.** Each [release](https://github.com/niklasrichardson/session-queue/releases) from v1.17.2 on has an archive per platform: Windows (x86-64), macOS (Apple silicon and Intel) and Linux (x86-64). Each archive holds `cq`, `cq-top`, the licence and a short `README.txt` with links to the docs for that version. A `.sha256` file next to each archive gives its checksum. Unpack it and put `cq` (`cq.exe` on Windows) in a folder on your `PATH`. The binaries are not signed. On macOS, Gatekeeper may block them: remove the download mark with `xattr -d com.apple.quarantine cq cq-top`. Only the Windows binary is tested live (see [Platform status](OVERVIEW.md#platform-status)).
    - **Build it from source** with Rust:
 
      ```bash

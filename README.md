@@ -11,16 +11,16 @@
 
 If you run several AI coding sessions on one project, you are probably the messenger: you copy a plan from one chat, paste it into another, wait, then copy the answer back. `cq` takes over that job. A session sends a message, and the receiving session wakes up and handles it, with nobody at the keyboard.
 
-`cq` is a small command-line tool. Each message is one JSON file in a shared folder on your computer. There is no server, no database and no network. It works with **Claude Code**, **Codex** and **Antigravity** sessions, and it can work with any agent that runs shell commands.
+`cq` is a small command-line tool. Each message is one JSON file in a shared folder on your computer. The queue needs no server, no database and no network. It works with **Claude Code**, **Codex** and **Antigravity** sessions, and it can work with any agent that runs shell commands.
 
 The name is short for Claude/Codex queue: it began between Claude Code sessions, and Codex sessions joined later.
 
 ## What it does
 
 - **Hand-offs without a person.** A lead session sends a task to a worker. The worker's watcher wakes it within seconds, the worker does the task, and its reply wakes the lead the same way.
-- **Nothing spent while idle.** A waiting Claude Code session uses no model turns until a message arrives.
+- **Nothing spent while idle.** In inbox mode, a waiting Claude Code session uses no model turns until a message arrives. The fallback modes cost a little: see [Cost of an idle session](docs/OVERVIEW.md#cost-of-an-idle-session).
 - **Each message handled once.** `cq claim` lets only one session take a message. Stable exit codes tell sessions what happened.
-- **Safety rails.** A hop limit and hourly rate limits stop message loops. A `PAUSE` file stops the whole queue. A "queue scope" in each repo's instruction file lists which sessions may send it work, and what work. A message from another session never counts as your approval.
+- **Safety rails.** A hop limit and hourly rate limits stop message loops. A `PAUSE` file stops all new sends and silences the watchers; a task already in progress can still finish. A "queue scope" in each repo's instruction file lists which sessions may send it work, and what work. A message from another session never counts as your approval.
 - **Shared resources.** `cq lock` lets one session at a time use a shared resource, such as the desktop for GUI tests.
 - **A live view.** [`cq-top`](docs/CQ-TOP.md) shows the queue, the sessions and the message flow in a terminal. It never writes to the queue.
 
@@ -40,7 +40,7 @@ What has been tested with each agent, and its limits, is in the [support table](
 
 ## Quick start
 
-This example connects two Claude Code sessions. Other agents use the same queue, with their own way to wake: see [Setup](docs/SETUP.md).
+This example connects two Claude Code sessions in one project. Other agents use the same queue, with their own way to wake: see [Setup](docs/SETUP.md).
 
 **1. Install.** Download the archive for your platform from the [latest release](https://github.com/niklasrichardson/session-queue/releases/latest), unpack it, and put `cq` (`cq.exe` on Windows) on your `PATH`. Or build it from source with Rust:
 
@@ -54,15 +54,22 @@ cargo install --git https://github.com/niklasrichardson/session-queue cq
 cq init
 ```
 
+Every session must see the same queue folder. Some agent sandboxes on Windows redirect writes into a private copy, so [check that agents write the queue for real](docs/SETUP.md#check-that-agents-write-the-root-for-real) before the first hand-off.
+
 **3. Let Claude Code run `cq` without asking.** Add `Bash(cq *)` to `permissions.allow` in `~/.claude/settings.json`, then restart the Claude app. On Windows, Claude Code also needs Git for Windows.
 
-**4. Give each session the rules and a name.** Paste the blocks from [`CLAUDE-SNIPPETS.md`](docs/agents/CLAUDE-SNIPPETS.md) into `~/.claude/CLAUDE.md`. Then start each session with the [start prompt](docs/agents/CLAUDE-SNIPPETS.md#3-session-start-prompt) and its own queue name, for example `lead` and `worker-a`. Each session starts its own watcher:
+**4. Give the sessions their rules.** Two places, from [`CLAUDE-SNIPPETS.md`](docs/agents/CLAUDE-SNIPPETS.md):
+
+- the [user-level block](docs/agents/CLAUDE-SNIPPETS.md#1-user-level-block), with the queue rules, goes in `~/.claude/CLAUDE.md`;
+- the [per-repo block](docs/agents/CLAUDE-SNIPPETS.md#2-per-repo-block), the "queue scope", goes in the project's own `CLAUDE.md`. Edit its lists for this project. The example lists already let `lead` send a "summarise a file" task, which is what step 6 sends.
+
+**5. Give each session a name.** Start each session with the [start prompt](docs/agents/CLAUDE-SNIPPETS.md#3-session-start-prompt) and its own queue name, for example `lead` and `worker-a`. Each session starts its own watcher:
 
 ```bash
 cq watch --as worker-a --to-inbox 2>&1
 ```
 
-**5. Send a test task.** Ask the `lead` session to run:
+**6. Send a test task.** Ask the `lead` session to run:
 
 ```bash
 cq send --from lead --to worker-a --type task <<'EOF'
@@ -76,7 +83,7 @@ The full steps, including the rejoin hook that keeps a session in the queue afte
 
 ## How it works
 
-Each session has a queue name and runs one watcher, which watches that name's inbox folder. When a new message file arrives, the watcher wakes its session: it posts into a Claude Code session, starts a turn in a Codex chat, or runs a turn in Antigravity. The session claims the message, does the work, and finishes it with `cq done`, which can send a reply. Messages move between folders by atomic rename.
+Each session has a queue name and runs one watcher, which watches that name's inbox folder. When a new message file arrives, the watcher wakes its session: it posts into a Claude Code session, starts a turn in a Codex chat, or runs a turn in Antigravity. The session claims the message, does the work, and finishes it with `cq done`, which can send a reply. In the Antigravity broker and session modes, the watcher claims and finishes the message itself, and the session only writes a reply file. Messages move between folders by atomic rename.
 
 The full diagram, each watcher mode and the life of one task are in [How cq works](docs/OVERVIEW.md).
 
