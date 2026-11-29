@@ -18,11 +18,11 @@ Set up `cq` in three parts, in this order:
 | Antigravity CLI or App, an open session (experimental, Windows) | [Session mode](agents/ANTIGRAVITY.md#session-mode) |
 | Any other agent, or a script | [Other agents](agents/OTHER-AGENTS.md) |
 
-What has been tested with each, and its limits, is in the README's [support table](../README.md#support-by-agent-and-surface).
+What has been tested with each, and its limits, is in the [support table](OVERVIEW.md#support-by-agent-and-surface).
 
 ## Requirements
 
-- Stable Rust (built and tested with 1.98.1).
+- Nothing extra to use a prebuilt binary. To build from source: stable Rust (built and tested with 1.98.1).
 - Windows 10 or 11, or macOS. macOS is partly tested: what passed, what failed and what is not checked is in [Test status](TESTING.md#macos-29-october-2026) and [#1](https://github.com/niklasrichardson/session-queue/issues/1). Please open an issue if something does not work.
 - An agent that can run shell commands. What each agent needs:
   - **Claude Code:** on Windows, Git for Windows, because Claude Code runs Bash commands in Git Bash. See [Claude Code setup](agents/CLAUDE-CODE.md#wake-a-session-with-cq-watch---to-inbox).
@@ -32,13 +32,16 @@ What has been tested with each, and its limits, is in the README's [support tabl
 
 ## Install
 
-1. Build and install the binary:
+1. Get the binary, in one of two ways:
 
-   ```bash
-   cargo install --path .
-   ```
+   - **Download it.** Each [release](https://github.com/niklasrichardson/session-queue/releases) from v1.17.2 on has an archive per platform: Windows (x86-64), macOS (Apple silicon and Intel) and Linux (x86-64). Each archive holds `cq`, `cq-top`, the licence and a short `README.txt` with links to the docs for that version. A `.sha256` file next to each archive gives its checksum. Unpack it and put `cq` (`cq.exe` on Windows) in a folder on your `PATH`. The binaries are not signed. On macOS, Gatekeeper may block them: remove the download mark with `xattr -d com.apple.quarantine cq cq-top`. Only the Windows binary is tested live (see [Platform status](OVERVIEW.md#platform-status)).
+   - **Build it from source** with Rust:
 
-   This puts `cq` (`cq.exe` on Windows) in `~/.cargo/bin`, which the Rust installer adds to your `PATH`. If you prefer `cargo build --release`, add `target/release` to your `PATH` instead.
+     ```bash
+     cargo install --path .
+     ```
+
+     This puts `cq` (`cq.exe` on Windows) in `~/.cargo/bin`, which the Rust installer adds to your `PATH`. If you prefer `cargo build --release`, add `target/release` to your `PATH` instead. Without a clone, `cargo install --git https://github.com/niklasrichardson/session-queue cq` does the same.
 
    If `cq.exe` disappears while a watcher runs from it, antivirus software may have removed it ([Antivirus software removed `cq`](TROUBLESHOOTING.md#antivirus-software-removed-cq)).
 
