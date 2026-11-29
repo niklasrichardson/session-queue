@@ -83,7 +83,7 @@ The full steps, including the rejoin hook that keeps a session in the queue afte
 
 ## How it works
 
-Each session has a queue name and runs one watcher, which watches that name's inbox folder. When a new message file arrives, the watcher wakes its session: it posts into a Claude Code session, starts a turn in a Codex chat, or runs a turn in Antigravity. The session claims the message, does the work, and finishes it with `cq done`, which can send a reply. In the Antigravity broker and session modes, the watcher claims and finishes the message itself, and the session only writes a reply file. Messages move between folders by atomic rename.
+Each session has a queue name and runs one watcher, which watches that name's inbox folder. When a new message file arrives, the watcher wakes its session: it posts into a Claude Code session, starts a turn in a Codex chat, or runs a turn in Antigravity. The session claims the message, does the work, and finishes it with `cq done`, which can send a reply. In the Antigravity broker and session modes, the watcher claims and finishes the message itself. In broker mode, the session only writes a reply file. In session mode, it first creates a `started` file, then writes the reply file. Messages move between folders by atomic rename.
 
 The full diagram, each watcher mode and the life of one task are in [How cq works](docs/OVERVIEW.md).
 
