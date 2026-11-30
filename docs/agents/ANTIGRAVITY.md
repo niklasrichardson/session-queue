@@ -95,7 +95,7 @@ C:\<cq folder>\cq.exe watch --as NAME --to-agy-session
 
 ### Setup
 
-1. **Build.** Build `cq` with `CQ_DEFAULT_ROOT` set to the queue root ([build-time defaults](../SETUP.md#optional-build-time-defaults)). Session mode uses only that root and exits 64 in a build without it. It ignores `CQ_ROOT` and every other setting from the environment. **The release downloads are built without `CQ_DEFAULT_ROOT`, so they cannot run session mode.** See [#118](https://github.com/niklasrichardson/session-queue/issues/118).
+1. **Build.** Build `cq` with `CQ_DEFAULT_ROOT` set to the queue root ([build-time defaults](../SETUP.md#optional-build-time-defaults)). Session mode uses only that root and exits 64 in a build without it. It ignores `CQ_ROOT` and the other queue settings from the environment. The only environment variable it reads is `ANTIGRAVITY_CONVERSATION_ID`, which it checks against the configured conversation. **The release downloads are built without `CQ_DEFAULT_ROOT`, so they cannot run session mode.** See [#118](https://github.com/niklasrichardson/session-queue/issues/118).
 2. **Install.** Put `cq.exe` in a folder whose path has no spaces, for example `C:\<cq folder>\cq.exe`. No sandbox may write it: no Low label and no write grant to a sandbox principal on the file or any folder above it. **No agent workspace (Antigravity, Codex or Claude) may contain the queue root or the `cq.exe` folder.** The watcher checks the ACLs at start (exit 64), but it cannot check two things, so they are setup rules:
    - **Workspaces.** The agent's file tool runs outside the OS sandbox, so the ACL checks do not bind it. In a live test the CLI's file tool wrote into a `cq.exe` folder inside its workspace with no prompt, although the folder's ACL refused the sandboxed shell. It also wrote files in the queue root, outside its workspace, with no prompt; the likely cause is `"allowNonWorkspaceAccess": true` in the CLI's `settings.json` (not yet confirmed by a re-test). So:
      - set `allowNonWorkspaceAccess` to `false` in any CLI that hosts a session-mode watcher;
@@ -214,13 +214,13 @@ Until this is understood, do not keep the conversation open in an interactive `a
 
 **Session mode.** An App restart stops the watcher. Run `/cq-start` in the conversation. Never add `--takeover`. If the watcher stops, read its last line, `cq watch (NAME) stopped: REASON. WHAT TO DO`, and do what it says ([While it runs](#while-it-runs)).
 
-**CLI watcher (`--to-agy`, with or without broker mode).** Start the watcher again, with `--takeover` if it exits 5. If the name is asleep, run `cq wake --as NAME NAME` first. If it exits 11, read its last `cq:` line: a turn failed 4 times in a row, or `agy` answered from another conversation. Check the conversation ID, then start the watcher again. The conversation is not told when its watcher stops.
+**CLI watcher (`--to-agy`).** Start the watcher again outside the conversation. If the name is asleep, run `cq wake --as NAME NAME` first. Use `--takeover` only when an old watcher still holds the name. If it exits 11, read its last `cq:` line: a turn failed 4 times in a row, or `agy` answered from another conversation. Check the conversation ID, then start the watcher again. With broker mode, exit 11 or a refused start (exit 5) can also mean a held job: a restart cannot clear it, so follow [Held jobs](#held-jobs) and do not use `--takeover`. The conversation is not told when its watcher stops.
 
 [cq-top](../CQ-TOP.md) shows the watcher's heartbeat.
 
 ## Sleep and wake
 
-**Session mode.** `/cq-stop` ends the watcher's background command. It does not set the sleep flag. Set the flag with `cq sleep --as NAME NAME` outside the App. While the name sleeps, the watcher keeps running but claims nothing and wakes nothing ([While it runs](#while-it-runs)). To start again, run `/cq-start` in the conversation.
+**Session mode.** `/cq-stop` ends the watcher's background command. It does not set the sleep flag. Set the flag with `cq sleep --as NAME NAME` outside the App. While the name sleeps, the watcher keeps running but claims nothing and wakes nothing ([While it runs](#while-it-runs)). To wake the name, run `cq wake --as NAME NAME` outside the App: `/cq-start` cannot clear the flag from the sandbox. A watcher that still runs then wakes the session again by itself. Run `/cq-start` only if the watcher has stopped.
 
 **CLI watcher.** Outside the conversation, `cq sleep --as NAME NAME` stops the watcher with exit 7. Run `cq wake --as NAME NAME` before you start the watcher again.
 

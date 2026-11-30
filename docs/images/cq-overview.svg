@@ -43,7 +43,7 @@
   <text x="995" y="252" font-size="28" font-weight="700" fill="#f8fafc" text-anchor="middle">worker</text>
   <text x="995" y="282" font-size="18" fill="#cbd5e1" text-anchor="middle">Claude Code, Codex</text>
   <text x="995" y="305" font-size="18" fill="#cbd5e1" text-anchor="middle">or Antigravity</text>
-  <text x="995" y="330" font-size="15" fill="#94a3b8" text-anchor="middle">wakes, claims, works, replies</text>
+  <text x="995" y="330" font-size="15" fill="#94a3b8" text-anchor="middle">is woken, works, replies</text>
 
   <!-- Arrows: task -->
   <line x1="355" y1="225" x2="450" y2="225" stroke="#7dd3fc" stroke-width="3" marker-end="url(#arrow)"/>
@@ -53,7 +53,7 @@
 
   <!-- Arrows: reply -->
   <line x1="845" y1="320" x2="750" y2="320" stroke="#86efac" stroke-width="3" marker-end="url(#arrowg)"/>
-  <text x="797" y="345" font-size="14" fill="#86efac" text-anchor="middle" font-family="Consolas, Menlo, monospace">cq done</text>
+  <text x="797" y="345" font-size="14" fill="#86efac" text-anchor="middle">replies</text>
   <line x1="450" y1="320" x2="355" y2="320" stroke="#86efac" stroke-width="3" marker-end="url(#arrowg)"/>
   <text x="402" y="345" font-size="14" fill="#86efac" text-anchor="middle">wakes it</text>
 
