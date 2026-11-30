@@ -88,7 +88,7 @@ One row per Claude Code session, Codex thread and Antigravity (Gemini) conversat
 | mem | Memory of the same processes. |
 | sub | Subagent transcripts written in the last 10 minutes. `-` for Codex and the Antigravity CLI. |
 | cq, wait, claim | The cq watcher's heartbeat age (`off` without a heartbeat, `STALE` after 90 seconds, `asleep` when its name is asleep, `-` when no watcher runs in the folder), and its queued and claimed messages. |
-| mode | The cq watcher's [mode](#watcher-mode): `inbox`, `codex`, or `mon` for monitor. `-` when it is not known. |
+| mode | The cq watcher's [mode](#watcher-mode): `inbox`, `codex`, `agy`, `agy-s` for Antigravity session mode, or `mon` for monitor. `-` when it is not known. |
 | last change | The newest of the last commit on the folder's own `HEAD` and the newest file that `git status` lists in that worktree. Sessions in different worktrees of one repo show their own work. |
 | age | Time since the transcript, or a subagent transcript, was last written. |
 
@@ -113,14 +113,14 @@ A narrow terminal drops the least important columns first: mem, sub, claim, mode
 - The state uses `last_modified_time`, and a `step_count` that grew since the last scan counts as activity now. `status`, `not_fully_idle` and `killed` are not used, because their meaning is not documented.
 - The folder is the first entry in `workspace_uris`. It is used for last change, for cpu% and mem (an `agy` process in that folder; an `agy -p` turn, such as a `--to-agy` watcher starts, does not count) and for the cq columns (a watcher started under that `agy` process).
 - A conversation is shown when it changed in the last 24 hours, when a `cq watch --to-agy` watcher names its ID, or when it is the newest in a folder where `agy` or its cq watcher runs.
-- The cq columns come first from a `cq watch --to-agy CONVERSATION_ID` watcher that names the conversation's ID. A `--to-agy` watcher is not matched to other rows by folder.
+- The cq columns come first from a `cq watch --to-agy CONVERSATION_ID` watcher that names the conversation's ID. A `--to-agy` watcher is not matched to other rows by folder. A `--to-agy-session` watcher has no conversation ID on its command line, so it is never matched by ID.
 - Model, context, tokens and cost show `-`. The Antigravity CLI keeps them in undocumented protobuf data, which `cq-top` does not parse.
 
 **Antigravity desktop app (Gemini).**
 
 - Conversations come from the same `conversation_summaries` table, with the same columns, in `~/.gemini/antigravity/conversation_summaries.db`. They are read as the CLI's are, and their agent is `gemini-app`.
 - The app also lists the CLI's conversations in its database, with the same IDs and a `source` of `CORTEX_TRAJECTORY_SOURCE_CLI`. Those are shown once, as `gemini` rows, from the CLI's database when it holds them.
-- cpu% and mem show `-`: no desktop app process is matched. An `agy` process or a watcher in the same folder is not matched to these rows. A `cq watch --to-agy` watcher that names the conversation's ID is.
+- cpu% and mem show `-`: no desktop app process is matched. An `agy` process or a watcher in the same folder is not matched to these rows. A `cq watch --to-agy` watcher that names the conversation's ID is. A `--to-agy-session` watcher, the mode in daily use in the App, has no conversation ID on its command line, so its App row shows no cq columns. Its name still shows in the Workers table.
 - The app's `conversations/` folder (one SQLite file of protobuf steps per conversation) is not read.
 - A missing database, a missing table or another set of columns gives no desktop app rows, and the CLI's rows are not affected.
 
@@ -206,7 +206,7 @@ The Flow screen is laid out like the [Sessions screen](#sessions-screen): a box 
 | --- | --- |
 | worker | The queue name. |
 | state | From the heartbeat: `live`, `STALE` after 90 seconds, `asleep` when its name is asleep, `off` without a heartbeat. `-` for a name with no watcher. |
-| mode | The watcher's [mode](#watcher-mode): `inbox`, `codex` or `mon`. |
+| mode | The watcher's [mode](#watcher-mode): `inbox`, `codex`, `agy`, `agy-session` or `mon`. |
 | queued, claimed | Messages waiting in its inbox, and being worked on. |
 | overdue | Its [overdue](#overdue-tasks) tasks, as `▲ N` in the warning colour; the worker's name is then also in the warning colour. `-` for a name with no watcher and no overdue tasks. |
 | load | queued + claimed as a bar, full at 4. The colour shows queued messages (warning colour), only claimed ones (info colour), or `STALE` (error colour). |
@@ -233,16 +233,17 @@ A task is overdue when it has been unclaimed for 30 minutes, or claimed for 120 
 
 ## Watcher mode
 
-A watcher runs in one of four modes (see [Commands](COMMANDS.md#watch-into-the-inbox)):
+A watcher runs in one of five modes (see [Commands](COMMANDS.md#watch-into-the-inbox)):
 
 - **inbox** (the default): `cq watch --to-inbox`, a background process that posts into the session's inbox. It has no time limit and keeps one process ID until it stops. It survives `/clear`.
 - **codex**: `cq watch --to-codex`, a background process that wakes a Codex chat with `codex queue` (see [Commands](COMMANDS.md#wake-a-codex-chat)). It has no time limit. It usually runs outside the chat it wakes, and its `members/` key is `codex-<name>` unless `CQ_SESSION_ID` was set.
 - **agy**: `cq watch --to-agy`, a background process that wakes an Antigravity CLI conversation with `agy` print-mode turns (see [Commands](COMMANDS.md#wake-an-antigravity-cli-conversation)). It has no time limit. It runs outside the conversation it wakes, and its `members/` key is `agy-<name>` unless `CQ_SESSION_ID` was set. Its row's agent is `gemini`.
+- **agy-session**: `cq watch --to-agy-session`, a background command that an open Antigravity session (CLI or App) starts itself, normally with `/cq-start`. It wakes that session with `agentapi send-message` (see [Commands](COMMANDS.md#session-mode)). Windows only. It has no time limit, and keeps running while its name is asleep. The Sessions screen shows it as `agy-s`.
 - **monitor** (the fallback): `cq watch` under a Claude Code Monitor. It stops after 1790 seconds and the session re-arms it, so it gets a new process ID about every 30 minutes.
 
 An inbox watcher that is killed without warning does not tell its session. Its heartbeat then shows `STALE` after 90 seconds, so the Watchers box is where you see that an inbox watcher has stopped.
 
-`cq-top` takes the mode from `--to-inbox`, `--to-codex` or `--to-agy` in the watcher process's arguments while it can see the process. Otherwise it reads line 4 of the name's `members/` record. A record without line 4 (from an older `cq`) means monitor. A name with neither shows `-`.
+`cq-top` takes the mode from `--to-inbox`, `--to-codex`, `--to-agy` or `--to-agy-session` in the watcher process's arguments while it can see the process. Otherwise it reads line 4 of the name's `members/` record. A record without line 4 (from an older `cq`) means monitor. A name with neither shows `-`.
 
 Nothing else in `cq-top` depends on the mode. Liveness is the heartbeat age in both modes, and `cq-top` shows only the current process ID, so it counts no restarts.
 

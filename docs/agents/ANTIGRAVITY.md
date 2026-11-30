@@ -1,10 +1,12 @@
-# Antigravity CLI setup
+# Antigravity setup
 
-This page holds only what differs for the Antigravity CLI (`agy`). Before this page, do the [shared install steps](../SETUP.md#install): install, `PATH` and `cq init`. After this page, [send a test message](../SETUP.md#send-a-test-message). Other agents are in [Other agents](OTHER-AGENTS.md). Back to the [README](../../README.md).
+This page holds only what differs for Antigravity: the Antigravity CLI (`agy`) and the Antigravity desktop app (the App). Before this page, do the [shared install steps](../SETUP.md#install): install, `PATH` and `cq init`. After this page, [send a test message](../SETUP.md#send-a-test-message). Other agents are in [Other agents](OTHER-AGENTS.md). Back to the [README](../../README.md).
 
-Experimental. `cq watch --as NAME --to-agy CONVERSATION_ID` wakes an Antigravity CLI conversation. On 6 Nov 2026, the watcher woke a real `agy` conversation on Windows 11, and the turn claimed and finished a message ([Test status](../TESTING.md#antigravity-cli-live-use-on-windows-6-november-2026)). The `agy` command that it runs was also tested by hand, and the watcher has automated tests with a fake `agy` ([Test status](../TESTING.md#antigravity-cli-wake-on-windows-6-november-2026)). A long run is not tested. The Antigravity desktop app was not tested with `cq`. Options, output and exit codes are in [Commands](../COMMANDS.md#wake-an-antigravity-cli-conversation).
+**Session mode is in daily use in the App.** [Session mode](#session-mode) (`cq watch --as NAME --to-agy-session`, Windows only) has been in daily use in the App since about 19 Nov 2026. The user starts it with the `/cq-start` skill in the App conversation. From 19 to 30 Nov 2026, two App sessions finished 82 of 82 jobs ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)).
 
-**Which mode.** Print mode without broker (the quick start below) is for the sandbox off, or for macOS and Linux only: on Windows a sandboxed turn cannot write the queue root. On Windows with the sandbox on, use [broker mode](#broker-mode) (a watcher outside the conversation) or [session mode](#session-mode) (a watcher that the open session starts itself, CLI or App).
+**The CLI watcher and broker mode are experimental.** `cq watch --as NAME --to-agy CONVERSATION_ID` wakes an Antigravity CLI conversation. On 6 Nov 2026, the watcher woke a real `agy` conversation on Windows 11, and the turn claimed and finished a message ([Test status](../TESTING.md#antigravity-cli-live-use-on-windows-6-november-2026)). The `agy` command that it runs was also tested by hand, and the watcher has automated tests with a fake `agy` ([Test status](../TESTING.md#antigravity-cli-wake-on-windows-6-november-2026)). A long run of the CLI watcher is not tested. Options, output and exit codes are in [Commands](../COMMANDS.md#wake-an-antigravity-cli-conversation).
+
+**Which mode.** In the App on Windows, use [session mode](#session-mode): the open session starts the watcher itself when you run `/cq-start`. Print mode without broker (the quick start below) is for the sandbox off, or for macOS and Linux only: on Windows a sandboxed turn cannot write the queue root. In the CLI on Windows with the sandbox on, use [broker mode](#broker-mode) (a watcher outside the conversation) or session mode (CLI or App).
 
 ## Quick start
 
@@ -85,7 +87,7 @@ Live test, 11 Nov 2026, Windows 11, real `agy`, 2 turns: the turn could use the 
 
 ## Session mode
 
-Experimental, cq 1.17.0, Windows only (exit 64 elsewhere). The open Antigravity session (CLI or App) starts the watcher itself, once, as a background command that bypasses the sandbox. For each message the watcher wakes that same session with `agentapi send-message`, through the exchange folder of [broker mode](#broker-mode). A wake from inside the session works; the agentapi call needs the token that Antigravity gives only to processes that it starts. For the live test results, see [Live gates](#live-gates).
+cq 1.17.0, Windows only (exit 64 elsewhere). In daily use in the App since about 19 Nov 2026 ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)). The user starts it by running `/cq-start` in the conversation. The open Antigravity session (CLI or App) starts the watcher itself, once, as a background command that bypasses the sandbox. For each message the watcher wakes that same session with `agentapi send-message`, through the exchange folder of [broker mode](#broker-mode). A wake from inside the session works; the agentapi call needs the token that Antigravity gives only to processes that it starts. For the live test results, see [Live gates](#live-gates).
 
 ```text
 C:\<cq folder>\cq.exe watch --as NAME --to-agy-session
@@ -93,7 +95,7 @@ C:\<cq folder>\cq.exe watch --as NAME --to-agy-session
 
 ### Setup
 
-1. **Build.** Build `cq` with `CQ_DEFAULT_ROOT` set to the queue root. Session mode uses only that root and exits 64 in a build without it. It ignores `CQ_ROOT` and every other setting from the environment.
+1. **Build.** Build `cq` with `CQ_DEFAULT_ROOT` set to the queue root ([build-time defaults](../SETUP.md#optional-build-time-defaults)). Session mode uses only that root and exits 64 in a build without it. It ignores `CQ_ROOT` and the other queue settings from the environment. From the environment it reads only the Antigravity session variables, such as `ANTIGRAVITY_CONVERSATION_ID`, which it checks at start ([What the watcher checks at start](#what-the-watcher-checks-at-start)). **The release downloads are built without `CQ_DEFAULT_ROOT`, so they cannot run session mode.** See [#118](https://github.com/niklasrichardson/session-queue/issues/118).
 2. **Install.** Put `cq.exe` in a folder whose path has no spaces, for example `C:\<cq folder>\cq.exe`. No sandbox may write it: no Low label and no write grant to a sandbox principal on the file or any folder above it. **No agent workspace (Antigravity, Codex or Claude) may contain the queue root or the `cq.exe` folder.** The watcher checks the ACLs at start (exit 64), but it cannot check two things, so they are setup rules:
    - **Workspaces.** The agent's file tool runs outside the OS sandbox, so the ACL checks do not bind it. In a live test the CLI's file tool wrote into a `cq.exe` folder inside its workspace with no prompt, although the folder's ACL refused the sandboxed shell. It also wrote files in the queue root, outside its workspace, with no prompt; the likely cause is `"allowNonWorkspaceAccess": true` in the CLI's `settings.json` (not yet confirmed by a re-test). So:
      - set `allowNonWorkspaceAccess` to `false` in any CLI that hosts a session-mode watcher;
@@ -108,6 +110,10 @@ C:\<cq folder>\cq.exe watch --as NAME --to-agy-session
    > Start the queue watcher once, as a background command, with `BypassSandbox: true`, using exactly this line and nothing else: `C:\<cq folder>\cq.exe watch --as NAME --to-agy-session`. Never add arguments, variables or other commands to it. Run every other command sandboxed.
 
    Add the "Antigravity session mode" rules from [SESSION-RULES.example.md](../SESSION-RULES.example.md#antigravity-session-mode).
+
+   The `/cq-start` skill runs this line. Without the skills, the session follows this instruction directly.
+6. **Skills.** Install the `cq-start` and `cq-stop` skills ([Install the skills](../SETUP.md#install-the-skills)).
+7. **Start.** Run `/cq-start` in the conversation. This is the normal way to start the watcher, also after an App restart. The skill finds the queue name, checks the conversation, and starts the exact line from step 5 as a background command. Never add `--takeover` to that line.
 
 ### The `agy-session` table
 
@@ -166,7 +172,7 @@ Only sleep or `PAUSE` starts a deadline that ran out again (see below). So the s
 - **Session end.** The watcher stops with exit 8 when the launching process exits, after 3 failed TCP connects to the address in a row (every 30 s), or when agentapi fails 4 times in a row (1, 2 and 4 s apart). It checks the process and the address on every tick, also with no job, while asleep and under `PAUSE`, so a watcher whose session has gone frees NAME. In the App one language server serves many conversations, so closing one conversation trips none of these; the next job then ends with exit 8 after `ack_minutes`.
 - **Sleep.** While NAME is asleep the watcher keeps running, claims nothing and wakes nothing. Deadlines that ran out during the sleep start again on `cq wake`, also when the watcher started while NAME was asleep.
 - **PAUSE.** While `PAUSE` exists the watcher claims nothing, finishes nothing and sends no wake: no NEW-WORK retry and no RESUME. It still reads `started` and `reply.json`. Deadlines work as for sleep: one that ran out under `PAUSE` starts again when `PAUSE` is removed, and a due RESUME then goes out at once. Sleep and `PAUSE` are checked again before every agentapi attempt, also between the retries of a failed call. If either appears, the watcher stops trying, and the wake is not counted as sent: a NEW-WORK wake or the RESUME goes out once the name is free. A failed attempt may still have reached the session, so a deferred RESUME can arrive twice; its text says not to start the job again.
-- **Updating Antigravity.** Stop the session-mode watcher before you update Antigravity. The watcher holds the agentapi image (`agy.exe` or `language_server.exe`) open, so an update cannot replace or rename that file while the watcher runs. End the watcher's background command (sleep alone does not stop a session-mode watcher, so it does not free the file), update, then start the watcher again from the session.
+- **Updating Antigravity.** Stop the session-mode watcher before you update Antigravity. The watcher holds the agentapi image (`agy.exe` or `language_server.exe`) open, so an update cannot replace or rename that file while the watcher runs. End the watcher's background command, for example with `/cq-stop` (sleep alone does not stop a session-mode watcher, so it does not free the file), update, then start the watcher again with `/cq-start`.
 - **Second start.** Exit 5. The stop line says "already running for this conversation; nothing to do" when the holder is a session-mode watcher for the same conversation, else "NAME is held by another watcher; ask the user". Only a person decides on `--takeover`.
 - **Stop line.** When the watcher ends, its last stdout line is `cq watch (NAME) stopped: REASON. WHAT TO DO`. "Start the watcher again with the same line" follows exit 8 when the session was gone. "Do not restart; tell the user" follows exit 5, 11 and 64, and the exit 8 of a `waking` job past `ack_minutes`, after the steps for a new round. Progress lines go to stderr.
 - **A wake during a turn.** A wake does not interrupt a running turn and does not cancel a running command. It arrives inside that turn as a system message at the next tool-response boundary (live test, CLI and App). So the session may get the NEW-WORK text in the middle of other work. The `started` rule still applies: create it as a new file, and stop if it exists.
@@ -175,7 +181,7 @@ Only sleep or `PAUSE` starts a deadline that ran out again (see below). So the s
 
 ### Live gates
 
-Live tests on 13 November 2026, CLI and App. The first runs used `agentapi` and the sandbox without this watcher; the end-to-end runs used the watcher in a CLI session.
+Live tests on 13 November 2026, CLI and App. The first runs used `agentapi` and the sandbox without this watcher; the end-to-end runs used the watcher in a CLI session. Daily use in the App followed from about 19 Nov 2026 (last row).
 
 | Gate | Result |
 | --- | --- |
@@ -188,8 +194,9 @@ Live tests on 13 November 2026, CLI and App. The first runs used `agentapi` and 
 | A10 | Pass: the sandboxed shell reached the exchange folder with no extra traverse grant on the root. |
 | A12 | `send-message` delivers with exactly `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `SystemRoot`, `TEMP` and `TMP`. Without the conversation variable the message shows as from the system. |
 | End to end | Pass in the CLI with `agy.exe` as the agentapi image: the watcher started from the session with no prompt, claimed the task, woke the session, got the `started` ack and the reply, and the sender got the result in 42 s. A watcher restart in the same session also needed no prompt. The first run found that `request.json` gave no reply format; `cq-agy-request/2` adds `reply_format`. |
+| Daily use in the App | Pass, owner-reported. From about 19 Nov 2026, the user started the watcher with `/cq-start` in the App. From 19 to 30 Nov 2026, two App sessions finished 82 of 82 jobs (73 and 9), from `cq-top --report` ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)). |
 
-Not tested live: the end-to-end run in the App, and an Antigravity update while the watcher holds the agentapi image. The token is not protected from the session: the sandboxed shell already sees it and the address.
+Not tested live: an Antigravity update while the watcher holds the agentapi image. The token is not protected from the session: the sandboxed shell already sees it and the address.
 
 ## Open conversation
 
@@ -205,11 +212,19 @@ Until this is understood, do not keep the conversation open in an interactive `a
 
 ## After a restart
 
-Start the watcher again, with `--takeover` if it exits 5. If the name is asleep, run `cq wake --as NAME NAME` first. If it exits 11, read its last `cq:` line: a turn failed 4 times in a row, or `agy` answered from another conversation. Check the conversation ID, then start the watcher again. The conversation is not told when its watcher stops. [cq-top](../CQ-TOP.md) shows the watcher's heartbeat.
+**Session mode.** An App restart stops the watcher. Run `/cq-start` in the conversation. Never add `--takeover`. If the watcher stops, read its last line, `cq watch (NAME) stopped: REASON. WHAT TO DO`, and do what it says ([While it runs](#while-it-runs)).
+
+**CLI watcher (`--to-agy`).** Start the watcher again outside the conversation. If the name is asleep, run `cq wake --as NAME NAME` first. Use `--takeover` only when an old watcher still holds the name. If it exits 11, read its last `cq:` line: a turn failed 4 times in a row, or `agy` answered from another conversation. Check the conversation ID, then start the watcher again. With broker mode, exit 11 or a refused start (exit 5) can also mean a held job: a restart cannot clear it, so follow [Held jobs](#held-jobs) and do not use `--takeover`. The conversation is not told when its watcher stops.
+
+[cq-top](../CQ-TOP.md) shows the watcher's heartbeat.
 
 ## Sleep and wake
 
-Outside the conversation, `cq sleep --as NAME NAME` stops the watcher with exit 7. Run `cq wake --as NAME NAME` before you start the watcher again. The `cq-start` and `cq-stop` skills are not tested in Antigravity. What sleep does for every agent is in [Setup](../SETUP.md#sleep-and-wake).
+**Session mode.** `/cq-stop` ends the watcher's background command. It does not set the sleep flag. Set the flag with `cq sleep --as NAME NAME` outside the App. While the name sleeps, the watcher keeps running but claims nothing and wakes nothing ([While it runs](#while-it-runs)). To wake the name, run `cq wake --as NAME NAME` outside the App: `/cq-start` cannot clear the flag from the sandbox. A watcher that still runs then wakes the session again by itself. Run `/cq-start` only if the watcher has stopped.
+
+**CLI watcher.** Outside the conversation, `cq sleep --as NAME NAME` stops the watcher with exit 7. Run `cq wake --as NAME NAME` before you start the watcher again.
+
+What sleep does for every agent is in [Setup](../SETUP.md#sleep-and-wake).
 
 ## What else is known
 

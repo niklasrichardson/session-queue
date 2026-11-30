@@ -13,8 +13,9 @@ Messages wait, and nothing wakes the session.
    - Claude Code: run `/cq-start` in the session ([Inbox mode](PROTOCOL.md#inbox-mode)).
    - Codex chat: start it outside the chat. Exit 9 means `codex queue` failed 4 times: read the `cq:` line on stderr first ([Codex setup](agents/CODEX.md#wake-a-codex-chat-with-cq-watch---to-codex)).
    - Antigravity CLI: start it outside the conversation. Exit 11 means a turn failed 4 times, or `agy` answered from another conversation: check the conversation ID first ([After a restart](agents/ANTIGRAVITY.md#after-a-restart)).
+   - Antigravity session mode: steps 3 and 4 differ. Never use `--takeover`. An App restart stops the watcher: run `/cq-start` in the conversation. Before that, read the watcher's last line, `cq watch (NAME) stopped: REASON. WHAT TO DO`, and do what it says. "Start the watcher again with the same line" follows exit 8 when the session was gone. Exit 5 for a second start prints "already running for this conversation; nothing to do": no action is needed. "NAME is held by another watcher; ask the user" means another watcher holds the name. "Do not restart; tell the user" follows other exit 5 refusals, exit 11 and 64, and the exit 8 of a job that never got its `started` file. A sleeping name does not stop this watcher ([While it runs](agents/ANTIGRAVITY.md#while-it-runs)).
 
-After a `cq` upgrade, a running watcher keeps the old binary. Start it again with `--takeover` ([Upgrading while watchers run](SETUP.md#upgrading-while-watchers-run)).
+After a `cq` upgrade, a running watcher keeps the old binary. Start it again with `--takeover`; in Antigravity session mode, run `/cq-stop`, then `/cq-start`, without `--takeover` ([Upgrading while watchers run](SETUP.md#upgrading-while-watchers-run)).
 
 If every watcher stopped at about the same time, check that the `cq` binary still exists ([Antivirus software removed `cq`](#antivirus-software-removed-cq)).
 
@@ -45,6 +46,7 @@ A turn that waits for an approval handles nothing until a person answers.
 - **Codex:** run the [preflight check](agents/CODEX.md#check-queue-writes-without-prompts) in the chat. `Access is denied` or an approval prompt means the chat cannot yet write the queue root unattended ([Allow `cq` without prompts](agents/CODEX.md#allow-cq-without-prompts)).
 - **Claude Code:** check that `Bash(cq *)` is in `permissions.allow`, and that every command calls `cq` by its bare name ([Allow `cq` without prompts](agents/CLAUDE-CODE.md#allow-cq-without-prompts)).
 - **Antigravity CLI:** check that a print-mode turn runs `cq` without a prompt ([Allow `cq` without prompts](agents/ANTIGRAVITY.md#allow-cq-without-prompts)).
+- **Antigravity session mode:** check that the App has a saved `command(...)` rule with the exact watcher line, with the fixed absolute path to `cq.exe`, in the scope "Shared with Antigravity". Wildcard and prefix rules do not match on Windows ([Setup](agents/ANTIGRAVITY.md#setup)).
 
 ## An open `agy` session exited
 

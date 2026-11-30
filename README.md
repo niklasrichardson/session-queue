@@ -4,7 +4,7 @@
 [![release](https://img.shields.io/github/v/release/niklasrichardson/session-queue)](https://github.com/niklasrichardson/session-queue/releases)
 ![licence](https://img.shields.io/badge/licence-MIT-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20macOS%20(partial)%20%7C%20Linux%20(CI%20only)-lightgrey)
-[![works with](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20(experimental)-green)](docs/OVERVIEW.md#support-by-agent-and-surface)
+[![works with](https://img.shields.io/badge/works%20with-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-green)](docs/OVERVIEW.md#support-by-agent-and-surface)
 [![help wanted](https://img.shields.io/github/issues/niklasrichardson/session-queue/help%20wanted?label=help%20wanted&color=orange)](https://github.com/niklasrichardson/session-queue/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
 
 ![cq: a lead session sends a task through a queue folder, a worker session wakes, does the work and replies, and the reply wakes the lead](docs/images/cq-overview.svg)
@@ -36,7 +36,7 @@ In its first two days of real use, `cq` carried 361 messages between 10 sessions
 | macOS | Partly tested: the build, most tests and one live Claude Code session passed ([#1](https://github.com/niklasrichardson/session-queue/issues/1)) |
 | Linux | Built and tested in CI on every pull request, but never run live ([#2](https://github.com/niklasrichardson/session-queue/issues/2)) |
 
-What has been tested with each agent, and its limits, is in the [support table](docs/OVERVIEW.md#support-by-agent-and-surface). Some modes are experimental, for example all Antigravity modes. Known bugs are in the [open issues](https://github.com/niklasrichardson/session-queue/issues).
+What has been tested with each agent, and its limits, is in the [support table](docs/OVERVIEW.md#support-by-agent-and-surface). Two Antigravity modes are experimental: the CLI watcher (`--to-agy`) and broker mode. Known bugs are in the [open issues](https://github.com/niklasrichardson/session-queue/issues).
 
 ## Quick start
 
@@ -107,7 +107,7 @@ The reasons, and what each goal costs, are in [Design: Goals](docs/DESIGN.md#goa
 | --- | --- |
 | [Claude Code](docs/agents/CLAUDE-CODE.md) | Rules, permissions, the inbox watcher, the rejoin hook, the skills |
 | [Codex](docs/agents/CODEX.md) and [Codex dispatch](docs/agents/CODEX-DISPATCH.md) | Waking a Codex chat, or a fresh `codex exec` per task |
-| [Antigravity](docs/agents/ANTIGRAVITY.md) | The CLI watcher, broker mode and session mode (experimental) |
+| [Antigravity](docs/agents/ANTIGRAVITY.md) | Session mode, started with `/cq-start`; the CLI watcher and broker mode (both experimental) |
 | [Other agents](docs/agents/OTHER-AGENTS.md) | What any other agent or script needs |
 
 | Reference | |
