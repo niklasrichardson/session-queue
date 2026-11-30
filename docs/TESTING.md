@@ -15,6 +15,20 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Antigravity App session mode in daily use on Windows, 19 to 30 November 2026
+
+Owner-reported. Session mode (`cq watch --to-agy-session`) has been in daily use in the Antigravity App since about 19 Nov 2026. The user started each watcher by running the `/cq-start` skill in the App conversation.
+
+- Two App sessions used session mode.
+- From 19 to 30 Nov 2026 they finished 82 of 82 jobs: 73 for one session and 9 for the other.
+- Source: `cq-top --report`. The figures were not measured again for this record.
+
+So the end-to-end run in the App, not verified on [13 November 2026](#antigravity-session-mode-on-windows-13-november-2026), now passes in daily use. Not verified: an Antigravity update while the watcher runs.
+
+## Inbox mode long run on Windows, 29 to 30 November 2026
+
+Owner-reported. Inbox mode (`cq watch --to-inbox`) is the default for Claude Code, and every Claude Code session has used it daily since 28 Oct 2026. One inbox watcher ran about 14.5 hours without a restart, from 29 to 30 Nov 2026. Source: the queue root's `watch-exits.log`. Not measured again for this record.
+
 ## Moves that never replace a file on Windows, 25 November 2026
 
 cq 1.17.2: finding M3 of [issue #83](https://github.com/niklasrichardson/session-queue/issues/83), and the docs for P1 and L1. Checked on Windows 11 with `cargo build`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (522 tests with cq-top, 0 failed, 1 ignored). Nothing was run live.
@@ -35,7 +49,7 @@ Not verified: the macOS `renamex_np` path, the Linux `renameat2` path and the `U
 
 Live tests by the owner on 13 November 2026, CLI and App: see [Live gates](agents/ANTIGRAVITY.md#live-gates). S1 environment, S1 writes on a fixed root, A5, A6, A10 and A12 passed; A7 found `ANTIGRAVITY_CONVERSATION_ID`; A8 found that a wake is not an interrupt. S1 writes first failed on a root with a capability-SID Modify entry, which the start check now refuses. An end-to-end run in the CLI passed.
 
-Not verified: an end-to-end run in the App; an Antigravity update while the watcher runs; the Unix build (no Unix target here; CI builds it).
+Not verified: an Antigravity update while the watcher runs; the Unix build (no Unix target here; CI builds it). An end-to-end run in the App was not verified on this date; it later passed in daily use ([19 to 30 November 2026](#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)).
 
 ## cq-top context column on Windows, 12 November 2026
 
@@ -141,7 +155,7 @@ Found on Windows 11 with a real `agy`. Each finding starts with its scope.
 - **Background command, one manual test.** An open interactive `agy` session started a shell command in the background and ended its turn. When the command finished, the session woke by itself and replied. Not yet tried: a long-running `cq watch` as the background command, and the Antigravity desktop app.
 - **`agy agentapi send-message`, tried from outside `agy`.** The command needs the address of a running language server (`ANTIGRAVITY_LS_ADDRESS`) and a CSRF token. `agy` gives that token only to processes that it starts. Called from outside `agy`, it failed. So a watcher outside the session cannot use it.
 - **Conversation stores.** The CLI and the desktop app keep separate conversation stores under `~/.gemini`. The desktop app's summary database also lists CLI conversations. Not known: whether `agy --conversation` can resume a conversation from the desktop app.
-- **Hooks, read in the docs only.** The hooks docs bundled with the CLI describe 6 events, each given JSON on stdin with camelCase field names. No hook was tested with `cq`. What this means for `cq` is in [Antigravity CLI setup](agents/ANTIGRAVITY.md#what-else-is-known).
+- **Hooks, read in the docs only.** The hooks docs bundled with the CLI describe 6 events, each given JSON on stdin with camelCase field names. No hook was tested with `cq`. What this means for `cq` is in [Antigravity setup](agents/ANTIGRAVITY.md#what-else-is-known).
 
 ## Antigravity CLI live use on Windows, 6 November 2026
 
@@ -273,13 +287,15 @@ Live on Windows 11: on 28 Oct 2026, `cq watch --to-codex` woke two idle Codex De
 
 ## Inbox mode on Windows, 28 October 2026
 
-`cq watch --to-inbox` (experimental, see [Commands](COMMANDS.md#watch-into-the-inbox)). Checked on Windows 11 with `cargo test --workspace` (127 tests, 0 failed), `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`. All passed. `cargo clippy --all-targets -- -D warnings` also passed for `aarch64-apple-darwin` and `x86_64-linux-android` (a compile check of the Unix code; nothing ran).
+`cq watch --to-inbox` (experimental at the time; now the default for Claude Code, see [Commands](COMMANDS.md#watch-into-the-inbox)). Checked on Windows 11 with `cargo test --workspace` (127 tests, 0 failed), `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`. All passed. `cargo clippy --all-targets -- -D warnings` also passed for `aarch64-apple-darwin` and `x86_64-linux-android` (a compile check of the Unix code; nothing ran).
 
 - Unit tests in `src/inbox.rs` (10 tests) use a fake transport and a fake clock, so nothing sleeps. They cover: the auth line first and the message line's shape and key order; escaping of quotes, newlines, backslashes and Unicode in the content; missing or empty variables (exit 64); a 2-second batch; the 5-second gap; a batch over 50 lines split in two; the stopped message for `--max-seconds`, asleep and an error, with held lines in the same message; retries 1 and 2 seconds apart; and exit 8 after 4 tries, with no token in the error.
 - `tests/inbox.rs` (10 tests) runs the real `cq` against a temporary queue root and a fake inbox: a named pipe made with `CreateNamedPipeW` in the test. The tests check: a waiting message in the first post; a later message in a second post at least 5 seconds after the first; `cq sleep` gives one message with `CQ-SLEEP` and the asleep line, then exit 7; `--max-seconds 1` gives a stopped message and exit 0; a watcher that finds the name taken posts the exit 5 error; an address where nothing listens gives exit 8 after about 9 seconds; and missing variables give exit 64. For `cq session-start` after `/clear`, they check: a running inbox watcher is kept; a stopped one is restarted in the background; a Monitor watch replaces the inbox mark, and an older record gets the Monitor reminder; and liveness comes from the pid file and a heartbeat under 90 seconds (a half-written heartbeat uses its modified time), with no lock file made; a coordinator's `CQ-OVERDUE` line that goes out only in the stopped message (an early `--max-seconds 1` stop) is saved to the marker, and a restarted watcher does not repeat it. No test prints the token, and none writes to stdout.
 - `Env::cmd` in the tests now removes `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN`, so a test run inside Claude Code can never post into the session that runs it.
 
-Not verified: a real Claude Code inbox (the owner's earlier live test used a separate script); a long run; macOS and Linux at run time (the Unix socket test compiles but has not run); a stopped message after SIGTERM from `--takeover`; how the desktop app treats a long-running background Bash command.
+Verified later: a real Claude Code inbox, in daily use by every Claude Code session since 28 Oct 2026; and a long run, one watcher for about 14.5 hours ([Inbox mode long run](#inbox-mode-long-run-on-windows-29-to-30-november-2026)). On this date, the owner's earlier live test used a separate script.
+
+Not verified: macOS and Linux at run time (the Unix socket test compiles but has not run); a stopped message after SIGTERM from `--takeover`; how the desktop app treats a long-running background Bash command.
 
 ## Idle alerts from a Stop hook on Windows, 30 October 2026
 

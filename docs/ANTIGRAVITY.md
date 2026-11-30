@@ -1,4 +1,4 @@
-# Antigravity CLI setup
+# Antigravity setup
 
 This page moved to [docs/agents/ANTIGRAVITY.md](agents/ANTIGRAVITY.md). The headings below keep old links working; each one points to the same section on the new page.
 

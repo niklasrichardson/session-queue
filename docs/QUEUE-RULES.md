@@ -6,7 +6,7 @@ These rules say how to handle a message. How a session gets woken depends on the
 
 - Claude Code: add the Claude Code block from [`CLAUDE-SNIPPETS.md`](agents/CLAUDE-SNIPPETS.md) as well, and follow [Claude Code setup](agents/CLAUDE-CODE.md).
 - Codex: follow [Codex setup](agents/CODEX.md), or [Codex dispatch worker](agents/CODEX-DISPATCH.md) for a fresh run per task.
-- Antigravity CLI: follow [Antigravity CLI setup](agents/ANTIGRAVITY.md). Under a [broker mode](agents/ANTIGRAVITY.md#broker-mode) watcher, the conversation does not claim or finish messages: the watcher does, and the turn writes one reply file. Under a [session mode](agents/ANTIGRAVITY.md#session-mode) watcher (`--to-agy-session`, Windows), the same holds, and the session also creates a `started` file first; use the "Antigravity session mode" rules in [`SESSION-RULES.example.md`](SESSION-RULES.example.md#antigravity-session-mode).
+- Antigravity (CLI or App): follow [Antigravity setup](agents/ANTIGRAVITY.md). Under a [broker mode](agents/ANTIGRAVITY.md#broker-mode) watcher, the conversation does not claim or finish messages: the watcher does, and the turn writes one reply file. Under a [session mode](agents/ANTIGRAVITY.md#session-mode) watcher (`--to-agy-session`, Windows), the same holds, and the session also creates a `started` file first. The user normally starts a session-mode watcher by running `/cq-start` in the conversation, which runs the exact watcher line. Use the "Antigravity session mode" rules in [`SESSION-RULES.example.md`](SESSION-RULES.example.md#antigravity-session-mode).
 - Other agents: see [Other agents](agents/OTHER-AGENTS.md).
 
 The steps that are the same for every agent are in [Setup](SETUP.md).

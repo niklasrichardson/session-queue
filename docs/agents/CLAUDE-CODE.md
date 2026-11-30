@@ -37,7 +37,7 @@ Claude Code reads `~/.claude/CLAUDE.md` and the repository's own `CLAUDE.md`. Pu
 
 Do not put a queue name in `CLAUDE.md`. Several sessions can share one folder, so each session gets its name in its [start prompt](CLAUDE-SNIPPETS.md#3-session-start-prompt).
 
-If you start from [SESSION-RULES.example.md](../SESSION-RULES.example.md), keep its "Claude Code" and "Fallback: Monitor mode" parts. Delete the Codex parts: they do not apply to Claude Code.
+If you start from [SESSION-RULES.example.md](../SESSION-RULES.example.md), keep its "Claude Code" and "Fallback: Monitor mode" parts. Delete the Codex and Antigravity parts: they do not apply to Claude Code.
 
 ### Allow `cq` without prompts
 
@@ -146,7 +146,7 @@ Limits:
 
 ### Sleep and wake
 
-Two skills put a session to sleep and wake it. The same files work in Codex (see [Install the skills](../SETUP.md#install-the-skills)). For Claude Code, copy `skills/cq-start` and `skills/cq-stop` to `~/.claude/skills/`:
+Two skills put a session to sleep and wake it. The same files work in Codex and in Antigravity session mode (see [Install the skills](../SETUP.md#install-the-skills)). For Claude Code, copy `skills/cq-start` and `skills/cq-stop` to `~/.claude/skills/`:
 
 ```bash
 cp -r skills/cq-start skills/cq-stop ~/.claude/skills/

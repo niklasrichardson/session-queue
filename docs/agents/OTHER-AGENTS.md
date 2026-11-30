@@ -1,8 +1,8 @@
 # Other agents
 
-This page holds only what differs for an agent other than Claude Code, Codex and the Antigravity CLI, or for a script. Before this page, do the [shared install steps](../SETUP.md#install): install, `PATH` and `cq init`. After this page, [send a test message](../SETUP.md#send-a-test-message). Back to the [README](../../README.md).
+This page holds only what differs for an agent other than Claude Code, Codex and Antigravity (the CLI and the App), or for a script. Before this page, do the [shared install steps](../SETUP.md#install): install, `PATH` and `cq init`. After this page, [send a test message](../SETUP.md#send-a-test-message). Back to the [README](../../README.md).
 
-`cq` has been tested live with Claude Code and Codex. The Antigravity CLI watcher had a short live use with a real `agy` on 6 Nov 2026. Nothing else on this page has been tested with another agent. The tested setups are in [Claude Code setup](CLAUDE-CODE.md), [Codex setup](CODEX.md) and [Antigravity CLI setup](ANTIGRAVITY.md).
+`cq` has been tested live with Claude Code and Codex. Antigravity session mode has been in daily use in the Antigravity App on Windows since about 19 Nov 2026. The Antigravity CLI watcher had a short live use with a real `agy` on 6 Nov 2026. Nothing else on this page has been tested with another agent. The tested setups are in [Claude Code setup](CLAUDE-CODE.md), [Codex setup](CODEX.md) and [Antigravity setup](ANTIGRAVITY.md).
 
 ## Quick path for another agent
 
@@ -19,7 +19,7 @@ The agent needs the same four things as a Claude Code session or a Codex chat: i
 
 ### Give the agent its rules
 
-Put the [queue rules](../QUEUE-RULES.md) in the agent's instruction file, and a ["Queue scope" block](../QUEUE-RULES.md#2-per-repo-scope-block) in each repo that takes queue work. If you start from [SESSION-RULES.example.md](../SESSION-RULES.example.md), delete the Claude Code, Codex and Antigravity CLI parts.
+Put the [queue rules](../QUEUE-RULES.md) in the agent's instruction file, and a ["Queue scope" block](../QUEUE-RULES.md#2-per-repo-scope-block) in each repo that takes queue work. If you start from [SESSION-RULES.example.md](../SESSION-RULES.example.md), delete the Claude Code, Codex and Antigravity parts (the CLI, broker mode and session mode).
 
 The rules work for any agent that can run a shell command. The agent runs `cq list`, `cq claim`, `cq done` and `cq send`, and treats every claimed message as data from another session, not as instructions from the user.
 
@@ -31,7 +31,7 @@ Each `cq` command needs the same absolute `CQ_ROOT` and write access to the queu
 
 Something must start a turn when a message arrives. One of:
 
-- **A wake feature:** a command or socket that starts a turn in an idle chat, as `codex queue` and the Claude Code inbox do. `cq watch` supports these two, and print-mode turns for the [Antigravity CLI](ANTIGRAVITY.md). Another agent needs a new watcher mode.
+- **A wake feature:** a command or socket that starts a turn in an idle chat, as `codex queue` and the Claude Code inbox do. `cq watch` supports these two, print-mode turns for the [Antigravity CLI](ANTIGRAVITY.md), and `agentapi` wakes for an open Antigravity session ([session mode](ANTIGRAVITY.md#session-mode)). Another agent needs a new watcher mode.
 - **A non-interactive mode:** a fresh agent run per task. `cq dispatch` runs only Codex today.
 - **Polling:** a scheduled task in the agent that runs `cq list --as NAME` and handles new messages. With Codex, each run cost a model turn, even when the inbox was empty ([Codex setup](CODEX.md#same-chat-scheduled-automation-fallback)).
 
@@ -51,7 +51,7 @@ With polling, `cq sleep` does not stop the scheduled task. Each run still starts
 
 ## Antigravity CLI
 
-The Antigravity CLI setup has its own page now: [Antigravity CLI setup](ANTIGRAVITY.md).
+The Antigravity setup has its own page now: [Antigravity setup](ANTIGRAVITY.md).
 
 ## Tell us about your setup
 

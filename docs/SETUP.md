@@ -14,8 +14,8 @@ Set up `cq` in three parts, in this order:
 | Claude Code CLI | [Claude Code setup](agents/CLAUDE-CODE.md). Start each worker with its own key first: [Claude Code CLI](agents/CLAUDE-CODE.md#claude-code-cli-start-with-a-stable-key) |
 | Codex desktop app or Codex CLI chat | [Set up a Codex chat](agents/CODEX.md#set-up-a-codex-chat) |
 | Codex, a fresh run per task (`cq dispatch`) | [Codex dispatch worker](agents/CODEX-DISPATCH.md) |
-| Antigravity CLI (experimental) | [Antigravity CLI setup](agents/ANTIGRAVITY.md) |
-| Antigravity CLI or App, an open session (experimental, Windows) | [Session mode](agents/ANTIGRAVITY.md#session-mode) |
+| Antigravity CLI, a watcher outside the conversation (experimental) | [Antigravity setup](agents/ANTIGRAVITY.md) |
+| Antigravity App or CLI, an open session (Windows; in daily use in the App) | [Session mode](agents/ANTIGRAVITY.md#session-mode) |
 | Any other agent, or a script | [Other agents](agents/OTHER-AGENTS.md) |
 
 What has been tested with each, and its limits, is in the [support table](OVERVIEW.md#support-by-agent-and-surface).
@@ -27,14 +27,15 @@ What has been tested with each, and its limits, is in the [support table](OVERVI
 - An agent that can run shell commands. What each agent needs:
   - **Claude Code:** on Windows, Git for Windows, because Claude Code runs Bash commands in Git Bash. See [Claude Code setup](agents/CLAUDE-CODE.md#wake-a-session-with-cq-watch---to-inbox).
   - **Codex:** the Codex Desktop app or the interactive Codex CLI, and a Codex CLI with `codex queue`. Codex on Windows ran its commands in PowerShell in the tested setup. See [Codex setup](agents/CODEX.md#wake-a-codex-chat-with-cq-watch---to-codex).
-  - **Antigravity CLI:** the Antigravity CLI (`agy`), and the ID of the conversation to wake. See [Antigravity CLI setup](agents/ANTIGRAVITY.md).
+  - **Antigravity CLI:** the Antigravity CLI (`agy`), and the ID of the conversation to wake. See [Antigravity setup](agents/ANTIGRAVITY.md).
+  - **Antigravity App (session mode):** Windows, cq 1.17.0 or later, and a `cq` that you build yourself with `CQ_DEFAULT_ROOT` set. See [Session mode](agents/ANTIGRAVITY.md#session-mode).
   - **Other agents:** see [Other agents](agents/OTHER-AGENTS.md).
 
 ## Install
 
 1. Get the binary, in one of two ways:
 
-   - **Download it.** Each [release](https://github.com/niklasrichardson/session-queue/releases) from v1.17.2 on has an archive per platform: Windows (x86-64), macOS (Apple silicon and Intel) and Linux (x86-64). Each archive holds `cq`, `cq-top`, the licence and a short `README.txt` with links to the docs for that version. A `.sha256` file next to each archive gives its checksum. Unpack it and put `cq` (`cq.exe` on Windows) in a folder on your `PATH`. The binaries are not signed. On macOS, Gatekeeper may block them: remove the download mark with `xattr -d com.apple.quarantine cq cq-top`. Only the Windows binary is tested live (see [Platform status](OVERVIEW.md#platform-status)).
+   - **Download it.** Each [release](https://github.com/niklasrichardson/session-queue/releases) from v1.17.2 on has an archive per platform: Windows (x86-64), macOS (Apple silicon and Intel) and Linux (x86-64). Each archive holds `cq`, `cq-top`, the licence and a short `README.txt` with links to the docs for that version. A `.sha256` file next to each archive gives its checksum. Unpack it and put `cq` (`cq.exe` on Windows) in a folder on your `PATH`. The binaries are not signed. On macOS, Gatekeeper may block them: remove the download mark with `xattr -d com.apple.quarantine cq cq-top`. Only the Windows binary is tested live (see [Platform status](OVERVIEW.md#platform-status)). **The release binaries are built without `CQ_DEFAULT_ROOT`, so they cannot run Antigravity [session mode](agents/ANTIGRAVITY.md#session-mode).** For session mode, build `cq` yourself with `CQ_DEFAULT_ROOT` set ([build-time defaults](#optional-build-time-defaults)).
    - **Build it from source** with Rust:
 
      ```bash
@@ -84,7 +85,7 @@ EOF
 
 The task asks only for a one-line summary, so it fits the sample scope ("summarise a file") on every agent page. If the receiving repo has no `README.md`, name another file.
 
-Expected result: the receiving session starts a turn within seconds, claims the task and replies. A Claude Code session gets a message from `cq` with a `CQ-NEW` line. A Codex watcher prints one `queued a check` line, and the chat starts a turn. An agent that polls handles the task at its next run.
+Expected result: the receiving session starts a turn within seconds, claims the task and replies. A Claude Code session gets a message from `cq` with a `CQ-NEW` line. A Codex watcher prints one `queued a check` line, and the chat starts a turn. In Antigravity session mode, the session creates `started`, then writes `reply.json` in the job folder, and the watcher finishes the message. An agent that polls handles the task at its next run.
 
 PowerShell has no heredoc. The PowerShell form of this send is in [A round trip in PowerShell](agents/CODEX.md#a-round-trip-in-powershell).
 
@@ -104,7 +105,8 @@ To let a session sleep other sessions, add its name on its own line in `CQ_ROOT/
 | --- | --- |
 | Claude Code | The `/cq-stop` and `/cq-start` skills. See [Sleep and wake](agents/CLAUDE-CODE.md#sleep-and-wake). |
 | Codex | The same skills, as `$cq-stop` and `$cq-start` (not yet tested in Codex). Or, outside the chat, run `cq sleep --as NAME NAME`, and run `cq wake --as NAME NAME` before you start the watcher again. Either way, the watcher starts again outside the chat. With the scheduled automation fallback, also pause the automation. See [Sleep and wake](agents/CODEX.md#sleep-and-wake). |
-| Antigravity CLI | Outside the conversation, run `cq sleep --as NAME NAME`, and run `cq wake --as NAME NAME` before you start the watcher again. The skills are not tested in Antigravity. See [Sleep and wake](agents/ANTIGRAVITY.md#sleep-and-wake). |
+| Antigravity CLI | Outside the conversation, run `cq sleep --as NAME NAME`, and run `cq wake --as NAME NAME` before you start the watcher again. See [Sleep and wake](agents/ANTIGRAVITY.md#sleep-and-wake). |
+| Antigravity session mode | `/cq-stop` ends the watcher, and `/cq-start` starts it again. `/cq-stop` does not set the sleep flag: run `cq sleep` outside the App. A sleep set outside the App does not stop the watcher. See [Sleep and wake](agents/ANTIGRAVITY.md#sleep-and-wake). |
 | Other agents | The same skills, if the agent reads Agent Skills (not tested). Otherwise run `cq sleep` and `cq wake` as for Codex. Pause a polling scheduler yourself. See [Sleep and wake](agents/OTHER-AGENTS.md#sleep-and-wake). |
 
 ### Install the skills
@@ -244,7 +246,7 @@ CQ_DEFAULT_TZ = 'Europe/London'
 CQ_DEFAULT_TZ_LABEL = 'UK'
 ```
 
-`CQ_DEFAULT_ROOT` changes where your build looks for the queue root. Scripts that do not run `cq`, such as [`start-watchers.ps1`](WATCHERS.md), do not know it.
+`CQ_DEFAULT_ROOT` changes where your build looks for the queue root. Antigravity [session mode](agents/ANTIGRAVITY.md#session-mode) needs it: it reads its root only from the build. The release binaries do not set it. Scripts that do not run `cq`, such as [`start-watchers.ps1`](WATCHERS.md), do not know it.
 
 ### Move an existing queue root
 
@@ -286,6 +288,8 @@ On Windows, a running `cq.exe` is locked, but it can be renamed. To upgrade with
    | --- | --- |
    | Claude Code | Each inbox-mode watcher, from its own session. A Monitor-mode watcher picks up the new binary at its next re-arm (within 30 minutes). See [After a cq upgrade](agents/CLAUDE-CODE.md#after-a-cq-upgrade). |
    | Codex | Each `--to-codex` watcher, outside the chat, with `--takeover`. A `cq dispatch` worker also runs the old binary until you restart it. See [After a new chat or a restart](agents/CODEX.md#after-a-new-chat-or-a-restart). |
+   | Antigravity session mode | In the conversation, run `/cq-stop` before steps 2 and 3, and `/cq-start` after them. Never use `--takeover`. Not tested. See [Session mode](agents/ANTIGRAVITY.md#session-mode). |
+   | Antigravity CLI (`--to-agy`) | Each watcher, outside the conversation, with `--takeover`. See [After a restart](agents/ANTIGRAVITY.md#after-a-restart). |
 
 5. Delete the old file once no process uses it.
 
