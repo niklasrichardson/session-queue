@@ -39,10 +39,13 @@ What has been tested with each, and its limits, is in the [support table](OVERVI
    - **Build it from source** with Rust:
 
      ```bash
-     cargo install --path .
+     cargo install --locked --path .
+     cargo install --locked --path tools/cq-top
      ```
 
-     This puts `cq` (`cq.exe` on Windows) in `~/.cargo/bin`, which the Rust installer adds to your `PATH`. If you prefer `cargo build --release`, add `target/release` to your `PATH` instead. Without a clone, `cargo install --git https://github.com/niklasrichardson/session-queue cq` does the same.
+     The first command installs `cq` (`cq.exe` on Windows). The second installs [`cq-top`](CQ-TOP.md), the live queue viewer, and is optional. `--locked` builds with the dependency versions in `Cargo.lock`, as CI and the release binaries do. Without it, Cargo picks the newest compatible versions.
+
+     Both programs go in `~/.cargo/bin`. The installer from rustup.rs adds that folder to your `PATH`. Homebrew's `rustup` does not: it links only `rustup` into `/opt/homebrew/bin`, and `cargo` and `rustc` stay in `$(brew --prefix rustup)/bin`. With Homebrew, add that folder and `~/.cargo/bin` to your `PATH` yourself. If you prefer `cargo build --release`, add `target/release` to your `PATH` instead. Without a clone, `cargo install --locked --git https://github.com/niklasrichardson/session-queue cq` does the same for `cq`.
 
    If `cq.exe` disappears while a watcher runs from it, antivirus software may have removed it ([Antivirus software removed `cq`](TROUBLESHOOTING.md#antivirus-software-removed-cq)).
 
@@ -123,7 +126,7 @@ The `cq-start` and `cq-stop` skills in [`skills/`](../skills/) follow the [Agent
 From the cq repo, in Git Bash:
 
 ```bash
-cp -r skills/cq-start skills/cq-stop ~/.claude/skills/
+mkdir -p ~/.claude/skills && cp -r skills/cq-start skills/cq-stop ~/.claude/skills/
 mkdir -p ~/.agents/skills && cp -r skills/cq-start skills/cq-stop ~/.agents/skills/
 mkdir -p ~/.gemini/config/skills && cp -r skills/cq-start skills/cq-stop ~/.gemini/config/skills/
 ```
@@ -168,8 +171,8 @@ Some agent sandboxes do not write every folder for real. On Windows on 6 Novembe
 Before you use the default root, check each agent:
 
 1. Make sure the root exists (run `cq init` from a normal terminal).
-2. From the agent's own shell (the tool that it uses to run `cq`), write a new marker file with a unique text, and check that the command succeeded. For example, in Git Bash: `m="sandbox-check-$(date +%s)-$RANDOM"; echo "$m" > "$LOCALAPPDATA/cq/$m.txt" && echo "$m"`. Note the printed text.
-3. From a normal terminal, read that exact file and compare its text with the printed text. In PowerShell: `Get-Content "$env:LOCALAPPDATA\cq\<marker>.txt"`. Expected result: the same text. A missing file, an error or other text means the agent's writes are not real.
+2. From the agent's own shell (the tool that it uses to run `cq`), write a new marker file with a unique text, and check that the command succeeded. For example, in Git Bash: `m="sandbox-check-$(date +%s)-$RANDOM"; echo "$m" > "$LOCALAPPDATA/cq/$m.txt" && echo "$m"`. On macOS or Linux, use your queue root in place of `$LOCALAPPDATA/cq`: set `R="$HOME/Library/Application Support/cq"` on macOS, or `R="${XDG_DATA_HOME:-$HOME/.local/share}/cq"` on Linux, then run `m="sandbox-check-$(date +%s)-$RANDOM"; echo "$m" > "$R/$m.txt" && echo "$m"`. Note the printed text.
+3. From a normal terminal, read that exact file and compare its text with the printed text. In PowerShell: `Get-Content "$env:LOCALAPPDATA\cq\<marker>.txt"`. In Terminal on macOS or Linux, with `R` set as in step 2: `cat "$R/<marker>.txt"`. Expected result: the same text. A missing file, an error or other text means the agent's writes are not real.
 4. Delete the marker file from both the agent's shell and the normal terminal, because each may see its own copy.
 
 If the text does not match, the agent does not write the root for real. Use a root in a folder that every agent writes for real, for example under your projects folder, outside every git repo:
@@ -211,6 +214,8 @@ The hooks (`session-start`, `turn-end`, `idle-alert`) print the warning only wit
 
 An environment variable wins over `config.toml`. Set queue-wide values before you start the agent app, such as the Claude app or the Codex app (on Windows: Settings > System > About > Advanced system settings > Environment Variables > User variables). A user environment variable is seen only by processes that start after you set it. Restart the agent app, and open a new terminal, after you set or change one.
 
+On macOS or Linux, `export CQ_ROOT=...` in `~/.zshrc` or `~/.bashrc` reaches only the shells that read that file. An agent app started from the Dock, Finder or a launcher, and the hooks and watchers that its sessions start, may not get it. A program without `CQ_ROOT` uses the default root without a warning, so it uses a different queue. If that is a risk, build `cq` with a default root instead ([build-time defaults](#optional-build-time-defaults)).
+
 | Variable | What it sets | Default |
 | --- | --- | --- |
 | `CQ_SESSION_ID` | Per-command or dedicated session-process membership key, before either Claude identity variable. Never set one global value shared by Claude sessions. Empty values fall back. | None |
@@ -246,6 +251,8 @@ CQ_DEFAULT_TZ = 'Europe/London'
 CQ_DEFAULT_TZ_LABEL = 'UK'
 ```
 
+On macOS or Linux, use an absolute path, such as `CQ_DEFAULT_ROOT = '/Users/you/cq-data'`. Cargo reads `.cargo/config.toml` from the folder where you run it and from that folder's parents, so run `cargo install` from the repo. Install `cq-top` again after you create the file: it takes the default from its own build.
+
 `CQ_DEFAULT_ROOT` changes where your build looks for the queue root. Antigravity [session mode](agents/ANTIGRAVITY.md#session-mode) needs it: it reads its root only from the build. The release binaries do not set it. Scripts that do not run `cq`, such as [`start-watchers.ps1`](WATCHERS.md), do not know it.
 
 ### Move an existing queue root
@@ -259,6 +266,8 @@ To move a queue root into the default location, or to another drive:
    (Get-ChildItem "$old\inbox" -Recurse -File -Force).Count   # expect 0
    ```
 
+   On macOS or Linux, with `old` set to your old root: `find "$old/inbox" -type f | wc -l` (expect 0).
+
 2. Create a file named `PAUSE` in the old root, so that `cq send` refuses new messages.
 3. Stop every queue writer. `PAUSE` stops new messages only: sessions can still claim, finish and reject tasks, and the hooks still write their files. Stopping the watchers is not enough. Close every session that uses the queue (Claude Code, Codex, Antigravity CLI and any other agent), and stop every watcher and dispatcher. To check that no watcher runs for `NAME`, run `cq status --as NAME`: it exits 10 for an awake name, and 7 with `watcher=stopped` for a sleeping name.
 4. Copy the old root's contents into the new root, which must be empty. Keep the old root until step 7.
@@ -269,6 +278,8 @@ To move a queue root into the default location, or to another drive:
    (Get-ChildItem $old -Recurse -File -Force).Count
    (Get-ChildItem $new -Recurse -File -Force).Count
    ```
+
+   On macOS or Linux: `find "$old" -type f | wc -l` and `find "$new" -type f | wc -l`.
 
 6. Remove `CQ_ROOT`, or set it to the new root. Restart the agent apps and open new terminals.
 7. Delete `PAUSE` in the new root. Start the watchers again, and check each one with `cq status --as NAME`. When the new root works, delete the old one.
