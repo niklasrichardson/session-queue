@@ -43,7 +43,7 @@ If you start from [SESSION-RULES.example.md](../SESSION-RULES.example.md), keep 
 
 An unattended session must run `cq` without stopping at a permission prompt.
 
-1. Add `Bash(cq *)` to `permissions.allow` in `~/.claude/settings.json`. Call `cq` by its bare name everywhere, so the rule matches. See [Permissions](CLAUDE-SNIPPETS.md#6-permissions).
+1. Add `Bash(cq *)` to `permissions.allow` in `~/.claude/settings.json`, and add three deny rules for the commands that run a program you name (`cq dispatch`, `--codex-bin` and `--agy-bin`). Call `cq` by its bare name everywhere, so the allow rule matches. The block to copy, and why each deny rule is there, are in [Permissions](CLAUDE-SNIPPETS.md#6-permissions).
 2. If your sessions run sandboxed, add the queue root to the sandbox's writable paths.
 
    **Warning:** check that the sandbox writes the queue root for real. On Windows, Claude Code's Bash tool was seen to redirect writes under `%LOCALAPPDATA%`, where the default root is, into a private copy that other programs do not see. The queue then splits into separate copies. See [Check that agents write the root for real](../SETUP.md#check-that-agents-write-the-root-for-real).
