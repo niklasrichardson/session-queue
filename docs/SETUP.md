@@ -62,6 +62,17 @@ What has been tested with each, and its limits, is in the [support table](OVERVI
 
    The queue lives in a per-user folder by default (see [Configuration](#configuration)). Keep that default unless you need another drive ([why](#configuration)), or an agent's sandbox does not write it for real ([check](#check-that-agents-write-the-root-for-real)). Every session must use the same absolute queue root. If you set `CQ_ROOT`, use the same value for every `cq` command: in each session, for each watcher and for each sender.
 
+### Setup script (macOS and Linux)
+
+[`tools/setup.sh`](../tools/setup.sh) does the three steps above, and the Claude Code setup, in one go. It prints a plan and changes nothing until you add `--apply`:
+
+```bash
+tools/setup.sh --root "$HOME/cq-data"           # show the plan
+tools/setup.sh --root "$HOME/cq-data" --apply   # do it
+```
+
+With `--root`, it writes `.cargo/config.toml` so that your build has that queue root as its default (see [build-time defaults](#optional-build-time-defaults)). It then installs `cq` and `cq-top` with `cargo install --locked`, runs `cq init`, and copies the `cq-start` and `cq-stop` [skills](#install-the-skills). It adds `Bash(cq *)` to `permissions.allow` and the `cq session-start` hook to `~/.claude/settings.json`, and keeps a backup of the file first. It never edits your shell profile or `~/.claude/CLAUDE.md`. Add `--link-dir DIR` to link the programs into a folder on the `PATH` of an app that does not read your shell profile. `tools/setup.sh --help` lists every option.
+
 ## Connect each session
 
 These facts are the same for every agent:
