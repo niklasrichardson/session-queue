@@ -11,8 +11,10 @@ It is a separate program in `tools/cq-top`. It uses the `cq` library to find the
 You need stable Rust. From the repo root:
 
 ```bash
-cargo install --path tools/cq-top
+cargo install --locked --path tools/cq-top
 ```
+
+This puts `cq-top` in `~/.cargo/bin`. If your shell does not find it, see [Install](SETUP.md#install) in Setup. `--locked` builds with the dependency versions in `Cargo.lock`.
 
 To build without replacing a `cq-top` that is already installed, use a separate target folder: `CARGO_TARGET_DIR=../cq-build cargo build --release --manifest-path tools/cq-top/Cargo.toml`.
 

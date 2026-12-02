@@ -45,7 +45,7 @@ This example connects two Claude Code sessions in one project. Other agents use 
 **1. Install.** Download the archive for your platform from the [latest release](https://github.com/niklasrichardson/session-queue/releases/latest), unpack it, and put `cq` (`cq.exe` on Windows) on your `PATH`. Or build it from source with Rust:
 
 ```bash
-cargo install --git https://github.com/niklasrichardson/session-queue cq
+cargo install --locked --git https://github.com/niklasrichardson/session-queue cq
 ```
 
 **2. Create the queue.** This makes the queue folder in a per-user default location. It is safe to run more than once:
