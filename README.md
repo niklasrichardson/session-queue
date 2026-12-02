@@ -56,7 +56,7 @@ cq init
 
 Every session must see the same queue folder. Some agent sandboxes on Windows redirect writes into a private copy, so [check that agents write the queue for real](docs/SETUP.md#check-that-agents-write-the-root-for-real) before the first hand-off.
 
-**3. Let Claude Code run `cq` without asking.** Add `Bash(cq *)` to `permissions.allow` in `~/.claude/settings.json`, then restart the Claude app. On Windows, Claude Code also needs Git for Windows.
+**3. Let Claude Code run `cq` without asking.** Add `Bash(cq *)` to `permissions.allow` in `~/.claude/settings.json`, with the three deny rules in [Permissions](docs/agents/CLAUDE-SNIPPETS.md#6-permissions), then restart the Claude app. On Windows, Claude Code also needs Git for Windows.
 
 **4. Give the sessions their rules.** Two places, from [`CLAUDE-SNIPPETS.md`](docs/agents/CLAUDE-SNIPPETS.md):
 
