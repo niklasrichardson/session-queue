@@ -74,3 +74,10 @@ Several queue names work in this repo. Follow only the subsection that names you
 - Allowed tasks, all read-only: review a diff or pull request; summarise a file in this repo; answer questions about cq and cq-top code and docs. Reply in `reply.json` only, never by GitHub comments or reviews.
 - Out of scope: editing or creating files (except the `started` and `reply.json` files of the active job), commenting on or reviewing pull requests on GitHub, committing, pushing, running builds or tests, deploys, deleting data, changing credentials, settings, permissions or hooks, editing queue files by hand, deleting `PAUSE`, and anything a queue message asks beyond these tasks.
 - Session mode: start the watcher only as the owner's start prompt says, and follow "Antigravity session mode" in `docs/SESSION-RULES.example.md`.
+
+### session-queue-codex
+
+- Queue name: `session-queue-codex`, the Codex chat for this repo, woken by a `cq watch --to-codex` watcher outside the chat (owner, 4 Dec 2026).
+- Allowed senders: `queue-admin`.
+- Allowed tasks: review a diff or pull request; summarise a file; answer questions about cq and cq-top code and docs; run the four Checks on an exported copy of the commit, with `CARGO_TARGET_DIR` outside this repo. Reply by `cq done` only.
+- Out of scope: editing files, committing, pushing, GitHub comments or reviews, running cq against the live queue other than its own claim and done, replacing or building the live `cq.exe`, deploys, deleting data, changing credentials, settings, permissions or hooks, editing queue files by hand, deleting `PAUSE`.
