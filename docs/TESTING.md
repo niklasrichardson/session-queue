@@ -32,7 +32,13 @@ cq 1.18.0: `cq watch --to-codex THREAD --codex-resume`. Checked on Windows 11 wi
 - Unit test in `src/codex.rs`: the `codex queue` arguments end with `--resume` only when the option is on, and keep their order otherwise.
 - `tests/to_codex.rs`: with `--codex-resume`, the fake Codex gets `queue --thread THREAD --message PROMPT --resume`. `--codex-resume` without `--to-codex`, or with `--to-inbox`, exits 64.
 
-Not verified: that codex-cli 0.169.0 or later accepts the call, and that a resumed Codex Desktop chat takes the check without being opened.
+Live, by hand, with codex-cli 0.169.0 and Codex Desktop 0.174.0-alpha.17 (`codex queue` run directly, not through `cq`):
+
+- A thread made by `codex exec`, loaded by no client: plain `codex queue` left the check waiting. `codex queue --resume` with no app-server warned `could not resume thread ...: start a local daemon or specify a server with --remote`, and the check still waited. With `codex app-server --listen unix://` running, `--resume` gave no warning, and all three waiting checks ran within 6 seconds.
+- A chat made in the Desktop app, not opened again for 33 minutes: a plain `codex queue` check ran within 1 second, so the app had not unloaded it. `--resume` then failed with `already has an active writer`, and the app took the check once.
+- `codex app-server daemon start` from a Claude Code shell failed: "this Windows launcher prevents background processes from outliving it".
+
+Not verified: `cq watch --codex-resume` live, and a Desktop chat that the app has unloaded (whether the app shows the app-server's turn, and whether the app can still write to the chat).
 
 ## Inbox mode long run on Windows, 29 to 30 November 2026
 
