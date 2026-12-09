@@ -245,6 +245,10 @@ enum Cmd {
         /// queue_1.sqlite in Codex's SQLite home.
         #[arg(long, value_name = "PATH", requires = "to_codex")]
         codex_queue_db: Option<PathBuf>,
+        /// Add `--resume` to each `codex queue` call, so that Codex tries to
+        /// load an unloaded chat. Needs codex-cli 0.169.0 or later.
+        #[arg(long, requires = "to_codex")]
+        codex_resume: bool,
         /// With --to-codex, print to stderr, once, why the look-up in Codex's
         /// queue database was skipped.
         #[arg(long, requires = "to_codex")]
@@ -608,7 +612,7 @@ const TURN_END_INPUT_WAIT: Duration = Duration::from_secs(2);
 
 /// The `watch` options `--to-agy-session` refuses: all but `--as` and
 /// `--takeover`. A default value does not count as given.
-const SESSION_CONFLICTS: [&str; 19] = [
+const SESSION_CONFLICTS: [&str; 20] = [
     "max_seconds",
     "to_inbox",
     "to_codex",
@@ -616,6 +620,7 @@ const SESSION_CONFLICTS: [&str; 19] = [
     "codex_prompt",
     "codex_check_seconds",
     "codex_queue_db",
+    "codex_resume",
     "debug",
     "to_agy",
     "agy_bin",
@@ -703,6 +708,7 @@ fn watch_to_inbox(opts: &WatchOptions) -> Result<Ended> {
 
 /// `cq watch --to-codex`. Errors go to stderr only: the Codex chat is not
 /// told that its watcher stopped.
+#[allow(clippy::too_many_arguments)]
 fn watch_to_codex(
     opts: &WatchOptions,
     thread: &str,
@@ -710,9 +716,19 @@ fn watch_to_codex(
     prompt: Option<String>,
     check_after: Duration,
     db: Option<PathBuf>,
+    resume: bool,
     debug: bool,
 ) -> Result<Ended> {
-    let codex = CodexQueue::start(&opts.name, thread, bin, prompt, check_after, db, debug)?;
+    let codex = CodexQueue::start(
+        &opts.name,
+        thread,
+        bin,
+        prompt,
+        check_after,
+        db,
+        resume,
+        debug,
+    )?;
     if let Err(e) = platform::install_interrupt_handler() {
         eprintln!("cq watch: a signal will stop the watcher before it queues held messages ({e})");
     }
@@ -990,6 +1006,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             codex_prompt,
             codex_check_seconds,
             codex_queue_db,
+            codex_resume,
             debug,
             to_agy,
             agy_bin,
@@ -1012,10 +1029,11 @@ fn run(cmd: Cmd) -> Result<i32> {
                     || codex_prompt.is_some()
                     || codex_check_seconds.is_some()
                     || codex_queue_db.is_some()
+                    || codex_resume
                     || debug)
             {
                 return Err(CqError::usage(
-                    "--codex-bin, --codex-prompt, --codex-check-seconds, --codex-queue-db and --debug need --to-codex",
+                    "--codex-bin, --codex-prompt, --codex-check-seconds, --codex-queue-db, --codex-resume and --debug need --to-codex",
                 ));
             }
             if to_agy.is_none() && (agy_bin.is_some() || agy_prompt.is_some()) {
@@ -1076,6 +1094,7 @@ fn run(cmd: Cmd) -> Result<i32> {
                     codex_prompt,
                     check_after,
                     codex_queue_db,
+                    codex_resume,
                     debug,
                 )?
             } else if let Some(conversation) = &to_agy

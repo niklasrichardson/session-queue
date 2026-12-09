@@ -193,6 +193,34 @@ fn a_custom_prompt_replaces_the_default() {
     );
 }
 
+/// `--codex-resume` adds `--resume` after the other arguments.
+#[test]
+fn codex_resume_adds_resume_to_each_call() {
+    let env = Env::new();
+    env.send("a", "b", "task", SUBJECT, BODY);
+    let _w = Watcher::spawn(watch_cmd(
+        &env,
+        "b",
+        "ok",
+        &["--codex-prompt", "Run cq list --as b.", "--codex-resume"],
+    ));
+    assert!(wait_until(Duration::from_secs(10), || calls(&env).len() == 1));
+    assert_eq!(
+        calls(&env),
+        [format!(
+            "{:?}",
+            [
+                "queue",
+                "--thread",
+                THREAD,
+                "--message",
+                "Run cq list --as b.",
+                "--resume"
+            ]
+        )]
+    );
+}
+
 /// A non-zero exit, or exit 0 without `Queued message`, is a failed try.
 #[test]
 fn a_failing_codex_is_tried_4_times_then_exits_9() {
@@ -233,6 +261,8 @@ fn bad_arguments_exit_64() {
         &["watch", "--as", "b", "--codex-check-seconds", "5"],
         &["watch", "--as", "b", "--debug"],
         &["watch", "--as", "b", "--codex-queue-db", "q.sqlite"],
+        &["watch", "--as", "b", "--codex-resume"],
+        &["watch", "--as", "b", "--to-inbox", "--codex-resume"],
         &["watch", "--as", "b", "--to-codex", " "],
         &[
             "watch",

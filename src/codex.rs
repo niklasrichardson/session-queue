@@ -146,9 +146,21 @@ struct Call {
     exited: Option<(ExitStatus, Instant)>,
 }
 
+/// The arguments of one `codex queue` call. `--resume` (codex-cli 0.169.0
+/// and later) asks Codex to load the thread if it is unloaded; older
+/// releases reject it, so it is added only with `--codex-resume`.
+fn queue_args<'a>(thread: &'a str, message: &'a str, resume: bool) -> Vec<&'a str> {
+    let mut args = vec!["queue", "--thread", thread, "--message", message];
+    if resume {
+        args.push("--resume");
+    }
+    args
+}
+
 /// The real Codex executable, run without a shell.
 pub struct CodexBin {
     bin: OsString,
+    resume: bool,
     call: Option<Call>,
 }
 
@@ -156,7 +168,7 @@ impl Runner for CodexBin {
     fn start(&mut self, thread: &str, message: &str) -> io::Result<()> {
         let mut command = Command::new(&self.bin);
         members::remove_session_vars(&mut command)
-            .args(["queue", "--thread", thread, "--message", message])
+            .args(queue_args(thread, message, self.resume))
             .env_remove(SOCKET_VAR)
             .env_remove(TOKEN_VAR)
             .stdin(Stdio::null())
@@ -433,7 +445,9 @@ impl CodexQueue<CodexBin, SystemClock> {
     /// The real watcher. Exit 64 for an empty or multi-line thread, an empty
     /// prompt, or a Codex executable that cannot be found. A zero
     /// `check_after` turns the queue database look-ups off; `db` replaces
-    /// the database found with `queue_db`.
+    /// the database found with `queue_db`. `resume` adds `--resume` to each
+    /// call.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         name: &str,
         thread: &str,
@@ -441,6 +455,7 @@ impl CodexQueue<CodexBin, SystemClock> {
         prompt: Option<String>,
         check_after: Duration,
         db: Option<PathBuf>,
+        resume: bool,
         debug: bool,
     ) -> Result<Self> {
         let bin = bin.unwrap_or_else(|| DEFAULT_BIN.into());
@@ -454,7 +469,11 @@ impl CodexQueue<CodexBin, SystemClock> {
             name,
             thread,
             prompt,
-            CodexBin { bin, call: None },
+            CodexBin {
+                bin,
+                resume,
+                call: None,
+            },
             SystemClock,
             Box::new(io::stdout()),
         )
@@ -820,6 +839,18 @@ mod tests {
 
     use super::*;
     use crate::inbox::fake_clock::FakeClock;
+
+    #[test]
+    fn queue_args_add_resume_only_when_asked() {
+        assert_eq!(
+            queue_args("t1", "check", false),
+            ["queue", "--thread", "t1", "--message", "check"]
+        );
+        assert_eq!(
+            queue_args("t1", "check", true),
+            ["queue", "--thread", "t1", "--message", "check", "--resume"]
+        );
+    }
 
     /// Records each call's thread and message. A call ends at its first
     /// poll, and the next `fail` calls fail; while `hang` is set, a call
