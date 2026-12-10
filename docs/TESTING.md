@@ -35,7 +35,7 @@ cq 1.18.0: `cq watch --to-codex THREAD --codex-resume`. Checked on Windows 11 wi
 Live, by hand, with codex-cli 0.169.0 and Codex Desktop 0.174.0-alpha.17 (`codex queue` run directly, not through `cq`):
 
 - A thread made by `codex exec`, loaded by no client: plain `codex queue` left the check waiting. `codex queue --resume` with no app-server warned `could not resume thread ...: start a local daemon or specify a server with --remote`, and the check still waited. With `codex app-server --listen unix://` running, `--resume` gave no warning, and all three waiting checks ran within 6 seconds.
-- A chat made in the Desktop app, not opened again for 33 minutes: a plain `codex queue` check ran within 1 second, so the app had not unloaded it. `--resume` then failed with `already has an active writer`, and the app took the check once.
+- A chat made in the Desktop app, not opened again for 33 minutes: a plain `codex queue` check ran within 1 second, so the app had not unloaded it. `--resume` then failed with `already has an active writer`, and the app took the check once. Both turns started but ended with Codex's usage-limit error, so the chat gave no reply; the turn start is what this test checks.
 - `codex app-server daemon start` from a Claude Code shell failed: "this Windows launcher prevents background processes from outliving it".
 
 Not verified: `cq watch --codex-resume` live, and a Desktop chat that the app has unloaded (whether the app shows the app-server's turn, and whether the app can still write to the chat).
