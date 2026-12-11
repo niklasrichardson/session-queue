@@ -312,6 +312,8 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         HashSet::new()
     };
     let mut lock_alerts_saved = lock_alerts.clone();
+    // Takes logged but not delivered, because the sink drops lock lines.
+    let mut lock_logged = HashSet::new();
     let mut next_lock_scan = started;
     let mut idle_check = idle::IdleCheck::default();
     let mut next_idle_check = started;
@@ -383,7 +385,14 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             && now >= next_lock_scan
         {
             next_lock_scan = now + LOCK_SCAN_EVERY;
-            if let Err(e) = lock_scan(root, name, stale_after, &mut lock_alerts, out) {
+            if let Err(e) = lock_scan(
+                root,
+                name,
+                stale_after,
+                &mut lock_alerts,
+                &mut lock_logged,
+                out,
+            ) {
                 break out.failed(e).map(|r| (r, Ended::Normal));
             }
         }
@@ -801,7 +810,9 @@ fn wake_scan(
 /// before, in any inbox. Tasks that have left every inbox are forgotten.
 /// The loop saves `reported` once the sink has delivered the lines, so a
 /// restarted watcher does not repeat them. A sink that drops the lines gets
-/// none, and nothing is reported. Reads only; the task stays where it is.
+/// none, and `reported` is emptied: an ID that an older `cq` saved for a
+/// dropped line is reported once the name runs in a mode that delivers it.
+/// Reads only; the task stays where it is.
 fn overdue_scan(
     root: &Root,
     limits: &overdue::Limits,
@@ -809,6 +820,7 @@ fn overdue_scan(
     out: &mut impl Sink,
 ) -> io::Result<()> {
     if !out.accepts(overdue::EVENT) {
+        reported.clear();
         return Ok(());
     }
     let now = SystemTime::now();
@@ -830,28 +842,37 @@ fn overdue_scan(
 /// For a coordinator: one `CQ-LOCK-ORPHAN` or `CQ-LOCK-STALE` line per
 /// take of a lock not reported before in that state, each also logged to
 /// `locks.log`. Takes no longer held are forgotten. The loop saves
-/// `reported` once the sink has delivered the lines. A line the sink drops
-/// is neither logged nor reported. Reads only; the lock stays held.
+/// `reported` once the sink has delivered the lines. A take whose line the
+/// sink drops is still logged, once per watcher run (kept in `logged`, not
+/// saved), and is not reported. A sink that takes no lock lines empties
+/// `reported`, as `overdue_scan` does. Reads only; the lock stays held.
 fn lock_scan(
     root: &Root,
     name: &str,
     stale_after: Duration,
     reported: &mut HashSet<String>,
+    logged: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
     if !lock::EVENTS.iter().any(|k| out.accepts(k)) {
-        return Ok(());
+        reported.clear();
     }
-    for (key, held) in lock::alerts(root, name, stale_after, reported) {
+    let mut known: HashSet<String> = reported.union(logged).cloned().collect();
+    let found = lock::alerts(root, name, stale_after, &mut known);
+    reported.retain(|k| known.contains(k));
+    logged.retain(|k| known.contains(k));
+    for (key, held) in found {
         let Some(line) = held.event_line(timefmt::now()) else {
             continue;
         };
-        if !out.accepts(event_kind(&line)) {
-            continue;
+        if out.accepts(event_kind(&line)) {
+            out.line(&line)?;
+            lock::log_alert(root, &held, name);
+            reported.insert(key);
+        } else {
+            lock::log_alert(root, &held, name);
+            logged.insert(key);
         }
-        out.line(&line)?;
-        lock::log_alert(root, &held, name);
-        reported.insert(key);
     }
     Ok(())
 }
@@ -1040,7 +1061,12 @@ mod tests {
                 only_new,
                 lines: Vec::new(),
             };
-            let (mut reported, mut woken) = (HashSet::new(), HashSet::new());
+            // An ID saved by an older `cq` for a dropped line is forgotten.
+            let mut reported: HashSet<String> = HashSet::new();
+            if only_new {
+                reported.insert(id.clone());
+            }
+            let mut woken = HashSet::new();
             overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
             wake_scan(&root, "lead", &mut woken, &mut out).unwrap();
             let kinds: Vec<&str> = out.lines.iter().map(|l| event_kind(l)).collect();
@@ -1052,6 +1078,63 @@ mod tests {
                 assert!(reported.contains(&id) && woken.contains(&id));
             }
         }
+    }
+
+    /// A sink that drops lock lines still gets each orphaned take logged to
+    /// `locks.log`, once per run, and records no key as reported. A key
+    /// saved by an older `cq` for a dropped line is forgotten.
+    #[test]
+    fn a_dropped_lock_line_is_logged_once_and_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let lock::Taken::New(h) = lock::take(&root, "monitor", "worker-a", false, "x").unwrap()
+        else {
+            panic!("not taken");
+        };
+        let old = timefmt::now() - jiff::SignedDuration::from_secs(600);
+        let old_hold = lock::Hold {
+            taken: rfc3339(old),
+            ..h
+        };
+        fs::write(
+            root.lock_hold("monitor"),
+            serde_json::to_vec(&old_hold).unwrap(),
+        )
+        .unwrap();
+        let alerts = |root: &Root| {
+            fs::read_to_string(root.locks_log())
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("event=orphan"))
+                .count()
+        };
+        let stale = Duration::from_secs(120 * 60);
+        let mut out = Kept {
+            only_new: true,
+            lines: Vec::new(),
+        };
+        let mut reported: HashSet<String> = [format!("orphaned monitor {}", old_hold.id)].into();
+        let mut logged = HashSet::new();
+        for _ in 0..2 {
+            lock_scan(&root, "lead", stale, &mut reported, &mut logged, &mut out).unwrap();
+        }
+        assert!(out.lines.is_empty(), "{:?}", out.lines);
+        assert!(reported.is_empty(), "{reported:?}");
+        assert_eq!(alerts(&root), 1);
+
+        // A sink that takes the line: delivered and reported, logged once.
+        let mut out = Kept {
+            only_new: false,
+            lines: Vec::new(),
+        };
+        let (mut reported, mut logged) = (HashSet::new(), HashSet::new());
+        for _ in 0..2 {
+            lock_scan(&root, "lead", stale, &mut reported, &mut logged, &mut out).unwrap();
+        }
+        assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(alerts(&root), 2);
     }
 
     /// Replace `dir` with a file, so that listing it fails with an error

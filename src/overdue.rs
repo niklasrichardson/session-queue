@@ -222,19 +222,29 @@ fn try_inbox_names(root: &Root) -> io::Result<Vec<String>> {
 
 /// The overdue tasks in every inbox, oldest sent first. Reads only.
 pub fn scan(root: &Root, limits: &Limits, now: SystemTime) -> Vec<Overdue> {
+    scan_noting_busy(root, limits, now).0
+}
+
+/// `scan`, and the names whose claimed tasks were skipped because their
+/// claim lock stayed held for `CLAIM_LOCK_WAIT`.
+fn scan_noting_busy(root: &Root, limits: &Limits, now: SystemTime) -> (Vec<Overdue>, Vec<String>) {
     let mut out = Vec::new();
+    let mut busy = Vec::new();
     for to in inbox_names(root) {
         for (dir, state) in [
             (root.inbox(&to), State::Unclaimed),
             (root.processing(&to), State::Claimed),
         ] {
-            scan_dir(root, &dir, &to, state, limits, now, &mut out);
+            if scan_dir(root, &dir, &to, state, limits, now, &mut out) {
+                busy.push(to.clone());
+            }
         }
     }
     out.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.id.cmp(&b.id)));
-    out
+    (out, busy)
 }
 
+/// True when the claim lock was busy and the rest of the folder skipped.
 fn scan_dir(
     root: &Root,
     dir: &Path,
@@ -243,7 +253,7 @@ fn scan_dir(
     limits: &Limits,
     now: SystemTime,
     out: &mut Vec<Overdue>,
-) {
+) -> bool {
     // Set once the claim lock was busy: skip the rest of this folder.
     let mut busy = false;
     for id in fsutil::json_stems(dir, is_valid_id) {
@@ -287,6 +297,7 @@ fn scan_dir(
             age,
         });
     }
+    busy
 }
 
 /// What `settled_age` found.
@@ -342,15 +353,30 @@ pub fn in_flight_ids(root: &Root) -> io::Result<HashSet<String>> {
 }
 
 /// `cq list --overdue`: one line per overdue task, oldest sent first, then a
-/// total. Never prints bodies.
+/// total. Never prints bodies. Names whose claimed tasks were not checked,
+/// because their claim lock stayed held, are named in one line on stderr.
 pub fn list(root: &Root, limits: &Limits) -> Vec<String> {
-    let found = scan(root, limits, SystemTime::now());
+    let (found, busy) = scan_noting_busy(root, limits, SystemTime::now());
+    if let Some(note) = busy_note(&busy) {
+        eprintln!("{note}");
+    }
     let total = found.len();
     found
         .iter()
         .map(Overdue::list_line)
         .chain([format!("TOTAL overdue={total} {}", limits.describe())])
         .collect()
+}
+
+/// The stderr note of `cq list --overdue` for names it could not check.
+fn busy_note(busy: &[String]) -> Option<String> {
+    (!busy.is_empty()).then(|| {
+        format!(
+            "cq list: claimed tasks not checked for {}: the claim lock stayed held for {}s; run again",
+            busy.join(", "),
+            CLAIM_LOCK_WAIT.as_secs()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -589,31 +615,36 @@ mod tests {
         lock.lock().unwrap();
         let unclaimed = fx.put(&fx.root.inbox("worker-a"), 1, "task", 45 * MIN);
         let processing = fx.root.processing("worker-a");
-        fx.put(&processing, 2, "task", 150 * MIN);
-        fx.put(&processing, 3, "task", 150 * MIN);
+        // One wait per claimed task would take at least 8 seconds.
+        for n in 2..10 {
+            fx.put(&processing, n, "task", 150 * MIN);
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let root = fx.root.clone();
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
-            let found = scan(&root, &Limits::default(), SystemTime::now());
-            let _ = tx.send(
-                found
-                    .into_iter()
-                    .map(|o| (o.id, o.state))
-                    .collect::<Vec<_>>(),
-            );
+            let (found, busy) = scan_noting_busy(&root, &Limits::default(), SystemTime::now());
+            let found: Vec<_> = found.into_iter().map(|o| (o.id, o.state)).collect();
+            let _ = tx.send((found, busy));
         });
-        let found = rx
-            .recv_timeout(Duration::from_secs(10))
+        let (found, busy) = rx
+            .recv_timeout(Duration::from_secs(20))
             .expect("the scan does not wait for the claim lock without limit");
         assert_eq!(found, [(unclaimed, State::Unclaimed)]);
-        // One wait for the folder, not one per claimed task.
+        assert_eq!(busy, ["worker-a"]);
+        // One wait for the folder, not one per claimed task. Loose, for a
+        // loaded machine.
         assert!(
-            started.elapsed() < 2 * CLAIM_LOCK_WAIT,
+            started.elapsed() < 6 * CLAIM_LOCK_WAIT,
             "{:?}",
             started.elapsed()
         );
         lock.unlock().unwrap();
+        assert_eq!(
+            busy_note(&busy).unwrap(),
+            "cq list: claimed tasks not checked for worker-a: the claim lock stayed held for 1s; run again"
+        );
+        assert_eq!(busy_note(&[]), None);
     }
 
     /// A claim lock that exists but cannot be opened is not "no claim":

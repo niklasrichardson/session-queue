@@ -46,6 +46,8 @@ pub struct DoneReport {
 const REJECTED_PREFIX: &str = "Rejected: ";
 /// Finished and rejected messages older than this are deleted.
 const PRUNE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
+/// The least time a message stays in `done/` or `rejected/` after `cq done`.
+const KEEP_AFTER_DONE: Duration = Duration::from_secs(24 * 3600);
 
 /// Delete the files in `done/<name>/` and `rejected/<name>/` older than 14
 /// days, by modified time. Never `dlq/`. Run by `done` itself, so that
@@ -54,6 +56,17 @@ const PRUNE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
 pub fn prune(root: &Root, name: &str) {
     prune_dir(&root.done(name));
     prune_dir(&root.rejected(name));
+}
+
+/// A finished file keeps its claim time as its modified time, which cq-top
+/// reads as the time it was claimed. A file claimed more than 13 days ago
+/// gets a time 13 days ago instead, so the prune keeps it for at least
+/// `KEEP_AFTER_DONE` after `cq done`.
+fn keep_after_done(path: &Path) {
+    let latest = SystemTime::now() - (PRUNE_AFTER - KEEP_AFTER_DONE);
+    if fsutil::modified(path).is_some_and(|m| m < latest) {
+        let _ = fsutil::set_modified(path, latest);
+    }
 }
 
 fn prune_dir(dir: &Path) {
@@ -169,7 +182,7 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         (root.done(name), "done")
     };
     match fsutil::move_with_retry(&src, &message_file(&dir, id)) {
-        Ok(()) => {}
+        Ok(()) => keep_after_done(&message_file(&dir, id)),
         Err(MoveError::Gone) => {
             return Err(CqError::new(
                 exit::NOT_FOUND,

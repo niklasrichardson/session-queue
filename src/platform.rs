@@ -143,9 +143,18 @@ mod imp {
             }
         }
 
+        /// How long a timed-out write may take to end once cancelled.
+        const CANCEL_WAIT: Duration = Duration::from_secs(1);
+        /// At most this many bytes per write; `write_all` sends the rest.
+        const MAX_WRITE: usize = 64 * 1024;
+
         /// One overlapped write that fails with `TimedOut` when it has not
-        /// finished within `timeout`. A timed-out write is cancelled, and
-        /// waited for, before `buf` and the `OVERLAPPED` go out of scope.
+        /// finished within `timeout`. The bytes, the `OVERLAPPED` and the
+        /// event are owned here, not borrowed. A timed-out write is
+        /// cancelled and waited for up to `CANCEL_WAIT`. If it still has
+        /// not ended, all three are leaked, so the kernel can never write
+        /// into freed memory, and the write fails all the same: the post's
+        /// retries, then exit 8, apply.
         fn write_within(file: &File, buf: &[u8], timeout: Duration) -> io::Result<usize> {
             let h = file.as_raw_handle() as HANDLE;
             // SAFETY: an unnamed, manual-reset, unsignalled event; no
@@ -154,40 +163,59 @@ mod imp {
             if event.is_null() {
                 return Err(io::Error::last_os_error());
             }
-            let _event = Handle(event);
+            let event = Handle(event);
+            let data: Box<[u8]> = buf[..buf.len().min(MAX_WRITE)].into();
             // SAFETY: an all-zero OVERLAPPED is valid (offset 0, no event).
-            let mut ov: OVERLAPPED = unsafe { zeroed() };
-            ov.hEvent = event;
-            let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            let mut ov: Box<OVERLAPPED> = Box::new(unsafe { zeroed() });
+            ov.hEvent = event.0;
             let mut done = 0u32;
-            // SAFETY: `buf` holds at least `len` bytes; `buf` and `ov` live
-            // until the write has completed or been cancelled, below.
-            if unsafe { WriteFile(h, buf.as_ptr(), len, null_mut(), &mut ov) } == 0 {
+            // SAFETY: `data` holds `data.len()` bytes (at most 64 KiB);
+            // `data`, `ov` and the event live until the write has ended,
+            // or are leaked below.
+            let started =
+                unsafe { WriteFile(h, data.as_ptr(), data.len() as u32, null_mut(), &mut *ov) }
+                    != 0;
+            if !started {
                 let e = io::Error::last_os_error();
                 if e.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                     return Err(e);
                 }
-                let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: `event` is a live event handle.
-                if unsafe { WaitForSingleObject(event, ms) } != WAIT_OBJECT_0 {
-                    // SAFETY: `ov` is the pending write's; then wait for it
-                    // to end, cancelled or finished, so `buf` is not used
-                    // after this returns.
-                    unsafe { CancelIoEx(h, &ov) };
-                    if unsafe { GetOverlappedResult(h, &ov, &mut done, 1) } == 0 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("the inbox pipe took no data for {}s", timeout.as_secs()),
-                        ));
+                if !wait(&event, timeout) {
+                    // SAFETY: `ov` is the pending write's. A failed cancel
+                    // (the write has just ended) changes nothing here.
+                    unsafe { CancelIoEx(h, &*ov) };
+                    if !wait(&event, CANCEL_WAIT) {
+                        std::mem::forget(data);
+                        std::mem::forget(ov);
+                        std::mem::forget(event);
+                        return Err(timed_out(timeout));
+                    }
+                    // SAFETY: the write has ended; `ov` is its OVERLAPPED.
+                    if unsafe { GetOverlappedResult(h, &*ov, &mut done, 0) } == 0 {
+                        return Err(timed_out(timeout));
                     }
                     return Ok(done as usize);
                 }
             }
-            // SAFETY: the write has finished; `ov` is its OVERLAPPED.
-            if unsafe { GetOverlappedResult(h, &ov, &mut done, 0) } == 0 {
+            // SAFETY: the write has ended; `ov` is its OVERLAPPED.
+            if unsafe { GetOverlappedResult(h, &*ov, &mut done, 0) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(done as usize)
+        }
+
+        /// True when `event` is signalled within `d`.
+        fn wait(event: &Handle, d: Duration) -> bool {
+            let ms = u32::try_from(d.as_millis()).unwrap_or(u32::MAX - 1);
+            // SAFETY: `event` is a live event handle.
+            unsafe { WaitForSingleObject(event.0, ms) == WAIT_OBJECT_0 }
+        }
+
+        fn timed_out(timeout: Duration) -> io::Error {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the inbox pipe took no data for {}s", timeout.as_secs()),
+            )
         }
 
         #[cfg(test)]

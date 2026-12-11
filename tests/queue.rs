@@ -441,6 +441,37 @@ fn done_prunes_its_own_old_files() {
     assert!(env.path(&format!("done/b/{task}.json")).exists());
 }
 
+/// A task claimed more than 14 days ago is kept for a day after `cq done`,
+/// not pruned by the next `cq done`.
+#[test]
+fn a_task_claimed_long_ago_is_kept_after_done() {
+    let env = Env::new();
+    let finish = |age_days: u64| {
+        let task = env.send("a", "b", "task", "do it", "please");
+        assert_eq!(code(&env.claim("b", &task)), 0);
+        let claimed = env.path(&format!("inbox/b/.processing/{task}.json"));
+        let f = fs::OpenOptions::new().write(true).open(&claimed).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(age_days * 24 * 3600))
+            .unwrap();
+        drop(f);
+        let out = env.run(&["done", "--as", "b", &task], None);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        env.path(&format!("done/b/{task}.json"))
+    };
+    let old = finish(20);
+    let age = SystemTime::now()
+        .duration_since(fs::metadata(&old).unwrap().modified().unwrap())
+        .unwrap();
+    assert!(age < Duration::from_secs(13 * 24 * 3600 + 60), "{age:?}");
+    let recent = finish(1);
+    assert!(old.exists(), "pruned by the next cq done");
+    // A recent claim keeps its claim time.
+    let age = SystemTime::now()
+        .duration_since(fs::metadata(&recent).unwrap().modified().unwrap())
+        .unwrap();
+    assert!(age > Duration::from_secs(23 * 3600), "{age:?}");
+}
+
 /// A reply to a task carries the status and `reply_to`.
 #[test]
 fn done_with_reply_sends_a_result() {

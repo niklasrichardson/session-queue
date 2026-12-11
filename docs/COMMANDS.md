@@ -166,7 +166,7 @@ A task is overdue when it has been unclaimed for 30 minutes, or claimed for 120 
   TOTAL overdue=1 unclaimed_after=30m claimed_after=120m
   ```
 
-  The time after `OVERDUE` is when the message was created.
+  The time after `OVERDUE` is when the message was created. If a name's claim lock stays held for 1 second, its claimed tasks are not checked, and one line on stderr names them, for example `cq list: claimed tasks not checked for worker-a: the claim lock stayed held for 1s; run again`. The stdout lines and the exit code do not change.
 - **`CQ-OVERDUE` lines.** A coordinator's watcher (a name in `CQ_ROOT/coordinators`) prints one line per task when it becomes overdue. It checks at start and then every 30 seconds. It reports each task once: an ID is written to `heartbeat/<name>.overdue` after its line has been delivered (written to stdout, or posted with `--to-inbox`, including in the stopped message), so a restarted watcher does not repeat it. A line that was never delivered, for example because the post failed (exit 8) or the watcher stopped first, is reported again by the next watcher. An ID is removed from that file when its task is finished, rejected or dead-lettered. Other watchers print no `CQ-OVERDUE` lines and do not read the limits. A coordinator's watcher with a bad limit stops at start with exit 64.
 
   ```text
@@ -206,7 +206,7 @@ cq lock release desktop --as worker-a
   ```
 
 - **Wait.** `wait` checks every 15 seconds whether `locks/LOCK.lock` exists, and exits 0 with `free lock=LOCK` once it does not. With `--max MINUTES` (1 or more) it exits 2 with the `held` line when the lock is still held then. Without `--max` it waits until the lock is free. It sends no message, does not take the lock, and works under `PAUSE`. Run it in the background and take the lock after it returns: another session may take it first.
-- **Reports.** A coordinator's watcher checks the locks at start and every 15 seconds, and prints one line per take of a lock that is orphaned or stale. It reports each take once per state: a key is written to `heartbeat/<name>.lock-alerts` after its line is delivered, as for [overdue tasks](#overdue-tasks), so a restarted watcher does not repeat it. A new take of the same lock is reported again. Under `PAUSE` it prints nothing. Other watchers print no lock lines. With `--to-codex` or `--to-agy`, the watcher makes no lock lines, records no take as reported and logs no report to `locks.log`, as for `CQ-OVERDUE`.
+- **Reports.** A coordinator's watcher checks the locks at start and every 15 seconds, and prints one line per take of a lock that is orphaned or stale. It reports each take once per state: a key is written to `heartbeat/<name>.lock-alerts` after its line is delivered, as for [overdue tasks](#overdue-tasks), so a restarted watcher does not repeat it. A new take of the same lock is reported again. Under `PAUSE` it prints nothing. Other watchers print no lock lines. With `--to-codex` or `--to-agy`, the watcher makes no lock lines and records no take as reported, as for `CQ-OVERDUE`. It still logs each take to `locks.log`, once per watcher run, so a restarted watcher logs it again.
 
   ```text
   CQ-LOCK-ORPHAN 2026-11-11T10:05:02Z (10:05 UK) lock=desktop holder=worker-a since=2026-11-11T10:00:00Z (10:00 UK) age=5m for="GUI test" why="no pid file" orphaned
@@ -379,7 +379,7 @@ CQ_ROOT/
   tmp/                       temp files, renamed into inboxes
   inbox/<name>/              new messages
   inbox/<name>/.processing/  claimed messages
-  done/<name>/               finished messages (pruned after 14 days by cq done and cq watch)
+  done/<name>/               finished messages (pruned after 14 days by cq done and cq watch; kept at least 1 day after cq done)
   rejected/<name>/           declined messages and reason files (pruned after 14 days, as done/)
   dlq/<name>/                invalid messages and reason files (never pruned)
   heartbeat/<name>           time of the watcher/dispatcher heartbeat (every 30 s)
