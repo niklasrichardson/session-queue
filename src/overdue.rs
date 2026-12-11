@@ -39,7 +39,7 @@ pub const EVENT: &str = "CQ-OVERDUE";
 /// a moment; one held longer (a suspended `cq claim`) must not stop a
 /// coordinator's watcher, so that name's claimed tasks wait for a later
 /// check.
-const CLAIM_LOCK_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const CLAIM_LOCK_WAIT: Duration = Duration::from_secs(1);
 const CLAIM_LOCK_RETRY: Duration = Duration::from_millis(50);
 
 /// Where a task is waiting.
@@ -301,7 +301,7 @@ fn scan_dir(
 }
 
 /// What `settled_age` found.
-enum Settled {
+pub(crate) enum Settled {
     Age(Duration),
     /// The claim lock stayed held for `CLAIM_LOCK_WAIT`.
     Busy,
@@ -315,7 +315,7 @@ enum Settled {
 /// both under the claim lock. Waits up to `CLAIM_LOCK_WAIT` for that lock,
 /// without creating it, then reads the time again. The next scan tries
 /// again after anything but an age.
-fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -> Settled {
+pub(crate) fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -> Settled {
     let _lock = match fs::File::open(root.claim_lock(to)) {
         Ok(f) => {
             let until = Instant::now() + CLAIM_LOCK_WAIT;

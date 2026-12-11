@@ -12,6 +12,7 @@ use crate::error::Result;
 use crate::fsutil;
 use crate::message::{EVENT_SUBJECT_MAX, event_text, header};
 use crate::names::{check_name, id_parts, is_valid_id, is_valid_name};
+use crate::overdue::{CLAIM_LOCK_WAIT, Settled, settled_age};
 use crate::root::{Root, message_file, reason_file};
 use crate::sleep;
 use crate::timefmt::{self, local_hhmm, parse_rfc3339_z, rfc3339};
@@ -21,7 +22,9 @@ const REASON_MAX: usize = 200;
 
 /// `ASLEEP by=... reason="..."` when the name is asleep, then one line per
 /// message, oldest first (by creation time), then a total. Never prints
-/// bodies.
+/// bodies. A claimed message is checked for STALE under the claim lock, as
+/// in `overdue`; if the lock stays held, the claimed messages are skipped
+/// and one line on stderr says so.
 pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> {
     check_name("--as", name)?;
     let now = SystemTime::now();
@@ -52,15 +55,27 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
     }
 
     let processing = root.processing(name);
+    // Set once the claim lock was busy: the rest of the folder is skipped.
+    let mut busy = false;
     for id in fsutil::json_stems(&processing, is_valid_id) {
         let path = message_file(&processing, &id);
         let Some(claimed) = fsutil::modified(&path) else {
             continue;
         };
-        let age = now.duration_since(claimed).unwrap_or_default();
-        if age < stale_after {
+        // Check the age first, so a young message never waits for the lock.
+        if now.duration_since(claimed).unwrap_or_default() < stale_after {
             continue;
         }
+        // A claim in progress has moved the file but not yet set its time.
+        let age = match settled_age(root, name, &path, now) {
+            Settled::Age(a) if a >= stale_after => a,
+            Settled::Busy => {
+                busy = true;
+                break;
+            }
+            _ => continue,
+        };
+        let claimed = now.checked_sub(age).unwrap_or(claimed);
         let Ok(bytes) = fsutil::read_with_retry(&path) else {
             continue;
         };
@@ -103,6 +118,10 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
         ));
     }
 
+    if busy {
+        eprintln!("{}", busy_note(name));
+    }
+
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut out: Vec<String> = sleep::read(root, name)
         .map(|rec| format!("ASLEEP {}", rec.describe()))
@@ -113,6 +132,15 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
         "TOTAL unclaimed={unclaimed} stale={stale} dlq={dead}"
     ));
     Ok(out)
+}
+
+/// The stderr note of `cq list` when the claim lock of `name` stayed held,
+/// so its claimed messages were not checked for STALE.
+fn busy_note(name: &str) -> String {
+    format!(
+        "cq list: claimed messages not checked for {name}: the claim lock stayed held for {}s; run again",
+        CLAIM_LOCK_WAIT.as_secs()
+    )
 }
 
 /// Creation time from the ID, which `cq` generates.
@@ -204,4 +232,109 @@ fn rejecters(root: &Root) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    const MIN: Duration = Duration::from_secs(60);
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: Root,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = Root::at(dir.path().to_path_buf());
+            root.init().unwrap();
+            root.ensure_session_dirs("worker-a").unwrap();
+            Self { _dir: dir, root }
+        }
+
+        fn put(&self, dir: &Path, n: u32, age: Duration) -> String {
+            let id = format!("20261028T0910{n:02}Z-lead-00{n:02}");
+            let path = message_file(dir, &id);
+            let body = format!(
+                r#"{{"id":"{id}","from":"lead","to":"worker-a","type":"task","subject":"s{n}","body":"BODY"}}"#
+            );
+            fs::write(&path, body).unwrap();
+            let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_modified(SystemTime::now() - age).unwrap();
+            id
+        }
+
+        fn stale_lines(&self) -> Vec<String> {
+            list(&self.root, "worker-a", 60)
+                .unwrap()
+                .into_iter()
+                .filter(|l| l.starts_with("STALE "))
+                .collect()
+        }
+    }
+
+    #[test]
+    fn an_old_claim_is_stale_and_the_lock_is_not_created() {
+        let fx = Fixture::new();
+        let id = fx.put(&fx.root.processing("worker-a"), 1, 90 * MIN);
+        fx.put(&fx.root.processing("worker-a"), 2, 10 * MIN);
+        let lines = fx.stale_lines();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(&format!("id={id}")), "{lines:?}");
+        assert!(lines[0].contains(" age=90m "), "{lines:?}");
+        assert!(!fx.root.claim_lock("worker-a").exists());
+    }
+
+    /// `cq claim` renames a file into `.processing/`, then sets its modified
+    /// time, both under the claim lock. A list between the two must wait for
+    /// the lock, not show a message sent long ago as STALE (#129).
+    #[test]
+    fn a_claim_in_progress_is_not_stale() {
+        let fx = Fixture::new();
+        let processing = fx.root.processing("worker-a");
+        let lock = fsutil::open_lock_file(&fx.root.claim_lock("worker-a")).unwrap();
+        lock.lock().unwrap();
+        // Renamed, not yet touched: it still has the time it was sent.
+        let id = fx.put(&processing, 1, 90 * MIN);
+        std::thread::scope(|s| {
+            let listing = s.spawn(|| fx.stale_lines());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!listing.is_finished(), "the list waits for the claim lock");
+            fsutil::touch(&message_file(&processing, &id)).unwrap();
+            lock.unlock().unwrap();
+            assert!(listing.join().unwrap().is_empty());
+        });
+    }
+
+    /// A claim lock held for longer than `CLAIM_LOCK_WAIT` skips the claimed
+    /// messages; unclaimed messages are still listed.
+    #[test]
+    fn a_claim_lock_held_too_long_skips_the_claimed_messages() {
+        let fx = Fixture::new();
+        let lock = fsutil::open_lock_file(&fx.root.claim_lock("worker-a")).unwrap();
+        lock.lock().unwrap();
+        fx.put(&fx.root.inbox("worker-a"), 1, 5 * MIN);
+        for n in 2..6 {
+            fx.put(&fx.root.processing("worker-a"), n, 90 * MIN);
+        }
+        let started = std::time::Instant::now();
+        let lines = list(&fx.root, "worker-a", 60).unwrap();
+        // One wait for the folder, not one per message. Loose, for a loaded
+        // machine.
+        assert!(
+            started.elapsed() < 3 * CLAIM_LOCK_WAIT,
+            "{:?}",
+            started.elapsed()
+        );
+        lock.unlock().unwrap();
+        assert_eq!(lines.last().unwrap(), "TOTAL unclaimed=1 stale=0 dlq=0");
+        assert_eq!(
+            busy_note("worker-a"),
+            "cq list: claimed messages not checked for worker-a: the claim lock stayed held for 1s; run again"
+        );
+    }
 }
