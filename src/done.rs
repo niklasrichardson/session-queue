@@ -5,6 +5,10 @@
 //! result's sender gets a short `info` notice instead, unless the message
 //! was itself a rejection, so two sessions cannot reject back and forth.
 
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
 use serde_json::json;
 
 use crate::error::{CqError, Result, exit};
@@ -40,6 +44,37 @@ pub struct DoneReport {
 
 /// Subject prefix of a `rejected` result and of a reject notice.
 const REJECTED_PREFIX: &str = "Rejected: ";
+/// Finished and rejected messages older than this are deleted.
+const PRUNE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
+
+/// Delete the files in `done/<name>/` and `rejected/<name>/` older than 14
+/// days, by modified time. Never `dlq/`. Run by `done` itself, so that
+/// every name that finishes messages prunes its own folders, with or
+/// without a watcher, and by a watcher every hour.
+pub fn prune(root: &Root, name: &str) {
+    prune_dir(&root.done(name));
+    prune_dir(&root.rejected(name));
+}
+
+fn prune_dir(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > PRUNE_AFTER);
+        if meta.is_file() && old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
 
 pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     check_name("--as", &req.name)?;
@@ -94,6 +129,8 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
 
     let (name, id) = (req.name.as_str(), req.id.as_str());
     root.ensure_session_dirs(name)?;
+    // Before the claim lock, which a coordinator's overdue check waits for.
+    prune(root, name);
     // Hold the claim lock, as `cq claim` does, across the check, the move
     // and the reply. On Windows two renames of one file can both report
     // success, so two `cq done` runs for one message could both send a

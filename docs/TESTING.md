@@ -32,6 +32,7 @@ Issues from the code review in [#83](https://github.com/niklasrichardson/session
 - `tests/to_codex.rs`: a coordinator in Codex mode with an overdue task makes no Codex call and writes no `heartbeat/<name>.overdue`. A unit test in `src/watch.rs` checks that a sink that takes only `CQ-NEW` gets no `CQ-OVERDUE` or `CQ-WAKE` line and nothing is recorded (#87).
 - `src/watch.rs`: while the inbox, or `inbox/` itself, cannot be listed (a file stands in its place), the watcher forgets no announced message and no reported overdue task, and announces or reports nothing again once the listing works. `src/fsutil.rs`: a folder that cannot be listed is an error, and a missing one is empty (#85).
 - `src/platform.rs`, Windows only: a 1 MiB write to an inbox named pipe that nobody reads fails with a timeout after 5 seconds. With the old synchronous write, the same test was still blocked after 15 seconds (#86).
+- `tests/queue.rs`: `cq done` deletes the name's `done/` and `rejected/` files aged 15 days, and keeps a 13-day file, `dlq/` and another name's folder (#94).
 
 ## Antigravity App session mode in daily use on Windows, 19 to 30 November 2026
 

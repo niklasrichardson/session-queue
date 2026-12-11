@@ -59,6 +59,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::exitlog::{self, Exit};
 use crate::fsutil;
@@ -81,7 +82,6 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 /// three missed beats.
 pub const ALIVE_SECS: i64 = 90;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
-const PRUNE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
 /// Rescan interval when file-system events are not available.
 const FALLBACK_RESCAN: Duration = Duration::from_secs(5);
 /// How often the loop checks the clock and `PAUSE`.
@@ -344,8 +344,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             next_heartbeat = now + HEARTBEAT_EVERY;
         }
         if now >= next_prune {
-            prune(&root.done(name));
-            prune(&root.rejected(name));
+            done::prune(root, name);
             next_prune = now + PRUNE_EVERY;
         }
         if now >= next_rescan {
@@ -917,28 +916,6 @@ pub(crate) fn heartbeat(root: &Root, name: &str) {
     let text = format!("{}\n", rfc3339(timefmt::now()));
     if let Err(e) = fs::write(&path, text) {
         eprintln!("cq watch: could not write {}: {e}", path.display());
-    }
-}
-
-/// Delete files older than 14 days. Used for `done/` and `rejected/`, never
-/// for `dlq/`.
-fn prune(dir: &Path) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in rd.filter_map(|e| e.ok()) {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let old = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > PRUNE_AFTER);
-        if meta.is_file() && old {
-            let _ = fs::remove_file(entry.path());
-        }
     }
 }
 

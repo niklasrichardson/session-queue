@@ -407,6 +407,40 @@ fn t8_reject_a_task() {
     assert_eq!(env.ids("inbox/b/.processing"), vec![t2]);
 }
 
+/// `cq done` prunes the name's own `done/` and `rejected/` files older
+/// than 14 days, so a name without a watcher (dispatch, polling) is pruned
+/// too. It never touches `dlq/` or another name's folders (#94).
+#[test]
+fn done_prunes_its_own_old_files() {
+    let env = Env::new();
+    let make = |rel: &str, days: u64| {
+        let p = env.path(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "{}").unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(days * 24 * 3600))
+            .unwrap();
+        p
+    };
+    let young = make("done/b/20261010T000000Z-a-0013.json", 13);
+    let old = make("done/b/20261008T000000Z-a-0015.json", 15);
+    let old_rejected = make("rejected/b/20261008T000000Z-a-0015.json", 15);
+    let old_reason = make("rejected/b/20261008T000000Z-a-0015.reason.json", 15);
+    let old_dlq = make("dlq/b/20261008T000000Z-a-0015.json", 30);
+    let other = make("done/c/20261008T000000Z-a-0015.json", 15);
+
+    let task = env.send("a", "b", "task", "do it", "please");
+    assert_eq!(code(&env.claim("b", &task)), 0);
+    let out = env.run(&["done", "--as", "b", &task], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+
+    assert!(young.exists(), "13 days old: kept");
+    assert!(!old.exists() && !old_rejected.exists() && !old_reason.exists());
+    assert!(old_dlq.exists(), "dlq is never pruned");
+    assert!(other.exists(), "only the name's own folders");
+    assert!(env.path(&format!("done/b/{task}.json")).exists());
+}
+
 /// A reply to a task carries the status and `reply_to`.
 #[test]
 fn done_with_reply_sends_a_result() {

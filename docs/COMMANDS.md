@@ -379,8 +379,8 @@ CQ_ROOT/
   tmp/                       temp files, renamed into inboxes
   inbox/<name>/              new messages
   inbox/<name>/.processing/  claimed messages
-  done/<name>/               finished messages (pruned after 14 days)
-  rejected/<name>/           declined messages and reason files (pruned after 14 days)
+  done/<name>/               finished messages (pruned after 14 days by cq done and cq watch)
+  rejected/<name>/           declined messages and reason files (pruned after 14 days, as done/)
   dlq/<name>/                invalid messages and reason files (never pruned)
   heartbeat/<name>           time of the watcher/dispatcher heartbeat (every 30 s)
   heartbeat/<name>.lock      locked by the running watcher or dispatcher
