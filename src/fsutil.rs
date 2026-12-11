@@ -208,10 +208,18 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// Names of the `*.json` files in `dir` whose stem passes `keep`, sorted.
-/// A missing directory gives an empty list.
+/// A directory that cannot be listed gives an empty list.
 pub fn json_stems(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return Vec::new();
+    try_json_stems(dir, keep).unwrap_or_default()
+}
+
+/// `json_stems`, for a caller that must tell a failed listing from an
+/// empty directory. A missing directory gives an empty list.
+pub fn try_json_stems(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut out: Vec<String> = rd
         .filter_map(|e| e.ok())
@@ -223,7 +231,7 @@ pub fn json_stems(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<String> {
         })
         .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Open (or create) a file for locking.
@@ -250,9 +258,22 @@ pub fn random_u16() -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MoveError, move_with_retry};
+    use super::{MoveError, move_with_retry, try_json_stems};
     use std::fs;
     use std::sync::{Arc, Barrier};
+
+    /// A missing folder is empty; one that cannot be listed is an error.
+    #[test]
+    fn a_failed_listing_is_not_an_empty_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(try_json_stems(&missing, |_| true).unwrap().is_empty());
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert!(try_json_stems(&file, |_| true).is_err());
+        fs::write(dir.path().join("a.json"), "").unwrap();
+        assert_eq!(try_json_stems(dir.path(), |_| true).unwrap(), ["a"]);
+    }
 
     #[test]
     fn a_move_never_replaces_an_existing_file() {

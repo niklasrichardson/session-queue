@@ -35,6 +35,17 @@ cq 1.18.1: issues [#127](https://github.com/niklasrichardson/session-queue/issue
 - `tests/queue.rs`: `cq done --reply` waits while the test holds the claim lock, then moves the message and sends one reply; a second run exits 6 and sends nothing (#92).
 - `tests/queue.rs`: `cq send` and `cq done --reply` with stdout closed before they print exit 0 and do their work once (#93).
 
+## Watcher scan and delivery fixes on Windows, 11 December 2026
+
+Issues from the code review in [#83](https://github.com/niklasrichardson/session-queue/issues/83). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. Nothing was run live.
+
+- `src/overdue.rs`: an overdue scan while a test holds a name's claim lock returns within a few seconds, reports the unclaimed task and skips the claimed ones (#89).
+- `tests/to_codex.rs`: a coordinator in Codex mode with an overdue task makes no Codex call and writes no `heartbeat/<name>.overdue`. A unit test in `src/watch.rs` checks that a sink that takes only `CQ-NEW` gets no `CQ-OVERDUE` or `CQ-WAKE` line and nothing is recorded (#87).
+- `src/watch.rs`: while the inbox, or `inbox/` itself, cannot be listed (a file stands in its place), the watcher forgets no announced message and no reported overdue task, and announces or reports nothing again once the listing works. `src/fsutil.rs`: a folder that cannot be listed is an error, and a missing one is empty (#85).
+- `src/platform.rs`, Windows only: a 1 MiB write to an inbox named pipe that nobody reads fails with a timeout after 5 seconds. With the old synchronous write, the same test was still blocked after 15 seconds (#86).
+- `tests/queue.rs`: `cq done` deletes the name's `done/` and `rejected/` files aged 15 days, and keeps a 13-day file, `dlq/` and another name's folder (#94).
+- Review of [#134](https://github.com/niklasrichardson/session-queue/pull/134): a unit test in `src/watch.rs` checks that a sink that drops lock lines still gets one `locks.log` entry per orphaned take and records nothing as reported, and that saved keys from dropped lines are forgotten. `src/overdue.rs`: the busy claim lock names `worker-a` for the stderr note of `cq list --overdue`, with 9 claimed tasks in one wait. `tests/queue.rs`: a task claimed 20 days ago is still in `done/` after the next `cq done`.
+
 ## Antigravity App session mode in daily use on Windows, 19 to 30 November 2026
 
 Owner-reported. Session mode (`cq watch --to-agy-session`) has been in daily use in the Antigravity App since about 19 Nov 2026. The user started each watcher by running the `/cq-start` skill in the App conversation.

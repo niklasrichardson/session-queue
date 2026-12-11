@@ -59,6 +59,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::exitlog::{self, Exit};
 use crate::fsutil;
@@ -81,13 +82,15 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 /// three missed beats.
 pub const ALIVE_SECS: i64 = 90;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
-const PRUNE_AFTER: Duration = Duration::from_secs(14 * 24 * 3600);
 /// Rescan interval when file-system events are not available.
 const FALLBACK_RESCAN: Duration = Duration::from_secs(5);
 /// How often the loop checks the clock and `PAUSE`.
 const TICK: Duration = Duration::from_millis(250);
 /// How long `--takeover` waits for the old watcher to release the lock.
 const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
+/// The kind of a coordinator's line for a message that waits for a
+/// sleeping name.
+pub const WAKE: &str = "CQ-WAKE";
 /// How often a coordinator's watcher scans the inboxes of sleeping names.
 const WAKE_SCAN_EVERY: Duration = Duration::from_secs(1);
 /// A coordinator's watcher reports a message for a sleeping name once it
@@ -170,6 +173,12 @@ impl WatchOptions {
 pub trait Sink {
     /// Deliver one event line (without its newline), or hold it back.
     fn line(&mut self, line: &str) -> io::Result<()>;
+    /// False for a kind of event line (its first word, such as
+    /// `CQ-OVERDUE`) that `line` drops by design. The watcher makes no such
+    /// lines, so it never records a dropped line as delivered.
+    fn accepts(&self, _kind: &str) -> bool {
+        true
+    }
     /// Called on every tick of the loop, to deliver lines held back.
     fn tick(&mut self) -> io::Result<()> {
         Ok(())
@@ -308,6 +317,8 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         HashSet::new()
     };
     let mut lock_alerts_saved = lock_alerts.clone();
+    // Takes logged but not delivered, because the sink drops lock lines.
+    let mut lock_logged = HashSet::new();
     let mut next_lock_scan = started;
     let mut idle_check = idle::IdleCheck::default();
     let mut next_idle_check = started;
@@ -340,8 +351,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             next_heartbeat = now + HEARTBEAT_EVERY;
         }
         if now >= next_prune {
-            prune(&root.done(name));
-            prune(&root.rejected(name));
+            done::prune(root, name);
             next_prune = now + PRUNE_EVERY;
         }
         if now >= next_rescan {
@@ -355,9 +365,9 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         }
         was_paused = paused;
         if pending && !paused {
-            pending = false;
-            if let Err(e) = scan(root, name, &mut announced, out) {
-                break out.failed(e).map(|r| (r, Ended::Normal));
+            match scan(root, name, &mut announced, out) {
+                Ok(listed) => pending = !listed,
+                Err(e) => break out.failed(e).map(|r| (r, Ended::Normal)),
             }
         }
         if coordinator && !paused && now >= next_wake_scan {
@@ -380,7 +390,14 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             && now >= next_lock_scan
         {
             next_lock_scan = now + LOCK_SCAN_EVERY;
-            if let Err(e) = lock_scan(root, name, stale_after, &mut lock_alerts, out) {
+            if let Err(e) = lock_scan(
+                root,
+                name,
+                stale_after,
+                &mut lock_alerts,
+                &mut lock_logged,
+                out,
+            ) {
                 break out.failed(e).map(|r| (r, Ended::Normal));
             }
         }
@@ -490,6 +507,9 @@ impl<S: Sink> Sink for Counted<'_, S> {
             self.delivered = Some(at);
         }
         Ok(())
+    }
+    fn accepts(&self, kind: &str) -> bool {
+        self.inner.accepts(kind)
     }
     fn tick(&mut self) -> io::Result<()> {
         let held = self.inner.holding();
@@ -756,14 +776,21 @@ fn start_fs_events(inbox: &Path) -> notify::Result<(RecommendedWatcher, Receiver
 /// oldest first. Forgets messages that have left the inbox. A message is
 /// known by its ID and modified time, so one that left and came back
 /// between two scans (`cq requeue` sets a new time) is announced again.
+/// False when the inbox cannot be listed: nothing is announced or
+/// forgotten, and the loop tries again on its next tick. An error is the
+/// sink's.
 fn scan(
     root: &Root,
     name: &str,
     announced: &mut HashMap<String, Option<SystemTime>>,
     out: &mut impl Sink,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let inbox = root.inbox(name);
-    let present = fsutil::json_stems(&inbox, is_valid_id);
+    // A failed listing (antivirus, a sharing error) is not an empty inbox:
+    // forgetting every message would announce each one again.
+    let Ok(present) = fsutil::try_json_stems(&inbox, is_valid_id) else {
+        return Ok(false);
+    };
     announced.retain(|id, _| present.binary_search(id).is_ok());
     for id in present {
         let path = message_file(&inbox, &id);
@@ -781,7 +808,7 @@ fn scan(
         out.line(&event_line("CQ-NEW", name, &id, &bytes))?;
         announced.insert(id, modified);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// For a coordinator: one `CQ-WAKE` line per message that has waited at
@@ -794,6 +821,9 @@ fn wake_scan(
     woken: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
+    if !out.accepts(WAKE) {
+        return Ok(());
+    }
     for to in sleep::asleep(root) {
         if to == name {
             continue;
@@ -815,7 +845,7 @@ fn wake_scan(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => Vec::new(),
             };
-            out.line(&event_line("CQ-WAKE", &to, &id, &bytes))?;
+            out.line(&event_line(WAKE, &to, &id, &bytes))?;
             woken.insert(id);
         }
     }
@@ -825,14 +855,20 @@ fn wake_scan(
 /// For a coordinator: one `CQ-OVERDUE` line per overdue task not reported
 /// before, in any inbox. Tasks that have left every inbox are forgotten.
 /// The loop saves `reported` once the sink has delivered the lines, so a
-/// restarted watcher does not repeat them. Reads only; the task stays where
-/// it is.
+/// restarted watcher does not repeat them. A sink that drops the lines gets
+/// none, and `reported` is emptied: an ID that an older `cq` saved for a
+/// dropped line is reported once the name runs in a mode that delivers it.
+/// Reads only; the task stays where it is.
 fn overdue_scan(
     root: &Root,
     limits: &overdue::Limits,
     reported: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
+    if !out.accepts(overdue::EVENT) {
+        reported.clear();
+        return Ok(());
+    }
     let now = SystemTime::now();
     for task in overdue::scan(root, limits, now) {
         if reported.contains(&task.id) {
@@ -841,30 +877,48 @@ fn overdue_scan(
         out.line(&task.event_line(timefmt::now()))?;
         reported.insert(task.id);
     }
-    let in_flight = overdue::in_flight_ids(root);
-    reported.retain(|id| in_flight.contains(id));
+    // Forget only what a full listing no longer finds: a failed one would
+    // report every overdue task again.
+    if let Ok(in_flight) = overdue::in_flight_ids(root) {
+        reported.retain(|id| in_flight.contains(id));
+    }
     Ok(())
 }
 
 /// For a coordinator: one `CQ-LOCK-ORPHAN` or `CQ-LOCK-STALE` line per
 /// take of a lock not reported before in that state, each also logged to
 /// `locks.log`. Takes no longer held are forgotten. The loop saves
-/// `reported` once the sink has delivered the lines. Reads only; the lock
-/// stays held.
+/// `reported` once the sink has delivered the lines. A take whose line the
+/// sink drops is still logged, once per watcher run (kept in `logged`, not
+/// saved), and is not reported. A sink that takes no lock lines empties
+/// `reported`, as `overdue_scan` does. Reads only; the lock stays held.
 fn lock_scan(
     root: &Root,
     name: &str,
     stale_after: Duration,
     reported: &mut HashSet<String>,
+    logged: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
-    for (key, held) in lock::alerts(root, name, stale_after, reported) {
+    if !lock::EVENTS.iter().any(|k| out.accepts(k)) {
+        reported.clear();
+    }
+    let mut known: HashSet<String> = reported.union(logged).cloned().collect();
+    let found = lock::alerts(root, name, stale_after, &mut known);
+    reported.retain(|k| known.contains(k));
+    logged.retain(|k| known.contains(k));
+    for (key, held) in found {
         let Some(line) = held.event_line(timefmt::now()) else {
             continue;
         };
-        out.line(&line)?;
-        lock::log_alert(root, &held, name);
-        reported.insert(key);
+        if out.accepts(event_kind(&line)) {
+            out.line(&line)?;
+            lock::log_alert(root, &held, name);
+            reported.insert(key);
+        } else {
+            lock::log_alert(root, &held, name);
+            logged.insert(key);
+        }
     }
     Ok(())
 }
@@ -904,6 +958,11 @@ fn save_marker(root: &Root, path: &Path, reported: &HashSet<String>) {
     }
 }
 
+/// The kind of an event line: its first word.
+pub fn event_kind(line: &str) -> &str {
+    line.split(' ').next().unwrap_or_default()
+}
+
 /// `<kind> <UTC> (<local>) to=... from=... type=... id=... subject="..."`,
 /// timed now.
 pub(crate) fn event_line(kind: &str, to: &str, id: &str, bytes: &[u8]) -> String {
@@ -924,28 +983,6 @@ pub(crate) fn heartbeat(root: &Root, name: &str) {
     let text = format!("{}\n", rfc3339(timefmt::now()));
     if let Err(e) = fs::write(&path, text) {
         eprintln!("cq watch: could not write {}: {e}", path.display());
-    }
-}
-
-/// Delete files older than 14 days. Used for `done/` and `rejected/`, never
-/// for `dlq/`.
-fn prune(dir: &Path) {
-    let Ok(rd) = fs::read_dir(dir) else {
-        return;
-    };
-    let now = SystemTime::now();
-    for entry in rd.filter_map(|e| e.ok()) {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        let old = meta
-            .modified()
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
-            .is_some_and(|age| age > PRUNE_AFTER);
-        if meta.is_file() && old {
-            let _ = fs::remove_file(entry.path());
-        }
     }
 }
 
@@ -1022,6 +1059,191 @@ mod tests {
         fn failed(&mut self, e: io::Error) -> Result<String> {
             Err(CqError::io("fake sink", e))
         }
+    }
+
+    /// A sink that keeps the lines it accepts, like the Codex and agy
+    /// sinks with `only_new`.
+    struct Kept {
+        only_new: bool,
+        lines: Vec<String>,
+    }
+
+    impl Sink for Kept {
+        fn line(&mut self, line: &str) -> io::Result<()> {
+            if self.accepts(event_kind(line)) {
+                self.lines.push(line.to_owned());
+            }
+            Ok(())
+        }
+        fn accepts(&self, kind: &str) -> bool {
+            !self.only_new || kind == "CQ-NEW"
+        }
+        fn failed(&mut self, e: io::Error) -> Result<String> {
+            Err(CqError::io("kept sink", e))
+        }
+    }
+
+    /// A root with one task to `worker-a` that has waited 45 minutes, while
+    /// `worker-a` is asleep: overdue, and due a `CQ-WAKE` line.
+    fn waiting_task() -> (tempfile::TempDir, Root, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        root.ensure_session_dirs("worker-a").unwrap();
+        let id = "20261028T091000Z-lead-ab12".to_owned();
+        let path = message_file(&root.inbox("worker-a"), &id);
+        fs::write(
+            &path,
+            r#"{"id":"20261028T091000Z-lead-ab12","from":"lead","to":"worker-a","type":"task","subject":"s","body":"b"}"#,
+        )
+        .unwrap();
+        fsutil::set_modified(&path, SystemTime::now() - Duration::from_secs(45 * 60)).unwrap();
+        fs::create_dir_all(root.sleep_dir()).unwrap();
+        fs::write(root.sleep_file("worker-a"), "").unwrap();
+        (dir, root, id)
+    }
+
+    /// A sink that drops `CQ-OVERDUE` and `CQ-WAKE` lines gets none, and
+    /// nothing is recorded as reported (#87).
+    #[test]
+    fn coordinator_lines_a_sink_drops_are_not_recorded() {
+        let (_dir, root, id) = waiting_task();
+        assert!(sleep::asleep(&root).contains(&"worker-a".to_owned()));
+        let limits = overdue::Limits::default();
+        for only_new in [false, true] {
+            let mut out = Kept {
+                only_new,
+                lines: Vec::new(),
+            };
+            // An ID saved by an older `cq` for a dropped line is forgotten.
+            let mut reported: HashSet<String> = HashSet::new();
+            if only_new {
+                reported.insert(id.clone());
+            }
+            let mut woken = HashSet::new();
+            overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
+            wake_scan(&root, "lead", &mut woken, &mut out).unwrap();
+            let kinds: Vec<&str> = out.lines.iter().map(|l| event_kind(l)).collect();
+            if only_new {
+                assert!(kinds.is_empty(), "{kinds:?}");
+                assert!(reported.is_empty() && woken.is_empty());
+            } else {
+                assert_eq!(kinds, [overdue::EVENT, WAKE]);
+                assert!(reported.contains(&id) && woken.contains(&id));
+            }
+        }
+    }
+
+    /// A sink that drops lock lines still gets each orphaned take logged to
+    /// `locks.log`, once per run, and records no key as reported. A key
+    /// saved by an older `cq` for a dropped line is forgotten.
+    #[test]
+    fn a_dropped_lock_line_is_logged_once_and_not_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let lock::Taken::New(h) = lock::take(&root, "monitor", "worker-a", false, "x").unwrap()
+        else {
+            panic!("not taken");
+        };
+        let old = timefmt::now() - jiff::SignedDuration::from_secs(600);
+        let old_hold = lock::Hold {
+            taken: rfc3339(old),
+            ..h
+        };
+        fs::write(
+            root.lock_hold("monitor"),
+            serde_json::to_vec(&old_hold).unwrap(),
+        )
+        .unwrap();
+        let alerts = |root: &Root| {
+            fs::read_to_string(root.locks_log())
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains("event=orphan"))
+                .count()
+        };
+        let stale = Duration::from_secs(120 * 60);
+        let mut out = Kept {
+            only_new: true,
+            lines: Vec::new(),
+        };
+        let mut reported: HashSet<String> = [format!("orphaned monitor {}", old_hold.id)].into();
+        let mut logged = HashSet::new();
+        for _ in 0..2 {
+            lock_scan(&root, "lead", stale, &mut reported, &mut logged, &mut out).unwrap();
+        }
+        assert!(out.lines.is_empty(), "{:?}", out.lines);
+        assert!(reported.is_empty(), "{reported:?}");
+        assert_eq!(alerts(&root), 1);
+
+        // A sink that takes the line: delivered and reported, logged once.
+        let mut out = Kept {
+            only_new: false,
+            lines: Vec::new(),
+        };
+        let (mut reported, mut logged) = (HashSet::new(), HashSet::new());
+        for _ in 0..2 {
+            lock_scan(&root, "lead", stale, &mut reported, &mut logged, &mut out).unwrap();
+        }
+        assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
+        assert_eq!(reported.len(), 1);
+        assert_eq!(alerts(&root), 2);
+    }
+
+    /// Replace `dir` with a file, so that listing it fails with an error
+    /// other than "not found", run `f`, then put the folder back.
+    fn unlistable<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let aside = dir.with_extension("aside");
+        fs::rename(dir, &aside).unwrap();
+        fs::write(dir, "").unwrap();
+        let out = f();
+        fs::remove_file(dir).unwrap();
+        fs::rename(&aside, dir).unwrap();
+        out
+    }
+
+    /// A failed inbox listing keeps what was announced, so no message is
+    /// announced again once the listing works (#85).
+    #[test]
+    fn a_failed_inbox_listing_announces_nothing_again() {
+        let (_dir, root, id) = waiting_task();
+        let mut out = Kept {
+            only_new: false,
+            lines: Vec::new(),
+        };
+        let mut announced = HashMap::new();
+        assert!(scan(&root, "worker-a", &mut announced, &mut out).unwrap());
+        let inbox = root.inbox("worker-a");
+        let listed = unlistable(&inbox, || {
+            scan(&root, "worker-a", &mut announced, &mut out).unwrap()
+        });
+        assert!(!listed);
+        assert!(announced.contains_key(&id));
+        assert!(scan(&root, "worker-a", &mut announced, &mut out).unwrap());
+        assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
+    }
+
+    /// A failed listing of `inbox/` keeps the reported overdue tasks, so no
+    /// task is reported again once the listing works (#85).
+    #[test]
+    fn a_failed_inbox_listing_reports_no_overdue_task_again() {
+        let (_dir, root, id) = waiting_task();
+        let limits = overdue::Limits::default();
+        let mut out = Kept {
+            only_new: false,
+            lines: Vec::new(),
+        };
+        let mut reported = HashSet::new();
+        overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
+        assert!(reported.contains(&id));
+        let inbox = root.path().join("inbox");
+        unlistable(&inbox, || {
+            overdue_scan(&root, &limits, &mut reported, &mut out).unwrap()
+        });
+        assert!(reported.contains(&id));
+        overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
+        assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
     }
 
     /// Deliver one line through `Counted`, then run one idle check with

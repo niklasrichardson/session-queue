@@ -512,6 +512,12 @@ impl<R: Runner, C: Clock> Sink for AgyTurn<R, C> {
         Ok(())
     }
 
+    /// Only `CQ-NEW` lines reach the session: the watcher makes no other
+    /// coordinator lines for it.
+    fn accepts(&self, kind: &str) -> bool {
+        kind == "CQ-NEW"
+    }
+
     /// Start a turn once no turn runs, the batch window has closed and the
     /// gap since the last turn ended has passed; a retry waits for its own
     /// time instead. Never waits.

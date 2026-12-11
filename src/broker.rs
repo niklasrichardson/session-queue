@@ -1589,6 +1589,12 @@ impl<L: Launcher, C: Clock> Sink for AgyBroker<L, C> {
         Ok(())
     }
 
+    /// Only `CQ-NEW` lines reach the session: the watcher makes no other
+    /// coordinator lines for it.
+    fn accepts(&self, kind: &str) -> bool {
+        kind == "CQ-NEW"
+    }
+
     fn tick(&mut self) -> io::Result<()> {
         if !self.ready {
             self.startup().map_err(|e| self.fail(e))?;
