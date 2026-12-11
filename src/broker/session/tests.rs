@@ -576,6 +576,72 @@ fn a_changing_invalid_reply_restarts_the_minute() {
     assert_eq!(env.state(&id).phase, Phase::Completed);
 }
 
+/// Runs ticks 30 seconds apart until the watcher stops, or 40 ticks pass.
+fn run_until_stopped(env: &Env, b: &mut Broker) -> Option<CqError> {
+    for _ in 0..40 {
+        env.clock.advance(30 * SECOND);
+        if let Err(e) = b.tick() {
+            return Some(b.failed(e).expect_err("failed() gives the stored error"));
+        }
+    }
+    None
+}
+
+/// Issue #130: each invalid reply finishes its job, but counts as a failed
+/// turn. Four in a row stop the watcher with exit 11; the next message
+/// stays unclaimed.
+#[test]
+fn four_invalid_replies_in_a_row_exit_11() {
+    let env = Env::new();
+    env.session.set(|s| {
+        s.ack = true;
+        s.reply = Some(Rc::new(|_| b"not json".to_vec()));
+    });
+    let ids: Vec<String> = (0..5).map(|_| env.send(MsgType::Task)).collect();
+    let mut b = env.broker();
+    let e = run_until_stopped(&env, &mut b).expect("the watcher stops");
+    assert_eq!(e.code, crate::error::exit::AGY_TURN_FAILED, "{e}");
+    assert!(e.message.contains("4 agy turns failed in a row"), "{e}");
+    let completed = ids
+        .iter()
+        .filter(|id| env.record(id).exists() && env.state(id).phase == Phase::Completed)
+        .count();
+    assert_eq!(completed, 4);
+    assert_eq!(
+        env.inbox(NAME).len(),
+        1,
+        "the fifth message stays unclaimed"
+    );
+    assert!(env.inbox("boss").iter().all(|r| r.body == NO_REPLY));
+}
+
+/// A valid reply resets the count of invalid replies.
+#[test]
+fn a_valid_reply_resets_the_count_of_invalid_replies() {
+    let env = Env::new();
+    let ids: Vec<String> = (0..7).map(|_| env.send(MsgType::Task)).collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    // The fourth message claimed gets a valid reply.
+    let good = sorted[3].clone();
+    env.session.set(|s| {
+        s.ack = true;
+        s.reply = Some(Rc::new(move |req| {
+            if req["id"] == good.as_str() {
+                serde_json::to_vec(
+                    &json!({"id": req["id"], "nonce": req["nonce"], "outcome": "reply", "status": "ok", "text": "fine"}),
+                )
+                .unwrap()
+            } else {
+                b"not json".to_vec()
+            }
+        }));
+    });
+    let mut b = env.broker();
+    assert!(run_until_stopped(&env, &mut b).is_none());
+    assert!(ids.iter().all(|id| env.state(id).phase == Phase::Completed));
+}
+
 #[test]
 fn no_started_after_three_wakes_exits_8_and_keeps_the_job_waking() {
     let env = Env::new();
