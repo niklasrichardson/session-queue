@@ -241,7 +241,7 @@ fn main() -> std::io::Result<()> {
              \x20                    sessions.html, flow.html, rejected.html) to DIR, then exit\n\
              --report PATH        write an HTML analysis of the queue's history, then exit: to\n\
              \x20                    PATH when it ends in .html or .htm, else to\n\
-             \x20                    PATH/cq-report-YYYYMMDD-HHMM.html (UK time)\n\
+             \x20                    PATH/cq-report-YYYYMMDD-HHMM.html (local time)\n\
              None may point inside the queue root. Message bodies are never exported, and the\n\
              report shows no subjects either."
         );
@@ -540,7 +540,7 @@ fn export(
         .as_deref()
         .map(|p| Target::of("--html", p, "dashboard.html"))
         .transpose()?;
-    let report_name = format!("cq-report-{}.html", html::uk_stamp(now));
+    let report_name = format!("cq-report-{}.html", html::local_stamp(now));
     let report = e
         .report
         .as_deref()
