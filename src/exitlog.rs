@@ -37,6 +37,9 @@
 //! for example after the computer resumes. A failed write goes to stderr
 //! and leaves the pid file, so the next watcher for the name logs the exit;
 //! the watcher's exit does not change.
+//!
+//! `read_all` and `parse_line` read the log back, for cq-top and the tray
+//! app; `reason_kind` folds a reason to a short category.
 
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -51,6 +54,7 @@ use crate::members::Mode;
 use crate::message::event_text;
 use crate::root::Root;
 use crate::timefmt::{self, rfc3339};
+use jiff::Timestamp;
 
 /// The log is renamed to `.old` once it is larger than this.
 pub const MAX_BYTES: u64 = 1024 * 1024;
@@ -184,6 +188,103 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// One line read back from the log. A field the line lacks is `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub at: Timestamp,
+    pub name: Option<String>,
+    pub pid: Option<u32>,
+    pub mode: Option<String>,
+    pub version: Option<String>,
+    pub code: Option<i32>,
+    pub signal: Option<String>,
+    /// As written, without its quotes; not unescaped.
+    pub reason: String,
+}
+
+/// Parse one line of the log; `None` for a line without a time or a
+/// reason.
+pub fn parse_line(line: &str) -> Option<Line> {
+    let (ts, rest) = line.split_once(' ')?;
+    let at = timefmt::parse_rfc3339_z(ts)?;
+    let (fields, reason) = rest.split_once("reason=\"")?;
+    let field = |k: &str| {
+        fields
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(k))
+            .map(str::to_owned)
+    };
+    Some(Line {
+        at,
+        name: field("name="),
+        pid: field("pid=").and_then(|p| p.parse().ok()),
+        mode: field("mode="),
+        version: field("version="),
+        code: field("exit=").and_then(|c| c.parse().ok()),
+        signal: field("signal="),
+        reason: reason.strip_suffix('"').unwrap_or(reason).to_owned(),
+    })
+}
+
+/// Every line of `root`'s log and its `.old` file that parses, oldest
+/// first. Read without the lock, so it writes nothing; a line being
+/// appended at that moment may be missing.
+pub fn read_all(root: &Root) -> Vec<Line> {
+    let log = root.watch_exits();
+    let mut lines: Vec<Line> = [old_path(&log), log]
+        .iter()
+        .filter_map(|p| fs::read_to_string(p).ok())
+        .flat_map(|t| t.lines().filter_map(parse_line).collect::<Vec<_>>())
+        .collect();
+    lines.sort_by_key(|l| l.at);
+    lines
+}
+
+/// An exit reason folded to a short category: parenthesised parts, PIDs,
+/// retry counts and anything after `;` are removed.
+pub fn reason_kind(r: &str) -> String {
+    let mut plain = String::new();
+    let mut depth = 0;
+    for c in r.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            c if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let first = plain.split(';').next().unwrap_or("");
+    let words: Vec<&str> = first.split_whitespace().collect();
+    let number = |w: Option<&&str>| {
+        w.is_some_and(|w| {
+            let w = w.trim_end_matches(['.', ',']);
+            !w.is_empty() && w.chars().all(|c| c.is_ascii_digit())
+        })
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            "from" | "by" if words.get(i + 1) == Some(&"PID") && number(words.get(i + 2)) => {
+                i += 3;
+            }
+            "after"
+                if number(words.get(i + 1))
+                    && words.get(i + 2).map(|w| w.trim_end_matches('.')) == Some("tries") =>
+            {
+                out.extend(["after", "retries"]);
+                i += 3;
+            }
+            "console" if words.get(i + 1) == Some(&"event") => i += 2,
+            w => {
+                out.push(w);
+                i += 1;
+            }
+        }
+    }
+    out.join(" ").trim_end_matches('.').to_owned()
+}
+
 /// The watcher this process runs, while it holds the lock. The console
 /// handler reads it from another thread (see `signalled`).
 struct Running {
@@ -280,6 +381,100 @@ pub(crate) static TEST_GUARD: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_written_line_parses_back() {
+        let exit = Exit {
+            name: "demo-a",
+            pid: 4242,
+            mode: Some(Mode::Inbox),
+            version: Some("1.11.0"),
+            code: Some(0),
+            signal: Some("SIGTERM"),
+            reason: "stopped by a signal (SIGTERM)",
+        };
+        let line = parse_line(&exit.line()).unwrap();
+        assert_eq!(line.name.as_deref(), Some("demo-a"));
+        assert_eq!(line.pid, Some(4242));
+        assert_eq!(line.mode.as_deref(), Some("inbox"));
+        assert_eq!(line.version.as_deref(), Some("1.11.0"));
+        assert_eq!(line.code, Some(0));
+        assert_eq!(line.signal.as_deref(), Some("SIGTERM"));
+        assert_eq!(line.reason, "stopped by a signal (SIGTERM)");
+    }
+
+    #[test]
+    fn missing_fields_are_none_and_bad_lines_are_dropped() {
+        let line = parse_line(
+            "2026-11-04T09:31:40Z name=demo-a pid=4400 mode=monitor version=1.11.0              signal=CTRL_CLOSE_EVENT reason=\"console event CTRL_CLOSE_EVENT\"",
+        )
+        .unwrap();
+        assert_eq!(
+            line.at,
+            timefmt::parse_rfc3339_z("2026-11-04T09:31:40Z").unwrap()
+        );
+        assert_eq!(line.code, None);
+        assert_eq!(line.reason, "console event CTRL_CLOSE_EVENT");
+        // No time, or no reason.
+        assert!(parse_line("name=demo-a reason=\"x\"").is_none());
+        assert!(parse_line("2026-11-04T09:31:40Z name=demo-a pid=1").is_none());
+        assert!(parse_line("").is_none());
+    }
+
+    #[test]
+    fn read_all_takes_the_old_file_too_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        let log = root.watch_exits();
+        fs::write(
+            &log,
+            "2026-11-04T10:00:00Z name=b pid=2 mode=inbox version=1.11.0 reason=\"b\"
+not a line
+",
+        )
+        .unwrap();
+        fs::write(
+            old_path(&log),
+            "2026-11-04T09:00:00Z name=a pid=1 mode=inbox version=1.11.0 reason=\"a\"
+",
+        )
+        .unwrap();
+        let names: Vec<_> = read_all(&root)
+            .into_iter()
+            .map(|l| l.name.unwrap())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn exit_reasons_are_folded() {
+        assert_eq!(
+            reason_kind("--max-seconds 60 reached"),
+            "--max-seconds 60 reached"
+        );
+        assert_eq!(
+            reason_kind("stopped by a signal (SIGTERM)"),
+            "stopped by a signal"
+        );
+        assert_eq!(
+            reason_kind("console event CTRL_CLOSE_EVENT"),
+            "CTRL_CLOSE_EVENT"
+        );
+        assert_eq!(
+            reason_kind("stopped by --takeover from PID 4600"),
+            "stopped by --takeover"
+        );
+        assert_eq!(
+            reason_kind(
+                "previous watcher ended without logging (last heartbeat 2026-11-04T09:51:50Z); found by PID 4700"
+            ),
+            "previous watcher ended without logging"
+        );
+        assert_eq!(
+            reason_kind("gave up after 3 tries."),
+            "gave up after retries"
+        );
+    }
 
     #[test]
     fn line_has_the_fields_and_a_quoted_reason() {
