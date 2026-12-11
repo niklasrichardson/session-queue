@@ -307,7 +307,7 @@ fn takeover_stops_a_watcher_that_is_still_starting() {
         .unwrap();
     held.try_lock().unwrap();
 
-    let first = env.watch("b", &["--max-seconds", "60"]);
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
     assert!(wait_until(Duration::from_secs(10), || env
         .path("heartbeat/b.lock")
         .is_file()));
@@ -321,6 +321,9 @@ fn takeover_stops_a_watcher_that_is_still_starting() {
         first.closed_within(Duration::from_secs(10)),
         "--takeover stopped the starting watcher"
     );
+    // Reap it: on macOS and Linux an unreaped child stays a zombie, which
+    // `kill(pid, 0)` still finds, so `--takeover` would wait 5 seconds.
+    first.child.wait().unwrap();
     assert!(wait_until(Duration::from_secs(10), || env
         .pid_of_watcher("b")
         == Some(second.child.id())));
@@ -382,7 +385,7 @@ fn takeover_leaves_a_process_with_another_start_token() {
 #[test]
 fn takeover_reads_the_pid_file_again_after_another_program() {
     let env = Env::new();
-    let first = env.watch("b", &["--max-seconds", "60"]);
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
     ready(&env, "b");
     let pid_file = env.path("heartbeat/b.pid");
     let first_pid = fs::read_to_string(&pid_file).unwrap();
@@ -397,6 +400,9 @@ fn takeover_reads_the_pid_file_again_after_another_program() {
         first.closed_within(Duration::from_secs(10)),
         "--takeover stopped the first watcher"
     );
+    // Reap it: on macOS and Linux an unreaped child stays a zombie, which
+    // `kill(pid, 0)` still finds, so `--takeover` would wait 5 seconds.
+    first.child.wait().unwrap();
     restore.join().unwrap();
     assert!(wait_until(Duration::from_secs(5), || env
         .pid_of_watcher("b")
@@ -412,7 +418,7 @@ fn takeover_leaves_a_pid_that_the_record_does_not_name() {
     let env = Env::new();
     let mut other = env.watch("c", &["--max-seconds", "60"]);
     ready(&env, "c");
-    let first = env.watch("b", &["--max-seconds", "60"]);
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
     ready(&env, "b");
     let pid_file = env.path("heartbeat/b.pid");
     let first_pid = fs::read_to_string(&pid_file).unwrap();
@@ -426,6 +432,9 @@ fn takeover_leaves_a_pid_that_the_record_does_not_name() {
         first.closed_within(Duration::from_secs(10)),
         "--takeover stopped the first watcher"
     );
+    // Reap it: on macOS and Linux an unreaped child stays a zombie, which
+    // `kill(pid, 0)` still finds, so `--takeover` would wait 5 seconds.
+    first.child.wait().unwrap();
     restore.join().unwrap();
     assert!(wait_until(Duration::from_secs(5), || env
         .pid_of_watcher("b")
