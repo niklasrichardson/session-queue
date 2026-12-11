@@ -201,10 +201,23 @@ impl Record {
 
     /// The record of `name`'s watcher, if it names `pid`.
     pub fn read_for(root: &Root, name: &str, pid: u32) -> Option<Self> {
+        Self::read(root, name).filter(|r| r.pid == pid)
+    }
+
+    /// The record of `name`'s watcher, whichever process it names.
+    pub fn read(root: &Root, name: &str) -> Option<Self> {
         fs::read_to_string(root.watcher_record(name))
             .ok()
             .and_then(|t| Self::parse(&t))
-            .filter(|r| r.pid == pid)
+    }
+
+    /// Write the record of this process for `name`. When that fails, remove
+    /// the old one, so that its start token cannot stand for this process
+    /// (see `watch::take_lock`). An error when the write failed.
+    pub fn write_or_remove(&self, root: &Root, name: &str) -> io::Result<()> {
+        self.write(root, name).inspect_err(|_| {
+            let _ = fs::remove_file(root.watcher_record(name));
+        })
     }
 }
 
@@ -351,5 +364,23 @@ mod tests {
         assert!(restart_reason(None, Some(&here)).is_some());
         assert!(restart_reason(Some(&rec(None, VERSION)), Some(&here)).is_some());
         assert!(restart_reason(Some(&good), None).is_some());
+    }
+
+    /// A record that cannot be written leaves no older record behind, whose
+    /// start token would make `--takeover` leave this process.
+    #[test]
+    fn a_failed_write_removes_the_old_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        root.ensure_session_dirs("worker-a").unwrap();
+        fs::write(root.watcher_record("worker-a"), "pid=1\nstarted=5\n").unwrap();
+        fs::remove_dir_all(root.tmp()).unwrap();
+        assert!(
+            Record::this_process(None)
+                .write_or_remove(&root, "worker-a")
+                .is_err()
+        );
+        assert!(!root.watcher_record("worker-a").exists());
     }
 }

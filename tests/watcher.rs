@@ -403,6 +403,39 @@ fn takeover_reads_the_pid_file_again_after_another_program() {
         == Some(second.child.id())));
 }
 
+/// A pid file that names a process other than the one in the watcher
+/// record (a dead watcher's ID, reused by another name's `cq`, while the
+/// holder has written its record but not yet its pid file): `--takeover`
+/// leaves that process and reads the pid file again.
+#[test]
+fn takeover_leaves_a_pid_that_the_record_does_not_name() {
+    let env = Env::new();
+    let mut other = env.watch("c", &["--max-seconds", "60"]);
+    ready(&env, "c");
+    let first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let pid_file = env.path("heartbeat/b.pid");
+    let first_pid = fs::read_to_string(&pid_file).unwrap();
+    fs::write(&pid_file, format!("{}\n", other.child.id())).unwrap();
+    let restore = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        fs::write(&pid_file, first_pid).unwrap();
+    });
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(10)),
+        "--takeover stopped the first watcher"
+    );
+    restore.join().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || env
+        .pid_of_watcher("b")
+        == Some(second.child.id())));
+    assert!(
+        other.child.try_wait().unwrap().is_none(),
+        "c's watcher still runs"
+    );
+}
+
 /// An install renames the live `cq` executable and copies the new one in.
 /// `--takeover` still stops a watcher that runs from the renamed file.
 #[test]

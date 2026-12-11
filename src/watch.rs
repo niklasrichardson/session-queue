@@ -246,7 +246,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
     // one.
     let mut record = Record::this_process(opts.target.clone());
     record.session = opts.session.clone();
-    if let Err(e) = record.write(root, name) {
+    if let Err(e) = record.write_or_remove(root, name) {
         eprintln!("cq watch: could not record the watcher for {name}: {e}");
     }
     let pid_file = root.pid_file(name);
@@ -549,11 +549,19 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
     let until = Instant::now() + TAKEOVER_WAIT;
     loop {
         if let Some(p) = read_pid(root, name).filter(|p| *p != me && tried != Some(*p)) {
-            tried = Some(p);
-            // The start token its watcher recorded, if the record is its.
-            let recorded = Record::read_for(root, name, p).and_then(|r| r.started);
-            if let Err(e) = platform::terminate(p, recorded) {
-                refused = Some(e);
+            // A record that names another process belongs to a holder that
+            // has not written its pid file yet: `p` is a dead watcher's ID,
+            // maybe reused. Read again on the next pass. Without a record
+            // (an older `cq`), only the name is checked.
+            match Record::read(root, name) {
+                Some(r) if r.pid != p => {}
+                record => {
+                    tried = Some(p);
+                    let recorded = record.and_then(|r| r.started);
+                    if let Err(e) = platform::terminate(p, recorded) {
+                        refused = Some(e);
+                    }
+                }
             }
         }
         match file.try_lock() {
