@@ -245,15 +245,23 @@ fn scan(root: &cq::Root, now: i64) -> Data {
             beats.insert(f.name, t);
         }
     }
+    // As on the live screens: of two records for one name, the newest time stamp wins.
     let mut modes = BTreeMap::new();
+    let mut newest: BTreeMap<String, (Option<i64>, String)> = BTreeMap::new();
     for f in files(&root.members()) {
         if let Ok(t) = fs::read_to_string(&f.path)
             && let Some(name) = t.lines().next()
         {
-            modes.insert(
-                name.trim().to_string(),
-                Mode::parse(t.lines().nth(3)).as_str(),
-            );
+            let name = name.trim().to_string();
+            let stamp = t.lines().nth(1).and_then(|l| parse_ts(l.trim()));
+            if newest
+                .get(&name)
+                .is_some_and(|best| *best >= (stamp, f.name.clone()))
+            {
+                continue;
+            }
+            newest.insert(name.clone(), (stamp, f.name));
+            modes.insert(name, Mode::parse(t.lines().nth(3)).as_str());
         }
     }
     Data {
@@ -2403,6 +2411,18 @@ mod tests {
         fs::create_dir_all(root.path().join("heartbeat")).unwrap();
         fs::write(root.heartbeat("w1"), "2026-10-27T11:29:50Z\n").unwrap();
         (dir, root)
+    }
+
+    #[test]
+    fn the_newest_member_record_gives_the_mode() {
+        let (_dir, root) = fixture();
+        // An older record of w1 with another mode, under a key that sorts last.
+        fs::write(
+            root.members().join("local_zzz"),
+            "w1\n2026-10-27T08:00:00Z\n/work/w1\ncodex\n",
+        )
+        .unwrap();
+        assert_eq!(scan(&root, NOW).modes.get("w1").copied(), Some("inbox"));
     }
 
     #[test]

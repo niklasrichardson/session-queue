@@ -828,17 +828,30 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
     let mut sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut folders: BTreeMap<String, String> = BTreeMap::new();
     let mut modes: BTreeMap<String, Mode> = BTreeMap::new();
+    // Two records can name one session for a moment (or after a failed delete): the one
+    // with the newest time stamp (line 2) wins, then the greatest key, never `read_dir` order.
+    let mut newest: BTreeMap<String, (Option<i64>, String)> = BTreeMap::new();
     for e in fs::read_dir(root.members()).into_iter().flatten().flatten() {
         if let Ok(t) = fs::read_to_string(e.path())
             && let Some(name) = t.lines().next()
         {
             let name = name.trim().to_string();
+            let key = e.file_name().to_string_lossy().into_owned();
+            let stamp = t.lines().nth(1).and_then(|l| parse_ts(l.trim()));
+            if newest
+                .get(&name)
+                .is_some_and(|best| *best >= (stamp, key.clone()))
+            {
+                continue;
+            }
+            newest.insert(name.clone(), (stamp, key.clone()));
+            folders.remove(&name);
             if let Some(dir) = t.lines().nth(2).map(str::trim).filter(|d| !d.is_empty()) {
                 folders.insert(name.clone(), sessions::folder_key(Path::new(dir)));
             }
             let mode = Mode::parse(t.lines().nth(3));
             modes.insert(name.clone(), mode);
-            sessions.insert(name, e.file_name().to_string_lossy().into_owned());
+            sessions.insert(name, key);
         }
     }
     let asleep = cq::sleep::asleep(root);
@@ -1891,6 +1904,33 @@ mod tests {
     /// A sleeping name goes only with a row it is known to belong to: the row it was seen
     /// beside (`cq_last`), or a Claude Code row in the folder of a Claude Code session's
     /// record. A shared folder never gives it to another thread or another agent.
+    /// Two records for one name: the newer time stamp wins, whatever order `read_dir`
+    /// gives, and a record without a time stamp loses.
+    #[test]
+    fn the_newest_member_record_of_a_name_wins() {
+        let (_dir, root) = temp_queue();
+        fs::create_dir_all(root.members()).unwrap();
+        let write = |key: &str, text: &str| fs::write(root.members().join(key), text).unwrap();
+        write(
+            "local_aaa",
+            "w1\n2026-10-27T11:20:00Z\nD:/Code/new\ninbox\n",
+        );
+        write("local_zzz", "w1\n2026-10-27T11:00:00Z\nD:/Code/old\n");
+        write("local_bbb", "w2\n2026-10-27T11:00:00Z\nD:/Code/b\ninbox\n");
+        write("local_ccc", "w2\n");
+
+        let s = snap(&root, &mut Beats::new());
+        let w = |n: &str| s.watchers.iter().find(|w| w.name == n).unwrap();
+        assert_eq!(w("w1").session, "aaa");
+        assert_eq!(w("w1").mode, Some(Mode::Inbox));
+        assert_eq!(
+            w("w1").folder,
+            Some(sessions::folder_key(Path::new("D:/Code/new")))
+        );
+        assert_eq!(w("w2").session, "bbb");
+        assert_eq!(w("w2").mode, Some(Mode::Inbox));
+    }
+
     #[test]
     fn sleeping_names_keep_their_thread_and_agent() {
         use sessions::Agent;
