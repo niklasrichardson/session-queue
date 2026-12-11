@@ -106,7 +106,9 @@ mod imp {
         use std::ptr::{null, null_mut};
         use std::time::{Duration, Instant};
 
-        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::Foundation::{
+            ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        };
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, WriteFile};
         use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
         use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
@@ -206,7 +208,8 @@ mod imp {
 
         /// True when `event` is signalled within `d`. A wait can time
         /// out up to one clock tick (about 16 ms) early, so it waits again
-        /// until `d` has passed by the monotonic clock.
+        /// until `d` has passed by the monotonic clock. A failed wait is
+        /// false at once, so it never spins.
         fn wait(event: &Handle, d: Duration) -> bool {
             let deadline = Instant::now() + d;
             loop {
@@ -214,11 +217,10 @@ mod imp {
                 // Round up, so a wait of under 1 ms is not 0 ms.
                 let ms = u32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u32::MAX - 1);
                 // SAFETY: `event` is a live event handle.
-                if unsafe { WaitForSingleObject(event.0, ms) } == WAIT_OBJECT_0 {
-                    return true;
-                }
-                if Instant::now() >= deadline {
-                    return false;
+                match unsafe { WaitForSingleObject(event.0, ms) } {
+                    WAIT_OBJECT_0 => return true,
+                    WAIT_TIMEOUT if Instant::now() < deadline => {}
+                    _ => return false,
                 }
             }
         }
