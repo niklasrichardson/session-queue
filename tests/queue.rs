@@ -903,6 +903,49 @@ fn done_holds_the_claim_lock() {
     assert_eq!(env.ids("inbox/a").len(), 1);
 }
 
+/// Run `cq` with its stdout closed before it writes: the read end of the
+/// pipe is dropped before the input is sent.
+fn run_with_closed_stdout(env: &Env, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut c = env.cmd(args);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    drop(child.stdout.take());
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(input.as_bytes()).unwrap();
+    drop(pipe);
+    child.wait_with_output().unwrap()
+}
+
+/// `cq send` and `cq done` exit 0 when stdout is closed after the side
+/// effect, instead of a panic (exit 101) that invites a duplicate retry.
+#[test]
+fn send_and_done_ignore_a_closed_stdout() {
+    let env = Env::new();
+    let input = json!({ "subject": "s", "body": "x" }).to_string();
+    let out = run_with_closed_stdout(
+        &env,
+        &["send", "--from", "a", "--to", "b", "--type", "task"],
+        &input,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let ids = env.ids("inbox/b");
+    assert_eq!(ids.len(), 1);
+    let id = &ids[0];
+
+    assert_eq!(code(&env.claim("b", id)), 0);
+    let out = run_with_closed_stdout(
+        &env,
+        &["done", "--as", "b", id, "--reply"],
+        r#"{"reply":"ok"}"#,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(env.ids("done/b"), vec![id.clone()]);
+    assert_eq!(env.ids("inbox/a").len(), 1);
+}
+
 /// `cq done` never replaces a file of the same name in `done/` or
 /// `rejected/`: it fails with exit 70 and the message stays claimed.
 #[test]
