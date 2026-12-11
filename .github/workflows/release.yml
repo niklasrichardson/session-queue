@@ -45,7 +45,7 @@ jobs:
         shell: bash
     steps:
       # A full tag ref, so a branch with the same name is never built.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: refs/tags/${{ env.TAG }}
       # rust-toolchain.toml pins the toolchain; add the target to it.
