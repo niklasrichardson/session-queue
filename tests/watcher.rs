@@ -274,6 +274,68 @@ fn single_watcher_and_takeover() {
     assert_eq!(event_id(&lines[0]), id);
 }
 
+/// A `--takeover` that starts while the first watcher is still starting
+/// stops it. Here the first watcher waits for the exit log's lock to log a
+/// dead predecessor, which is where its pid file was not yet written
+/// (#128).
+#[test]
+fn takeover_stops_a_watcher_that_is_still_starting() {
+    use std::process::Stdio;
+
+    let env = Env::new();
+    let mut dead = env
+        .cmd(&["--version"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    fs::create_dir_all(env.path("heartbeat")).unwrap();
+    fs::write(
+        env.path("heartbeat/b.pid"),
+        format!(
+            "{dead_pid}
+"
+        ),
+    )
+    .unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(env.path("watch-exits.log.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let first = env.watch("b", &["--max-seconds", "60"]);
+    assert!(wait_until(Duration::from_secs(10), || env
+        .path("heartbeat/b.lock")
+        .is_file()));
+    std::thread::sleep(Duration::from_millis(500));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(held);
+    });
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(10)),
+        "--takeover stopped the starting watcher"
+    );
+    assert!(wait_until(Duration::from_secs(10), || env
+        .pid_of_watcher("b")
+        == Some(second.child.id())));
+    release.join().unwrap();
+    let first_pid = first.child.id();
+    assert!(wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(env.path("watch-exits.log")).is_ok_and(|log| {
+            log.contains(&format!(
+                " pid={first_pid} mode=unknown version={} reason=\"stopped by --takeover",
+                env!("CARGO_PKG_VERSION")
+            ))
+        })
+    }));
+}
+
 /// An install renames the live `cq` executable and copies the new one in.
 /// `--takeover` still stops a watcher that runs from the renamed file.
 #[test]
