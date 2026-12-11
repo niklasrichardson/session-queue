@@ -75,6 +75,7 @@ A message is read soon after it is sent.
 
 - Any file-system event in the inbox triggers a full inbox scan. The scan decides what is new, so events never need parsing. If `notify` cannot start or stops, the watcher rescans every 5 seconds and says so on stderr.
 - A message is announced once per watcher run. A restarted watcher announces every unclaimed message again, once; `cq claim` exit 1 makes repeats harmless. The watcher knows a message by its ID and modified time, so a message that `cq requeue` puts back (with a new modified time) is announced again, even when the claim, reject and requeue all happen between two scans.
+- An inbox that cannot be listed (for example a sharing or antivirus error) is not an empty inbox. The watcher keeps what it has announced, and a coordinator keeps what it has reported, so nothing is announced or reported again. The watcher lists the inbox again on its next tick. A missing folder is still empty.
 - Only files whose name is a valid ID are announced or listed. A file with any other name cannot be claimed.
 - The event time is when the watcher saw the message, not the `created` time.
 - Unreadable `from` or `type` fields show as `?` in event and list lines. Such a message still gets announced, so that `cq claim` can send it to the DLQ.

@@ -359,9 +359,9 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         }
         was_paused = paused;
         if pending && !paused {
-            pending = false;
-            if let Err(e) = scan(root, name, &mut announced, out) {
-                break out.failed(e).map(|r| (r, Ended::Normal));
+            match scan(root, name, &mut announced, out) {
+                Ok(listed) => pending = !listed,
+                Err(e) => break out.failed(e).map(|r| (r, Ended::Normal)),
             }
         }
         if coordinator && !paused && now >= next_wake_scan {
@@ -722,14 +722,21 @@ fn start_fs_events(inbox: &Path) -> notify::Result<(RecommendedWatcher, Receiver
 /// oldest first. Forgets messages that have left the inbox. A message is
 /// known by its ID and modified time, so one that left and came back
 /// between two scans (`cq requeue` sets a new time) is announced again.
+/// False when the inbox cannot be listed: nothing is announced or
+/// forgotten, and the loop tries again on its next tick. An error is the
+/// sink's.
 fn scan(
     root: &Root,
     name: &str,
     announced: &mut HashMap<String, Option<SystemTime>>,
     out: &mut impl Sink,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let inbox = root.inbox(name);
-    let present = fsutil::json_stems(&inbox, is_valid_id);
+    // A failed listing (antivirus, a sharing error) is not an empty inbox:
+    // forgetting every message would announce each one again.
+    let Ok(present) = fsutil::try_json_stems(&inbox, is_valid_id) else {
+        return Ok(false);
+    };
     announced.retain(|id, _| present.binary_search(id).is_ok());
     for id in present {
         let path = message_file(&inbox, &id);
@@ -747,7 +754,7 @@ fn scan(
         out.line(&event_line("CQ-NEW", name, &id, &bytes))?;
         announced.insert(id, modified);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// For a coordinator: one `CQ-WAKE` line per message that has waited at
@@ -813,8 +820,11 @@ fn overdue_scan(
         out.line(&task.event_line(timefmt::now()))?;
         reported.insert(task.id);
     }
-    let in_flight = overdue::in_flight_ids(root);
-    reported.retain(|id| in_flight.contains(id));
+    // Forget only what a full listing no longer finds: a failed one would
+    // report every overdue task again.
+    if let Ok(in_flight) = overdue::in_flight_ids(root) {
+        reported.retain(|id| in_flight.contains(id));
+    }
     Ok(())
 }
 
@@ -1065,6 +1075,61 @@ mod tests {
                 assert!(reported.contains(&id) && woken.contains(&id));
             }
         }
+    }
+
+    /// Replace `dir` with a file, so that listing it fails with an error
+    /// other than "not found", run `f`, then put the folder back.
+    fn unlistable<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let aside = dir.with_extension("aside");
+        fs::rename(dir, &aside).unwrap();
+        fs::write(dir, "").unwrap();
+        let out = f();
+        fs::remove_file(dir).unwrap();
+        fs::rename(&aside, dir).unwrap();
+        out
+    }
+
+    /// A failed inbox listing keeps what was announced, so no message is
+    /// announced again once the listing works (#85).
+    #[test]
+    fn a_failed_inbox_listing_announces_nothing_again() {
+        let (_dir, root, id) = waiting_task();
+        let mut out = Kept {
+            only_new: false,
+            lines: Vec::new(),
+        };
+        let mut announced = HashMap::new();
+        assert!(scan(&root, "worker-a", &mut announced, &mut out).unwrap());
+        let inbox = root.inbox("worker-a");
+        let listed = unlistable(&inbox, || {
+            scan(&root, "worker-a", &mut announced, &mut out).unwrap()
+        });
+        assert!(!listed);
+        assert!(announced.contains_key(&id));
+        assert!(scan(&root, "worker-a", &mut announced, &mut out).unwrap());
+        assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
+    }
+
+    /// A failed listing of `inbox/` keeps the reported overdue tasks, so no
+    /// task is reported again once the listing works (#85).
+    #[test]
+    fn a_failed_inbox_listing_reports_no_overdue_task_again() {
+        let (_dir, root, id) = waiting_task();
+        let limits = overdue::Limits::default();
+        let mut out = Kept {
+            only_new: false,
+            lines: Vec::new(),
+        };
+        let mut reported = HashSet::new();
+        overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
+        assert!(reported.contains(&id));
+        let inbox = root.path().join("inbox");
+        unlistable(&inbox, || {
+            overdue_scan(&root, &limits, &mut reported, &mut out).unwrap()
+        });
+        assert!(reported.contains(&id));
+        overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
+        assert_eq!(out.lines.len(), 1, "{:?}", out.lines);
     }
 
     /// Deliver one line through `Counted`, then run one idle check with

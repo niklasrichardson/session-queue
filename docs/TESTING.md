@@ -30,6 +30,7 @@ Issues from the code review in [#83](https://github.com/niklasrichardson/session
 
 - `src/overdue.rs`: an overdue scan while a test holds a name's claim lock returns within 2 seconds, reports the unclaimed task and skips the claimed ones (#89).
 - `tests/to_codex.rs`: a coordinator in Codex mode with an overdue task makes no Codex call and writes no `heartbeat/<name>.overdue`. A unit test in `src/watch.rs` checks that a sink that takes only `CQ-NEW` gets no `CQ-OVERDUE` or `CQ-WAKE` line and nothing is recorded (#87).
+- `src/watch.rs`: while the inbox, or `inbox/` itself, cannot be listed (a file stands in its place), the watcher forgets no announced message and no reported overdue task, and announces or reports nothing again once the listing works. `src/fsutil.rs`: a folder that cannot be listed is an error, and a missing one is empty (#85).
 
 ## Antigravity App session mode in daily use on Windows, 19 to 30 November 2026
 

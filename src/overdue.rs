@@ -196,10 +196,19 @@ impl Overdue {
     }
 }
 
-/// The names with an inbox folder, sorted.
+/// The names with an inbox folder, sorted. A folder that cannot be
+/// listed gives none.
 fn inbox_names(root: &Root) -> Vec<String> {
-    let Ok(rd) = fs::read_dir(root.path().join("inbox")) else {
-        return Vec::new();
+    try_inbox_names(root).unwrap_or_default()
+}
+
+/// `inbox_names`, with a failed listing as an error. A missing `inbox/`
+/// gives none.
+fn try_inbox_names(root: &Root) -> io::Result<Vec<String>> {
+    let rd = match fs::read_dir(root.path().join("inbox")) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut out: Vec<String> = rd
         .filter_map(|e| e.ok())
@@ -208,7 +217,7 @@ fn inbox_names(root: &Root) -> Vec<String> {
         .filter(|n| is_valid_name(n))
         .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The overdue tasks in every inbox, oldest sent first. Reads only.
@@ -321,15 +330,15 @@ fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -> Settled {
 }
 
 /// The IDs of every message still in an inbox or `.processing/` folder.
-pub fn in_flight_ids(root: &Root) -> HashSet<String> {
-    inbox_names(root)
-        .iter()
-        .flat_map(|to| {
-            let mut ids = fsutil::json_stems(&root.inbox(to), is_valid_id);
-            ids.extend(fsutil::json_stems(&root.processing(to), is_valid_id));
-            ids
-        })
-        .collect()
+/// An error when a folder cannot be listed, so that a caller does not
+/// forget a message that is still there.
+pub fn in_flight_ids(root: &Root) -> io::Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    for to in try_inbox_names(root)? {
+        out.extend(fsutil::try_json_stems(&root.inbox(&to), is_valid_id)?);
+        out.extend(fsutil::try_json_stems(&root.processing(&to), is_valid_id)?);
+    }
+    Ok(out)
 }
 
 /// `cq list --overdue`: one line per overdue task, oldest sent first, then a
@@ -514,8 +523,8 @@ mod tests {
         // Every message is still where it was.
         assert_eq!(fsutil::json_stems(&inbox, is_valid_id).len(), 3);
         assert_eq!(fsutil::json_stems(&processing, is_valid_id).len(), 2);
-        assert_eq!(in_flight_ids(&fx.root).len(), 5);
-        assert!(in_flight_ids(&fx.root).contains(&old_unclaimed));
+        assert_eq!(in_flight_ids(&fx.root).unwrap().len(), 5);
+        assert!(in_flight_ids(&fx.root).unwrap().contains(&old_unclaimed));
     }
 
     #[test]
@@ -546,7 +555,7 @@ mod tests {
         // Finished: gone from every inbox.
         fs::remove_file(message_file(&fx.root.processing("worker-a"), &id)).unwrap();
         assert!(fx.ids().is_empty());
-        assert!(in_flight_ids(&fx.root).is_empty());
+        assert!(in_flight_ids(&fx.root).unwrap().is_empty());
     }
 
     /// `cq claim` renames a file into `.processing/`, then sets its modified
