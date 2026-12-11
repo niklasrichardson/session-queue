@@ -184,8 +184,11 @@ step_config() {
   fi
   local line="CQ_DEFAULT_ROOT = '$ROOT'"
   if [ -f "$CONFIG" ]; then
-    local cur
-    cur="$(sed -n "s/^[[:space:]]*CQ_DEFAULT_ROOT[[:space:]]*=[[:space:]]*'\\(.*\\)'[[:space:]]*\$/\\1/p" "$CONFIG" | head -n 1)"
+    local cur key="^[[:space:]]*CQ_DEFAULT_ROOT[[:space:]]*=[[:space:]]*"
+    # TOML allows both quote styles. A double-quoted value is compared as
+    # written, so one with backslash escapes is reported, not decoded.
+    cur="$(sed -n -e "s/$key'\\(.*\\)'[[:space:]]*\$/\\1/p" \
+      -e "s/$key\"\\(.*\\)\"[[:space:]]*\$/\\1/p" "$CONFIG" | head -n 1)"
     if [ "$cur" = "$ROOT" ]; then
       ok ".cargo/config.toml sets CQ_DEFAULT_ROOT to $ROOT"
       return 0
@@ -320,6 +323,19 @@ MERGE='
         end))
 '
 
+# True when every file the repo ships in skill folder $1 is in $2 with the
+# same content. Other files in $2 are not compared and are left alone, so a
+# file added there does not make every run copy the skill again.
+skill_installed() {
+  local f
+  [ -d "$2" ] || return 1
+  while IFS= read -r f; do
+    cmp -s "$1/$f" "$2/$f" || return 1
+  done <<EOF
+$(cd "$1" && find . -type f)
+EOF
+}
+
 settings_input() {
   if [ -f "$SETTINGS" ]; then
     cat "$SETTINGS"
@@ -334,7 +350,7 @@ step_claude() {
   for s in cq-start cq-stop; do
     src="$REPO/skills/$s"
     dst="$CLAUDE_DIR/skills/$s"
-    if [ -d "$dst" ] && diff -rq "$src" "$dst" >/dev/null 2>&1; then
+    if skill_installed "$src" "$dst"; then
       ok "skill $s is installed"
     else
       plan "copy skill $s to $dst"
