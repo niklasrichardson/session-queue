@@ -451,8 +451,6 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         .starts_with(SIGNAL_REASON)
         .then(platform::signal_name)
         .flatten();
-    // Before `stopped`, which can take seconds of retries.
-    exits.finish(code, signal, &reason);
     // The last lines go out only now; save them once they are delivered.
     if out.stopped(&reason, ended) {
         if reported != saved {
@@ -462,6 +460,10 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             save_marker(root, &root.lock_alerts(name), &lock_alerts);
         }
     }
+    // After `stopped`, which can take seconds of retries: until then the
+    // pid file stays, so `cq status` and `--takeover` find this watcher. One
+    // stopped meanwhile is logged by the watcher that took over.
+    exits.finish(code, signal, &reason);
     // Ignore a failed write: stderr may be the same closed pipe as stdout.
     let _ = writeln!(io::stderr(), "cq watch: exiting: {reason}");
     Ok(ended)
@@ -1132,5 +1134,53 @@ mod tests {
             log.contains("previous watcher ended without logging"),
             "{log}"
         );
+    }
+
+    /// A sink that records, when the watcher stops, whether its pid file
+    /// still names this process.
+    struct Stopping<'a> {
+        pid_file: &'a Path,
+        had_pid_file: Option<bool>,
+    }
+
+    impl Sink for Stopping<'_> {
+        fn line(&mut self, _line: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn stopped(&mut self, _reason: &str, _ended: Ended) -> bool {
+            let mine = fs::read_to_string(self.pid_file)
+                .is_ok_and(|s| s.trim() == std::process::id().to_string());
+            self.had_pid_file = Some(mine);
+            true
+        }
+        fn failed(&mut self, e: io::Error) -> Result<String> {
+            Err(CqError::io("stopping sink", e))
+        }
+    }
+
+    /// The pid file stays while the last lines go out, so `cq status` and
+    /// `--takeover` still find the watcher. It goes once the exit line is
+    /// written (#88).
+    #[test]
+    fn the_pid_file_stays_until_the_last_lines_are_out() {
+        let _serial = exitlog::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let pid_file = root.pid_file("worker-a");
+        let mut sink = Stopping {
+            pid_file: &pid_file,
+            had_pid_file: None,
+        };
+        let mut opts = WatchOptions::new("worker-a");
+        opts.max_seconds = Some(0);
+        opts.fs_events = false;
+        assert_eq!(watch(&root, &opts, &mut sink).unwrap(), Ended::Normal);
+        assert_eq!(sink.had_pid_file, Some(true));
+        assert!(!pid_file.exists());
+        let log = fs::read_to_string(root.watch_exits()).unwrap();
+        assert!(log.contains("reason=\"--max-seconds 0 reached\""), "{log}");
     }
 }
