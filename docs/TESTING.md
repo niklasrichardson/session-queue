@@ -29,6 +29,7 @@ cq 1.18.1: issues [#127](https://github.com/niklasrichardson/session-queue/issue
 Issues from the code review in [#83](https://github.com/niklasrichardson/session-queue/issues/83). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. Nothing was run live.
 
 - `src/overdue.rs`: an overdue scan while a test holds a name's claim lock returns within 2 seconds, reports the unclaimed task and skips the claimed ones (#89).
+- `tests/to_codex.rs`: a coordinator in Codex mode with an overdue task makes no Codex call and writes no `heartbeat/<name>.overdue`. A unit test in `src/watch.rs` checks that a sink that takes only `CQ-NEW` gets no `CQ-OVERDUE` or `CQ-WAKE` line and nothing is recorded (#87).
 
 ## Antigravity App session mode in daily use on Windows, 19 to 30 November 2026
 

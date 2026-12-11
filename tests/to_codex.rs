@@ -171,6 +171,35 @@ fn asleep_at_start_exits_7_without_a_call() {
     assert!(calls(&env).is_empty());
 }
 
+/// A coordinator in Codex mode gets no `CQ-OVERDUE` lines, so it records
+/// no overdue task as reported: the task is reported once it runs in a
+/// mode that delivers the line (#87).
+#[test]
+fn a_codex_coordinator_records_no_overdue_task() {
+    let env = Env::new();
+    fs::write(
+        env.path("coordinators"),
+        "b
+",
+    )
+    .unwrap();
+    let id = env.send("a", "c", "task", "waiting", "x");
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .open(env.path(&format!("inbox/c/{id}.json")))
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(45 * 60))
+        .unwrap();
+    drop(f);
+    let mut w = Watcher::spawn(watch_cmd(&env, "b", "ok", &["--max-seconds", "3"]));
+    assert_eq!(exit_code(&mut w, Duration::from_secs(15)), 0);
+    assert!(calls(&env).is_empty());
+    assert!(
+        !env.path("heartbeat/b.overdue").exists(),
+        "a dropped CQ-OVERDUE line was recorded as delivered"
+    );
+}
+
 #[test]
 fn a_custom_prompt_replaces_the_default() {
     let env = Env::new();

@@ -775,6 +775,12 @@ impl<R: Runner, C: Clock> Sink for CodexQueue<R, C> {
         Ok(())
     }
 
+    /// Only `CQ-NEW` lines reach the session: the watcher makes no other
+    /// coordinator lines for it.
+    fn accepts(&self, kind: &str) -> bool {
+        kind == "CQ-NEW"
+    }
+
     /// Look whether the running call has ended, start the next one when it
     /// is due, and look up queued checks. Never waits.
     fn tick(&mut self) -> io::Result<()> {

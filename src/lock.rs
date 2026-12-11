@@ -54,6 +54,9 @@ use crate::sleep as coordinators;
 use crate::timefmt::{self, local_hhmm, rfc3339};
 use crate::watch::{ALIVE_SECS, Liveness};
 
+/// The kinds of a coordinator's line for an orphaned and a stale lock.
+pub const EVENTS: [&str; 2] = ["CQ-LOCK-ORPHAN", "CQ-LOCK-STALE"];
+
 /// The holder name of the user's hold.
 pub const OWNER: &str = "owner";
 pub const DEFAULT_STALE_MINUTES: u64 = 120;
@@ -187,8 +190,8 @@ impl Lock {
     pub fn event_line(&self, now: Timestamp) -> Option<String> {
         let kind = match self.health {
             Health::Live => return None,
-            Health::Orphaned => "CQ-LOCK-ORPHAN",
-            Health::Stale => "CQ-LOCK-STALE",
+            Health::Orphaned => EVENTS[0],
+            Health::Stale => EVENTS[1],
         };
         Some(format!(
             "{kind} {} ({}) {}",

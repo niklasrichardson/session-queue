@@ -33,6 +33,8 @@ pub const DEFAULT_CLAIMED_MINUTES: u64 = 120;
 pub const ENV_UNCLAIMED: &str = "CQ_OVERDUE_UNCLAIMED_MINUTES";
 /// Minutes before a claimed task with no `done` is overdue.
 pub const ENV_CLAIMED: &str = "CQ_OVERDUE_CLAIMED_MINUTES";
+/// The kind of a coordinator's line for an overdue task.
+pub const EVENT: &str = "CQ-OVERDUE";
 /// How long a check waits for a name's claim lock. A claim holds it for
 /// a moment; one held longer (a suspended `cq claim`) must not stop a
 /// coordinator's watcher, so that name's claimed tasks wait for a later
@@ -186,7 +188,7 @@ impl Overdue {
     /// A watcher's `CQ-OVERDUE` line, timed `now`.
     pub fn event_line(&self, now: Timestamp) -> String {
         format!(
-            "CQ-OVERDUE {} ({}) {}",
+            "{EVENT} {} ({}) {}",
             rfc3339(now),
             local_hhmm(now),
             self.fields()
@@ -585,14 +587,23 @@ mod tests {
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let found = scan(&root, &Limits::default(), SystemTime::now());
-            let _ = tx.send(found.into_iter().map(|o| (o.id, o.state)).collect::<Vec<_>>());
+            let _ = tx.send(
+                found
+                    .into_iter()
+                    .map(|o| (o.id, o.state))
+                    .collect::<Vec<_>>(),
+            );
         });
         let found = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the scan does not wait for the claim lock without limit");
         assert_eq!(found, [(unclaimed, State::Unclaimed)]);
         // One wait for the folder, not one per claimed task.
-        assert!(started.elapsed() < 2 * CLAIM_LOCK_WAIT, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < 2 * CLAIM_LOCK_WAIT,
+            "{:?}",
+            started.elapsed()
+        );
         lock.unlock().unwrap();
     }
 

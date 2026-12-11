@@ -88,6 +88,9 @@ const FALLBACK_RESCAN: Duration = Duration::from_secs(5);
 const TICK: Duration = Duration::from_millis(250);
 /// How long `--takeover` waits for the old watcher to release the lock.
 const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
+/// The kind of a coordinator's line for a message that waits for a
+/// sleeping name.
+pub const WAKE: &str = "CQ-WAKE";
 /// How often a coordinator's watcher scans the inboxes of sleeping names.
 const WAKE_SCAN_EVERY: Duration = Duration::from_secs(1);
 /// A coordinator's watcher reports a message for a sleeping name once it
@@ -170,6 +173,12 @@ impl WatchOptions {
 pub trait Sink {
     /// Deliver one event line (without its newline), or hold it back.
     fn line(&mut self, line: &str) -> io::Result<()>;
+    /// False for a kind of event line (its first word, such as
+    /// `CQ-OVERDUE`) that `line` drops by design. The watcher makes no such
+    /// lines, so it never records a dropped line as delivered.
+    fn accepts(&self, _kind: &str) -> bool {
+        true
+    }
     /// Called on every tick of the loop, to deliver lines held back.
     fn tick(&mut self) -> io::Result<()> {
         Ok(())
@@ -484,6 +493,9 @@ impl<S: Sink> Sink for Counted<'_, S> {
         }
         Ok(())
     }
+    fn accepts(&self, kind: &str) -> bool {
+        self.inner.accepts(kind)
+    }
     fn tick(&mut self) -> io::Result<()> {
         let held = self.inner.holding();
         let at = SystemTime::now();
@@ -748,6 +760,9 @@ fn wake_scan(
     woken: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
+    if !out.accepts(WAKE) {
+        return Ok(());
+    }
     for to in sleep::asleep(root) {
         if to == name {
             continue;
@@ -769,7 +784,7 @@ fn wake_scan(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => Vec::new(),
             };
-            out.line(&event_line("CQ-WAKE", &to, &id, &bytes))?;
+            out.line(&event_line(WAKE, &to, &id, &bytes))?;
             woken.insert(id);
         }
     }
@@ -779,14 +794,17 @@ fn wake_scan(
 /// For a coordinator: one `CQ-OVERDUE` line per overdue task not reported
 /// before, in any inbox. Tasks that have left every inbox are forgotten.
 /// The loop saves `reported` once the sink has delivered the lines, so a
-/// restarted watcher does not repeat them. Reads only; the task stays where
-/// it is.
+/// restarted watcher does not repeat them. A sink that drops the lines gets
+/// none, and nothing is reported. Reads only; the task stays where it is.
 fn overdue_scan(
     root: &Root,
     limits: &overdue::Limits,
     reported: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
+    if !out.accepts(overdue::EVENT) {
+        return Ok(());
+    }
     let now = SystemTime::now();
     for task in overdue::scan(root, limits, now) {
         if reported.contains(&task.id) {
@@ -803,8 +821,8 @@ fn overdue_scan(
 /// For a coordinator: one `CQ-LOCK-ORPHAN` or `CQ-LOCK-STALE` line per
 /// take of a lock not reported before in that state, each also logged to
 /// `locks.log`. Takes no longer held are forgotten. The loop saves
-/// `reported` once the sink has delivered the lines. Reads only; the lock
-/// stays held.
+/// `reported` once the sink has delivered the lines. A line the sink drops
+/// is neither logged nor reported. Reads only; the lock stays held.
 fn lock_scan(
     root: &Root,
     name: &str,
@@ -812,10 +830,16 @@ fn lock_scan(
     reported: &mut HashSet<String>,
     out: &mut impl Sink,
 ) -> io::Result<()> {
+    if !lock::EVENTS.iter().any(|k| out.accepts(k)) {
+        return Ok(());
+    }
     for (key, held) in lock::alerts(root, name, stale_after, reported) {
         let Some(line) = held.event_line(timefmt::now()) else {
             continue;
         };
+        if !out.accepts(event_kind(&line)) {
+            continue;
+        }
         out.line(&line)?;
         lock::log_alert(root, &held, name);
         reported.insert(key);
@@ -856,6 +880,11 @@ fn save_marker(root: &Root, path: &Path, reported: &HashSet<String>) {
     if let Err(e) = fsutil::write_atomic(&root.tmp(), path, text.as_bytes()) {
         eprintln!("cq watch: could not write {}: {e}", path.display());
     }
+}
+
+/// The kind of an event line: its first word.
+pub fn event_kind(line: &str) -> &str {
+    line.split(' ').next().unwrap_or_default()
 }
 
 /// `<kind> <UTC> (<local>) to=... from=... type=... id=... subject="..."`,
@@ -967,6 +996,74 @@ mod tests {
         }
         fn failed(&mut self, e: io::Error) -> Result<String> {
             Err(CqError::io("fake sink", e))
+        }
+    }
+
+    /// A sink that keeps the lines it accepts, like the Codex and agy
+    /// sinks with `only_new`.
+    struct Kept {
+        only_new: bool,
+        lines: Vec<String>,
+    }
+
+    impl Sink for Kept {
+        fn line(&mut self, line: &str) -> io::Result<()> {
+            if self.accepts(event_kind(line)) {
+                self.lines.push(line.to_owned());
+            }
+            Ok(())
+        }
+        fn accepts(&self, kind: &str) -> bool {
+            !self.only_new || kind == "CQ-NEW"
+        }
+        fn failed(&mut self, e: io::Error) -> Result<String> {
+            Err(CqError::io("kept sink", e))
+        }
+    }
+
+    /// A root with one task to `worker-a` that has waited 45 minutes, while
+    /// `worker-a` is asleep: overdue, and due a `CQ-WAKE` line.
+    fn waiting_task() -> (tempfile::TempDir, Root, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        root.ensure_session_dirs("worker-a").unwrap();
+        let id = "20261028T091000Z-lead-ab12".to_owned();
+        let path = message_file(&root.inbox("worker-a"), &id);
+        fs::write(
+            &path,
+            r#"{"id":"20261028T091000Z-lead-ab12","from":"lead","to":"worker-a","type":"task","subject":"s","body":"b"}"#,
+        )
+        .unwrap();
+        fsutil::set_modified(&path, SystemTime::now() - Duration::from_secs(45 * 60)).unwrap();
+        fs::create_dir_all(root.sleep_dir()).unwrap();
+        fs::write(root.sleep_file("worker-a"), "").unwrap();
+        (dir, root, id)
+    }
+
+    /// A sink that drops `CQ-OVERDUE` and `CQ-WAKE` lines gets none, and
+    /// nothing is recorded as reported (#87).
+    #[test]
+    fn coordinator_lines_a_sink_drops_are_not_recorded() {
+        let (_dir, root, id) = waiting_task();
+        assert!(sleep::asleep(&root).contains(&"worker-a".to_owned()));
+        let limits = overdue::Limits::default();
+        for only_new in [false, true] {
+            let mut out = Kept {
+                only_new,
+                lines: Vec::new(),
+            };
+            let (mut reported, mut woken) = (HashSet::new(), HashSet::new());
+            overdue_scan(&root, &limits, &mut reported, &mut out).unwrap();
+            wake_scan(&root, "lead", &mut woken, &mut out).unwrap();
+            let kinds: Vec<&str> = out.lines.iter().map(|l| event_kind(l)).collect();
+            if only_new {
+                assert!(kinds.is_empty(), "{kinds:?}");
+                assert!(reported.is_empty() && woken.is_empty());
+            } else {
+                assert_eq!(kinds, [overdue::EVENT, WAKE]);
+                assert!(reported.contains(&id) && woken.contains(&id));
+            }
         }
     }
 
