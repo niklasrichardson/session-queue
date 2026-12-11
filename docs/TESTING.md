@@ -17,14 +17,14 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 ## Watcher start, stop and takeover on Windows, 11 December 2026
 
-Issues [#88](https://github.com/niklasrichardson/session-queue/issues/88), [#90](https://github.com/niklasrichardson/session-queue/issues/90), [#117](https://github.com/niklasrichardson/session-queue/issues/117) and [#128](https://github.com/niklasrichardson/session-queue/issues/128). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (535 tests with cq-top, 0 failed, 1 ignored). Nothing was run live. Each new test failed before its fix.
+Issues [#88](https://github.com/niklasrichardson/session-queue/issues/88), [#90](https://github.com/niklasrichardson/session-queue/issues/90), [#117](https://github.com/niklasrichardson/session-queue/issues/117) and [#128](https://github.com/niklasrichardson/session-queue/issues/128). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (536 tests with cq-top, 0 failed, 1 ignored). Nothing was run live. Each new test failed before its fix.
 
 - Unit test in `src/watch.rs`: a start line for an old watcher is written when another holder keeps the exit log's lock for 1.5 seconds (#117).
 - `tests/watcher.rs`: a `--takeover` that starts while the first watcher waits for the exit log's lock stops the first watcher, and the log gets its `stopped by --takeover` line (#128).
 - Unit test in `src/watch.rs`: the pid file still names the watcher while its sink posts the last lines, and is gone after the exit line (#88).
-- `tests/watcher.rs`: with the pid file's time set back an hour, `--takeover` leaves the watcher running and exits 5 (#90). Unit tests in `src/platform.rs`: this process has a start time in the past; only a start more than 2 seconds after the pid file counts as a reused ID.
+- `tests/watcher.rs`: the watcher record has a `started=` line; with that token changed, `--takeover` leaves the watcher running and exits 5 (#90). A pid file that names the test program (not `cq`) for 1 second, then the watcher again: `--takeover` stops the watcher. Unit tests in `src/platform.rs`: this process has a start token that does not change; only a known, different token counts as a reused ID. Unit test in `src/record.rs`: the `started` line round-trips.
 
-Not verified: the start time on macOS and Linux. That code was not compiled here; Linux CI builds and tests it.
+Not verified: the start token on macOS and Linux. That code was not compiled here; Linux CI builds and tests it.
 
 ## Four fixes from code reviews on Windows, 11 December 2026
 

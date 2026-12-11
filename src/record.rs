@@ -5,11 +5,17 @@
 //! ```text
 //! pid=4242
 //! version=1.11.0
+//! started=134085036001234567
 //! socket=\\.\pipe\claude-code-inbox-...
 //! token-sha256=3f1c0a9be2d47e65
 //! ```
 //!
 //! `pid` and `version` are those of the process that wrote the file.
+//! `started` is its start token (see `platform::start_token`), where the
+//! system gives one: `--takeover` stops the process in the pid file only
+//! while its start token is this one, so a process that got a dead
+//! watcher's ID is left alone. A record without it (an older `cq`) leaves
+//! only the executable name check.
 //! `socket` and `token-sha256` are written by `cq watch --to-inbox` only:
 //! the inbox address it posts to, and the first 16 hex digits of the
 //! SHA-256 of the token it sends. The token itself is never written.
@@ -76,6 +82,8 @@ pub struct Record {
     pub pid: u32,
     /// `None` for a record without a version line.
     pub version: Option<String>,
+    /// The process's start token; `None` when unknown.
+    pub started: Option<u64>,
     /// `None` for a watcher that does not post to an inbox.
     pub target: Option<Target>,
     /// `cq watch --to-agy-session`: the conversation it wakes and the
@@ -96,6 +104,7 @@ impl Record {
         Self {
             pid: std::process::id(),
             version: Some(VERSION.to_owned()),
+            started: crate::platform::start_token(std::process::id()),
             target,
             session: None,
         }
@@ -105,6 +114,9 @@ impl Record {
         let mut s = format!("pid={}\n", self.pid);
         if let Some(v) = &self.version {
             s.push_str(&format!("version={v}\n"));
+        }
+        if let Some(t) = self.started {
+            s.push_str(&format!("started={t}\n"));
         }
         // A line break in the address would end the line early: such a
         // target is left out, and reads as unknown.
@@ -133,6 +145,7 @@ impl Record {
     pub fn parse(text: &str) -> Option<Self> {
         let mut pid = None;
         let mut version = None;
+        let mut started = None;
         let mut socket = None;
         let mut hash = None;
         let mut conversation = None;
@@ -146,6 +159,7 @@ impl Record {
                 "version" => {
                     version = Some(value.trim().to_owned()).filter(|v| is_version_text(v));
                 }
+                "started" => started = value.trim().parse::<u64>().ok(),
                 "socket" => socket = Some(value.to_owned()),
                 "token-sha256" => hash = Some(value.trim().to_owned()),
                 "conversation" => conversation = Some(value.trim().to_owned()),
@@ -170,6 +184,7 @@ impl Record {
         Some(Self {
             pid: pid?,
             version,
+            started,
             target,
             session,
         })
@@ -251,6 +266,7 @@ mod tests {
         let rec = Record {
             pid: 4242,
             version: Some(VERSION.to_owned()),
+            started: Some(134_085_036_001_234_567),
             target: Some(target(r"\\.\pipe\inbox-1", "secret-token-123")),
             session: None,
         };
@@ -268,6 +284,7 @@ mod tests {
         let rec = Record {
             pid: 4242,
             version: Some(VERSION.to_owned()),
+            started: None,
             target: None,
             session: Some(SessionTarget {
                 conversation: "conv-1".into(),
@@ -314,6 +331,7 @@ mod tests {
         let rec = |t: Option<Target>, v: &str| Record {
             pid: 1,
             version: Some(v.to_owned()),
+            started: None,
             target: t,
             session: None,
         };

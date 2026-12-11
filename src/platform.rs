@@ -6,7 +6,7 @@
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use crate::error::{CqError, Result};
 
@@ -25,7 +25,7 @@ const PIPE_GRACE: Duration = Duration::from_millis(100);
 /// A renamed copy is `<mine>.old` or `<stem>.old`, then `-`, `.` or the
 /// end: `cq.exe.old-0156`, `cq.old-2026-10-28-2333.exe`, `cq.old.exe`.
 /// Other names are refused, so a process ID reused by another program is
-/// never stopped. One reused by another `cq` is caught by `started_after`.
+/// never stopped. One reused by another `cq` is caught by `is_other_start`.
 fn is_cq_name(theirs: &OsStr, mine: &OsStr) -> bool {
     if theirs == mine {
         return true;
@@ -43,21 +43,14 @@ fn is_cq_name(theirs: &OsStr, mine: &OsStr) -> bool {
         })
 }
 
-/// How much later than its pid file a process may seem to start and still
-/// count as the one that wrote it: file times can be rounded to 2 seconds
-/// (FAT), and a Linux start time is counted from a boot time in whole
-/// seconds.
-const STARTED_SLACK: Duration = Duration::from_secs(2);
-
-/// True when a process that started at `started` cannot have written a pid
-/// file last written at `written`: it started later, so its ID was reused.
-/// False when either time is unknown.
-fn started_after(started: Option<SystemTime>, written: Option<SystemTime>) -> bool {
-    match (started, written) {
-        (Some(s), Some(w)) => s > w + STARTED_SLACK,
-        _ => false,
-    }
+/// True when the process's start token is known and is not `recorded`, the
+/// token its watcher recorded: its ID was reused. False when either is
+/// unknown, which leaves only the name check.
+fn is_other_start(theirs: Option<u64>, recorded: Option<u64>) -> bool {
+    matches!((theirs, recorded), (Some(t), Some(r)) if t != r)
 }
+
+pub use imp::start_token;
 
 #[cfg(windows)]
 mod imp {
@@ -220,8 +213,9 @@ mod imp {
         }
     }
 
-    /// When the process started.
-    pub(super) fn started_at(h: HANDLE) -> Option<std::time::SystemTime> {
+    /// The process's creation time, in 100-nanosecond steps since 1601,
+    /// exactly as Windows keeps it.
+    fn start_token_of(h: HANDLE) -> Option<u64> {
         use windows_sys::Win32::Foundation::FILETIME;
         use windows_sys::Win32::System::Threading::GetProcessTimes;
         let mut times = [FILETIME {
@@ -234,25 +228,21 @@ mod imp {
         if unsafe { GetProcessTimes(h, created, exited, kernel, user) } == 0 {
             return None;
         }
-        // 100-nanosecond steps since 1601-01-01.
-        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
-        let since_1601 = Duration::from_nanos(ticks.checked_mul(100)?);
-        let to_1970 = Duration::from_secs(11_644_473_600);
-        Some(std::time::UNIX_EPOCH + since_1601.checked_sub(to_1970)?)
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
     }
 
-    /// When the process with this ID started, if it can be opened.
-    #[cfg(test)]
-    pub(super) fn started(pid: u32) -> Option<std::time::SystemTime> {
-        open(pid, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| started_at(h.0))
+    /// A value that tells this process from a later one with the same ID:
+    /// its creation time. `None` when it cannot be read.
+    pub fn start_token(pid: u32) -> Option<u64> {
+        open(pid, PROCESS_QUERY_LIMITED_INFORMATION).and_then(|h| start_token_of(h.0))
     }
 
     /// Stop the watcher with this process ID and wait up to 5 seconds for it
     /// to exit. Refuses a process that is not a `cq` executable. Leaves a
-    /// process that started after `written`, the time its pid file was last
-    /// written: its ID was reused. The handle keeps naming the process it
+    /// process whose start token is not `recorded`, the one its watcher
+    /// recorded: its ID was reused. The handle keeps naming the process it
     /// opened, so the checks and the stop apply to one process.
-    pub fn terminate(pid: u32, written: Option<std::time::SystemTime>) -> Result<()> {
+    pub fn terminate(pid: u32, recorded: Option<u64>) -> Result<()> {
         let Some(h) = open(
             pid,
             PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -270,7 +260,7 @@ mod imp {
                 "process {pid} is not a cq watcher ({theirs:?}); not stopping it"
             )));
         }
-        if super::started_after(started_at(h.0), written) {
+        if super::is_other_start(start_token_of(h.0), recorded) {
             // Not the watcher that wrote the pid file; the lock retry decides.
             return Ok(());
         }
@@ -500,9 +490,12 @@ mod imp {
         }
     }
 
-    /// When the process started: from `proc_pidinfo` on macOS.
+    /// A value that tells this process from a later one with the same ID:
+    /// its start time in microseconds, from `proc_pidinfo`. `None` when it
+    /// cannot be read.
     #[cfg(target_os = "macos")]
-    pub(super) fn started(pid: libc::pid_t) -> Option<std::time::SystemTime> {
+    pub fn start_token(pid: u32) -> Option<u64> {
+        let pid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0)?;
         // SAFETY: proc_bsdinfo is plain data, for which all zeros is valid.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -513,42 +506,27 @@ mod imp {
         if n != size {
             return None;
         }
-        Some(
-            std::time::UNIX_EPOCH
-                + Duration::from_secs(info.pbi_start_tvsec)
-                + Duration::from_micros(info.pbi_start_tvusec),
-        )
+        info.pbi_start_tvsec
+            .checked_mul(1_000_000)?
+            .checked_add(info.pbi_start_tvusec)
     }
 
-    /// When the process started: field 22 of `/proc/<pid>/stat`, in clock
-    /// ticks after the boot time in `/proc/stat`.
+    /// A value that tells this process from a later one with the same ID:
+    /// its start time in clock ticks after boot, field 22 of
+    /// `/proc/<pid>/stat`. Unlike a wall-clock time, it does not move when
+    /// the clock is set. `None` when it cannot be read.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    pub(super) fn started(pid: libc::pid_t) -> Option<std::time::SystemTime> {
+    pub fn start_token(pid: u32) -> Option<u64> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // The command name in field 2 is in brackets and may hold spaces
         // and brackets; field 3 follows its last `)`.
         let rest = &stat[stat.rfind(')')? + 1..];
-        let ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
-        let boot: u64 = std::fs::read_to_string("/proc/stat")
-            .ok()?
-            .lines()
-            .find_map(|l| l.strip_prefix("btime "))?
-            .trim()
-            .parse()
-            .ok()?;
-        // SAFETY: plain FFI call.
-        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        let hz = u64::try_from(hz).ok().filter(|h| *h > 0)?;
-        Some(
-            std::time::UNIX_EPOCH
-                + Duration::from_secs(boot)
-                + Duration::from_millis(ticks.checked_mul(1000)? / hz),
-        )
+        rest.split_whitespace().nth(19)?.parse().ok()
     }
 
     /// Not known on other systems: only the executable name is checked.
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-    pub(super) fn started(_pid: libc::pid_t) -> Option<std::time::SystemTime> {
+    pub fn start_token(_pid: u32) -> Option<u64> {
         None
     }
 
@@ -576,10 +554,10 @@ mod imp {
 
     /// Stop the watcher with this process ID: SIGTERM, then SIGKILL if it
     /// has not exited after 5 seconds. Refuses a process that is not a `cq`
-    /// executable. Leaves a process that started after `written`, the time
-    /// its pid file was last written: its ID was reused. Both checks run
+    /// executable. Leaves a process whose start token is not `recorded`,
+    /// the one its watcher recorded: its ID was reused. Both checks run
     /// again before SIGKILL.
-    pub fn terminate(pid: u32, written: Option<std::time::SystemTime>) -> Result<()> {
+    pub fn terminate(pid: u32, recorded: Option<u64>) -> Result<()> {
         // 0 and negative values would signal process groups.
         let raw = libc::pid_t::try_from(pid).unwrap_or(0);
         if raw <= 0 || !alive(raw) {
@@ -591,7 +569,7 @@ mod imp {
                 "process {pid} is not a cq watcher ({theirs:?}); not stopping it"
             )));
         }
-        if super::started_after(started(raw), written) {
+        if super::is_other_start(start_token(pid), recorded) {
             // Not the watcher that wrote the pid file; the lock retry decides.
             return Ok(());
         }
@@ -609,7 +587,7 @@ mod imp {
         while alive(raw) {
             if Instant::now() >= until {
                 // Check again: the ID may belong to a new process by now.
-                if check_cq(raw).is_ok() && !super::started_after(started(raw), written) {
+                if check_cq(raw).is_ok() && !super::is_other_start(start_token(pid), recorded) {
                     // SAFETY: plain FFI call on a positive pid.
                     unsafe { libc::kill(raw, libc::SIGKILL) };
                 }
@@ -938,40 +916,24 @@ fn install_console_handler() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{STARTED_SLACK, is_cq_name, process_alive, started_after};
+    use super::{is_cq_name, is_other_start, process_alive, start_token};
     use std::ffi::OsStr;
-    use std::time::{Duration, SystemTime};
 
-    /// The start time of this process, which runs the tests, is known and
-    /// in the past.
+    /// This process has a start token, and it does not change.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
-    fn this_process_has_a_start_time() {
-        #[cfg(windows)]
-        let started = super::imp::started(std::process::id());
-        #[cfg(unix)]
-        let started = super::imp::started(std::process::id() as libc::pid_t);
-        let started = started.expect("a start time");
-        let now = SystemTime::now();
-        assert!(started <= now + STARTED_SLACK, "{started:?} {now:?}");
-        assert!(
-            started > now - Duration::from_secs(24 * 3600),
-            "{started:?} {now:?}"
-        );
+    fn this_process_has_a_steady_start_token() {
+        let token = start_token(std::process::id());
+        assert!(token.is_some());
+        assert_eq!(start_token(std::process::id()), token);
     }
 
     #[test]
-    fn only_a_start_after_the_pid_file_counts_as_reused() {
-        let written = SystemTime::now();
-        let later = Some(written + STARTED_SLACK + Duration::from_secs(1));
-        assert!(started_after(later, Some(written)));
-        assert!(!started_after(Some(written + STARTED_SLACK), Some(written)));
-        assert!(!started_after(
-            Some(written - Duration::from_secs(60)),
-            Some(written)
-        ));
-        assert!(!started_after(None, Some(written)));
-        assert!(!started_after(later, None));
+    fn only_a_known_other_start_counts_as_reused() {
+        assert!(is_other_start(Some(2), Some(1)));
+        assert!(!is_other_start(Some(1), Some(1)));
+        assert!(!is_other_start(None, Some(1)));
+        assert!(!is_other_start(Some(1), None));
     }
 
     #[test]

@@ -336,17 +336,28 @@ fn takeover_stops_a_watcher_that_is_still_starting() {
     }));
 }
 
-/// A pid file written before the process it names started means that the
-/// ID was reused, here faked by setting the file's time back an hour.
-/// `--takeover` leaves that process running and exits 5 (#90).
+/// The watcher records its start token. A process whose token is another
+/// has a reused ID, here faked by changing the recorded token. `--takeover`
+/// leaves that process running and exits 5 (#90).
 #[test]
-fn takeover_leaves_a_process_that_started_after_the_pid_file() {
+fn takeover_leaves_a_process_with_another_start_token() {
     let env = Env::new();
     let mut first = env.watch("b", &["--max-seconds", "60"]);
     ready(&env, "b");
     let first_pid = first.child.id();
     assert_eq!(env.pid_of_watcher("b"), Some(first_pid));
-    set_age(&env.path("heartbeat/b.pid"), Duration::from_secs(3600));
+    let record_path = env.path("heartbeat/b.watcher");
+    let record = fs::read_to_string(&record_path).unwrap();
+    let token = record
+        .lines()
+        .find_map(|l| l.strip_prefix("started="))
+        .expect("a started line");
+    let other = token.parse::<u64>().unwrap() + 1;
+    fs::write(
+        &record_path,
+        record.replace(&format!("started={token}"), &format!("started={other}")),
+    )
+    .unwrap();
 
     let out = env.run(
         &["watch", "--as", "b", "--takeover", "--max-seconds", "5"],
@@ -363,6 +374,33 @@ fn takeover_leaves_a_process_that_started_after_the_pid_file() {
         "first watcher still runs"
     );
     assert_eq!(env.pid_of_watcher("b"), Some(first_pid));
+}
+
+/// A pid file that names another program (a dead watcher's ID, reused) does
+/// not end `--takeover` at once: once the pid file names the watcher that
+/// holds the lock, it is stopped.
+#[test]
+fn takeover_reads_the_pid_file_again_after_another_program() {
+    let env = Env::new();
+    let first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let pid_file = env.path("heartbeat/b.pid");
+    let first_pid = fs::read_to_string(&pid_file).unwrap();
+    // The test binary is not a `cq` executable.
+    fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
+    let restore = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        fs::write(&pid_file, first_pid).unwrap();
+    });
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(10)),
+        "--takeover stopped the first watcher"
+    );
+    restore.join().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || env
+        .pid_of_watcher("b")
+        == Some(second.child.id())));
 }
 
 /// An install renames the live `cq` executable and copies the new one in.
