@@ -207,7 +207,17 @@ impl Runner for CodexBin {
             return None;
         }
         let call = self.call.take()?;
-        Some(outcome(status, &call.out.text(), &call.err.text()))
+        let (out, err) = (call.out.text(), call.err.text());
+        let result = outcome(status, &out, &err);
+        // Codex can queue the message but fail to resume the thread; then
+        // the check waits until the chat is loaded, so say so now.
+        if self.resume
+            && result.is_ok()
+            && let Some(said) = resume_warning(&out, &err)
+        {
+            eprintln!("cq watch: codex queue queued the check with a warning ({said})");
+        }
+        Some(result)
     }
 
     fn kill(&mut self) {
@@ -239,6 +249,16 @@ fn outcome(status: ExitStatus, out: &str, err: &str) -> io::Result<String> {
             Err(io::Error::other(format!("codex queue {status}: {said}")))
         }
     }
+}
+
+/// What a successful call said besides the `Queued message` line: the
+/// last line on stderr, else the last other line on stdout.
+fn resume_warning<'a>(out: &'a str, err: &'a str) -> Option<&'a str> {
+    last_line(err).or_else(|| {
+        out.lines()
+            .rfind(|l| !l.trim().is_empty() && !l.contains(QUEUED))
+            .and_then(last_line)
+    })
 }
 
 /// The last non-empty line, cut to 200 characters.
@@ -849,6 +869,40 @@ mod tests {
         assert_eq!(
             queue_args("t1", "check", true),
             ["queue", "--thread", "t1", "--message", "check", "--resume"]
+        );
+    }
+
+    #[test]
+    fn resume_warning_is_the_other_output_of_a_queued_call() {
+        let queued = "Queued message q1 for thread t1.
+";
+        assert_eq!(resume_warning(queued, ""), None);
+        assert_eq!(
+            resume_warning(
+                queued, "
+  
+"
+            ),
+            None
+        );
+        assert_eq!(
+            resume_warning(
+                queued,
+                "Warning: could not resume
+
+"
+            ),
+            Some("Warning: could not resume")
+        );
+        assert_eq!(
+            resume_warning(
+                &format!(
+                    "Warning: could not resume
+{queued}"
+                ),
+                ""
+            ),
+            Some("Warning: could not resume")
         );
     }
 

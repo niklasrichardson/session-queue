@@ -221,6 +221,29 @@ fn codex_resume_adds_resume_to_each_call() {
     );
 }
 
+/// With `--codex-resume`, a call that queues the message but warns (for
+/// example that it could not resume the thread) shows the warning on the
+/// watcher's stderr; the call still counts as queued.
+#[test]
+fn codex_resume_shows_the_warning_of_a_queued_call() {
+    let env = Env::new();
+    env.send("a", "b", "task", SUBJECT, BODY);
+    let mut w = Watcher::spawn(watch_cmd(&env, "b", "warn", &["--codex-resume"]));
+    let log = w.line(Duration::from_secs(10)).expect("a log line");
+    assert!(log.contains("queued a check for 1 new message(s)"), "{log}");
+    let out = env.run(&["sleep", "--as", "b", "b"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(exit_code(&mut w, Duration::from_secs(10)), 7);
+    assert_eq!(calls(&env).len(), 1);
+    let err = w.stderr_text();
+    assert!(
+        err.contains(&format!(
+            "cq watch: codex queue queued the check with a warning (Warning: could not resume thread {THREAD} (synthetic))"
+        )),
+        "{err}"
+    );
+}
+
 /// A non-zero exit, or exit 0 without `Queued message`, is a failed try.
 #[test]
 fn a_failing_codex_is_tried_4_times_then_exits_9() {

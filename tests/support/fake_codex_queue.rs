@@ -1,8 +1,8 @@
 //! A fake `codex` for `cq watch --to-codex` tests. Appends its arguments to
 //! the file in `CQ_FAKE_CALLS`, one call per line, then answers as
 //! `CQ_FAKE_MODE` says: `fail` exits 1, `silent` exits 0 without the
-//! `Queued message` line, `hang` starts a helper and never answers,
-//! anything else succeeds.
+//! `Queued message` line, `warn` succeeds but warns on stderr, `hang`
+//! starts a helper and never answers, anything else succeeds.
 use std::{
     env, fs,
     io::Write,
@@ -36,6 +36,10 @@ fn main() {
             std::process::exit(1);
         }
         "silent" => {}
+        "warn" => {
+            eprintln!("Warning: could not resume thread {} (synthetic)", args[2]);
+            println!("Queued message q-1 for thread {}.", args[2]);
+        }
         "hang" => {
             Command::new(env::current_exe().unwrap())
                 .arg("--helper")
