@@ -26,6 +26,17 @@ Issues [#88](https://github.com/niklasrichardson/session-queue/issues/88), [#90]
 
 Not verified: the start token on macOS and Linux. That code was not compiled here; Linux CI builds and tests it.
 
+## Small fixes from code reviews on Windows, 11 December 2026
+
+cq 1.18.3: issues [#129](https://github.com/niklasrichardson/session-queue/issues/129) (items 1 and 2), [#130](https://github.com/niklasrichardson/session-queue/issues/130) and [#131](https://github.com/niklasrichardson/session-queue/issues/131). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`. Nothing was run live.
+
+- Unit tests in `src/list.rs`: `cq list` waits while a test holds the claim lock, and does not show a claim in progress as `STALE`. A lock held too long skips the claimed messages after one wait. No lock file is created (#129).
+- `tests/dispatch.rs`: a job folder without `state.json`, or with a `state.json` that is not JSON, refuses the start with exit 5 and claims nothing (#129).
+- Unit tests in `src/broker/session/tests.rs`: 4 invalid replies in a row stop a `--to-agy-session` watcher with exit 11, and the next message stays unclaimed. A valid reply resets the count (#130).
+- `tests/setup_sh.rs`, macOS and Linux only: `tools/setup.sh` with a temporary `HOME` accepts a single-quoted or double-quoted `CQ_DEFAULT_ROOT`, reports another root, and leaves an extra file in an installed skill folder alone without copying the skill again (#131). On Windows the same steps were run by hand in Git Bash with a `uname` that prints `Linux`: the old script failed them and the new one passed.
+
+Not verified: `tests/setup_sh.rs` was not compiled or run here, and the script was not run with BSD `sed`. macOS and Linux CI run it.
+
 ## Four fixes from code reviews on Windows, 11 December 2026
 
 cq 1.18.1: issues [#127](https://github.com/niklasrichardson/session-queue/issues/127), [#91](https://github.com/niklasrichardson/session-queue/issues/91), [#92](https://github.com/niklasrichardson/session-queue/issues/92) and [#93](https://github.com/niklasrichardson/session-queue/issues/93). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (529 tests with cq-top, 0 failed, 1 ignored). Each new test failed before its fix. Nothing was run live.
