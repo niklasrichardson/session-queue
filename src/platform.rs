@@ -68,8 +68,7 @@ mod imp {
 
     use super::{CqError, PIPE_GRACE, Result};
 
-    /// A client end of a Claude Code session's inbox named pipe.
-    pub type InboxConn = std::fs::File;
+    pub use inbox_pipe::{InboxConn, open_inbox};
 
     /// Rename `src` to `dst` in one call that fails with `AlreadyExists`
     /// when `dst` exists: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`.
@@ -98,11 +97,150 @@ mod imp {
         Some((u64::from(info.dwVolumeSerialNumber), index))
     }
 
-    /// Connect to a session's inbox named pipe (`\\.\pipe\...`), write only.
-    /// Fails at once when the pipe does not exist or every instance is
-    /// busy; the caller retries.
-    pub fn open_inbox(path: &std::ffi::OsStr) -> std::io::Result<InboxConn> {
-        std::fs::OpenOptions::new().write(true).open(path)
+    mod inbox_pipe {
+        use std::fs::{File, OpenOptions};
+        use std::io;
+        use std::mem::zeroed;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use std::ptr::{null, null_mut};
+        use std::time::Duration;
+
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, WriteFile};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        use super::Handle;
+
+        /// A write to a session's inbox pipe that takes longer has failed,
+        /// as on Unix: a session that stops reading fills the pipe.
+        pub(super) const INBOX_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+        /// A client end of a Claude Code session's inbox named pipe, opened
+        /// for overlapped I/O so that a write can time out.
+        pub struct InboxConn(File);
+
+        /// Connect to a session's inbox named pipe (`\\.\pipe\...`), write
+        /// only. Fails at once when the pipe does not exist or every
+        /// instance is busy; the caller retries.
+        pub fn open_inbox(path: &std::ffi::OsStr) -> io::Result<InboxConn> {
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(path)
+                .map(InboxConn)
+        }
+
+        impl io::Write for InboxConn {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                write_within(&self.0, buf, INBOX_WRITE_TIMEOUT)
+            }
+
+            /// Every write has finished when it returns.
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        /// One overlapped write that fails with `TimedOut` when it has not
+        /// finished within `timeout`. A timed-out write is cancelled, and
+        /// waited for, before `buf` and the `OVERLAPPED` go out of scope.
+        fn write_within(file: &File, buf: &[u8], timeout: Duration) -> io::Result<usize> {
+            let h = file.as_raw_handle() as HANDLE;
+            // SAFETY: an unnamed, manual-reset, unsignalled event; no
+            // security attributes.
+            let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let _event = Handle(event);
+            // SAFETY: an all-zero OVERLAPPED is valid (offset 0, no event).
+            let mut ov: OVERLAPPED = unsafe { zeroed() };
+            ov.hEvent = event;
+            let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            let mut done = 0u32;
+            // SAFETY: `buf` holds at least `len` bytes; `buf` and `ov` live
+            // until the write has completed or been cancelled, below.
+            if unsafe { WriteFile(h, buf.as_ptr(), len, null_mut(), &mut ov) } == 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    return Err(e);
+                }
+                let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: `event` is a live event handle.
+                if unsafe { WaitForSingleObject(event, ms) } != WAIT_OBJECT_0 {
+                    // SAFETY: `ov` is the pending write's; then wait for it
+                    // to end, cancelled or finished, so `buf` is not used
+                    // after this returns.
+                    unsafe { CancelIoEx(h, &ov) };
+                    if unsafe { GetOverlappedResult(h, &ov, &mut done, 1) } == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("the inbox pipe took no data for {}s", timeout.as_secs()),
+                        ));
+                    }
+                    return Ok(done as usize);
+                }
+            }
+            // SAFETY: the write has finished; `ov` is its OVERLAPPED.
+            if unsafe { GetOverlappedResult(h, &ov, &mut done, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(done as usize)
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use std::io::Write;
+            use std::sync::mpsc;
+            use std::time::{Duration, Instant};
+
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+            use windows_sys::Win32::System::Pipes::{
+                CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+            };
+
+            use super::super::Handle;
+            use super::*;
+
+            /// A session that stops reading: the write fails after
+            /// `INBOX_WRITE_TIMEOUT` instead of blocking for ever (#86).
+            #[test]
+            fn a_write_to_a_pipe_nobody_reads_times_out() {
+                let name = format!(r"\\.\pipe\cq-test-full-inbox-{}", std::process::id());
+                let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                // SAFETY: `wide` is a NUL-terminated UTF-16 name; no
+                // security attributes. A small buffer that is never read.
+                let server = unsafe {
+                    CreateNamedPipeW(
+                        wide.as_ptr(),
+                        PIPE_ACCESS_INBOUND,
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                        1,
+                        0,
+                        4096,
+                        0,
+                        null(),
+                    )
+                };
+                assert!(server != INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
+                let _server = Handle(server);
+                let mut conn = open_inbox(std::ffi::OsStr::new(&name)).unwrap();
+                let (tx, rx) = mpsc::channel();
+                let started = Instant::now();
+                std::thread::spawn(move || {
+                    let _ = tx.send(conn.write_all(&vec![b'x'; 1 << 20]));
+                });
+                let res = rx
+                    .recv_timeout(INBOX_WRITE_TIMEOUT + Duration::from_secs(10))
+                    .expect("the write did not time out");
+                let e = res.expect_err("nobody reads the pipe");
+                assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+                assert!(started.elapsed() >= INBOX_WRITE_TIMEOUT);
+            }
+        }
     }
 
     /// Owns a process handle and closes it on drop.
