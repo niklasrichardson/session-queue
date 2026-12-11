@@ -104,7 +104,7 @@ mod imp {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use std::ptr::{null, null_mut};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0};
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, WriteFile};
@@ -204,11 +204,23 @@ mod imp {
             Ok(done as usize)
         }
 
-        /// True when `event` is signalled within `d`.
+        /// True when `event` is signalled within `d`. A wait can time
+        /// out up to one clock tick (about 16 ms) early, so it waits again
+        /// until `d` has passed by the monotonic clock.
         fn wait(event: &Handle, d: Duration) -> bool {
-            let ms = u32::try_from(d.as_millis()).unwrap_or(u32::MAX - 1);
-            // SAFETY: `event` is a live event handle.
-            unsafe { WaitForSingleObject(event.0, ms) == WAIT_OBJECT_0 }
+            let deadline = Instant::now() + d;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                // Round up, so a wait of under 1 ms is not 0 ms.
+                let ms = u32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u32::MAX - 1);
+                // SAFETY: `event` is a live event handle.
+                if unsafe { WaitForSingleObject(event.0, ms) } == WAIT_OBJECT_0 {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+            }
         }
 
         fn timed_out(timeout: Duration) -> io::Error {
@@ -264,9 +276,15 @@ mod imp {
                 let res = rx
                     .recv_timeout(INBOX_WRITE_TIMEOUT + Duration::from_secs(10))
                     .expect("the write did not time out");
+                let elapsed = started.elapsed();
                 let e = res.expect_err("nobody reads the pipe");
                 assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
-                assert!(started.elapsed() >= INBOX_WRITE_TIMEOUT);
+                // A write waits the full timeout, then at most `CANCEL_WAIT`.
+                assert!(elapsed >= INBOX_WRITE_TIMEOUT, "{elapsed:?}");
+                assert!(
+                    elapsed < INBOX_WRITE_TIMEOUT + CANCEL_WAIT + Duration::from_secs(5),
+                    "{elapsed:?}"
+                );
             }
         }
     }
