@@ -1,0 +1,152 @@
+# Tray app for cq watchers (design draft)
+
+Status: draft for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 11 Dec 2026, against cq 1.18.2. Nothing here is built. Wireframes: [`tray-app-wireframes.html`](tray-app-wireframes.html).
+
+## Problem
+
+Codex, Antigravity CLI and dispatch watchers run outside any chat, as loose terminal processes or from [`start-watchers.ps1`](../WATCHERS.md). They stop when the window closes, at sign-out and at every restart. Nothing restarts a watcher that exits.
+
+Seen 9 to 11 Dec 2026: a Codex chat unloads or hits its usage limit. The watcher keeps queueing checks, but no turn starts, and tasks wait. `--codex-resume` (1.18.0) can load an unloaded chat, but only while a Codex app-server runs ([Codex setup](../agents/CODEX.md#if-a-wake-does-not-start-a-turn)).
+
+Claude Code inbox watchers have a different gap. A watcher killed without warning tells nobody. cq-top shows it as `STALE`, but only while someone looks.
+
+## Users and scenarios
+
+The user is the owner of one Windows PC that runs several agent sessions.
+
+1. **Logon.** At logon the app starts every auto-start watcher. Nobody opens a terminal.
+2. **Crash.** A Codex watcher exits 9. The app restarts it with backoff, and notifies if it keeps failing.
+3. **Dead inbox watcher.** The app notifies: which name, which session folder, "run /cq-start in that session".
+4. **Unloaded chat.** A Codex check is not taken. The app shows it, and can keep a Codex app-server running for `--codex-resume`.
+5. **Glance.** The tray icon colour says fine, attention or PAUSE.
+
+## Scope: own or supervise
+
+| Watcher kind | Command | App role |
+| --- | --- | --- |
+| Codex | `cq watch --to-codex THREAD` | **Own**: start, stop, restart |
+| Antigravity CLI | `cq watch --to-agy ID` | **Own** |
+| Antigravity broker | `--to-agy --agy-broker` | **Own**, but never auto-restart after exit 11 or 5 (a job needs review) |
+| Codex dispatch | `cq dispatch` | **Own** (phase 2), never auto-restart after 70 or 5 |
+| Codex app-server | `codex app-server --listen unix://` | **Own** as a helper (phase 2, opt-in) |
+| Claude Code inbox / monitor | `cq watch --to-inbox` | **Supervise**: status only, say which session must re-arm |
+| Antigravity session | `cq watch --to-agy-session` | **Supervise**: the open session starts it; it needs that session's process and address |
+
+Inbox watchers need `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` from the session itself, so an outside process cannot start them. Session-mode watchers check the process that launched them, so the same applies.
+
+## Watchers config (draft)
+
+Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), so one file serves the script and the app. New fields are optional; the script must reject or ignore them (open question 1).
+
+```json
+{
+  "version": 2,
+  "cq": "C:/Users/me/.cargo/bin/cq.exe",
+  "watchers": [
+    { "name": "worker-a-codex", "mode": "codex", "id": "THREAD_ID",
+      "bin": "C:/Users/me/AppData/Local/Programs/codex/codex.exe",
+      "codex_resume": true, "autostart": true, "restart": "on-failure" },
+    { "name": "worker-b-agy", "mode": "agy", "id": "CONVERSATION_ID",
+      "autostart": true, "restart": "on-failure" }
+  ],
+  "helpers": [
+    { "kind": "codex-app-server", "bin": "C:/.../codex.exe", "autostart": false }
+  ],
+  "notify": { "stale_after_s": 180, "waiting_after_m": 30 }
+}
+```
+
+- `restart`: `never`, `on-failure` (default) or `always`.
+- `autostart`: start at app start. Default `true`, as `enabled` today.
+- Executable paths (`cq`, `bin`) must be absolute in the app. No `PATH` lookup, so a planted `codex.exe` earlier on `PATH` is not run.
+- The app never puts message text in a prompt; `prompt` stays a fixed string.
+
+**Where it lives.** Recommended: `%APPDATA%\cq-tray\watchers.json`, outside the queue root. The queue root is writable by every session (see Security). The app can import an existing `watchers.json` from the root once.
+
+## Process model
+
+- **Start at logon.** A per-user `HKCU\...\Run` entry, toggled in Settings. Not a Windows service: watchers need the user's Codex and `agy` sign-ins and environment.
+- **Children.** The app starts each owned watcher with no console window, captures stdout and stderr, and puts it in a Job Object. When the app quits, its watchers stop (open question 3).
+- **Start.** Run `cq watch` without `--takeover`. If it exits 5 at once, another process holds the name: show "held elsewhere" and do not retry. **Take over** is a button, which runs with `--takeover`. At app start, the app uses `--takeover` only for PIDs that it recorded as its own children in its last run.
+- **Restart by exit code** (codes from [Commands](../COMMANDS.md#exit-codes)):
+
+| Exit | Meaning | App does |
+| --- | --- | --- |
+| 0 | `--max-seconds` or stdout closed | restart at once |
+| 5 | held elsewhere, or broker records need review | stop; show "held elsewhere" or "needs review" |
+| 7 | name asleep | no restart; restart when `sleep/<name>` goes |
+| 9 | `codex queue` failed 4 times | restart with backoff |
+| 11 | `agy` failed, other conversation, or job needs review | broker: stop, "needs review". Plain `--to-agy`: backoff, but stop on "another conversation" (from the `cq:` stderr line) |
+| 64 | bad config | stop; show the `cq:` line |
+| 70 | I/O error, or dispatch timeout with a task claimed | stop; link to dispatch recovery |
+| none | killed | restart with backoff |
+
+- **Backoff.** 5 s, 30 s, 2 min, 10 min, then every 30 min. Reset after 10 min of running. After 3 failures in a row, state `failing` and one notification.
+- **cq sleep.** Exit 7 is not a failure. The app watches `sleep/<name>` and starts the watcher again after `cq wake`.
+- **PAUSE.** Watchers keep running and announce nothing. The app changes nothing, shows a PAUSE banner and a grey tray icon.
+- **PC sleep.** After a resume, heartbeats are old for up to 30 s. The app waits 90 s after the resume event before it calls anything stale.
+- **Upgrade.** When `cq status` reports `outdated`, the app offers "Restart outdated". It never replaces `cq.exe`.
+
+## Status model
+
+Every 2 s, and on file events, the app reads the same files as `cq status` and cq-top: `heartbeat/<name>`, `.pid`, `.watcher`, `members/`, `sleep/`, `PAUSE`, `watch-exits.log` and `.old`. For owned watchers it also has the exit code and the output lines.
+
+States: `running`, `starting`, `backoff`, `failing`, `stopped`, `asleep`, `stale` (heartbeat over 90 s, process gone), `held elsewhere`, `needs review`, and the global `PAUSE`.
+
+Each row shows name, kind, owner (app or session), state, heartbeat age, mode, PID, cq version (`outdated`), and the last exit.
+
+**Notifications** (Windows toasts, each at most once per state change, can be turned off by type):
+
+- An owned watcher is `failing`, `needs review` or `held elsewhere`.
+- A supervised inbox watcher is stale for `stale_after_s`. Text: the name, the session's working folder from `members/`, and "Run /cq-start in that session".
+- A Codex check was not taken (the watcher's stdout line after `--codex-check-seconds`).
+- A message waits longer than `waiting_after_m`, or a task is overdue.
+- PAUSE was on for over an hour.
+
+## Relation to cq-top
+
+Same data, different job: cq-top is for looking, the app is for keeping watchers alive. Share code through the `cq` library:
+
+- Move the `cq status` rule (now `fn status` in `src/main.rs`) into a library module, for example `cq::status`, so cq, cq-top and the app use one liveness rule.
+- Move the `watch-exits.log` line parser from `tools/cq-top/src/report.rs` into `cq::exitlog`.
+- The app links the `cq` crate for reading only. It runs `cq.exe` for every action, so exit codes and locks behave as documented.
+
+## Platform and toolkit
+
+Windows first, in Rust, as `tools/cq-tray` in the workspace.
+
+| Option | For | Against |
+| --- | --- | --- |
+| **A. `tray-icon` + `eframe`/egui** | Pure Rust; no web code or IPC surface; small; fits `cargo` checks | Plain look; tray and window loop need a spike |
+| B. `tray-icon` + `wry` (WebView2) | HTML UI; could reuse cq-top's HTML export | A web IPC bridge that starts processes; WebView2 runtime |
+| C. Tauri 2 | Tray, autostart and toast plugins ready | Large dependency tree, its own build and config; heavy for one window |
+
+**Recommendation: A.** Toasts through `tauri-winrt-notification` or `notify-rust`. Fall back to B if the egui window is too limited.
+
+`tray-icon` needs GTK libraries on Linux, which CI builds. Make `cq-tray` a workspace member that is not a default member, or build it on Windows only, until Linux support is wanted.
+
+## Security
+
+- **The config runs programs.** `cq`, `bin` and the app-server entry name executables that the app starts at every logon. Anyone who can write the file can run code as the owner. So the file does not live in the queue root, which [SECURITY.md](../../SECURITY.md) says is not a trust boundary.
+- `%APPDATA%\cq-tray` is still writable by any unsandboxed process of the same user. This is a guard rail, not a boundary: keep agent workspaces and sandbox write grants away from it.
+- **Change check.** The app stores a hash of the config it last accepted. If the file changes on disk, it starts nothing from the change until the owner accepts it in the window, with a diff of the executable paths. The hash is just as writable, so this catches mistakes and careless agents, not a determined process.
+- Absolute executable paths only. Start with separate arguments, never through a shell. Never take prompts, paths or IDs from queue messages or control files. Logs keep `cq:` lines and exit codes, never message text.
+- No queue writes in the MVP: no `PAUSE`, `sleep` or `wake` buttons.
+
+## Phased plan
+
+| Phase | Content | Size |
+| --- | --- | --- |
+| 0 | Move status rule and exit-log parser into the `cq` library; toolkit spike (tray, window, toast on Windows 11) | S, 1 to 2 days |
+| 1 MVP | Read config; own `--to-codex` and `--to-agy`; restart policy; tray menu; watcher list; detail with exits; supervise inbox and session watchers; stale and failing toasts; start at logon | M, about 1 to 2 weeks |
+| 2 | Add/edit form; config change check; broker and dispatch; Codex app-server helper; not-taken and waiting toasts | M |
+| 3 | macOS and Linux; retire or slim `start-watchers.ps1`; optional owner actions (PAUSE, wake) | L |
+
+## Open questions for the owner
+
+1. **Config place.** A new file in `%APPDATA%\cq-tray` (recommended), or keep `watchers.json` in the queue root for the script?
+2. **Adopt.** At start, take over only watchers the app started before (recommended), or any watcher of a configured name?
+3. **Quit.** Stop owned watchers when the app quits (recommended), or leave them running?
+4. **App-server.** Should the app run a Codex app-server, given that a resume with the Desktop app's loaded chat was refused ("already has an active writer") and the unloaded-Desktop-chat case is not verified?
+5. **Queue writes.** Should the app ever create or remove `PAUSE`, or run `cq wake`?
+6. **Dispatch.** Is `cq dispatch` needed in the MVP?
