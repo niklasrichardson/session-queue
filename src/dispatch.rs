@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::done;
 use crate::error::{CqError, Result, exit};
+use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
 use crate::job::{self, Finish};
 use crate::message::{MAX_BODY_BYTES, Message, MsgType, Status};
 use crate::names::{check_name, is_valid_id};
@@ -367,6 +368,10 @@ Do not spawn other agents. Report failures accurately. Keep reply under 20480 UT
         .arg("-")
         .current_dir(&opts.workspace)
         .env("CQ_ROOT", root.path())
+        // The worker must not post into the inbox of a Claude Code session
+        // that started the dispatcher.
+        .env_remove(SOCKET_VAR)
+        .env_remove(TOKEN_VAR)
         .stdin(File::open(job.join("prompt.txt")).map_err(|e| io("open prompt", e))?)
         .stdout(File::create(job.join("events.jsonl")).map_err(|e| io("create event log", e))?)
         .stderr(File::create(job.join("stderr.log")).map_err(|e| io("create error log", e))?);

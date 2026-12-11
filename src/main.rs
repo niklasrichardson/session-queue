@@ -989,9 +989,15 @@ fn run(cmd: Cmd) -> Result<i32> {
                 status,
             };
             let id = send::send(&root, out, Hops::Lookup)?;
-            println!("{id}");
+            // The message is sent. Ignore a failed write, as stdout may
+            // already be closed: a panic (exit 101) would invite a retry
+            // and a duplicate.
+            let _ = writeln!(io::stdout(), "{id}");
             if sleep::is_asleep(&root, &recipient) {
-                eprintln!("cq: {recipient} is asleep; wake it with /cq-start {recipient}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "cq: {recipient} is asleep; wake it with /cq-start {recipient}"
+                );
             }
         }
         Cmd::Watch {
@@ -1196,13 +1202,16 @@ fn run(cmd: Cmd) -> Result<i32> {
                 input,
             };
             let report = done::done(&root, req)?;
-            println!(
+            // As for send: the message has moved, so a closed stdout must
+            // not turn success into exit 101.
+            let _ = writeln!(
+                io::stdout(),
                 "done id={id} moved={} reply={}",
                 report.moved_to,
                 report.reply_id.as_deref().unwrap_or("none")
             );
             if let Some(note) = report.note {
-                eprintln!("cq: {note}");
+                let _ = writeln!(io::stderr(), "cq: {note}");
             }
         }
         Cmd::List {

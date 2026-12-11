@@ -825,6 +825,134 @@ fn claim_twice_exits_1() {
     assert_eq!(code(&env.claim("b", &fake_id("a", "ffff"))), 1);
 }
 
+/// A claim that cannot read the message after the move puts it back in the
+/// inbox and exits 70, so a later claim can take it. Windows only: another
+/// handle that allows rename and write but not read blocks the read.
+#[cfg(windows)]
+#[test]
+fn a_claim_that_cannot_read_puts_the_message_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    let env = Env::new();
+    let id = env.send("a", "b", "task", "unreadable", "x");
+    let inbox_file = env.path(&format!("inbox/b/{id}.json"));
+    let arrived = fs::metadata(&inbox_file).unwrap().modified().unwrap();
+    let blocker = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(env.path(&format!("inbox/b/{id}.json")))
+        .unwrap();
+    let out = env.claim("b", &id);
+    drop(blocker);
+    assert_eq!(code(&out), 70, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("back in inbox/b/"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(env.ids("inbox/b"), vec![id.clone()]);
+    assert!(env.ids("inbox/b/.processing").is_empty());
+    // The arrival time is kept, so the watcher does not announce it again.
+    assert_eq!(
+        fs::metadata(&inbox_file).unwrap().modified().unwrap(),
+        arrived
+    );
+    assert_eq!(code(&env.claim("b", &id)), 0);
+}
+
+/// `cq done` waits for the claim lock, as `cq claim` does, so two runs for
+/// one message cannot both move it and both send a reply.
+#[test]
+fn done_holds_the_claim_lock() {
+    let env = Env::new();
+    let id = env.send("a", "b", "task", "s", "x");
+    assert_eq!(code(&env.claim("b", &id)), 0);
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(env.path("heartbeat/b.claim.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut c = env.cmd(&["done", "--as", "b", &id, "--reply"]);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(br#"{"reply":"first"}"#).unwrap();
+    }
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        env.ids("inbox/b/.processing"),
+        vec![id.clone()],
+        "done waits for the lock"
+    );
+    assert!(env.ids("inbox/a").is_empty());
+
+    lock.unlock().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(env.ids("done/b"), vec![id.clone()]);
+    assert_eq!(env.ids("inbox/a").len(), 1);
+    // A second run finds nothing to finish and sends nothing.
+    let again = env.run(
+        &["done", "--as", "b", &id, "--reply"],
+        Some(r#"{"reply":"again"}"#),
+    );
+    assert_eq!(code(&again), 6, "{}", stderr(&again));
+    assert_eq!(env.ids("inbox/a").len(), 1);
+}
+
+/// Run `cq` with its stdout closed before it writes: the read end of the
+/// pipe is dropped before the input is sent.
+fn run_with_closed_stdout(env: &Env, args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut c = env.cmd(args);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    drop(child.stdout.take());
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(input.as_bytes()).unwrap();
+    drop(pipe);
+    child.wait_with_output().unwrap()
+}
+
+/// `cq send` and `cq done` exit 0 when stdout is closed after the side
+/// effect, instead of a panic (exit 101) that invites a duplicate retry.
+#[test]
+fn send_and_done_ignore_a_closed_stdout() {
+    let env = Env::new();
+    let input = json!({ "subject": "s", "body": "x" }).to_string();
+    let out = run_with_closed_stdout(
+        &env,
+        &["send", "--from", "a", "--to", "b", "--type", "task"],
+        &input,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let ids = env.ids("inbox/b");
+    assert_eq!(ids.len(), 1);
+    let id = &ids[0];
+
+    assert_eq!(code(&env.claim("b", id)), 0);
+    let out = run_with_closed_stdout(
+        &env,
+        &["done", "--as", "b", id, "--reply"],
+        r#"{"reply":"ok"}"#,
+    );
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(env.ids("done/b"), vec![id.clone()]);
+    assert_eq!(env.ids("inbox/a").len(), 1);
+}
+
 /// `cq done` never replaces a file of the same name in `done/` or
 /// `rejected/`: it fails with exit 70 and the message stays claimed.
 #[test]

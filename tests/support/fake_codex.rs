@@ -27,6 +27,8 @@ fn main() {
     fs::write(format!("{calls}.prompt"), prompt).unwrap();
     assert!(env::var_os("CQ_SESSION_ID").is_none());
     assert!(env::var_os("CODEX_THREAD_ID").is_none());
+    assert!(env::var_os("CLAUDE_CODE_MESSAGING_SOCKET").is_none());
+    assert!(env::var_os("CLAUDE_CODE_MESSAGING_TOKEN").is_none());
     let answer = &args[args.iter().position(|a| a == "-o").unwrap() + 1];
     let mode = env::var("CQ_FAKE_MODE").unwrap_or_default();
     match mode.as_str() {

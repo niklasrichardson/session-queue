@@ -1,5 +1,8 @@
 //! `cq claim`: take a message from the inbox before working on it.
 
+use std::path::Path;
+use std::time::SystemTime;
+
 use serde_json::json;
 
 use crate::error::{CqError, Result, exit};
@@ -30,6 +33,9 @@ pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
 
     let src = message_file(&root.inbox(name), id);
     let dst = message_file(&root.processing(name), id);
+    // The arrival time, so that an undone claim does not look like a new
+    // message to the watcher or restart its overdue clock.
+    let arrived = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
     match fsutil::move_with_retry(&src, &dst) {
         Ok(()) => {}
         Err(MoveError::Gone) => {
@@ -57,21 +63,42 @@ pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
     // arrived, so put it back and fail. Overdue scans take the claim lock
     // before they trust a claimed file's time.
     if let Err(e) = fsutil::touch_with_retry(&dst) {
-        let undo = match fsutil::move_with_retry(&dst, &src) {
-            Ok(()) => format!("it is back in inbox/{name}/"),
-            Err(m) => format!("it stays in inbox/{name}/.processing/ ({m:?})"),
-        };
+        let undo = undo_claim(name, &dst, &src, arrived);
         return Err(CqError::io(
             format!("record the claim time of {id}; {undo}"),
             e,
         ));
     }
 
-    let bytes = fsutil::read_with_retry(&dst)
-        .map_err(|e| CqError::io(format!("read {}", dst.display()), e))?;
+    // A message that cannot be read goes back too. Left in `.processing/`,
+    // a retried claim would exit 1 and nobody would work on it.
+    let bytes = match fsutil::read_with_retry(&dst) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let undo = undo_claim(name, &dst, &src, arrived);
+            return Err(CqError::io(format!("read {id}; {undo}"), e));
+        }
+    };
     match message::validate(&bytes, name, id) {
         Ok(_) => Ok(bytes),
         Err(invalid) => Err(dead_letter(root, name, id, invalid)),
+    }
+}
+
+/// Move a claimed message from `dst` back to the inbox at `src`, with its
+/// arrival time when that is known. Returns where it is now, for the error
+/// message.
+fn undo_claim(name: &str, dst: &Path, src: &Path, arrived: Option<SystemTime>) -> String {
+    match fsutil::move_with_retry(dst, src) {
+        Ok(()) => {
+            // Best effort: a file that cannot be read may not open for
+            // writing either. Then the watcher announces it again.
+            if let Some(t) = arrived {
+                let _ = fsutil::set_modified(src, t);
+            }
+            format!("it is back in inbox/{name}/")
+        }
+        Err(m) => format!("it stays in inbox/{name}/.processing/ ({m:?})"),
     }
 }
 

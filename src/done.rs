@@ -94,6 +94,16 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
 
     let (name, id) = (req.name.as_str(), req.id.as_str());
     root.ensure_session_dirs(name)?;
+    // Hold the claim lock, as `cq claim` does, across the check, the move
+    // and the reply. On Windows two renames of one file can both report
+    // success, so two `cq done` runs for one message could both send a
+    // reply. The lock is released when `done` returns.
+    let claim_lock_path = root.claim_lock(name);
+    let claim_lock =
+        fsutil::open_lock_file(&claim_lock_path).map_err(|e| CqError::io("open claim lock", e))?;
+    claim_lock
+        .lock()
+        .map_err(|e| CqError::io("lock claim transaction", e))?;
     let src = message_file(&root.processing(name), id);
     if !src.is_file() {
         return Err(CqError::new(

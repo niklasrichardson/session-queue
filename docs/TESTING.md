@@ -15,6 +15,15 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Four fixes from code reviews on Windows, 11 December 2026
+
+cq 1.18.1: issues [#127](https://github.com/niklasrichardson/session-queue/issues/127), [#91](https://github.com/niklasrichardson/session-queue/issues/91), [#92](https://github.com/niklasrichardson/session-queue/issues/92) and [#93](https://github.com/niklasrichardson/session-queue/issues/93). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (529 tests with cq-top, 0 failed, 1 ignored). Each new test failed before its fix. Nothing was run live.
+
+- `tests/dispatch.rs`: every dispatch test sets `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN`, and the fake Codex fails if it sees either (#127).
+- `tests/queue.rs`, Windows only: a claim that cannot read the message after the move (another handle denies read but allows write and rename) exits 70 and puts the message back in the inbox with its arrival time, and a later claim takes it (#91).
+- `tests/queue.rs`: `cq done --reply` waits while the test holds the claim lock, then moves the message and sends one reply; a second run exits 6 and sends nothing (#92).
+- `tests/queue.rs`: `cq send` and `cq done --reply` with stdout closed before they print exit 0 and do their work once (#93).
+
 ## Antigravity App session mode in daily use on Windows, 19 to 30 November 2026
 
 Owner-reported. Session mode (`cq watch --to-agy-session`) has been in daily use in the Antigravity App since about 19 Nov 2026. The user started each watcher by running the `/cq-start` skill in the App conversation.

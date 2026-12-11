@@ -51,7 +51,11 @@ fn command(env: &Env, mode: &str) -> Command {
         .env("CQ_FAKE_CALLS", env.path("calls.txt"))
         .env("CQ_FAKE_MARKER", env.path("orphan-marker"))
         .env("CQ_SESSION_ID", "parent-id")
-        .env("CODEX_THREAD_ID", "parent-thread");
+        .env("CODEX_THREAD_ID", "parent-thread")
+        // A dispatcher started from a Claude Code session; the fake checks
+        // that Codex does not get that session's inbox.
+        .env("CLAUDE_CODE_MESSAGING_SOCKET", env.path("no-inbox"))
+        .env("CLAUDE_CODE_MESSAGING_TOKEN", "parent-token");
     c
 }
 fn dispatch(env: &Env, mode: &str) -> Output {
