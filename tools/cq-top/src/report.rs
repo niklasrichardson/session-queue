@@ -899,10 +899,9 @@ fn headline(d: &Data, l: &Links, names: &[String]) -> String {
         .values()
         .filter(|&&t| d.now - t <= STALE_AFTER)
         .count();
-    let (lo, hi) = (
-        recs.iter().map(|r| r.created).min().unwrap_or(0),
-        recs.iter().map(|r| r.created).max().unwrap_or(0),
-    );
+    // A stray future time cannot stretch the span past now.
+    let hi = recs.iter().map(|r| r.created).max().unwrap_or(0).min(d.now);
+    let lo = recs.iter().map(|r| r.created).min().unwrap_or(0).min(hi);
     let multi = l.threads.iter().filter(|t| t.len() > 1).count();
     let count = |state: &str| recs.iter().filter(|r| r.state == state).count();
     let tiles = [
@@ -1351,19 +1350,23 @@ fn in_flight(d: &Data) -> String {
     out
 }
 
-/// The days the heatmap and sparklines cover: (first, count, messages before the first).
-fn day_range(recs: &[Rec]) -> (i64, i64, usize) {
+/// The days the heatmap and sparklines cover: (first, count, messages outside them). Only
+/// the newest `MAX_DAYS` days up to today, so a stray future time cannot move the charts.
+fn day_range(recs: &[Rec], now: i64) -> (i64, i64, usize) {
     let days = || recs.iter().map(|r| uk_day(r.created));
-    let (lo, hi) = (days().min().unwrap_or(0), days().max().unwrap_or(0));
+    let today = uk_day(now);
+    let hi = days().max().unwrap_or(today).min(today);
+    let lo = days().min().unwrap_or(hi).min(hi);
     let first = lo.max(hi - MAX_DAYS + 1);
-    (first, hi - first + 1, days().filter(|&d| d < first).count())
+    let outside = days().filter(|d| !(first..=hi).contains(d)).count();
+    (first, hi - first + 1, outside)
 }
 
 fn heatmap(recs: &[Rec], d0: i64, ndays: i64) -> String {
     let mut grid: HashMap<(i64, i64), u64> = HashMap::new();
     for r in recs {
         let day = uk_day(r.created) - d0;
-        if day >= 0 {
+        if (0..ndays).contains(&day) {
             let hour = uk_local(r.created).0.rem_euclid(86_400) / 3600;
             *grid.entry((day, hour)).or_default() += 1;
         }
@@ -2058,9 +2061,11 @@ fn sections(d: &Data, head: &str) -> String {
         recs.iter().map(|r| r.created).min().unwrap_or(0),
         recs.iter().map(|r| r.created).max().unwrap_or(0),
     );
-    let (d0, ndays, before) = day_range(recs);
-    let range_note = if before > 0 {
-        format!(" The last {MAX_DAYS} days only; {before} older messages are left out.")
+    let (d0, ndays, outside) = day_range(recs, d.now);
+    let range_note = if outside > 0 {
+        format!(
+            " The last {MAX_DAYS} days only; {outside} messages outside these days are left out."
+        )
     } else {
         String::new()
     };
@@ -2575,6 +2580,40 @@ mod tests {
         let out = super::exits(&d);
         assert!(out.contains("1 exits outside"));
         assert!(!out.contains("<svg"));
+    }
+
+    #[test]
+    fn a_future_message_does_not_move_the_day_charts() {
+        let now = rec("20261027T110000Z-lead-0001", "task", "done", NOW, NOW);
+        let week_ago = rec(
+            "20261020T110000Z-lead-0002",
+            "task",
+            "done",
+            NOW - 7 * 86_400,
+            NOW,
+        );
+        let future = rec(
+            "20271027T110000Z-lead-0003",
+            "task",
+            "done",
+            NOW + 365 * 86_400,
+            NOW,
+        );
+        let recs = vec![now, week_ago, future];
+        // Eight days ending today; only the future message is left out.
+        assert_eq!(day_range(&recs, NOW), (uk_day(NOW) - 7, 8, 1));
+        let page = render(&data(recs, Vec::new()));
+        assert!(page.contains("1 messages outside these days are left out."));
+        assert!(page.contains("over 7.0 days"));
+        // Only future messages: one empty day, today.
+        let only = vec![rec(
+            "20271027T110000Z-lead-0004",
+            "task",
+            "done",
+            NOW + 365 * 86_400,
+            NOW,
+        )];
+        assert_eq!(day_range(&only, NOW), (uk_day(NOW), 1, 1));
     }
 
     #[test]
