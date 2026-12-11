@@ -545,9 +545,11 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
     let mut tried = None;
     let until = Instant::now() + TAKEOVER_WAIT;
     loop {
-        if let Some(p) = read_pid(root, name).filter(|p| *p != me && tried != Some(*p)) {
+        if let Some((p, written)) =
+            read_pid_file(root, name).filter(|(p, _)| *p != me && tried != Some(*p))
+        {
             tried = Some(p);
-            platform::terminate(p)?;
+            platform::terminate(p, written)?;
         }
         match file.try_lock() {
             Ok(()) => return Ok((file, true)),
@@ -657,9 +659,19 @@ impl Liveness {
 
 /// The process ID in `heartbeat/<name>.pid`, if it holds one.
 fn read_pid(root: &Root, name: &str) -> Option<u32> {
-    fs::read_to_string(root.pid_file(name))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
+    read_pid_file(root, name).map(|(pid, _)| pid)
+}
+
+/// The process ID in `heartbeat/<name>.pid`, if it holds one, and the time
+/// the file was last written, read from the same open file. A pid file is
+/// written after its process starts, so a process that started later only
+/// has its ID (see `platform::terminate`).
+fn read_pid_file(root: &Root, name: &str) -> Option<(u32, Option<SystemTime>)> {
+    let mut f = File::open(root.pid_file(name)).ok()?;
+    let written = f.metadata().and_then(|m| m.modified()).ok();
+    let mut text = String::new();
+    io::Read::read_to_string(&mut f, &mut text).ok()?;
+    Some((text.trim().parse().ok()?, written))
 }
 
 /// The time of the last heartbeat. `heartbeat` rewrites the file in place,

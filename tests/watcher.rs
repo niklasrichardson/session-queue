@@ -336,6 +336,35 @@ fn takeover_stops_a_watcher_that_is_still_starting() {
     }));
 }
 
+/// A pid file written before the process it names started means that the
+/// ID was reused, here faked by setting the file's time back an hour.
+/// `--takeover` leaves that process running and exits 5 (#90).
+#[test]
+fn takeover_leaves_a_process_that_started_after_the_pid_file() {
+    let env = Env::new();
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let first_pid = first.child.id();
+    assert_eq!(env.pid_of_watcher("b"), Some(first_pid));
+    set_age(&env.path("heartbeat/b.pid"), Duration::from_secs(3600));
+
+    let out = env.run(
+        &["watch", "--as", "b", "--takeover", "--max-seconds", "5"],
+        None,
+    );
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("still holds the lock"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "first watcher still runs"
+    );
+    assert_eq!(env.pid_of_watcher("b"), Some(first_pid));
+}
+
 /// An install renames the live `cq` executable and copies the new one in.
 /// `--takeover` still stops a watcher that runs from the renamed file.
 #[test]
