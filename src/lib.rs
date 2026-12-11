@@ -32,6 +32,7 @@ pub mod send;
 #[cfg(windows)]
 pub mod session;
 pub mod sleep;
+pub mod status;
 pub mod timefmt;
 pub mod wake;
 pub mod watch;
