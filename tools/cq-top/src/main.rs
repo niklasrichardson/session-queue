@@ -286,26 +286,27 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &root, &limits);
     ratatui::restore();
-    if let Err(e) = result {
-        eprintln!("cq-top: {e}");
+    // Other I/O errors (drawing, reading keys) keep Rust's default: `Error: ...`, exit 1.
+    if let Some(name) = result? {
+        eprintln!("cq-top: {}", stopped_message(name));
         std::process::exit(EXIT_ERROR);
     }
     Ok(())
 }
 
-/// An error once a collector thread has stopped. A panic there has already left raw mode
-/// and the alternate screen (ratatui's panic hook), so drawing on would garble the
-/// terminal, and the session data would stay at the last scan.
-fn check_collector(collector: &sessions::Collector) -> std::io::Result<()> {
-    match collector.stopped() {
-        Some(name) => Err(std::io::Error::other(format!(
-            "the {name} thread stopped unexpectedly; see the message above"
-        ))),
-        None => Ok(()),
-    }
+/// Why the live view ended after the collector thread `name` stopped. A panic there has
+/// already left raw mode and the alternate screen (ratatui's panic hook), so drawing on
+/// would garble the terminal, and the session data would stay at the last scan.
+fn stopped_message(name: &str) -> String {
+    format!("the {name} thread stopped unexpectedly; see the message above")
 }
 
-fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std::io::Result<()> {
+/// Runs the live view until the user quits (`None`) or a collector thread stops (its name).
+fn run(
+    terminal: &mut DefaultTerminal,
+    root: &cq::Root,
+    limits: &Limits,
+) -> std::io::Result<Option<&'static str>> {
     let mut show_bodies = false;
     let (mut screen, mut theme) = load_view();
     let mut beats = Beats::new();
@@ -314,7 +315,9 @@ fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std:
     loop {
         let mut snap = snapshot(root, &mut beats, limits);
         snap.sessions = collector.latest();
-        check_collector(&collector)?;
+        if let Some(name) = collector.stopped() {
+            return Ok(Some(name));
+        }
         terminal.draw(|f| draw(f, root.path(), &snap, show_bodies, screen, &THEMES[theme]))?;
         if event::poll(Duration::from_millis(500))?
             && let Event::Key(k) = event::read()?
@@ -323,8 +326,10 @@ fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std:
                 continue;
             }
             match k.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(None);
+                }
                 KeyCode::Char('b') => show_bodies = !show_bodies,
                 KeyCode::Char('t') => theme = (theme + 1) % THEMES.len(),
                 KeyCode::Tab | KeyCode::Right => screen = screen.next(),
@@ -1168,16 +1173,16 @@ mod tests {
             let _ = rx.recv();
         });
         let collector = sessions::test_collector(vec![("session scan", alive)]);
-        assert!(check_collector(&collector).is_ok());
+        assert_eq!(collector.stopped(), None);
 
         let dead = std::thread::spawn(|| panic!("a test panic in a collector thread"));
         while !dead.is_finished() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let collector = sessions::test_collector(vec![("git", dead)]);
-        let e = check_collector(&collector).unwrap_err();
+        assert_eq!(collector.stopped(), Some("git"));
         assert_eq!(
-            e.to_string(),
+            stopped_message("git"),
             "the git thread stopped unexpectedly; see the message above"
         );
         drop(tx);
@@ -1858,6 +1863,25 @@ mod tests {
         }
         // The queue itself is unchanged.
         assert_eq!(json_files(&root.inbox("w1")).len(), 1);
+    }
+
+    /// Any session can set `tz_label` in `config.toml`, so both pages escape it.
+    #[test]
+    fn exports_escape_the_time_zone_label() {
+        let label = "<script src=//a>A&B";
+        html::TEST_LABEL.with(|l| *l.borrow_mut() = Some(label.into()));
+        let (_dir, root) = temp_queue();
+        put(&root.done("w1"), "20261027T112500Z-lead-0001", "task");
+        let pages = [
+            html::dashboard(Path::new("/queue"), &sample()),
+            report::page(&root, NOW),
+        ];
+        html::TEST_LABEL.with(|l| *l.borrow_mut() = None);
+        for page in pages {
+            assert!(!page.contains("<script src"));
+            assert!(!page.contains("A&B"));
+            assert!(page.contains("&lt;script src=//a&gt;A&amp;B"));
+        }
     }
 
     #[test]

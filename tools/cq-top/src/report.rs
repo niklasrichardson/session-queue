@@ -490,6 +490,12 @@ fn size_str(b: u64) -> String {
 }
 
 /// `2,128`.
+/// `1 message`, `2 messages`, with the count grouped.
+fn plural(n: usize, word: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{} {word}{s}", grouped(n))
+}
+
 fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -2049,7 +2055,7 @@ fn render(d: &Data) -> String {
         "<header><h1>cq queue analysis</h1><p class=\"meta\">Written {} · queue root <code>{}</code>. \
          Metadata and sizes only: no message bodies or subjects. Reject reasons show their first \
          words only.</p></header>",
-        local_datetime(d.now),
+        esc(&local_datetime(d.now)),
         esc(&d.root)
     );
     let body = if d.recs.is_empty() {
@@ -2073,15 +2079,13 @@ fn sections(d: &Data, head: &str) -> String {
     let recs = &d.recs;
     let l = links(recs);
     let names = names(recs);
-    let (lo, hi) = (
-        recs.iter().map(|r| r.created).min().unwrap_or(0),
-        recs.iter().map(|r| r.created).max().unwrap_or(0),
-    );
+    // As in the headline: a stray future time cannot move the end past now.
+    let hi = recs.iter().map(|r| r.created).max().unwrap_or(0).min(d.now);
+    let lo = recs.iter().map(|r| r.created).min().unwrap_or(0).min(hi);
     let (d0, ndays, outside) = day_range(recs, d.now);
     let range_note = if outside > 0 {
-        format!(
-            " The last {MAX_DAYS} days only; {outside} messages outside these days are left out."
-        )
+        let (n, days) = (plural(outside, "message"), plural(ndays as usize, "day"));
+        format!(" Left out: {n} outside the {days} shown.")
     } else {
         String::new()
     };
@@ -2635,7 +2639,9 @@ mod tests {
         // Eight days ending today; only the future message is left out.
         assert_eq!(day_range(&recs, NOW), (local_day(NOW) - 7, 8, 1));
         let page = render(&data(recs, Vec::new()));
-        assert!(page.contains("1 messages outside these days are left out."));
+        assert!(page.contains("Left out: 1 message outside the 8 days shown."));
+        // The meta line ends at now, not at the future message.
+        assert!(page.contains("and 27 Oct 11:30 Europe/London time."));
         assert!(page.contains("over 7.0 days"));
         // Only future messages: one empty day, today.
         let only = vec![rec(

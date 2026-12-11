@@ -60,15 +60,23 @@ pub(crate) fn weekday(epoch: i64) -> i64 {
 /// `config.toml`, else the build's default, else the system zone; `CQ_TZ_LABEL` and
 /// `tz_label` likewise. Tests use Europe/London without a label, so their times do not
 /// depend on the machine.
+#[derive(Clone)]
 pub(crate) struct Zone {
     tz: jiff::tz::TimeZone,
     /// `None` uses the zone's abbreviation at each instant (GMT, BST, CET).
     label: Option<String>,
 }
 
-fn zone() -> &'static Zone {
+#[cfg(test)]
+thread_local! {
+    /// A label for one test thread, to test how pages show a label.
+    pub(crate) static TEST_LABEL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn zone() -> Zone {
     static ZONE: std::sync::OnceLock<Zone> = std::sync::OnceLock::new();
-    ZONE.get_or_init(|| {
+    let z = ZONE.get_or_init(|| {
         if cfg!(test) {
             Zone {
                 tz: jiff::tz::TimeZone::get("Europe/London").unwrap_or(jiff::tz::TimeZone::UTC),
@@ -80,7 +88,15 @@ fn zone() -> &'static Zone {
                 label: cq::timefmt::local_label(),
             }
         }
-    })
+    });
+    #[cfg(test)]
+    if let Some(label) = TEST_LABEL.with(|l| l.borrow().clone()) {
+        return Zone {
+            tz: z.tz.clone(),
+            label: Some(label),
+        };
+    }
+    z.clone()
 }
 
 /// Local clock time in `z`: (local epoch, zone label). Without a label, the zone's
@@ -99,7 +115,7 @@ fn local_in(epoch: i64, z: &Zone) -> (i64, String) {
 
 /// Local clock time: (local epoch, zone label).
 pub(crate) fn local_time(epoch: i64) -> (i64, String) {
-    local_in(epoch, zone())
+    local_in(epoch, &zone())
 }
 
 /// The zone's name for notes such as "UK time": the label, else the IANA name
@@ -251,7 +267,7 @@ pub fn dashboard(root: &Path, s: &Snapshot) -> String {
         b,
         "<header><div class=\"title\"><h1>cq queue</h1>{state}</div>\
          <p class=\"meta\">Snapshot taken {} · queue root <code>{}</code></p></header>",
-        local_datetime(s.now),
+        esc(&local_datetime(s.now)),
         esc(&root.display().to_string())
     );
 
