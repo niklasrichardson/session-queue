@@ -74,7 +74,7 @@ tools/setup.sh --root "$HOME/cq-data"           # show the plan
 tools/setup.sh --root "$HOME/cq-data" --apply   # do it
 ```
 
-With `--root`, it writes `.cargo/config.toml` so that your build has that queue root as its default (see [build-time defaults](#optional-build-time-defaults)). It then installs `cq` and `cq-top` with `cargo install --locked`, runs `cq init`, and copies the `cq-start` and `cq-stop` [skills](#install-the-skills). It adds `Bash(cq *)` to `permissions.allow` and the `cq session-start` hook to `~/.claude/settings.json`, and keeps a backup of the file first. It never edits your shell profile or `~/.claude/CLAUDE.md`. Add `--link-dir DIR` to link the programs into a folder on the `PATH` of an app that does not read your shell profile. `tools/setup.sh --help` lists every option.
+With `--root`, it writes `.cargo/config.toml` so that your build has that queue root as its default (see [build-time defaults](#optional-build-time-defaults)). If your shell already sets `CQ_DEFAULT_ROOT`, Cargo would use that value instead, so the script removes it for the build and warns you. It then installs `cq` and `cq-top` with `cargo install --locked`, runs `cq init`, and copies the `cq-start` and `cq-stop` [skills](#install-the-skills). It adds `Bash(cq *)` to `permissions.allow` and the `cq session-start` hook to `~/.claude/settings.json`, and keeps a backup of the file first. It never edits your shell profile or `~/.claude/CLAUDE.md`. Add `--link-dir DIR` to link the programs into a folder on the `PATH` of an app that does not read your shell profile. `tools/setup.sh --help` lists every option.
 
 ## Connect each session
 

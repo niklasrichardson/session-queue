@@ -235,13 +235,17 @@ step_install() {
   if pgrep -f 'cq watch' >/dev/null 2>&1; then
     warn "cq watch is running. A watcher keeps the old binary until it restarts: see 'Upgrading while watchers run' in docs/SETUP.md."
   fi
+  if [ -n "${CQ_DEFAULT_ROOT:-}" ]; then
+    warn "CQ_DEFAULT_ROOT is set in this shell to $CQ_DEFAULT_ROOT. Cargo would use it instead of .cargo/config.toml, so the script removes it for the build. Pass --root to choose the built-in root."
+  fi
   plan "cargo install --locked --path .   (cq)"
   plan "cargo install --locked --path tools/cq-top   (cq-top)"
   if [ "$APPLY" -eq 1 ]; then
     # Put cargo's own folder first on PATH: with a Homebrew rustup, cargo needs the
-    # rustc beside it and that folder may not be on PATH.
-    (cd "$REPO" && PATH="$(dirname "$cargo"):$PATH" "$cargo" install --locked --path .)
-    (cd "$REPO" && PATH="$(dirname "$cargo"):$PATH" "$cargo" install --locked --path tools/cq-top)
+    # rustc beside it and that folder may not be on PATH. Remove CQ_DEFAULT_ROOT
+    # from the environment: cargo ignores [env] for a variable that the shell sets.
+    (cd "$REPO" && PATH="$(dirname "$cargo"):$PATH" env -u CQ_DEFAULT_ROOT "$cargo" install --locked --path .)
+    (cd "$REPO" && PATH="$(dirname "$cargo"):$PATH" env -u CQ_DEFAULT_ROOT "$cargo" install --locked --path tools/cq-top)
     if [ -n "$ROOT" ]; then
       for name in cq cq-top; do
         grep -aqF -- "$ROOT" "$CARGO_BIN/$name" || die "$name was built without the root $ROOT. Check .cargo/config.toml, then run again."
