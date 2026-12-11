@@ -11,10 +11,11 @@
 //! task, and `PAUSE` does not stop the report. A coordinator acts on it.
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::io;
 use std::path::Path;
-use std::time::{Duration, SystemTime};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime};
 
 use jiff::Timestamp;
 
@@ -32,6 +33,12 @@ pub const DEFAULT_CLAIMED_MINUTES: u64 = 120;
 pub const ENV_UNCLAIMED: &str = "CQ_OVERDUE_UNCLAIMED_MINUTES";
 /// Minutes before a claimed task with no `done` is overdue.
 pub const ENV_CLAIMED: &str = "CQ_OVERDUE_CLAIMED_MINUTES";
+/// How long a check waits for a name's claim lock. A claim holds it for
+/// a moment; one held longer (a suspended `cq claim`) must not stop a
+/// coordinator's watcher, so that name's claimed tasks wait for a later
+/// check.
+const CLAIM_LOCK_WAIT: Duration = Duration::from_secs(1);
+const CLAIM_LOCK_RETRY: Duration = Duration::from_millis(50);
 
 /// Where a task is waiting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,7 +233,12 @@ fn scan_dir(
     now: SystemTime,
     out: &mut Vec<Overdue>,
 ) {
+    // Set once the claim lock was busy: skip the rest of this folder.
+    let mut busy = false;
     for id in fsutil::json_stems(dir, is_valid_id) {
+        if busy {
+            break;
+        }
         let path = message_file(dir, &id);
         let Some(age) = fsutil::modified(&path).and_then(|m| now.duration_since(m).ok()) else {
             continue;
@@ -239,7 +251,11 @@ fn scan_dir(
         let age = match state {
             State::Unclaimed => age,
             State::Claimed => match settled_age(root, to, &path, now) {
-                Some(a) if a >= limits.limit(state) => a,
+                Settled::Age(a) if a >= limits.limit(state) => a,
+                Settled::Busy => {
+                    busy = true;
+                    continue;
+                }
                 _ => continue,
             },
         };
@@ -262,23 +278,44 @@ fn scan_dir(
     }
 }
 
+/// What `settled_age` found.
+enum Settled {
+    Age(Duration),
+    /// The claim lock stayed held for `CLAIM_LOCK_WAIT`.
+    Busy,
+    /// The file has gone, was touched after `now`, or the lock cannot be
+    /// opened or taken.
+    Unknown,
+}
+
 /// A claimed file's age once no claim for `to` is in progress: `cq claim`
 /// renames the file into `.processing/` and then sets its modified time,
-/// both under the claim lock. Waits for that lock, without creating it,
-/// then reads the time again. `None` when the file has gone, was touched
-/// after `now`, or the lock cannot be opened or taken: the next scan tries
-/// again.
-fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -> Option<Duration> {
+/// both under the claim lock. Waits up to `CLAIM_LOCK_WAIT` for that lock,
+/// without creating it, then reads the time again. The next scan tries
+/// again after anything but an age.
+fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -> Settled {
     let _lock = match fs::File::open(root.claim_lock(to)) {
         Ok(f) => {
-            f.lock_shared().ok()?;
+            let until = Instant::now() + CLAIM_LOCK_WAIT;
+            loop {
+                match f.try_lock_shared() {
+                    Ok(()) => break,
+                    Err(TryLockError::WouldBlock) if Instant::now() < until => {
+                        sleep(CLAIM_LOCK_RETRY);
+                    }
+                    Err(TryLockError::WouldBlock) => return Settled::Busy,
+                    Err(TryLockError::Error(_)) => return Settled::Unknown,
+                }
+            }
             Some(f)
         }
         // No lock file: no claim has ever run for `to`, so none is in progress.
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return None,
+        Err(_) => return Settled::Unknown,
     };
-    fsutil::modified(path).and_then(|m| now.duration_since(m).ok())
+    fsutil::modified(path)
+        .and_then(|m| now.duration_since(m).ok())
+        .map_or(Settled::Unknown, Settled::Age)
 }
 
 /// The IDs of every message still in an inbox or `.processing/` folder.
@@ -529,6 +566,34 @@ mod tests {
             lock.unlock().unwrap();
             assert!(scanning.join().unwrap().is_empty());
         });
+    }
+
+    /// A claim lock held for longer than `CLAIM_LOCK_WAIT` (a suspended
+    /// `cq claim`) does not stop the scan: that name's claimed tasks are
+    /// skipped this scan, and its unclaimed tasks are still reported.
+    #[test]
+    fn a_claim_lock_held_too_long_skips_the_claimed_tasks() {
+        let fx = Fixture::new();
+        let lock = fsutil::open_lock_file(&fx.root.claim_lock("worker-a")).unwrap();
+        lock.lock().unwrap();
+        let unclaimed = fx.put(&fx.root.inbox("worker-a"), 1, "task", 45 * MIN);
+        let processing = fx.root.processing("worker-a");
+        fx.put(&processing, 2, "task", 150 * MIN);
+        fx.put(&processing, 3, "task", 150 * MIN);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = fx.root.clone();
+        let started = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let found = scan(&root, &Limits::default(), SystemTime::now());
+            let _ = tx.send(found.into_iter().map(|o| (o.id, o.state)).collect::<Vec<_>>());
+        });
+        let found = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the scan does not wait for the claim lock without limit");
+        assert_eq!(found, [(unclaimed, State::Unclaimed)]);
+        // One wait for the folder, not one per claimed task.
+        assert!(started.elapsed() < 2 * CLAIM_LOCK_WAIT, "{:?}", started.elapsed());
+        lock.unlock().unwrap();
     }
 
     /// A claim lock that exists but cannot be opened is not "no claim":
