@@ -72,6 +72,25 @@ Check that the heartbeat file for worker-a shows a time from the last minute.
 
 ## 6. Permissions
 
-- Allow rule, Bash tool only: `Bash(cq *)` in `permissions.allow`. Check the rule syntax in the Claude Code permissions docs.
-- Deny rules for actions that must never happen unattended (force-push, deleting outside the repo).
+Add these rules to `~/.claude/settings.json`. If the file already has a `permissions` object, merge them into it:
+
+```json
+"permissions": {
+  "allow": ["Bash(cq *)"],
+  "deny": [
+    "Bash(cq dispatch *)",
+    "Bash(cq watch *--codex-bin*)",
+    "Bash(cq watch *--agy-bin*)"
+  ]
+}
+```
+
+- **Allow `cq`, Bash tool only.** `Bash(cq *)` lets an unattended session run `claim`, `done`, `send`, `list` and `watch --to-inbox` without a prompt. Call `cq` by its bare name everywhere, so the rule matches. The space before the `*` makes it match `cq` and `cq send ...`, but not another program whose name starts with `cq`.
+- **Deny the commands that run a program you name.** `cq watch --to-codex --codex-bin PATH` and `cq watch --to-agy --agy-bin PATH` run the executable at `PATH` directly ([Wake a Codex chat](../COMMANDS.md#wake-a-codex-chat), [Wake an Antigravity CLI conversation](../COMMANDS.md#wake-an-antigravity-cli-conversation)). `cq dispatch` runs the Codex executable that its `--codex` option names, once per message, in the workspace that you name ([Codex dispatch](../COMMANDS.md#codex-dispatch)). Under a blanket `Bash(cq *)`, a confused or prompt-injected session could use any of them to run a program of its own choosing, with no prompt. Claude Code checks deny rules before allow rules, whatever their order, and a matching deny rule blocks the command. An unattended Claude Code session needs none of the three. If you run `cq dispatch` from a Claude Code session on purpose, leave out that line.
+- **These rules are a guard rail, not a boundary.** The Claude Code permissions page warns that Bash rules that constrain arguments are fragile, and a rule does not stop the same program being run through `bash -c`. A session that can run any command can also run `codex` itself. For a firmer limit, use the sandbox or a `PreToolUse` hook, and keep the rule in the session's own instructions too.
+- **Other deny rules** for actions that must never happen unattended (force-push, deleting outside the repo).
 - If sessions run sandboxed, add the queue root to the sandbox's writable paths.
+
+Rule syntax, as the [Claude Code permissions page](https://code.claude.com/docs/en/permissions) gives it: `*` matches any text, including spaces, and can sit at the start, in the middle or at the end of a rule. Rules are checked against each part of a command joined with `&&`, `||`, `;`, `|` or a newline, and a deny rule is checked first.
+
+Not verified in a live session: that `Bash(cq *)` matches a `cq send` command with a heredoc (`<<'EOF'`), which the permissions page does not cover, and that the `--codex-bin` and `--agy-bin` rules match the flag in every position. Check both in a real session before you rely on them.
