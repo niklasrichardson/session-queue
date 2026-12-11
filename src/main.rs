@@ -51,7 +51,8 @@ Exit codes:
   11  watch --to-agy: an agy turn failed 4 times in a row, or ran in another
       conversation; the conversation is not woken. With --agy-broker: a job
       needs review (see its record), or agy could not start 4 times. With
-      --to-agy-session: a job needs review
+      --to-agy-session: a job needs review, or 4 replies in a row were not
+      valid
   64  bad arguments or bad JSON input
   70  any other error (I/O, CQ_ROOT missing or not initialised)";
 
