@@ -36,7 +36,7 @@ Inbox watchers need `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TO
 
 ## Watchers config (draft)
 
-Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), so one file serves the script and the app. New fields are optional; the script must reject or ignore them (open question 1).
+Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), in a new file in `%APPDATA%\cq-tray` (owner decision 1). The script keeps its own `watchers.json`.
 
 ```json
 {
@@ -66,7 +66,7 @@ Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), s
 ## Process model
 
 - **Start at logon.** A per-user `HKCU\...\Run` entry, toggled in Settings. Not a Windows service: watchers need the user's Codex and `agy` sign-ins and environment.
-- **Children.** The app starts each owned watcher with no console window, captures stdout and stderr, and puts it in a Job Object. When the app quits, its watchers stop (open question 3).
+- **Children.** The app starts each owned watcher with no console window, captures stdout and stderr, and puts it in a Job Object. When the app quits, its watchers stop (owner decision 3).
 - **Start.** Run `cq watch` without `--takeover`. If it exits 5 at once, another process holds the name: show "held elsewhere" and do not retry. **Take over** is a button, which runs with `--takeover`. At app start, the app uses `--takeover` only for PIDs that it recorded as its own children in its last run.
 - **Restart by exit code** (codes from [Commands](../COMMANDS.md#exit-codes)):
 
@@ -148,11 +148,11 @@ Windows first, in Rust, as `tools/cq-tray` in the workspace.
 - Toolkit spike: the code for option A is written (`tools/cq-tray`: `tray-icon` 0.25, `eframe` 0.36 with the glow renderer, `tauri-winrt-notification` 0.8) but not yet built or run. On the build computer, `cargo.exe` could not reach crates.io (each connection failed with "Bad access"), and the lock file needs crates that are not in the local cache.
 - Loop design in the spike: the tray's menu and click handlers send to a channel and call `request_repaint`. eframe 0.36 then calls `App::logic` even while the window is hidden, and `logic` shows the window, sends the toast or quits. The close button hides the window; only **Quit** ends the app. This is still to be checked live.
 
-## Open questions for the owner
+## Owner decisions (11 Dec 2026)
 
-1. **Config place.** A new file in `%APPDATA%\cq-tray` (recommended), or keep `watchers.json` in the queue root for the script?
-2. **Adopt.** At start, take over only watchers the app started before (recommended), or any watcher of a configured name?
-3. **Quit.** Stop owned watchers when the app quits (recommended), or leave them running?
-4. **App-server.** Should the app run a Codex app-server, given that a resume with the Desktop app's loaded chat was refused ("already has an active writer") and the unloaded-Desktop-chat case is not verified?
-5. **Queue writes.** Should the app ever create or remove `PAUSE`, or run `cq wake`?
-6. **Dispatch.** Is `cq dispatch` needed in the MVP?
+1. **Config place.** A new file in `%APPDATA%\cq-tray`. The queue root is not a trust boundary, and the config names programs to run. `start-watchers.ps1` keeps its own `watchers.json`.
+2. **Adopt.** At start, the app takes over only watchers that it started in its last run.
+3. **Quit.** When the app quits, it stops the watchers that it owns.
+4. **App-server.** Not in phase 1. Reconsider in phase 2 once the unloaded-Desktop-chat resume is verified.
+5. **Queue writes.** None in the MVP: no `PAUSE`, `sleep` or `wake` actions.
+6. **Dispatch.** Not in the MVP; it stays in phase 2.
