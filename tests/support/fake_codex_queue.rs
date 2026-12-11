@@ -28,7 +28,10 @@ fn main() {
         .append(true)
         .open(&calls_path)
         .unwrap();
-    writeln!(calls, "{args:?}").unwrap();
+    // One write per line, so a reader never sees half a line.
+    calls
+        .write_all(format!("{args:?}\n").as_bytes())
+        .unwrap();
     assert!(env::var_os("CLAUDE_CODE_MESSAGING_TOKEN").is_none());
     match env::var("CQ_FAKE_MODE").unwrap_or_default().as_str() {
         "fail" => {

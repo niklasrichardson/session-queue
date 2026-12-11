@@ -62,10 +62,14 @@ fn watch_cmd(env: &Env, name: &str, mode: &str, flags: &[&str]) -> Command {
     c
 }
 
-/// One line per `codex` call: its arguments, in Debug form.
+/// One line per `codex` call: its arguments, in Debug form. A last line
+/// without its newline is still being written, so it is left out.
 fn calls(env: &Env) -> Vec<String> {
     fs::read_to_string(env.path("calls.txt"))
-        .map(|t| t.lines().map(str::to_owned).collect())
+        .map(|t| {
+            let done = t.rfind('\n').map_or("", |i| &t[..i]);
+            done.lines().map(str::to_owned).collect()
+        })
         .unwrap_or_default()
 }
 
