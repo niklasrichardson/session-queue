@@ -845,10 +845,62 @@ fn a_claim_that_cannot_read_puts_the_message_back() {
     let out = env.claim("b", &id);
     drop(blocker);
     assert_eq!(code(&out), 70, "{}", stderr(&out));
-    assert!(stderr(&out).contains("back in inbox/b/"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("back in inbox/b/"),
+        "{}",
+        stderr(&out)
+    );
     assert_eq!(env.ids("inbox/b"), vec![id.clone()]);
     assert!(env.ids("inbox/b/.processing").is_empty());
     assert_eq!(code(&env.claim("b", &id)), 0);
+}
+
+/// `cq done` waits for the claim lock, as `cq claim` does, so two runs for
+/// one message cannot both move it and both send a reply.
+#[test]
+fn done_holds_the_claim_lock() {
+    let env = Env::new();
+    let id = env.send("a", "b", "task", "s", "x");
+    assert_eq!(code(&env.claim("b", &id)), 0);
+
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(env.path("heartbeat/b.claim.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let mut c = env.cmd(&["done", "--as", "b", &id, "--reply"]);
+    c.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use std::io::Write;
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(br#"{"reply":"first"}"#).unwrap();
+    }
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(
+        env.ids("inbox/b/.processing"),
+        vec![id.clone()],
+        "done waits for the lock"
+    );
+    assert!(env.ids("inbox/a").is_empty());
+
+    lock.unlock().unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(env.ids("done/b"), vec![id.clone()]);
+    assert_eq!(env.ids("inbox/a").len(), 1);
+    // A second run finds nothing to finish and sends nothing.
+    let again = env.run(
+        &["done", "--as", "b", &id, "--reply"],
+        Some(r#"{"reply":"again"}"#),
+    );
+    assert_eq!(code(&again), 6, "{}", stderr(&again));
+    assert_eq!(env.ids("inbox/a").len(), 1);
 }
 
 /// `cq done` never replaces a file of the same name in `done/` or
