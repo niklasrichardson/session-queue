@@ -146,9 +146,21 @@ struct Call {
     exited: Option<(ExitStatus, Instant)>,
 }
 
+/// The arguments of one `codex queue` call. `--resume` (codex-cli 0.169.0
+/// and later) asks Codex to load the thread if it is unloaded; older
+/// releases reject it, so it is added only with `--codex-resume`.
+fn queue_args<'a>(thread: &'a str, message: &'a str, resume: bool) -> Vec<&'a str> {
+    let mut args = vec!["queue", "--thread", thread, "--message", message];
+    if resume {
+        args.push("--resume");
+    }
+    args
+}
+
 /// The real Codex executable, run without a shell.
 pub struct CodexBin {
     bin: OsString,
+    resume: bool,
     call: Option<Call>,
 }
 
@@ -156,7 +168,7 @@ impl Runner for CodexBin {
     fn start(&mut self, thread: &str, message: &str) -> io::Result<()> {
         let mut command = Command::new(&self.bin);
         members::remove_session_vars(&mut command)
-            .args(["queue", "--thread", thread, "--message", message])
+            .args(queue_args(thread, message, self.resume))
             .env_remove(SOCKET_VAR)
             .env_remove(TOKEN_VAR)
             .stdin(Stdio::null())
@@ -195,7 +207,17 @@ impl Runner for CodexBin {
             return None;
         }
         let call = self.call.take()?;
-        Some(outcome(status, &call.out.text(), &call.err.text()))
+        let (out, err) = (call.out.text(), call.err.text());
+        let result = outcome(status, &out, &err);
+        // Codex can queue the message but fail to resume the thread; then
+        // the check waits until the chat is loaded, so say so now.
+        if self.resume
+            && result.is_ok()
+            && let Some(said) = resume_warning(&out, &err)
+        {
+            eprintln!("cq watch: codex queue queued the check with a warning ({said})");
+        }
+        Some(result)
     }
 
     fn kill(&mut self) {
@@ -227,6 +249,16 @@ fn outcome(status: ExitStatus, out: &str, err: &str) -> io::Result<String> {
             Err(io::Error::other(format!("codex queue {status}: {said}")))
         }
     }
+}
+
+/// What a successful call said besides the `Queued message` line: the
+/// last line on stderr, else the last other line on stdout.
+fn resume_warning<'a>(out: &'a str, err: &'a str) -> Option<&'a str> {
+    last_line(err).or_else(|| {
+        out.lines()
+            .rfind(|l| !l.trim().is_empty() && !l.contains(QUEUED))
+            .and_then(last_line)
+    })
 }
 
 /// The last non-empty line, cut to 200 characters.
@@ -433,7 +465,9 @@ impl CodexQueue<CodexBin, SystemClock> {
     /// The real watcher. Exit 64 for an empty or multi-line thread, an empty
     /// prompt, or a Codex executable that cannot be found. A zero
     /// `check_after` turns the queue database look-ups off; `db` replaces
-    /// the database found with `queue_db`.
+    /// the database found with `queue_db`. `resume` adds `--resume` to each
+    /// call.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         name: &str,
         thread: &str,
@@ -441,6 +475,7 @@ impl CodexQueue<CodexBin, SystemClock> {
         prompt: Option<String>,
         check_after: Duration,
         db: Option<PathBuf>,
+        resume: bool,
         debug: bool,
     ) -> Result<Self> {
         let bin = bin.unwrap_or_else(|| DEFAULT_BIN.into());
@@ -454,7 +489,11 @@ impl CodexQueue<CodexBin, SystemClock> {
             name,
             thread,
             prompt,
-            CodexBin { bin, call: None },
+            CodexBin {
+                bin,
+                resume,
+                call: None,
+            },
             SystemClock,
             Box::new(io::stdout()),
         )
@@ -820,6 +859,52 @@ mod tests {
 
     use super::*;
     use crate::inbox::fake_clock::FakeClock;
+
+    #[test]
+    fn queue_args_add_resume_only_when_asked() {
+        assert_eq!(
+            queue_args("t1", "check", false),
+            ["queue", "--thread", "t1", "--message", "check"]
+        );
+        assert_eq!(
+            queue_args("t1", "check", true),
+            ["queue", "--thread", "t1", "--message", "check", "--resume"]
+        );
+    }
+
+    #[test]
+    fn resume_warning_is_the_other_output_of_a_queued_call() {
+        let queued = "Queued message q1 for thread t1.
+";
+        assert_eq!(resume_warning(queued, ""), None);
+        assert_eq!(
+            resume_warning(
+                queued, "
+  
+"
+            ),
+            None
+        );
+        assert_eq!(
+            resume_warning(
+                queued,
+                "Warning: could not resume
+
+"
+            ),
+            Some("Warning: could not resume")
+        );
+        assert_eq!(
+            resume_warning(
+                &format!(
+                    "Warning: could not resume
+{queued}"
+                ),
+                ""
+            ),
+            Some("Warning: could not resume")
+        );
+    }
 
     /// Records each call's thread and message. A call ends at its first
     /// poll, and the next `fail` calls fail; while `hang` is set, a call

@@ -62,10 +62,14 @@ fn watch_cmd(env: &Env, name: &str, mode: &str, flags: &[&str]) -> Command {
     c
 }
 
-/// One line per `codex` call: its arguments, in Debug form.
+/// One line per `codex` call: its arguments, in Debug form. A last line
+/// without its newline is still being written, so it is left out.
 fn calls(env: &Env) -> Vec<String> {
     fs::read_to_string(env.path("calls.txt"))
-        .map(|t| t.lines().map(str::to_owned).collect())
+        .map(|t| {
+            let done = t.rfind('\n').map_or("", |i| &t[..i]);
+            done.lines().map(str::to_owned).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -193,6 +197,57 @@ fn a_custom_prompt_replaces_the_default() {
     );
 }
 
+/// `--codex-resume` adds `--resume` after the other arguments.
+#[test]
+fn codex_resume_adds_resume_to_each_call() {
+    let env = Env::new();
+    env.send("a", "b", "task", SUBJECT, BODY);
+    let _w = Watcher::spawn(watch_cmd(
+        &env,
+        "b",
+        "ok",
+        &["--codex-prompt", "Run cq list --as b.", "--codex-resume"],
+    ));
+    assert!(wait_until(Duration::from_secs(10), || calls(&env).len() == 1));
+    assert_eq!(
+        calls(&env),
+        [format!(
+            "{:?}",
+            [
+                "queue",
+                "--thread",
+                THREAD,
+                "--message",
+                "Run cq list --as b.",
+                "--resume"
+            ]
+        )]
+    );
+}
+
+/// With `--codex-resume`, a call that queues the message but warns (for
+/// example that it could not resume the thread) shows the warning on the
+/// watcher's stderr; the call still counts as queued.
+#[test]
+fn codex_resume_shows_the_warning_of_a_queued_call() {
+    let env = Env::new();
+    env.send("a", "b", "task", SUBJECT, BODY);
+    let mut w = Watcher::spawn(watch_cmd(&env, "b", "warn", &["--codex-resume"]));
+    let log = w.line(Duration::from_secs(10)).expect("a log line");
+    assert!(log.contains("queued a check for 1 new message(s)"), "{log}");
+    let out = env.run(&["sleep", "--as", "b", "b"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(exit_code(&mut w, Duration::from_secs(10)), 7);
+    assert_eq!(calls(&env).len(), 1);
+    let err = w.stderr_text();
+    assert!(
+        err.contains(&format!(
+            "cq watch: codex queue queued the check with a warning (Warning: could not resume thread {THREAD} (synthetic))"
+        )),
+        "{err}"
+    );
+}
+
 /// A non-zero exit, or exit 0 without `Queued message`, is a failed try.
 #[test]
 fn a_failing_codex_is_tried_4_times_then_exits_9() {
@@ -233,6 +288,8 @@ fn bad_arguments_exit_64() {
         &["watch", "--as", "b", "--codex-check-seconds", "5"],
         &["watch", "--as", "b", "--debug"],
         &["watch", "--as", "b", "--codex-queue-db", "q.sqlite"],
+        &["watch", "--as", "b", "--codex-resume"],
+        &["watch", "--as", "b", "--to-inbox", "--codex-resume"],
         &["watch", "--as", "b", "--to-codex", " "],
         &[
             "watch",
