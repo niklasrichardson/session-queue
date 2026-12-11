@@ -837,6 +837,8 @@ fn a_claim_that_cannot_read_puts_the_message_back() {
 
     let env = Env::new();
     let id = env.send("a", "b", "task", "unreadable", "x");
+    let inbox_file = env.path(&format!("inbox/b/{id}.json"));
+    let arrived = fs::metadata(&inbox_file).unwrap().modified().unwrap();
     let blocker = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -852,6 +854,11 @@ fn a_claim_that_cannot_read_puts_the_message_back() {
     );
     assert_eq!(env.ids("inbox/b"), vec![id.clone()]);
     assert!(env.ids("inbox/b/.processing").is_empty());
+    // The arrival time is kept, so the watcher does not announce it again.
+    assert_eq!(
+        fs::metadata(&inbox_file).unwrap().modified().unwrap(),
+        arrived
+    );
     assert_eq!(code(&env.claim("b", &id)), 0);
 }
 

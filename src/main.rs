@@ -994,7 +994,10 @@ fn run(cmd: Cmd) -> Result<i32> {
             // and a duplicate.
             let _ = writeln!(io::stdout(), "{id}");
             if sleep::is_asleep(&root, &recipient) {
-                eprintln!("cq: {recipient} is asleep; wake it with /cq-start {recipient}");
+                let _ = writeln!(
+                    io::stderr(),
+                    "cq: {recipient} is asleep; wake it with /cq-start {recipient}"
+                );
             }
         }
         Cmd::Watch {
@@ -1208,7 +1211,7 @@ fn run(cmd: Cmd) -> Result<i32> {
                 report.reply_id.as_deref().unwrap_or("none")
             );
             if let Some(note) = report.note {
-                eprintln!("cq: {note}");
+                let _ = writeln!(io::stderr(), "cq: {note}");
             }
         }
         Cmd::List {

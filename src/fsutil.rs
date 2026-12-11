@@ -179,8 +179,13 @@ fn replace_durable(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Set a file's modified time to now.
 pub fn touch(path: &Path) -> io::Result<()> {
+    set_modified(path, SystemTime::now())
+}
+
+/// Set a file's modified time.
+pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
     let f = OpenOptions::new().write(true).open(path)?;
-    f.set_modified(SystemTime::now())
+    f.set_modified(time)
 }
 
 /// `touch`, retrying errors other than "not found".
