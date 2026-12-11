@@ -159,9 +159,13 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
     for entry in fs::read_dir(&jobs).map_err(|e| io("read dispatch records", e))? {
         let path = entry.map_err(|e| io("read dispatch record", e))?.path();
         if path.is_dir() {
-            let record: serde_json::Value = serde_json::from_str(&read(&path.join("state.json"))?)
-                .map_err(|e| CqError::error(format!("invalid dispatch state: {e}")))?;
-            if record["phase"] != "completed" {
+            // A missing or invalid state is unresolved too: refuse, as for
+            // any phase but completed.
+            let phase = fs::read_to_string(path.join("state.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .map(|record| record["phase"].clone());
+            if phase.is_none_or(|p| p != "completed") {
                 return Err(CqError::refused(format!(
                     "unresolved dispatch record {}; recover it before restarting",
                     path.display()

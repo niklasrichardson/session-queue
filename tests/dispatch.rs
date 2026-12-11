@@ -380,6 +380,30 @@ fn continuous_worker_handles_later_arrivals_and_pause_resume() {
     drop(worker); // No active task remains; release this test's worker lock.
 }
 
+/// Issue #129: a job folder without a readable, valid `state.json` is an
+/// unresolved dispatch record, so a restart is refused with exit 5, not 70.
+#[test]
+fn job_folder_without_a_valid_state_refuses_restart() {
+    for state in [None, Some("not json")] {
+        let env = Env::new();
+        let dir = env.path("dispatch/b/20261028T091000Z-a-0001");
+        fs::create_dir_all(&dir).unwrap();
+        if let Some(text) = state {
+            fs::write(dir.join("state.json"), text).unwrap();
+        }
+        let id = env.send("a", "b", "task", "review", "data");
+        let out = dispatch(&env, "ok");
+        assert_eq!(code(&out), 5, "{state:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("unresolved dispatch record"),
+            "{}",
+            stderr(&out)
+        );
+        assert!(env.path(&format!("inbox/b/{id}.json")).exists());
+        assert!(!env.path("calls.txt").exists());
+    }
+}
+
 #[test]
 fn existing_job_folder_does_not_claim_the_message() {
     let env = Env::new();
