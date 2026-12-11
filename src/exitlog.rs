@@ -30,10 +30,13 @@
 //! line. Watchers hold `watch-exits.log.lock` around the size check, the
 //! rename and the append, so two exits at once neither rotate twice nor
 //! lose a line, and nothing touches either file without it. The wait for it
-//! is short (`LOCK_WAIT`), because a console event leaves the process only a
-//! few seconds; after it the line is not written. A failed write goes to
-//! stderr and leaves the pid file, so the next watcher for the name logs the
-//! exit; the watcher's exit does not change.
+//! at exit is short (`LOCK_WAIT`), because a console event leaves the
+//! process only a few seconds; after it the line is not written. A line
+//! written at start, for a predecessor, waits longer (`START_LOCK_WAIT`):
+//! nothing limits the time there, and several watchers may start at once,
+//! for example after the computer resumes. A failed write goes to stderr
+//! and leaves the pid file, so the next watcher for the name logs the exit;
+//! the watcher's exit does not change.
 
 use std::fs::{self, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -51,8 +54,11 @@ use crate::timefmt::{self, rfc3339};
 
 /// The log is renamed to `.old` once it is larger than this.
 pub const MAX_BYTES: u64 = 1024 * 1024;
-/// The longest wait for the log's lock before a line is given up.
+/// The longest wait for the log's lock before an exit's own line is given
+/// up.
 const LOCK_WAIT: Duration = Duration::from_millis(500);
+/// The same for a line written at watcher start, for a predecessor.
+pub const START_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// The longest reason kept, in characters.
 const REASON_MAX: usize = 300;
 
@@ -94,14 +100,16 @@ impl Exit<'_> {
     }
 }
 
-/// Append one exit to `root`'s log. A failed write is reported on stderr.
-pub fn write(root: &Root, exit: &Exit) {
-    write_to(&root.watch_exits(), exit);
+/// Append a predecessor's exit to `root`'s log at watcher start, waiting
+/// up to `START_LOCK_WAIT` for the lock. A failed write is reported on
+/// stderr.
+pub fn write_at_start(root: &Root, exit: &Exit) {
+    write_to(&root.watch_exits(), exit, START_LOCK_WAIT);
 }
 
 /// True when the line was written.
-fn write_to(path: &Path, exit: &Exit) -> bool {
-    match append(path, &exit.line()) {
+fn write_to(path: &Path, exit: &Exit, wait: Duration) -> bool {
+    match append_with(path, &exit.line(), MAX_BYTES, wait) {
         Ok(()) => true,
         Err(e) => {
             let _ = writeln!(
@@ -257,6 +265,7 @@ fn log_once(code: Option<i32>, signal: Option<&str>, reason: &str) -> bool {
             signal,
             reason,
         },
+        LOCK_WAIT,
     );
     if written && fs::read_to_string(&r.pid_file).is_ok_and(|s| s.trim() == r.pid.to_string()) {
         let _ = fs::remove_file(&r.pid_file);

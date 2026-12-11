@@ -274,6 +274,177 @@ fn single_watcher_and_takeover() {
     assert_eq!(event_id(&lines[0]), id);
 }
 
+/// A `--takeover` that starts while the first watcher is still starting
+/// stops it. Here the first watcher waits for the exit log's lock to log a
+/// dead predecessor, which is where its pid file was not yet written
+/// (#128).
+#[test]
+fn takeover_stops_a_watcher_that_is_still_starting() {
+    use std::process::Stdio;
+
+    let env = Env::new();
+    let mut dead = env
+        .cmd(&["--version"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_pid = dead.id();
+    dead.wait().unwrap();
+    fs::create_dir_all(env.path("heartbeat")).unwrap();
+    fs::write(
+        env.path("heartbeat/b.pid"),
+        format!(
+            "{dead_pid}
+"
+        ),
+    )
+    .unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(env.path("watch-exits.log.lock"))
+        .unwrap();
+    held.try_lock().unwrap();
+
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
+    assert!(wait_until(Duration::from_secs(10), || env
+        .path("heartbeat/b.lock")
+        .is_file()));
+    std::thread::sleep(Duration::from_millis(500));
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        drop(held);
+    });
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(10)),
+        "--takeover stopped the starting watcher"
+    );
+    // Reap it: on macOS and Linux an unreaped child stays a zombie, which
+    // `kill(pid, 0)` still finds, so `--takeover` would wait 5 seconds.
+    first.child.wait().unwrap();
+    assert!(wait_until(Duration::from_secs(10), || env
+        .pid_of_watcher("b")
+        == Some(second.child.id())));
+    release.join().unwrap();
+    let first_pid = first.child.id();
+    assert!(wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(env.path("watch-exits.log")).is_ok_and(|log| {
+            log.contains(&format!(
+                " pid={first_pid} mode=unknown version={} reason=\"stopped by --takeover",
+                env!("CARGO_PKG_VERSION")
+            ))
+        })
+    }));
+}
+
+/// The watcher records its start token. A process whose token is another
+/// has a reused ID, here faked by changing the recorded token. `--takeover`
+/// leaves that process running and exits 5 (#90).
+#[test]
+fn takeover_leaves_a_process_with_another_start_token() {
+    let env = Env::new();
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let first_pid = first.child.id();
+    assert_eq!(env.pid_of_watcher("b"), Some(first_pid));
+    let record_path = env.path("heartbeat/b.watcher");
+    let record = fs::read_to_string(&record_path).unwrap();
+    let token = record
+        .lines()
+        .find_map(|l| l.strip_prefix("started="))
+        .expect("a started line");
+    let other = token.parse::<u64>().unwrap() + 1;
+    fs::write(
+        &record_path,
+        record.replace(&format!("started={token}"), &format!("started={other}")),
+    )
+    .unwrap();
+
+    let out = env.run(
+        &["watch", "--as", "b", "--takeover", "--max-seconds", "5"],
+        None,
+    );
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("still holds the lock"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        first.child.try_wait().unwrap().is_none(),
+        "first watcher still runs"
+    );
+    assert_eq!(env.pid_of_watcher("b"), Some(first_pid));
+}
+
+/// A pid file that names another program (a dead watcher's ID, reused) does
+/// not end `--takeover` at once: once the pid file names the watcher that
+/// holds the lock, it is stopped.
+#[test]
+fn takeover_reads_the_pid_file_again_after_another_program() {
+    let env = Env::new();
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let pid_file = env.path("heartbeat/b.pid");
+    let first_pid = fs::read_to_string(&pid_file).unwrap();
+    // The test binary is not a `cq` executable.
+    fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
+    let restore = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        fs::write(&pid_file, first_pid).unwrap();
+    });
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(10)),
+        "--takeover stopped the first watcher"
+    );
+    // Reap it: on macOS and Linux an unreaped child stays a zombie, which
+    // `kill(pid, 0)` still finds, so `--takeover` would wait 5 seconds.
+    first.child.wait().unwrap();
+    restore.join().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || env
+        .pid_of_watcher("b")
+        == Some(second.child.id())));
+}
+
+/// A pid file that names a process other than the one in the watcher
+/// record (a dead watcher's ID, reused by another name's `cq`, while the
+/// holder has written its record but not yet its pid file): `--takeover`
+/// leaves that process and reads the pid file again.
+#[test]
+fn takeover_leaves_a_pid_that_the_record_does_not_name() {
+    let env = Env::new();
+    let mut other = env.watch("c", &["--max-seconds", "60"]);
+    ready(&env, "c");
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let pid_file = env.path("heartbeat/b.pid");
+    let first_pid = fs::read_to_string(&pid_file).unwrap();
+    fs::write(&pid_file, format!("{}\n", other.child.id())).unwrap();
+    let restore = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        fs::write(&pid_file, first_pid).unwrap();
+    });
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(10)),
+        "--takeover stopped the first watcher"
+    );
+    // Reap it: on macOS and Linux an unreaped child stays a zombie, which
+    // `kill(pid, 0)` still finds, so `--takeover` would wait 5 seconds.
+    first.child.wait().unwrap();
+    restore.join().unwrap();
+    assert!(wait_until(Duration::from_secs(5), || env
+        .pid_of_watcher("b")
+        == Some(second.child.id())));
+    assert!(
+        other.child.try_wait().unwrap().is_none(),
+        "c's watcher still runs"
+    );
+}
+
 /// An install renames the live `cq` executable and copies the new one in.
 /// `--takeover` still stops a watcher that runs from the renamed file.
 #[test]

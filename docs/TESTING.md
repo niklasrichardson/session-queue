@@ -15,6 +15,17 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Watcher start, stop and takeover on Windows, 11 December 2026
+
+Issues [#88](https://github.com/niklasrichardson/session-queue/issues/88), [#90](https://github.com/niklasrichardson/session-queue/issues/90), [#117](https://github.com/niklasrichardson/session-queue/issues/117) and [#128](https://github.com/niklasrichardson/session-queue/issues/128). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (538 tests with cq-top, 0 failed, 1 ignored). Nothing was run live. Each new test failed before its fix.
+
+- Unit test in `src/watch.rs`: a start line for an old watcher is written when another holder keeps the exit log's lock for 1.5 seconds (#117).
+- `tests/watcher.rs`: a `--takeover` that starts while the first watcher waits for the exit log's lock stops the first watcher, and the log gets its `stopped by --takeover` line (#128).
+- Unit test in `src/watch.rs`: the pid file still names the watcher while its sink posts the last lines, and is gone after the exit line (#88).
+- `tests/watcher.rs`: the watcher record has a `started=` line; with that token changed, `--takeover` leaves the watcher running and exits 5 (#90). A pid file that names the test program (not `cq`) for 1 second, then the watcher again: `--takeover` stops the watcher. Unit tests in `src/platform.rs`: this process has a start token that does not change; only a known, different token counts as a reused ID. A pid file that names another name's watcher while the record names the holder: `--takeover` leaves that watcher and stops the holder once the pid file names it. Unit tests in `src/record.rs`: the `started` line round-trips; a failed record write removes the old record.
+
+Not verified: the start token on macOS and Linux. That code was not compiled here; Linux CI builds and tests it.
+
 ## Four fixes from code reviews on Windows, 11 December 2026
 
 cq 1.18.1: issues [#127](https://github.com/niklasrichardson/session-queue/issues/127), [#91](https://github.com/niklasrichardson/session-queue/issues/91), [#92](https://github.com/niklasrichardson/session-queue/issues/92) and [#93](https://github.com/niklasrichardson/session-queue/issues/93). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (529 tests with cq-top, 0 failed, 1 ignored). Each new test failed before its fix. Nothing was run live.

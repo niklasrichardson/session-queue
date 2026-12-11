@@ -5,11 +5,17 @@
 //! ```text
 //! pid=4242
 //! version=1.11.0
+//! started=134085036001234567
 //! socket=\\.\pipe\claude-code-inbox-...
 //! token-sha256=3f1c0a9be2d47e65
 //! ```
 //!
 //! `pid` and `version` are those of the process that wrote the file.
+//! `started` is its start token (see `platform::start_token`), where the
+//! system gives one: `--takeover` stops the process in the pid file only
+//! while its start token is this one, so a process that got a dead
+//! watcher's ID is left alone. A record without it (an older `cq`) leaves
+//! only the executable name check.
 //! `socket` and `token-sha256` are written by `cq watch --to-inbox` only:
 //! the inbox address it posts to, and the first 16 hex digits of the
 //! SHA-256 of the token it sends. The token itself is never written.
@@ -76,6 +82,8 @@ pub struct Record {
     pub pid: u32,
     /// `None` for a record without a version line.
     pub version: Option<String>,
+    /// The process's start token; `None` when unknown.
+    pub started: Option<u64>,
     /// `None` for a watcher that does not post to an inbox.
     pub target: Option<Target>,
     /// `cq watch --to-agy-session`: the conversation it wakes and the
@@ -96,6 +104,7 @@ impl Record {
         Self {
             pid: std::process::id(),
             version: Some(VERSION.to_owned()),
+            started: crate::platform::start_token(std::process::id()),
             target,
             session: None,
         }
@@ -105,6 +114,9 @@ impl Record {
         let mut s = format!("pid={}\n", self.pid);
         if let Some(v) = &self.version {
             s.push_str(&format!("version={v}\n"));
+        }
+        if let Some(t) = self.started {
+            s.push_str(&format!("started={t}\n"));
         }
         // A line break in the address would end the line early: such a
         // target is left out, and reads as unknown.
@@ -133,6 +145,7 @@ impl Record {
     pub fn parse(text: &str) -> Option<Self> {
         let mut pid = None;
         let mut version = None;
+        let mut started = None;
         let mut socket = None;
         let mut hash = None;
         let mut conversation = None;
@@ -146,6 +159,7 @@ impl Record {
                 "version" => {
                     version = Some(value.trim().to_owned()).filter(|v| is_version_text(v));
                 }
+                "started" => started = value.trim().parse::<u64>().ok(),
                 "socket" => socket = Some(value.to_owned()),
                 "token-sha256" => hash = Some(value.trim().to_owned()),
                 "conversation" => conversation = Some(value.trim().to_owned()),
@@ -170,6 +184,7 @@ impl Record {
         Some(Self {
             pid: pid?,
             version,
+            started,
             target,
             session,
         })
@@ -186,10 +201,23 @@ impl Record {
 
     /// The record of `name`'s watcher, if it names `pid`.
     pub fn read_for(root: &Root, name: &str, pid: u32) -> Option<Self> {
+        Self::read(root, name).filter(|r| r.pid == pid)
+    }
+
+    /// The record of `name`'s watcher, whichever process it names.
+    pub fn read(root: &Root, name: &str) -> Option<Self> {
         fs::read_to_string(root.watcher_record(name))
             .ok()
             .and_then(|t| Self::parse(&t))
-            .filter(|r| r.pid == pid)
+    }
+
+    /// Write the record of this process for `name`. When that fails, remove
+    /// the old one, so that its start token cannot stand for this process
+    /// (see `watch::take_lock`). An error when the write failed.
+    pub fn write_or_remove(&self, root: &Root, name: &str) -> io::Result<()> {
+        self.write(root, name).inspect_err(|_| {
+            let _ = fs::remove_file(root.watcher_record(name));
+        })
     }
 }
 
@@ -251,6 +279,7 @@ mod tests {
         let rec = Record {
             pid: 4242,
             version: Some(VERSION.to_owned()),
+            started: Some(134_085_036_001_234_567),
             target: Some(target(r"\\.\pipe\inbox-1", "secret-token-123")),
             session: None,
         };
@@ -268,6 +297,7 @@ mod tests {
         let rec = Record {
             pid: 4242,
             version: Some(VERSION.to_owned()),
+            started: None,
             target: None,
             session: Some(SessionTarget {
                 conversation: "conv-1".into(),
@@ -314,6 +344,7 @@ mod tests {
         let rec = |t: Option<Target>, v: &str| Record {
             pid: 1,
             version: Some(v.to_owned()),
+            started: None,
             target: t,
             session: None,
         };
@@ -333,5 +364,23 @@ mod tests {
         assert!(restart_reason(None, Some(&here)).is_some());
         assert!(restart_reason(Some(&rec(None, VERSION)), Some(&here)).is_some());
         assert!(restart_reason(Some(&good), None).is_some());
+    }
+
+    /// A record that cannot be written leaves no older record behind, whose
+    /// start token would make `--takeover` leave this process.
+    #[test]
+    fn a_failed_write_removes_the_old_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        root.ensure_session_dirs("worker-a").unwrap();
+        fs::write(root.watcher_record("worker-a"), "pid=1\nstarted=5\n").unwrap();
+        fs::remove_dir_all(root.tmp()).unwrap();
+        assert!(
+            Record::this_process(None)
+                .write_or_remove(&root, "worker-a")
+                .is_err()
+        );
+        assert!(!root.watcher_record("worker-a").exists());
     }
 }

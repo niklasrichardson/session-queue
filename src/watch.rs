@@ -240,13 +240,13 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
     let (_lock, took_over) = take_lock(root, name, opts.takeover)?;
     let pid = std::process::id();
     let exits = exitlog::Guard::arm(root, name, opts.mode);
-    log_predecessor(root, name, pid, took_over);
+    let predecessor = Predecessor::read(root, name, pid, took_over);
     // Before the pid file, so a reader that finds this PID finds its record.
     // Without it, session-start asks for a restart, so a failure only costs
     // one.
     let mut record = Record::this_process(opts.target.clone());
     record.session = opts.session.clone();
-    if let Err(e) = record.write(root, name) {
+    if let Err(e) = record.write_or_remove(root, name) {
         eprintln!("cq watch: could not record the watcher for {name}: {e}");
     }
     let pid_file = root.pid_file(name);
@@ -254,6 +254,11 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         let e = CqError::io(format!("write {}", pid_file.display()), e);
         exits.finish(e.code, None, &format!("error: {e}"));
         return Err(e);
+    }
+    // After the pid file, which a `--takeover` that starts meanwhile needs
+    // to find this watcher: this line can wait seconds for the log's lock.
+    if let Some(p) = predecessor {
+        p.log(root, name);
     }
     if let Some(key) = &opts.member_key {
         // The queue still works without the record; only a rejoin after
@@ -446,8 +451,6 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         .starts_with(SIGNAL_REASON)
         .then(platform::signal_name)
         .flatten();
-    // Before `stopped`, which can take seconds of retries.
-    exits.finish(code, signal, &reason);
     // The last lines go out only now; save them once they are delivered.
     if out.stopped(&reason, ended) {
         if reported != saved {
@@ -457,6 +460,10 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             save_marker(root, &root.lock_alerts(name), &lock_alerts);
         }
     }
+    // After `stopped`, which can take seconds of retries: until then the
+    // pid file stays, so `cq status` and `--takeover` find this watcher. One
+    // stopped meanwhile is logged by the watcher that took over.
+    exits.finish(code, signal, &reason);
     // Ignore a failed write: stderr may be the same closed pipe as stdout.
     let _ = writeln!(io::stderr(), "cq watch: exiting: {reason}");
     Ok(ended)
@@ -532,17 +539,40 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
             "a watcher or dispatcher for {name} is already running ({old_text}); use --takeover to replace it"
         )));
     }
-    if let Some(p) = old.filter(|p| *p != std::process::id()) {
-        platform::terminate(p)?;
-    }
+    // The holder may not have written its pid file yet when it was read,
+    // so read it again while waiting, and stop each new process it names.
+    // A process that may not be stopped (another program with a reused ID)
+    // is reported only if the lock is still held at the end.
+    let me = std::process::id();
+    let mut tried = None;
+    let mut refused = None;
     let until = Instant::now() + TAKEOVER_WAIT;
     loop {
+        if let Some(p) = read_pid(root, name).filter(|p| *p != me && tried != Some(*p)) {
+            // A record that names another process belongs to a holder that
+            // has not written its pid file yet: `p` is a dead watcher's ID,
+            // maybe reused. Read again on the next pass. Without a record
+            // (an older `cq`), only the name is checked.
+            match Record::read(root, name) {
+                Some(r) if r.pid != p => {}
+                record => {
+                    tried = Some(p);
+                    let recorded = record.and_then(|r| r.started);
+                    if let Err(e) = platform::terminate(p, recorded) {
+                        refused = Some(e);
+                    }
+                }
+            }
+        }
         match file.try_lock() {
             Ok(()) => return Ok((file, true)),
             Err(TryLockError::WouldBlock) if Instant::now() < until => {
                 sleep(Duration::from_millis(100));
             }
             Err(TryLockError::WouldBlock) => {
+                if let Some(e) = refused {
+                    return Err(e);
+                }
                 return Err(CqError::refused(format!(
                     "--takeover: the old watcher for {name} ({old_text}) still holds the lock after {}s",
                     TAKEOVER_WAIT.as_secs()
@@ -660,38 +690,54 @@ fn last_beat(root: &Root, name: &str) -> Option<jiff::Timestamp> {
         .or_else(|| fsutil::modified(&path).and_then(timefmt::from_system_time))
 }
 
-/// Called once the lock is held, before the pid file is written. Every exit
-/// that writes its line removes the pid file (see `exitlog`), so one that
-/// still names another process belongs to a holder that never wrote its
-/// exit line: write the line for it. Holding the lock proves that the holder
-/// is gone.
-fn log_predecessor(root: &Root, name: &str, pid: u32, took_over: bool) {
-    let Some(old) = read_pid(root, name).filter(|p| *p != pid) else {
-        return;
-    };
-    let reason = if took_over {
-        format!("stopped by --takeover from PID {pid}")
-    } else {
-        let beat = last_beat(root, name).map_or_else(|| "none".to_owned(), rfc3339);
-        format!(
-            "previous watcher ended without logging (last heartbeat {beat}); found by PID {pid}"
-        )
-    };
-    // Read before this watcher writes its own record.
-    let version = Record::read_for(root, name, old).and_then(|r| r.version);
-    exitlog::write(
-        root,
-        &Exit {
-            name,
+/// A holder of the lock that never wrote its exit line. Every exit that
+/// writes its line removes the pid file (see `exitlog`), so one that still
+/// names another process once the lock is held belongs to such a holder.
+/// Holding the lock proves that the holder is gone.
+struct Predecessor {
+    pid: u32,
+    mode: Option<members::Mode>,
+    version: Option<String>,
+    reason: String,
+}
+
+impl Predecessor {
+    /// Read once the lock is held, before this watcher writes its own
+    /// record, pid file and session.
+    fn read(root: &Root, name: &str, pid: u32, took_over: bool) -> Option<Self> {
+        let old = read_pid(root, name).filter(|p| *p != pid)?;
+        let reason = if took_over {
+            format!("stopped by --takeover from PID {pid}")
+        } else {
+            let beat = last_beat(root, name).map_or_else(|| "none".to_owned(), rfc3339);
+            format!(
+                "previous watcher ended without logging (last heartbeat {beat}); found by PID {pid}"
+            )
+        };
+        Some(Self {
             pid: old,
-            // Read before this watcher records its own session.
             mode: members::mode_of_name(root, name),
-            version: version.as_deref(),
-            code: None,
-            signal: None,
-            reason: &reason,
-        },
-    );
+            version: Record::read_for(root, name, old).and_then(|r| r.version),
+            reason,
+        })
+    }
+
+    /// Write its exit line. This can wait for the log's lock (see
+    /// `exitlog::write_at_start`).
+    fn log(&self, root: &Root, name: &str) {
+        exitlog::write_at_start(
+            root,
+            &Exit {
+                name,
+                pid: self.pid,
+                mode: self.mode,
+                version: self.version.as_deref(),
+                code: None,
+                signal: None,
+                reason: &self.reason,
+            },
+        );
+    }
 }
 
 /// Any change in the inbox triggers a scan; the scan decides what is new.
@@ -908,6 +954,14 @@ mod tests {
     use super::*;
     use crate::idle::{IdleCheck, Marked, StopInput, mark_turn_end};
 
+    /// What a start as `pid` does about the old pid file, without
+    /// `--takeover`.
+    fn log_predecessor(root: &Root, name: &str, pid: u32) {
+        if let Some(p) = Predecessor::read(root, name, pid, false) {
+            p.log(root, name);
+        }
+    }
+
     /// A root where `worker-a` is listed, and Stop hook input with its
     /// transcript.
     fn listed() -> (tempfile::TempDir, Root, StopInput) {
@@ -1037,7 +1091,7 @@ mod tests {
             fs::write(root.pid_file("worker-a"), format!("{pid}\n")).unwrap();
             exitlog::Guard::arm(root, "worker-a", members::Mode::Inbox)
         };
-        let restart = |root: &Root| log_predecessor(root, "worker-a", pid + 1, false);
+        let restart = |root: &Root| log_predecessor(root, "worker-a", pid + 1);
 
         let guard = start(&root);
         exitlog::signalled("CTRL_CLOSE_EVENT");
@@ -1063,5 +1117,88 @@ mod tests {
             [r#""console event CTRL_CLOSE_EVENT""#, r#""panicked""#],
             "{log}"
         );
+    }
+
+    /// Several watchers that start at once can hold the log's lock for
+    /// longer than an exit may wait. A start line still goes in once the
+    /// lock is free (#117).
+    #[test]
+    fn a_start_line_waits_for_a_busy_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        root.ensure_session_dirs("worker-a").unwrap();
+        let old = std::process::id() + 1;
+        fs::write(
+            root.pid_file("worker-a"),
+            format!(
+                "{old}
+"
+            ),
+        )
+        .unwrap();
+        let held = fsutil::open_lock_file(&exitlog::lock_path(&root.watch_exits())).unwrap();
+        held.try_lock().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                sleep(Duration::from_millis(1500));
+                held.unlock().unwrap();
+            });
+            log_predecessor(&root, "worker-a", std::process::id());
+        });
+        let log = fs::read_to_string(root.watch_exits()).unwrap();
+        assert!(log.contains(&format!(" pid={old} ")), "{log}");
+        assert!(
+            log.contains("previous watcher ended without logging"),
+            "{log}"
+        );
+    }
+
+    /// A sink that records, when the watcher stops, whether its pid file
+    /// still names this process.
+    struct Stopping<'a> {
+        pid_file: &'a Path,
+        had_pid_file: Option<bool>,
+    }
+
+    impl Sink for Stopping<'_> {
+        fn line(&mut self, _line: &str) -> io::Result<()> {
+            Ok(())
+        }
+        fn stopped(&mut self, _reason: &str, _ended: Ended) -> bool {
+            let mine = fs::read_to_string(self.pid_file)
+                .is_ok_and(|s| s.trim() == std::process::id().to_string());
+            self.had_pid_file = Some(mine);
+            true
+        }
+        fn failed(&mut self, e: io::Error) -> Result<String> {
+            Err(CqError::io("stopping sink", e))
+        }
+    }
+
+    /// The pid file stays while the last lines go out, so `cq status` and
+    /// `--takeover` still find the watcher. It goes once the exit line is
+    /// written (#88).
+    #[test]
+    fn the_pid_file_stays_until_the_last_lines_are_out() {
+        let _serial = exitlog::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let pid_file = root.pid_file("worker-a");
+        let mut sink = Stopping {
+            pid_file: &pid_file,
+            had_pid_file: None,
+        };
+        let mut opts = WatchOptions::new("worker-a");
+        opts.max_seconds = Some(0);
+        opts.fs_events = false;
+        assert_eq!(watch(&root, &opts, &mut sink).unwrap(), Ended::Normal);
+        assert_eq!(sink.had_pid_file, Some(true));
+        assert!(!pid_file.exists());
+        let log = fs::read_to_string(root.watch_exits()).unwrap();
+        assert!(log.contains("reason=\"--max-seconds 0 reached\""), "{log}");
     }
 }
