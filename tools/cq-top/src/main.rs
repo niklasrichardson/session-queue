@@ -286,7 +286,23 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &root, &limits);
     ratatui::restore();
-    result
+    if let Err(e) = result {
+        eprintln!("cq-top: {e}");
+        std::process::exit(EXIT_ERROR);
+    }
+    Ok(())
+}
+
+/// An error once a collector thread has stopped. A panic there has already left raw mode
+/// and the alternate screen (ratatui's panic hook), so drawing on would garble the
+/// terminal, and the session data would stay at the last scan.
+fn check_collector(collector: &sessions::Collector) -> std::io::Result<()> {
+    match collector.stopped() {
+        Some(name) => Err(std::io::Error::other(format!(
+            "the {name} thread stopped unexpectedly; see the message above"
+        ))),
+        None => Ok(()),
+    }
 }
 
 fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std::io::Result<()> {
@@ -298,6 +314,7 @@ fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std:
     loop {
         let mut snap = snapshot(root, &mut beats, limits);
         snap.sessions = collector.latest();
+        check_collector(&collector)?;
         terminal.draw(|f| draw(f, root.path(), &snap, show_bodies, screen, &THEMES[theme]))?;
         if event::poll(Duration::from_millis(500))?
             && let Event::Key(k) = event::read()?
@@ -1141,6 +1158,29 @@ mod tests {
         let sent: Vec<_> = s.window.iter().map(|m| m.ts).collect();
         assert_eq!(sent, [parse_ts("20261027T112500Z").unwrap()]);
         assert_eq!(slices(&s, 12).iter().sum::<u64>(), 1);
+    }
+
+    #[test]
+    fn a_stopped_collector_thread_ends_the_live_view() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // Runs until the test ends.
+        let alive = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let collector = sessions::test_collector(vec![("session scan", alive)]);
+        assert!(check_collector(&collector).is_ok());
+
+        let dead = std::thread::spawn(|| panic!("a test panic in a collector thread"));
+        while !dead.is_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let collector = sessions::test_collector(vec![("git", dead)]);
+        let e = check_collector(&collector).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "the git thread stopped unexpectedly; see the message above"
+        );
+        drop(tx);
     }
 
     #[test]

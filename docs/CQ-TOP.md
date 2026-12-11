@@ -183,6 +183,7 @@ The rule is `own_owner` and `owners` in `tools/cq-top/src/sessions.rs`. The Code
 
 - A background thread scans every 3 seconds. A key press never waits for a scan. The first scan reads today's transcripts and takes a few seconds. After that, a scan took 90 to 410 ms on the test computer (12 sessions, 32 cores). Reading the process list takes about 80 ms of that.
 - Another background thread runs `git` at most once every 60 seconds for each folder, with `GIT_OPTIONAL_LOCKS=0` so that `git status` does not write the index.
+- If a background thread stops because of a fault (a panic), `cq-top` does not go on with old session data. It leaves the full-screen view, prints the panic message and which thread stopped, and exits with code 70.
 
 ### Privacy
 
