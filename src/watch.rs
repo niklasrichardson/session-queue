@@ -679,7 +679,7 @@ fn log_predecessor(root: &Root, name: &str, pid: u32, took_over: bool) {
     };
     // Read before this watcher writes its own record.
     let version = Record::read_for(root, name, old).and_then(|r| r.version);
-    exitlog::write(
+    exitlog::write_at_start(
         root,
         &Exit {
             name,
@@ -1061,6 +1061,41 @@ mod tests {
         assert_eq!(
             reasons,
             [r#""console event CTRL_CLOSE_EVENT""#, r#""panicked""#],
+            "{log}"
+        );
+    }
+
+    /// Several watchers that start at once can hold the log's lock for
+    /// longer than an exit may wait. A start line still goes in once the
+    /// lock is free (#117).
+    #[test]
+    fn a_start_line_waits_for_a_busy_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        root.ensure_session_dirs("worker-a").unwrap();
+        let old = std::process::id() + 1;
+        fs::write(
+            root.pid_file("worker-a"),
+            format!(
+                "{old}
+"
+            ),
+        )
+        .unwrap();
+        let held = fsutil::open_lock_file(&exitlog::lock_path(&root.watch_exits())).unwrap();
+        held.try_lock().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                sleep(Duration::from_millis(1500));
+                held.unlock().unwrap();
+            });
+            log_predecessor(&root, "worker-a", std::process::id(), false);
+        });
+        let log = fs::read_to_string(root.watch_exits()).unwrap();
+        assert!(log.contains(&format!(" pid={old} ")), "{log}");
+        assert!(
+            log.contains("previous watcher ended without logging"),
             "{log}"
         );
     }
