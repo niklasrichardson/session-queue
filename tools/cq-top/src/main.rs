@@ -241,7 +241,7 @@ fn main() -> std::io::Result<()> {
              \x20                    sessions.html, flow.html, rejected.html) to DIR, then exit\n\
              --report PATH        write an HTML analysis of the queue's history, then exit: to\n\
              \x20                    PATH when it ends in .html or .htm, else to\n\
-             \x20                    PATH/cq-report-YYYYMMDD-HHMM.html (UK time)\n\
+             \x20                    PATH/cq-report-YYYYMMDD-HHMM.html (local time)\n\
              None may point inside the queue root. Message bodies are never exported, and the\n\
              report shows no subjects either."
         );
@@ -286,10 +286,27 @@ fn main() -> std::io::Result<()> {
     let mut terminal = ratatui::init();
     let result = run(&mut terminal, &root, &limits);
     ratatui::restore();
-    result
+    // Other I/O errors (drawing, reading keys) keep Rust's default: `Error: ...`, exit 1.
+    if let Some(name) = result? {
+        eprintln!("cq-top: {}", stopped_message(name));
+        std::process::exit(EXIT_ERROR);
+    }
+    Ok(())
 }
 
-fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std::io::Result<()> {
+/// Why the live view ended after the collector thread `name` stopped. A panic there has
+/// already left raw mode and the alternate screen (ratatui's panic hook), so drawing on
+/// would garble the terminal, and the session data would stay at the last scan.
+fn stopped_message(name: &str) -> String {
+    format!("the {name} thread stopped unexpectedly; see the message above")
+}
+
+/// Runs the live view until the user quits (`None`) or a collector thread stops (its name).
+fn run(
+    terminal: &mut DefaultTerminal,
+    root: &cq::Root,
+    limits: &Limits,
+) -> std::io::Result<Option<&'static str>> {
     let mut show_bodies = false;
     let (mut screen, mut theme) = load_view();
     let mut beats = Beats::new();
@@ -298,6 +315,9 @@ fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std:
     loop {
         let mut snap = snapshot(root, &mut beats, limits);
         snap.sessions = collector.latest();
+        if let Some(name) = collector.stopped() {
+            return Ok(Some(name));
+        }
         terminal.draw(|f| draw(f, root.path(), &snap, show_bodies, screen, &THEMES[theme]))?;
         if event::poll(Duration::from_millis(500))?
             && let Event::Key(k) = event::read()?
@@ -306,8 +326,10 @@ fn run(terminal: &mut DefaultTerminal, root: &cq::Root, limits: &Limits) -> std:
                 continue;
             }
             match k.code {
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
-                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => return Ok(()),
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(None),
+                KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(None);
+                }
                 KeyCode::Char('b') => show_bodies = !show_bodies,
                 KeyCode::Char('t') => theme = (theme + 1) % THEMES.len(),
                 KeyCode::Tab | KeyCode::Right => screen = screen.next(),
@@ -523,7 +545,7 @@ fn export(
         .as_deref()
         .map(|p| Target::of("--html", p, "dashboard.html"))
         .transpose()?;
-    let report_name = format!("cq-report-{}.html", html::uk_stamp(now));
+    let report_name = format!("cq-report-{}.html", html::local_stamp(now));
     let report = e
         .report
         .as_deref()
@@ -828,17 +850,30 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
     let mut sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut folders: BTreeMap<String, String> = BTreeMap::new();
     let mut modes: BTreeMap<String, Mode> = BTreeMap::new();
+    // Two records can name one session for a moment (or after a failed delete): the one
+    // with the newest time stamp (line 2) wins, then the greatest key, never `read_dir` order.
+    let mut newest: BTreeMap<String, (Option<i64>, String)> = BTreeMap::new();
     for e in fs::read_dir(root.members()).into_iter().flatten().flatten() {
         if let Ok(t) = fs::read_to_string(e.path())
             && let Some(name) = t.lines().next()
         {
             let name = name.trim().to_string();
+            let key = e.file_name().to_string_lossy().into_owned();
+            let stamp = t.lines().nth(1).and_then(|l| parse_ts(l.trim()));
+            if newest
+                .get(&name)
+                .is_some_and(|best| *best >= (stamp, key.clone()))
+            {
+                continue;
+            }
+            newest.insert(name.clone(), (stamp, key.clone()));
+            folders.remove(&name);
             if let Some(dir) = t.lines().nth(2).map(str::trim).filter(|d| !d.is_empty()) {
                 folders.insert(name.clone(), sessions::folder_key(Path::new(dir)));
             }
             let mode = Mode::parse(t.lines().nth(3));
             modes.insert(name.clone(), mode);
-            sessions.insert(name, e.file_name().to_string_lossy().into_owned());
+            sessions.insert(name, key);
         }
     }
     let asleep = cq::sleep::asleep(root);
@@ -940,10 +975,13 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
         }
     }
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    // The file time is a cheap first filter; the send time decides, so an old message
+    // finished in the last hour is not "last hour" traffic.
     let mut window: Vec<Msg> = files
         .iter()
         .filter(|f| f.1 >= now - WINDOW_SECS)
         .filter_map(|(p, m, b)| read_msg(p, *m, b))
+        .filter(|m| m.ts >= now - WINDOW_SECS)
         .collect();
     // Dead messages are already in `files`; queued and claimed ones count only when sent
     // within the window, so an old stuck message is not "last hour" traffic.
@@ -1110,6 +1148,44 @@ mod tests {
         assert_eq!(s.in_flight.len(), 3);
         assert_eq!(s.window.len(), 2);
         assert!(s.window.iter().all(|m| m.ts >= NOW - WINDOW_SECS));
+    }
+
+    #[test]
+    fn window_skips_old_messages_finished_in_the_last_hour() {
+        let (_dir, root) = temp_queue();
+        // Sent 3 hours before NOW; the files are written now, so their times are recent.
+        put(&root.done("w1"), "20261027T083000Z-lead-0001", "task");
+        put(&root.rejected("w1"), "20261027T083001Z-lead-0002", "task");
+        put(&root.done("w1"), "20261027T112500Z-lead-0003", "task");
+
+        let s = snap(&root, &mut Beats::new());
+        assert_eq!(s.recent.len(), 3);
+        let sent: Vec<_> = s.window.iter().map(|m| m.ts).collect();
+        assert_eq!(sent, [parse_ts("20261027T112500Z").unwrap()]);
+        assert_eq!(slices(&s, 12).iter().sum::<u64>(), 1);
+    }
+
+    #[test]
+    fn a_stopped_collector_thread_ends_the_live_view() {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // Runs until the test ends.
+        let alive = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let collector = sessions::test_collector(vec![("session scan", alive)]);
+        assert_eq!(collector.stopped(), None);
+
+        let dead = std::thread::spawn(|| panic!("a test panic in a collector thread"));
+        while !dead.is_finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let collector = sessions::test_collector(vec![("git", dead)]);
+        assert_eq!(collector.stopped(), Some("git"));
+        assert_eq!(
+            stopped_message("git"),
+            "the git thread stopped unexpectedly; see the message above"
+        );
+        drop(tx);
     }
 
     #[test]
@@ -1789,6 +1865,25 @@ mod tests {
         assert_eq!(json_files(&root.inbox("w1")).len(), 1);
     }
 
+    /// Any session can set `tz_label` in `config.toml`, so both pages escape it.
+    #[test]
+    fn exports_escape_the_time_zone_label() {
+        let label = "<script src=//a>A&B";
+        html::TEST_LABEL.with(|l| *l.borrow_mut() = Some(label.into()));
+        let (_dir, root) = temp_queue();
+        put(&root.done("w1"), "20261027T112500Z-lead-0001", "task");
+        let pages = [
+            html::dashboard(Path::new("/queue"), &sample()),
+            report::page(&root, NOW),
+        ];
+        html::TEST_LABEL.with(|l| *l.borrow_mut() = None);
+        for page in pages {
+            assert!(!page.contains("<script src"));
+            assert!(!page.contains("A&B"));
+            assert!(page.contains("&lt;script src=//a&gt;A&amp;B"));
+        }
+    }
+
     #[test]
     fn dashboard_escapes_queue_text_and_hides_bodies() {
         let mut snap = sample();
@@ -1873,6 +1968,33 @@ mod tests {
     /// A sleeping name goes only with a row it is known to belong to: the row it was seen
     /// beside (`cq_last`), or a Claude Code row in the folder of a Claude Code session's
     /// record. A shared folder never gives it to another thread or another agent.
+    /// Two records for one name: the newer time stamp wins, whatever order `read_dir`
+    /// gives, and a record without a time stamp loses.
+    #[test]
+    fn the_newest_member_record_of_a_name_wins() {
+        let (_dir, root) = temp_queue();
+        fs::create_dir_all(root.members()).unwrap();
+        let write = |key: &str, text: &str| fs::write(root.members().join(key), text).unwrap();
+        write(
+            "local_aaa",
+            "w1\n2026-10-27T11:20:00Z\nD:/Code/new\ninbox\n",
+        );
+        write("local_zzz", "w1\n2026-10-27T11:00:00Z\nD:/Code/old\n");
+        write("local_bbb", "w2\n2026-10-27T11:00:00Z\nD:/Code/b\ninbox\n");
+        write("local_ccc", "w2\n");
+
+        let s = snap(&root, &mut Beats::new());
+        let w = |n: &str| s.watchers.iter().find(|w| w.name == n).unwrap();
+        assert_eq!(w("w1").session, "aaa");
+        assert_eq!(w("w1").mode, Some(Mode::Inbox));
+        assert_eq!(
+            w("w1").folder,
+            Some(sessions::folder_key(Path::new("D:/Code/new")))
+        );
+        assert_eq!(w("w2").session, "bbb");
+        assert_eq!(w("w2").mode, Some(Mode::Inbox));
+    }
+
     #[test]
     fn sleeping_names_keep_their_thread_and_agent() {
         use sessions::Agent;

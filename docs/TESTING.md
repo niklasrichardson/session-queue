@@ -15,6 +15,16 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## cq-top fixes from code reviews on Windows, 11 December 2026
+
+cq-top 0.5.2: issues [#97](https://github.com/niklasrichardson/session-queue/issues/97), [#96](https://github.com/niklasrichardson/session-queue/issues/96), [#95](https://github.com/niklasrichardson/session-queue/issues/95), [#70](https://github.com/niklasrichardson/session-queue/issues/70) and item 3 of [#129](https://github.com/niklasrichardson/session-queue/issues/129). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (555 tests with cq-top, 0 failed, 1 ignored). Nothing was run live, and no live terminal was checked.
+
+- `report.rs`: a message with a `created` time a year ahead leaves the day charts ending today, is counted in the note, and does not stretch the headline span (#97). The meta line ends at now, and the note counts the days shown.
+- `main.rs`: the session-scan thread check gives no error while the thread runs, and names the thread once it has panicked (#96). That the live view leaves the screen cleanly after a real panic was not checked in a terminal.
+- `main.rs`: messages sent 3 hours ago and finished now are left out of the last-hour window and its slices (#95). Failed before its fix.
+- `html.rs`: Paris, New York, a fixed offset and a configured label give the same offset and label as `cq`; a label with `<` and `&` is escaped in both exports; tests run in Europe/London without a label and give the same output as before (#70).
+- `main.rs` and `report.rs`: of two `members/` records for one name, the newer time stamp gives the session key, folder and mode, whatever the `read_dir` order (#129). Both failed before their fix.
+
 ## Watcher start, stop and takeover on Windows, 11 December 2026
 
 Issues [#88](https://github.com/niklasrichardson/session-queue/issues/88), [#90](https://github.com/niklasrichardson/session-queue/issues/90), [#117](https://github.com/niklasrichardson/session-queue/issues/117) and [#128](https://github.com/niklasrichardson/session-queue/issues/128). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (538 tests with cq-top, 0 failed, 1 ignored). Nothing was run live. Each new test failed before its fix.

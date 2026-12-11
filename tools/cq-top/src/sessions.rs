@@ -1691,6 +1691,8 @@ impl Scanner {
 /// Collects session data on background threads, so a key press never waits on a scan.
 pub struct Collector {
     latest: Arc<Mutex<Report>>,
+    /// The threads, by name. They loop for ever, so one that has finished has panicked.
+    workers: Vec<(&'static str, thread::JoinHandle<()>)>,
 }
 
 impl Collector {
@@ -1698,9 +1700,9 @@ impl Collector {
         let latest = Arc::new(Mutex::new(Report::default()));
         let cache = GitCache::default();
         let git_cache = cache.clone();
-        thread::spawn(move || git_worker(git_cache));
+        let git = thread::spawn(move || git_worker(git_cache));
         let out = latest.clone();
-        thread::spawn(move || {
+        let scan = thread::spawn(move || {
             let mut sc = Scanner::new(src, Git::Background(cache));
             sc.prime();
             let mut history = History::new(HISTORY);
@@ -1714,7 +1716,19 @@ impl Collector {
                 thread::sleep(SCAN_EVERY);
             }
         });
-        Collector { latest }
+        Collector {
+            latest,
+            workers: vec![("session scan", scan), ("git", git)],
+        }
+    }
+
+    /// The name of a thread that has stopped (it panicked), if any. Its data would
+    /// otherwise stay at the last scan without notice.
+    pub fn stopped(&self) -> Option<&'static str> {
+        self.workers
+            .iter()
+            .find(|(_, w)| w.is_finished())
+            .map(|(name, _)| *name)
     }
 
     pub fn latest(&self) -> Report {
@@ -1743,6 +1757,15 @@ pub fn collect_once(src: Sources) -> Report {
 }
 
 /// A scanner that reads no processes and runs no `git`, for tests.
+/// A collector over the given threads, with no data, for tests.
+#[cfg(test)]
+pub fn test_collector(workers: Vec<(&'static str, thread::JoinHandle<()>)>) -> Collector {
+    Collector {
+        latest: Arc::default(),
+        workers,
+    }
+}
+
 #[cfg(test)]
 pub fn test_scanner(projects: &Path) -> Scanner {
     Scanner::new(

@@ -104,6 +104,12 @@ pub fn local_zone() -> TimeZone {
     local().tz.clone()
 }
 
+/// The local label (`CQ_TZ_LABEL`, `tz_label`, the build's default), cleaned as
+/// event lines print it. `None` uses the zone's abbreviation.
+pub fn local_label() -> Option<String> {
+    local().label.clone()
+}
+
 /// `HH:MM <label>` in the local time zone: `09:55 UK` with the owner's
 /// build, else for example `09:55 GMT`.
 pub fn local_hhmm(ts: Timestamp) -> String {

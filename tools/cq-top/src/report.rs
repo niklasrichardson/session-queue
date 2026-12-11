@@ -15,7 +15,7 @@
 //! without them.
 
 use super::*;
-use html::{DAYS, MONTHS, civil, esc, tick_step, uk_datetime, uk_local, weekday};
+use html::{DAYS, MONTHS, civil, esc, local_datetime, local_time, tick_step, weekday, zone_name};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -245,15 +245,23 @@ fn scan(root: &cq::Root, now: i64) -> Data {
             beats.insert(f.name, t);
         }
     }
+    // As on the live screens: of two records for one name, the newest time stamp wins.
     let mut modes = BTreeMap::new();
+    let mut newest: BTreeMap<String, (Option<i64>, String)> = BTreeMap::new();
     for f in files(&root.members()) {
         if let Ok(t) = fs::read_to_string(&f.path)
             && let Some(name) = t.lines().next()
         {
-            modes.insert(
-                name.trim().to_string(),
-                Mode::parse(t.lines().nth(3)).as_str(),
-            );
+            let name = name.trim().to_string();
+            let stamp = t.lines().nth(1).and_then(|l| parse_ts(l.trim()));
+            if newest
+                .get(&name)
+                .is_some_and(|best| *best >= (stamp, f.name.clone()))
+            {
+                continue;
+            }
+            newest.insert(name.clone(), (stamp, f.name));
+            modes.insert(name, Mode::parse(t.lines().nth(3)).as_str());
         }
     }
     Data {
@@ -482,6 +490,12 @@ fn size_str(b: u64) -> String {
 }
 
 /// `2,128`.
+/// `1 message`, `2 messages`, with the count grouped.
+fn plural(n: usize, word: &str) -> String {
+    let s = if n == 1 { "" } else { "s" };
+    format!("{} {word}{s}", grouped(n))
+}
+
 fn grouped(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -494,9 +508,9 @@ fn grouped(n: usize) -> String {
     out
 }
 
-/// The UK calendar day, as days since 1970-01-01.
-fn uk_day(epoch: i64) -> i64 {
-    uk_local(epoch).0.div_euclid(86_400)
+/// The local calendar day, as days since 1970-01-01.
+fn local_day(epoch: i64) -> i64 {
+    local_time(epoch).0.div_euclid(86_400)
 }
 
 /// `Tue 27 Oct`.
@@ -515,9 +529,13 @@ fn short_day(day: i64) -> String {
     format!("{d} {}", MONTHS[(m - 1) as usize])
 }
 
-/// `27 Oct 11:42`, UK time.
-fn uk_short(epoch: i64) -> String {
-    format!("{} {}", short_day(uk_day(epoch)), html::uk_clock(epoch))
+/// `27 Oct 11:42`, local time.
+fn local_short(epoch: i64) -> String {
+    format!(
+        "{} {}",
+        short_day(local_day(epoch)),
+        html::local_clock(epoch)
+    )
 }
 
 /// A value in -0.5 to 0.5 from a hash of `id` (FNV-1a), so dots keep their place.
@@ -899,10 +917,9 @@ fn headline(d: &Data, l: &Links, names: &[String]) -> String {
         .values()
         .filter(|&&t| d.now - t <= STALE_AFTER)
         .count();
-    let (lo, hi) = (
-        recs.iter().map(|r| r.created).min().unwrap_or(0),
-        recs.iter().map(|r| r.created).max().unwrap_or(0),
-    );
+    // A stray future time cannot stretch the span past now.
+    let hi = recs.iter().map(|r| r.created).max().unwrap_or(0).min(d.now);
+    let lo = recs.iter().map(|r| r.created).min().unwrap_or(0).min(hi);
     let multi = l.threads.iter().filter(|t| t.len() > 1).count();
     let count = |state: &str| recs.iter().filter(|r| r.state == state).count();
     let tiles = [
@@ -1351,20 +1368,24 @@ fn in_flight(d: &Data) -> String {
     out
 }
 
-/// The days the heatmap and sparklines cover: (first, count, messages before the first).
-fn day_range(recs: &[Rec]) -> (i64, i64, usize) {
-    let days = || recs.iter().map(|r| uk_day(r.created));
-    let (lo, hi) = (days().min().unwrap_or(0), days().max().unwrap_or(0));
+/// The days the heatmap and sparklines cover: (first, count, messages outside them). Only
+/// the newest `MAX_DAYS` days up to today, so a stray future time cannot move the charts.
+fn day_range(recs: &[Rec], now: i64) -> (i64, i64, usize) {
+    let days = || recs.iter().map(|r| local_day(r.created));
+    let today = local_day(now);
+    let hi = days().max().unwrap_or(today).min(today);
+    let lo = days().min().unwrap_or(hi).min(hi);
     let first = lo.max(hi - MAX_DAYS + 1);
-    (first, hi - first + 1, days().filter(|&d| d < first).count())
+    let outside = days().filter(|d| !(first..=hi).contains(d)).count();
+    (first, hi - first + 1, outside)
 }
 
 fn heatmap(recs: &[Rec], d0: i64, ndays: i64) -> String {
     let mut grid: HashMap<(i64, i64), u64> = HashMap::new();
     for r in recs {
-        let day = uk_day(r.created) - d0;
-        if day >= 0 {
-            let hour = uk_local(r.created).0.rem_euclid(86_400) / 3600;
+        let day = local_day(r.created) - d0;
+        if (0..ndays).contains(&day) {
+            let hour = local_time(r.created).0.rem_euclid(86_400) / 3600;
             *grid.entry((day, hour)).or_default() += 1;
         }
     }
@@ -1402,7 +1423,10 @@ fn heatmap(recs: &[Rec], d0: i64, ndays: i64) -> String {
                 y + 1.0,
                 cw - 2.0,
                 ch - 2.0,
-                tip(&format!("{label} {hr:02}:00-{hr:02}:59 UK: {c} messages"))
+                tip(&format!(
+                    "{label} {hr:02}:00-{hr:02}:59 {}: {c} messages",
+                    zone_name()
+                ))
             );
         }
     }
@@ -1458,7 +1482,7 @@ fn session_table(d: &Data, l: &Links, names: &[String], d0: i64, ndays: i64) -> 
             .count();
         let mut per_day = vec![0u64; ndays as usize];
         for r in &sent {
-            let day = uk_day(r.created) - d0;
+            let day = local_day(r.created) - d0;
             if (0..ndays).contains(&day) {
                 per_day[day as usize] += 1;
             }
@@ -1736,12 +1760,12 @@ fn exits(d: &Data) -> String {
     let Some(newest) = d.exits.last() else {
         return "<p class=\"sub\">No watcher exits logged.</p>".into();
     };
-    let last = uk_day(newest.t).min(uk_day(d.now));
+    let last = local_day(newest.t).min(local_day(d.now));
     let days = (last - MAX_DAYS + 1)..=last;
     let shown: Vec<&ExitLine> = d
         .exits
         .iter()
-        .filter(|e| days.contains(&uk_day(e.t)))
+        .filter(|e| days.contains(&local_day(e.t)))
         .collect();
     let left_out = d.exits.len() - shown.len();
     let note = if left_out > 0 {
@@ -1780,11 +1804,11 @@ fn exits(d: &Data) -> String {
             .unwrap_or(colours.len() - 1)
     };
     let (t0, t1) = (shown[0].t, shown[shown.len() - 1].t);
-    let d0 = uk_day(t0);
-    let ndays = (uk_day(t1) - d0 + 1) as usize;
+    let d0 = local_day(t0);
+    let ndays = (local_day(t1) - d0 + 1) as usize;
     let mut per = vec![vec![0u64; ndays]; colours.len()];
     for e in &shown {
-        per[fold(&e.reason)][(uk_day(e.t) - d0) as usize] += 1;
+        per[fold(&e.reason)][(local_day(e.t) - d0) as usize] += 1;
     }
     let labels: Vec<String> = (0..ndays).map(|i| short_day(d0 + i as i64)).collect();
     let tips: Vec<String> = (0..ndays)
@@ -1837,7 +1861,7 @@ fn exits(d: &Data) -> String {
             colours[fold(&e.reason)].1,
             tip(&format!(
                 "{}  {} ({}): {}",
-                uk_short(e.t),
+                local_short(e.t),
                 e.name,
                 e.mode,
                 e.reason
@@ -1849,10 +1873,10 @@ fn exits(d: &Data) -> String {
         "<text class=\"tick\" x=\"{left}\" y=\"{}\">{}</text>\
          <text class=\"tick\" x=\"{}\" y=\"{}\" text-anchor=\"end\">{}</text>",
         h - 6.0,
-        uk_short(t0),
+        local_short(t0),
         w - right,
         h - 6.0,
-        uk_short(t1)
+        local_short(t1)
     );
     let items: Vec<(&str, &str)> = colours.iter().map(|c| (c.0.as_str(), c.1)).collect();
     note + &legend(&items)
@@ -1887,8 +1911,8 @@ fn restarts(recs: &[Rec]) -> String {
                 esc(name),
                 seen.len(),
                 ids.len(),
-                uk_short(seen[0].0),
-                uk_short(seen[seen.len() - 1].0)
+                local_short(seen[0].0),
+                local_short(seen[seen.len() - 1].0)
             ),
         ));
     }
@@ -1963,7 +1987,7 @@ fn thread_mini(recs: &[Rec], l: &Links, thread: &[usize]) -> String {
         "<text class=\"tick\" x=\"{left}\" y=\"{}\">{}</text>\
          <text class=\"tick\" x=\"{}\" y=\"{}\" text-anchor=\"end\">+{} (sqrt time)</text>",
         h - 6.0,
-        uk_short(t0),
+        local_short(t0),
         w - right,
         h - 6.0,
         dur(span)
@@ -2031,7 +2055,7 @@ fn render(d: &Data) -> String {
         "<header><h1>cq queue analysis</h1><p class=\"meta\">Written {} · queue root <code>{}</code>. \
          Metadata and sizes only: no message bodies or subjects. Reject reasons show their first \
          words only.</p></header>",
-        uk_datetime(d.now),
+        esc(&local_datetime(d.now)),
         esc(&d.root)
     );
     let body = if d.recs.is_empty() {
@@ -2045,8 +2069,9 @@ fn render(d: &Data) -> String {
          <meta name=\"color-scheme\" content=\"light dark\">\
          <title>cq queue analysis</title>\n<style>{CSS}</style></head>\n\
          <body><main>{body}<footer>Written by cq-top --report. A read-only snapshot: times are \
-         UK local, sizes are file lengths on disk, and done/ keeps 14 days.</footer></main>\
-         <div id=\"tip\" role=\"tooltip\"></div><script>{JS}</script></body></html>\n"
+         in {zone} time, sizes are file lengths on disk, and done/ keeps 14 days.</footer></main>\
+         <div id=\"tip\" role=\"tooltip\"></div><script>{JS}</script></body></html>\n",
+        zone = esc(&zone_name())
     )
 }
 
@@ -2054,13 +2079,13 @@ fn sections(d: &Data, head: &str) -> String {
     let recs = &d.recs;
     let l = links(recs);
     let names = names(recs);
-    let (lo, hi) = (
-        recs.iter().map(|r| r.created).min().unwrap_or(0),
-        recs.iter().map(|r| r.created).max().unwrap_or(0),
-    );
-    let (d0, ndays, before) = day_range(recs);
-    let range_note = if before > 0 {
-        format!(" The last {MAX_DAYS} days only; {before} older messages are left out.")
+    // As in the headline: a stray future time cannot move the end past now.
+    let hi = recs.iter().map(|r| r.created).max().unwrap_or(0).min(d.now);
+    let lo = recs.iter().map(|r| r.created).min().unwrap_or(0).min(hi);
+    let (d0, ndays, outside) = day_range(recs, d.now);
+    let range_note = if outside > 0 {
+        let (n, days) = (plural(outside, "message"), plural(ndays as usize, "day"));
+        format!(" Left out: {n} outside the {days} shown.")
     } else {
         String::new()
     };
@@ -2138,7 +2163,10 @@ fn sections(d: &Data, head: &str) -> String {
             "Activity",
             card(
                 "Messages by day and hour",
-                &format!("UK local time. Shade = message count (square root scale).{range_note}"),
+                &format!(
+                    "{} time. Shade = message count (square root scale).{range_note}",
+                    esc(&zone_name())
+                ),
                 &format!("<div class=\"scroll\">{}</div>", heatmap(recs, d0, ndays)),
             ) + &card(
                 "Sessions",
@@ -2202,10 +2230,11 @@ fn sections(d: &Data, head: &str) -> String {
     let mut out = String::from(head);
     let _ = write!(
         out,
-        "<p class=\"meta\">{} messages created between {} and {} UK time.</p>",
+        "<p class=\"meta\">{} messages created between {} and {} {} time.</p>",
         grouped(recs.len()),
-        esc(&uk_short(lo)),
-        esc(&uk_short(hi))
+        esc(&local_short(lo)),
+        esc(&local_short(hi)),
+        esc(&zone_name())
     );
     out.push_str(&headline(d, &l, &names));
     out.push_str("<nav>");
@@ -2401,6 +2430,18 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_member_record_gives_the_mode() {
+        let (_dir, root) = fixture();
+        // An older record of w1 with another mode, under a key that sorts last.
+        fs::write(
+            root.members().join("local_zzz"),
+            "w1\n2026-10-27T08:00:00Z\n/work/w1\ncodex\n",
+        )
+        .unwrap();
+        assert_eq!(scan(&root, NOW).modes.get("w1").copied(), Some("inbox"));
+    }
+
+    #[test]
     fn report_has_no_bodies_subjects_or_full_reasons() {
         let (_dir, root) = fixture();
         let page = page(&root, NOW);
@@ -2578,6 +2619,42 @@ mod tests {
     }
 
     #[test]
+    fn a_future_message_does_not_move_the_day_charts() {
+        let now = rec("20261027T110000Z-lead-0001", "task", "done", NOW, NOW);
+        let week_ago = rec(
+            "20261020T110000Z-lead-0002",
+            "task",
+            "done",
+            NOW - 7 * 86_400,
+            NOW,
+        );
+        let future = rec(
+            "20271027T110000Z-lead-0003",
+            "task",
+            "done",
+            NOW + 365 * 86_400,
+            NOW,
+        );
+        let recs = vec![now, week_ago, future];
+        // Eight days ending today; only the future message is left out.
+        assert_eq!(day_range(&recs, NOW), (local_day(NOW) - 7, 8, 1));
+        let page = render(&data(recs, Vec::new()));
+        assert!(page.contains("Left out: 1 message outside the 8 days shown."));
+        // The meta line ends at now, not at the future message.
+        assert!(page.contains("and 27 Oct 11:30 Europe/London time."));
+        assert!(page.contains("over 7.0 days"));
+        // Only future messages: one empty day, today.
+        let only = vec![rec(
+            "20271027T110000Z-lead-0004",
+            "task",
+            "done",
+            NOW + 365 * 86_400,
+            NOW,
+        )];
+        assert_eq!(day_range(&only, NOW), (local_day(NOW), 1, 1));
+    }
+
+    #[test]
     fn an_empty_queue_gives_a_page() {
         let (_dir, root) = temp_queue();
         let page = page(&root, NOW);
@@ -2645,6 +2722,6 @@ mod tests {
         assert_eq!(size_str(1536), "1.5 KB");
         assert_eq!(dur(90_000.0), "1d01h");
         assert_eq!(dur(65.0), "1m05s");
-        assert_eq!(day_label(uk_day(NOW)), "Tue 27 Oct");
+        assert_eq!(day_label(local_day(NOW)), "Tue 27 Oct");
     }
 }

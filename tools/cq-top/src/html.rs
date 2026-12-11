@@ -2,7 +2,7 @@
 //! external files; light and dark follow the viewer's system setting. Every string read
 //! from the queue is escaped, and message bodies are never written.
 //!
-//! The escaping, UK time, tick and theme helpers here are shared with `report`.
+//! The escaping, local time, tick and theme helpers here are shared with `report`.
 
 use super::*;
 use std::fmt::Write;
@@ -30,7 +30,7 @@ pub fn esc(s: &str) -> String {
     out
 }
 
-// ---------- UK local time ----------
+// ---------- local time ----------
 
 pub(crate) const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 pub(crate) const MONTHS: [&str; 12] = [
@@ -56,26 +56,81 @@ pub(crate) fn weekday(epoch: i64) -> i64 {
     (epoch.div_euclid(86_400) + 4).rem_euclid(7)
 }
 
-/// 01:00 UTC on the last Sunday of a month that has 31 days.
-fn last_sunday_1am(year: i64, month: i64) -> i64 {
-    let t = parse_ts(&format!("{year:04}-{month:02}-31T01:00:00Z")).unwrap_or(0);
-    t - weekday(t) * 86_400
+/// The local time zone and its label, as `cq` uses them: `CQ_TZ`, else `tz` in the root's
+/// `config.toml`, else the build's default, else the system zone; `CQ_TZ_LABEL` and
+/// `tz_label` likewise. Tests use Europe/London without a label, so their times do not
+/// depend on the machine.
+#[derive(Clone)]
+pub(crate) struct Zone {
+    tz: jiff::tz::TimeZone,
+    /// `None` uses the zone's abbreviation at each instant (GMT, BST, CET).
+    label: Option<String>,
 }
 
-/// UK clock time: BST (UTC+1) from 01:00 UTC on the last Sunday of March to 01:00 UTC on
-/// the last Sunday of October, GMT otherwise. Returns (local epoch, zone name).
-pub(crate) fn uk_local(epoch: i64) -> (i64, &'static str) {
-    let (y, _, _) = civil(epoch.div_euclid(86_400));
-    if (last_sunday_1am(y, 3)..last_sunday_1am(y, 10)).contains(&epoch) {
-        (epoch + 3600, "BST")
-    } else {
-        (epoch, "GMT")
+#[cfg(test)]
+thread_local! {
+    /// A label for one test thread, to test how pages show a label.
+    pub(crate) static TEST_LABEL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn zone() -> Zone {
+    static ZONE: std::sync::OnceLock<Zone> = std::sync::OnceLock::new();
+    let z = ZONE.get_or_init(|| {
+        if cfg!(test) {
+            Zone {
+                tz: jiff::tz::TimeZone::get("Europe/London").unwrap_or(jiff::tz::TimeZone::UTC),
+                label: None,
+            }
+        } else {
+            Zone {
+                tz: cq::timefmt::local_zone(),
+                label: cq::timefmt::local_label(),
+            }
+        }
+    });
+    #[cfg(test)]
+    if let Some(label) = TEST_LABEL.with(|l| l.borrow().clone()) {
+        return Zone {
+            tz: z.tz.clone(),
+            label: Some(label),
+        };
     }
+    z.clone()
 }
 
-/// `Tue 27 Oct 2026, 11:42:10 GMT`.
-pub(crate) fn uk_datetime(epoch: i64) -> String {
-    let (t, zone) = uk_local(epoch);
+/// Local clock time in `z`: (local epoch, zone label). Without a label, the zone's
+/// abbreviation at that instant, else its offset (`+05:30`).
+fn local_in(epoch: i64, z: &Zone) -> (i64, String) {
+    let ts = jiff::Timestamp::from_second(epoch).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let info = z.tz.to_offset_info(ts);
+    let local = epoch + i64::from(info.offset().seconds());
+    let label = match (&z.label, info.abbreviation()) {
+        (Some(label), _) => label.clone(),
+        (None, "") => ts.to_zoned(z.tz.clone()).strftime("%:z").to_string(),
+        (None, abbr) => abbr.to_string(),
+    };
+    (local, label)
+}
+
+/// Local clock time: (local epoch, zone label).
+pub(crate) fn local_time(epoch: i64) -> (i64, String) {
+    local_in(epoch, &zone())
+}
+
+/// The zone's name for notes such as "UK time": the label, else the IANA name
+/// (`Europe/London`), else "local".
+pub(crate) fn zone_name() -> String {
+    let z = zone();
+    z.label
+        .clone()
+        .or_else(|| z.tz.iana_name().map(str::to_owned))
+        .unwrap_or_else(|| "local".into())
+}
+
+/// `Tue 27 Oct 2026, 11:42:10 GMT`, local time.
+pub(crate) fn local_datetime(epoch: i64) -> String {
+    let (t, zone) = local_time(epoch);
     let (y, m, d) = civil(t.div_euclid(86_400));
     let secs = t.rem_euclid(86_400);
     format!(
@@ -88,15 +143,15 @@ pub(crate) fn uk_datetime(epoch: i64) -> String {
     )
 }
 
-/// `11:42`, UK clock time.
-pub(crate) fn uk_clock(epoch: i64) -> String {
-    let secs = uk_local(epoch).0.rem_euclid(86_400);
+/// `11:42`, local time.
+pub(crate) fn local_clock(epoch: i64) -> String {
+    let secs = local_time(epoch).0.rem_euclid(86_400);
     format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60)
 }
 
-/// `20261027-1142`, UK clock time, for file names.
-pub(crate) fn uk_stamp(epoch: i64) -> String {
-    let t = uk_local(epoch).0;
+/// `20261027-1142`, local time, for file names.
+pub(crate) fn local_stamp(epoch: i64) -> String {
+    let t = local_time(epoch).0;
     let (y, m, d) = civil(t.div_euclid(86_400));
     let secs = t.rem_euclid(86_400);
     format!(
@@ -212,7 +267,7 @@ pub fn dashboard(root: &Path, s: &Snapshot) -> String {
         b,
         "<header><div class=\"title\"><h1>cq queue</h1>{state}</div>\
          <p class=\"meta\">Snapshot taken {} · queue root <code>{}</code></p></header>",
-        uk_datetime(s.now),
+        esc(&local_datetime(s.now)),
         esc(&root.display().to_string())
     );
 
@@ -541,8 +596,8 @@ fn slice_chart(b: &mut String, s: &Snapshot) {
         let bx = x0 + (band - bar_w) / 2.0;
         let label = format!(
             "{}–{}: {n} message{}",
-            uk_clock(start(i)),
-            uk_clock(start(i + 1)),
+            local_clock(start(i)),
+            local_clock(start(i + 1)),
             if n == 1 { "" } else { "s" }
         );
         let _ = write!(
@@ -582,7 +637,7 @@ fn slice_chart(b: &mut String, s: &Snapshot) {
                 b,
                 "<text class=\"tick\" x=\"{x0:.1}\" y=\"{}\" text-anchor=\"start\">{}</text>",
                 h - 8.0,
-                uk_clock(start(i))
+                local_clock(start(i))
             );
         }
     }
@@ -591,19 +646,21 @@ fn slice_chart(b: &mut String, s: &Snapshot) {
         "<text class=\"tick\" x=\"{}\" y=\"{}\" text-anchor=\"end\">now {}</text></svg>",
         w - right,
         h - 8.0,
-        uk_clock(s.now)
+        local_clock(s.now)
     );
     // The same numbers as a table.
-    b.push_str(
-        "<details><summary>Show as a table</summary><table><thead><tr><th>Slice (UK time)</th>\
+    let _ = write!(
+        b,
+        "<details><summary>Show as a table</summary><table><thead><tr><th>Slice ({} time)</th>\
          <th class=\"n\">Messages</th></tr></thead><tbody>",
+        esc(&zone_name())
     );
     for (i, n) in counts.iter().enumerate() {
         let _ = write!(
             b,
             "<tr><td>{}–{}</td><td class=\"n\">{n}</td></tr>",
-            uk_clock(start(i)),
-            uk_clock(start(i + 1))
+            local_clock(start(i)),
+            local_clock(start(i + 1))
         );
     }
     b.push_str("</tbody></table></details></section>");
@@ -898,9 +955,12 @@ footer{color:var(--ink-2);font-size:12.5px;margin-top:8px}
 mod tests {
     use super::*;
 
+    /// Tests run in Europe/London without a label: the output a UK user had before
+    /// cq-top followed cq's zone.
     #[test]
     fn uk_time_follows_bst() {
-        let t = |s: &str| uk_datetime(parse_ts(s).unwrap());
+        assert_eq!(zone_name(), "Europe/London");
+        let t = |s: &str| local_datetime(parse_ts(s).unwrap());
         assert_eq!(t("2026-10-27T11:42:10Z"), "Tue 27 Oct 2026, 11:42:10 GMT");
         assert_eq!(t("2026-07-01T12:00:00Z"), "Wed 1 Jul 2026, 13:00:00 BST");
         // 2026: BST from Sun 29 March to Sun 25 October, changing at 01:00 UTC.
@@ -912,13 +972,41 @@ mod tests {
     }
 
     #[test]
+    fn other_zones_and_labels_follow_cq() {
+        let z = |tz: &str, label: Option<&str>| Zone {
+            tz: jiff::tz::TimeZone::get(tz).unwrap(),
+            label: label.map(str::to_owned),
+        };
+        let t = |s: &str, z: &Zone| {
+            let (local, label) = local_in(parse_ts(s).unwrap(), z);
+            (local - parse_ts(s).unwrap(), label)
+        };
+        // The zone's abbreviation, as cq prints it without a label.
+        let paris = z("Europe/Paris", None);
+        assert_eq!(t("2026-12-01T12:00:00Z", &paris), (3600, "CET".into()));
+        assert_eq!(t("2026-07-01T12:00:00Z", &paris), (7200, "CEST".into()));
+        let ny = z("America/New_York", None);
+        assert_eq!(t("2026-12-01T12:00:00Z", &ny), (-5 * 3600, "EST".into()));
+        // A configured label wins.
+        let uk = z("Europe/London", Some("UK"));
+        assert_eq!(t("2026-07-01T12:00:00Z", &uk), (3600, "UK".into()));
+        // A fixed offset has its offset as its abbreviation.
+        let plus5 = jiff::tz::TimeZone::fixed(jiff::tz::offset(5));
+        let fixed = Zone {
+            tz: plus5,
+            label: None,
+        };
+        assert_eq!(t("2026-07-01T12:00:00Z", &fixed), (5 * 3600, "+05".into()));
+    }
+
+    #[test]
     fn uk_stamp_names_files_in_uk_time() {
         assert_eq!(
-            uk_stamp(parse_ts("2026-10-27T11:42:10Z").unwrap()),
+            local_stamp(parse_ts("2026-10-27T11:42:10Z").unwrap()),
             "20261027-1142"
         );
         assert_eq!(
-            uk_stamp(parse_ts("2026-07-01T23:30:00Z").unwrap()),
+            local_stamp(parse_ts("2026-07-01T23:30:00Z").unwrap()),
             "20260702-0030"
         );
     }
