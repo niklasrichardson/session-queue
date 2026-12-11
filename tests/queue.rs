@@ -825,6 +825,32 @@ fn claim_twice_exits_1() {
     assert_eq!(code(&env.claim("b", &fake_id("a", "ffff"))), 1);
 }
 
+/// A claim that cannot read the message after the move puts it back in the
+/// inbox and exits 70, so a later claim can take it. Windows only: another
+/// handle that allows rename and write but not read blocks the read.
+#[cfg(windows)]
+#[test]
+fn a_claim_that_cannot_read_puts_the_message_back() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+
+    let env = Env::new();
+    let id = env.send("a", "b", "task", "unreadable", "x");
+    let blocker = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .open(env.path(&format!("inbox/b/{id}.json")))
+        .unwrap();
+    let out = env.claim("b", &id);
+    drop(blocker);
+    assert_eq!(code(&out), 70, "{}", stderr(&out));
+    assert!(stderr(&out).contains("back in inbox/b/"), "{}", stderr(&out));
+    assert_eq!(env.ids("inbox/b"), vec![id.clone()]);
+    assert!(env.ids("inbox/b/.processing").is_empty());
+    assert_eq!(code(&env.claim("b", &id)), 0);
+}
+
 /// `cq done` never replaces a file of the same name in `done/` or
 /// `rejected/`: it fails with exit 70 and the message stays claimed.
 #[test]

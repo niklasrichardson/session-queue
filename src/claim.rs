@@ -1,5 +1,7 @@
 //! `cq claim`: take a message from the inbox before working on it.
 
+use std::path::Path;
+
 use serde_json::json;
 
 use crate::error::{CqError, Result, exit};
@@ -57,21 +59,34 @@ pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
     // arrived, so put it back and fail. Overdue scans take the claim lock
     // before they trust a claimed file's time.
     if let Err(e) = fsutil::touch_with_retry(&dst) {
-        let undo = match fsutil::move_with_retry(&dst, &src) {
-            Ok(()) => format!("it is back in inbox/{name}/"),
-            Err(m) => format!("it stays in inbox/{name}/.processing/ ({m:?})"),
-        };
+        let undo = undo_claim(name, &dst, &src);
         return Err(CqError::io(
             format!("record the claim time of {id}; {undo}"),
             e,
         ));
     }
 
-    let bytes = fsutil::read_with_retry(&dst)
-        .map_err(|e| CqError::io(format!("read {}", dst.display()), e))?;
+    // A message that cannot be read goes back too. Left in `.processing/`,
+    // a retried claim would exit 1 and nobody would work on it.
+    let bytes = match fsutil::read_with_retry(&dst) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let undo = undo_claim(name, &dst, &src);
+            return Err(CqError::io(format!("read {id}; {undo}"), e));
+        }
+    };
     match message::validate(&bytes, name, id) {
         Ok(_) => Ok(bytes),
         Err(invalid) => Err(dead_letter(root, name, id, invalid)),
+    }
+}
+
+/// Move a claimed message from `dst` back to the inbox at `src`. Returns
+/// where it is now, for the error message.
+fn undo_claim(name: &str, dst: &Path, src: &Path) -> String {
+    match fsutil::move_with_retry(dst, src) {
+        Ok(()) => format!("it is back in inbox/{name}/"),
+        Err(m) => format!("it stays in inbox/{name}/.processing/ ({m:?})"),
     }
 }
 
