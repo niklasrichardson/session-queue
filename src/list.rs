@@ -23,9 +23,33 @@ const REASON_MAX: usize = 200;
 /// `ASLEEP by=... reason="..."` when the name is asleep, then one line per
 /// message, oldest first (by creation time), then a total. Never prints
 /// bodies. A claimed message is checked for STALE under the claim lock, as
-/// in `overdue`; if the lock stays held, the claimed messages are skipped
-/// and one line on stderr says so.
+/// in `overdue`; if the lock stays held or cannot be taken, the claimed
+/// messages are skipped and one line on stderr says so.
 pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> {
+    let (out, skipped) = list_waiting(root, name, stale_minutes, CLAIM_LOCK_WAIT)?;
+    if let Some(why) = skipped {
+        eprintln!("{}", skip_note(name, why));
+    }
+    Ok(out)
+}
+
+/// Why the claimed messages of a name were not checked for STALE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skipped {
+    /// The claim lock stayed held for the whole wait.
+    Busy,
+    /// The claim lock file exists but cannot be opened or locked.
+    NoLock,
+}
+
+/// `list`, waiting up to `wait` for the claim lock, and why the claimed
+/// messages were skipped, if they were.
+fn list_waiting(
+    root: &Root,
+    name: &str,
+    stale_minutes: u64,
+    wait: Duration,
+) -> Result<(Vec<String>, Option<Skipped>)> {
     check_name("--as", name)?;
     let now = SystemTime::now();
     let stale_after = Duration::from_secs(stale_minutes.saturating_mul(60));
@@ -55,8 +79,9 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
     }
 
     let processing = root.processing(name);
-    // Set once the claim lock was busy: the rest of the folder is skipped.
-    let mut busy = false;
+    // Set once the claim lock was busy or unusable: the rest of the folder
+    // is skipped.
+    let mut skipped = None;
     for id in fsutil::json_stems(&processing, is_valid_id) {
         let path = message_file(&processing, &id);
         let Some(claimed) = fsutil::modified(&path) else {
@@ -67,10 +92,14 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
             continue;
         }
         // A claim in progress has moved the file but not yet set its time.
-        let age = match settled_age(root, name, &path, now) {
+        let age = match settled_age(root, name, &path, now, wait) {
             Settled::Age(a) if a >= stale_after => a,
             Settled::Busy => {
-                busy = true;
+                skipped = Some(Skipped::Busy);
+                break;
+            }
+            Settled::NoLock => {
+                skipped = Some(Skipped::NoLock);
                 break;
             }
             _ => continue,
@@ -118,10 +147,6 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
         ));
     }
 
-    if busy {
-        eprintln!("{}", busy_note(name));
-    }
-
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut out: Vec<String> = sleep::read(root, name)
         .map(|rec| format!("ASLEEP {}", rec.describe()))
@@ -131,16 +156,20 @@ pub fn list(root: &Root, name: &str, stale_minutes: u64) -> Result<Vec<String>> 
     out.push(format!(
         "TOTAL unclaimed={unclaimed} stale={stale} dlq={dead}"
     ));
-    Ok(out)
+    Ok((out, skipped))
 }
 
-/// The stderr note of `cq list` when the claim lock of `name` stayed held,
-/// so its claimed messages were not checked for STALE.
-fn busy_note(name: &str) -> String {
-    format!(
-        "cq list: claimed messages not checked for {name}: the claim lock stayed held for {}s; run again",
-        CLAIM_LOCK_WAIT.as_secs()
-    )
+/// The stderr note of `cq list` when the claimed messages of `name` were
+/// not checked for STALE.
+fn skip_note(name: &str, why: Skipped) -> String {
+    let why = match why {
+        Skipped::Busy => format!(
+            "the claim lock stayed held for {}s",
+            CLAIM_LOCK_WAIT.as_secs()
+        ),
+        Skipped::NoLock => "the claim lock cannot be opened or locked".to_owned(),
+    };
+    format!("cq list: claimed messages not checked for {name}: {why}; run again")
 }
 
 /// Creation time from the ID, which `cq` generates.
@@ -268,12 +297,14 @@ mod tests {
             id
         }
 
-        fn stale_lines(&self) -> Vec<String> {
-            list(&self.root, "worker-a", 60)
-                .unwrap()
+        /// The STALE lines, and why claimed messages were skipped.
+        fn stale_lines(&self, wait: Duration) -> (Vec<String>, Option<Skipped>) {
+            let (lines, skipped) = list_waiting(&self.root, "worker-a", 60, wait).unwrap();
+            let stale = lines
                 .into_iter()
                 .filter(|l| l.starts_with("STALE "))
-                .collect()
+                .collect();
+            (stale, skipped)
         }
     }
 
@@ -282,7 +313,8 @@ mod tests {
         let fx = Fixture::new();
         let id = fx.put(&fx.root.processing("worker-a"), 1, 90 * MIN);
         fx.put(&fx.root.processing("worker-a"), 2, 10 * MIN);
-        let lines = fx.stale_lines();
+        let (lines, skipped) = fx.stale_lines(CLAIM_LOCK_WAIT);
+        assert_eq!(skipped, None);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains(&format!("id={id}")), "{lines:?}");
         assert!(lines[0].contains(" age=90m "), "{lines:?}");
@@ -301,12 +333,14 @@ mod tests {
         // Renamed, not yet touched: it still has the time it was sent.
         let id = fx.put(&processing, 1, 90 * MIN);
         std::thread::scope(|s| {
-            let listing = s.spawn(|| fx.stale_lines());
+            // A wait far longer than the sleep, so a slow machine cannot end
+            // it before the touch.
+            let listing = s.spawn(|| fx.stale_lines(Duration::from_secs(120)));
             std::thread::sleep(Duration::from_millis(300));
             assert!(!listing.is_finished(), "the list waits for the claim lock");
             fsutil::touch(&message_file(&processing, &id)).unwrap();
             lock.unlock().unwrap();
-            assert!(listing.join().unwrap().is_empty());
+            assert_eq!(listing.join().unwrap(), (Vec::new(), None));
         });
     }
 
@@ -322,7 +356,7 @@ mod tests {
             fx.put(&fx.root.processing("worker-a"), n, 90 * MIN);
         }
         let started = std::time::Instant::now();
-        let lines = list(&fx.root, "worker-a", 60).unwrap();
+        let (lines, skipped) = list_waiting(&fx.root, "worker-a", 60, CLAIM_LOCK_WAIT).unwrap();
         // One wait for the folder, not one per message. Loose, for a loaded
         // machine.
         assert!(
@@ -331,10 +365,34 @@ mod tests {
             started.elapsed()
         );
         lock.unlock().unwrap();
+        assert_eq!(skipped, Some(Skipped::Busy));
         assert_eq!(lines.last().unwrap(), "TOTAL unclaimed=1 stale=0 dlq=0");
         assert_eq!(
-            busy_note("worker-a"),
+            skip_note("worker-a", Skipped::Busy),
             "cq list: claimed messages not checked for worker-a: the claim lock stayed held for 1s; run again"
+        );
+    }
+
+    /// A claim lock that exists but cannot be opened is not "no claim": the
+    /// old claimed message is skipped with a note, not listed or dropped
+    /// silently. The lock is never created. Windows: a directory cannot be
+    /// opened as a file.
+    #[cfg(windows)]
+    #[test]
+    fn a_claim_lock_that_cannot_be_opened_skips_with_a_note() {
+        let fx = Fixture::new();
+        let lock = fx.root.claim_lock("worker-a");
+        fs::create_dir(&lock).unwrap();
+        assert!(fs::File::open(&lock).is_err());
+        fx.put(&fx.root.processing("worker-a"), 1, 90 * MIN);
+        assert_eq!(
+            fx.stale_lines(CLAIM_LOCK_WAIT),
+            (Vec::new(), Some(Skipped::NoLock))
+        );
+        assert!(lock.is_dir());
+        assert_eq!(
+            skip_note("worker-a", Skipped::NoLock),
+            "cq list: claimed messages not checked for worker-a: the claim lock cannot be opened or locked; run again"
         );
     }
 }

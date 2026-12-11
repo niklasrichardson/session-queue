@@ -160,11 +160,15 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
         let path = entry.map_err(|e| io("read dispatch record", e))?.path();
         if path.is_dir() {
             // A missing or invalid state is unresolved too: refuse, as for
-            // any phase but completed.
-            let phase = fs::read_to_string(path.join("state.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .map(|record| record["phase"].clone());
+            // any phase but completed. Any other read error keeps its cause.
+            let state = path.join("state.json");
+            let phase = match fs::read_to_string(&state) {
+                Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
+                    .ok()
+                    .map(|record| record["phase"].clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(CqError::io(format!("read {}", state.display()), e)),
+            };
             if phase.is_none_or(|p| p != "completed") {
                 return Err(CqError::refused(format!(
                     "unresolved dispatch record {}; recover it before restarting",

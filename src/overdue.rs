@@ -271,7 +271,7 @@ fn scan_dir(
         // A claim in progress has moved the file but not yet set its time.
         let age = match state {
             State::Unclaimed => age,
-            State::Claimed => match settled_age(root, to, &path, now) {
+            State::Claimed => match settled_age(root, to, &path, now, CLAIM_LOCK_WAIT) {
                 Settled::Age(a) if a >= limits.limit(state) => a,
                 Settled::Busy => {
                     busy = true;
@@ -303,22 +303,29 @@ fn scan_dir(
 /// What `settled_age` found.
 pub(crate) enum Settled {
     Age(Duration),
-    /// The claim lock stayed held for `CLAIM_LOCK_WAIT`.
+    /// The claim lock stayed held for the whole wait.
     Busy,
-    /// The file has gone, was touched after `now`, or the lock cannot be
-    /// opened or taken.
+    /// The claim lock file exists but cannot be opened or locked.
+    NoLock,
+    /// The file has gone, or was touched after `now`.
     Unknown,
 }
 
 /// A claimed file's age once no claim for `to` is in progress: `cq claim`
 /// renames the file into `.processing/` and then sets its modified time,
-/// both under the claim lock. Waits up to `CLAIM_LOCK_WAIT` for that lock,
+/// both under the claim lock. Waits up to `wait` for that lock,
 /// without creating it, then reads the time again. The next scan tries
 /// again after anything but an age.
-pub(crate) fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -> Settled {
+pub(crate) fn settled_age(
+    root: &Root,
+    to: &str,
+    path: &Path,
+    now: SystemTime,
+    wait: Duration,
+) -> Settled {
     let _lock = match fs::File::open(root.claim_lock(to)) {
         Ok(f) => {
-            let until = Instant::now() + CLAIM_LOCK_WAIT;
+            let until = Instant::now() + wait;
             loop {
                 match f.try_lock_shared() {
                     Ok(()) => break,
@@ -326,14 +333,14 @@ pub(crate) fn settled_age(root: &Root, to: &str, path: &Path, now: SystemTime) -
                         sleep(CLAIM_LOCK_RETRY);
                     }
                     Err(TryLockError::WouldBlock) => return Settled::Busy,
-                    Err(TryLockError::Error(_)) => return Settled::Unknown,
+                    Err(TryLockError::Error(_)) => return Settled::NoLock,
                 }
             }
             Some(f)
         }
         // No lock file: no claim has ever run for `to`, so none is in progress.
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => return Settled::Unknown,
+        Err(_) => return Settled::NoLock,
     };
     fsutil::modified(path)
         .and_then(|m| now.duration_since(m).ok())
