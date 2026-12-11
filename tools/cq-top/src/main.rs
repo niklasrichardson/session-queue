@@ -940,10 +940,13 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
         }
     }
     files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    // The file time is a cheap first filter; the send time decides, so an old message
+    // finished in the last hour is not "last hour" traffic.
     let mut window: Vec<Msg> = files
         .iter()
         .filter(|f| f.1 >= now - WINDOW_SECS)
         .filter_map(|(p, m, b)| read_msg(p, *m, b))
+        .filter(|m| m.ts >= now - WINDOW_SECS)
         .collect();
     // Dead messages are already in `files`; queued and claimed ones count only when sent
     // within the window, so an old stuck message is not "last hour" traffic.
@@ -1110,6 +1113,21 @@ mod tests {
         assert_eq!(s.in_flight.len(), 3);
         assert_eq!(s.window.len(), 2);
         assert!(s.window.iter().all(|m| m.ts >= NOW - WINDOW_SECS));
+    }
+
+    #[test]
+    fn window_skips_old_messages_finished_in_the_last_hour() {
+        let (_dir, root) = temp_queue();
+        // Sent 3 hours before NOW; the files are written now, so their times are recent.
+        put(&root.done("w1"), "20261027T083000Z-lead-0001", "task");
+        put(&root.rejected("w1"), "20261027T083001Z-lead-0002", "task");
+        put(&root.done("w1"), "20261027T112500Z-lead-0003", "task");
+
+        let s = snap(&root, &mut Beats::new());
+        assert_eq!(s.recent.len(), 3);
+        let sent: Vec<_> = s.window.iter().map(|m| m.ts).collect();
+        assert_eq!(sent, [parse_ts("20261027T112500Z").unwrap()]);
+        assert_eq!(slices(&s, 12).iter().sum::<u64>(), 1);
     }
 
     #[test]
