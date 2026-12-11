@@ -107,8 +107,8 @@ Each row shows name, kind, owner (app or session), state, heartbeat age, mode, P
 
 Same data, different job: cq-top is for looking, the app is for keeping watchers alive. Share code through the `cq` library:
 
-- Move the `cq status` rule (now `fn status` in `src/main.rs`) into a library module, for example `cq::status`, so cq, cq-top and the app use one liveness rule.
-- Move the `watch-exits.log` line parser from `tools/cq-top/src/report.rs` into `cq::exitlog`.
+- Done in phase 0: `cq::status::read` holds the `cq status` rule (state, line and exit code), so cq, cq-top and the app use one liveness rule.
+- Done in phase 0: `cq::exitlog::read_all` and `parse_line` read `watch-exits.log`, and `reason_kind` folds a reason. cq-top uses them.
 - The app links the `cq` crate for reading only. It runs `cq.exe` for every action, so exit codes and locks behave as documented.
 
 ## Platform and toolkit
@@ -141,6 +141,12 @@ Windows first, in Rust, as `tools/cq-tray` in the workspace.
 | 1 MVP | Read config; own `--to-codex` and `--to-agy`; restart policy; tray menu; watcher list; detail with exits; supervise inbox and session watchers; stale and failing toasts; start at logon | M, about 1 to 2 weeks |
 | 2 | Add/edit form; config change check; broker and dispatch; Codex app-server helper; not-taken and waiting toasts | M |
 | 3 | macOS and Linux; retire or slim `start-watchers.ps1`; optional owner actions (PAUSE, wake) | L |
+
+### Phase 0 spike result
+
+- Library moves: done; `cq status` and cq-top output are unchanged.
+- Toolkit spike: the code for option A is written (`tools/cq-tray`: `tray-icon` 0.25, `eframe` 0.36 with the glow renderer, `tauri-winrt-notification` 0.8) but not yet built or run. On the build computer, `cargo.exe` could not reach crates.io (each connection failed with "Bad access"), and the lock file needs crates that are not in the local cache.
+- Loop design in the spike: the tray's menu and click handlers send to a channel and call `request_repaint`. eframe 0.36 then calls `App::logic` even while the window is hidden, and `logic` shows the window, sends the toast or quits. The close button hides the window; only **Quit** ends the app. This is still to be checked live.
 
 ## Open questions for the owner
 
