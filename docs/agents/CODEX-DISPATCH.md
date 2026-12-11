@@ -116,7 +116,7 @@ Claim and finish that result using the normal queue protocol. Do not reply to it
 
 ## Session identity
 
-The dispatcher does not register its parent chat as owner of the worker name. It removes inherited CQ, Claude and Codex session IDs from each fresh Codex process. So it needs none of the `CQ_SESSION_ID` mapping in [Codex setup](CODEX.md#session-identity).
+The dispatcher does not register its parent chat as owner of the worker name. It removes inherited CQ, Claude and Codex session IDs, and the Claude Code inbox variables (`CLAUDE_CODE_MESSAGING_SOCKET`, `CLAUDE_CODE_MESSAGING_TOKEN`), from each fresh Codex process. So it needs none of the `CQ_SESSION_ID` mapping in [Codex setup](CODEX.md#session-identity).
 
 ## Failure handling and recovery
 

@@ -158,7 +158,7 @@ Two ways send the alert. The Stop hook way works in the desktop app; `idle_promp
 A task is overdue when it has been unclaimed for 30 minutes, or claimed for 120 minutes without `cq done`. Only `task` messages can be overdue; `result` and `info` never are. The time is taken from the message file's modified time: when it arrived in the inbox, or when `cq claim` moved it to `.processing/`.
 
 - **Limits.** Set them with `CQ_OVERDUE_UNCLAIMED_MINUTES` and `CQ_OVERDUE_CLAIMED_MINUTES` (whole minutes, 1 or more). Unset or empty means the default. Any other value is a usage error (exit 64). For `cq list --overdue`, the flags `--unclaimed-minutes N` and `--claimed-minutes M` override the variables. A task is overdue from the minute it reaches the limit: at 30 minutes, not after it.
-- **Claim time.** `cq claim` moves the file into `.processing/` and then sets its modified time, both under the claim lock (`heartbeat/<name>.claim.lock`). Before it reports a claimed task, an overdue check waits for that lock and reads the time again, so a task is never reported in the moment between the two steps. If the lock file exists but cannot be opened or locked, the check skips claimed tasks for that name until a later check succeeds. The check never creates the lock file. If `cq claim` cannot set the time, it moves the message back to the inbox and exits 70.
+- **Claim time.** `cq claim` moves the file into `.processing/` and then sets its modified time, both under the claim lock (`heartbeat/<name>.claim.lock`). Before it reports a claimed task, an overdue check waits for that lock and reads the time again, so a task is never reported in the moment between the two steps. If the lock file exists but cannot be opened or locked, the check skips claimed tasks for that name until a later check succeeds. The check never creates the lock file. If `cq claim` cannot set the time, or cannot read the message after the move, it moves the message back to the inbox and exits 70.
 - **`cq list --overdue`.** Prints one line per overdue task in every inbox, oldest first, then one `TOTAL` line. It shows the ID, sender, recipient, subject, state and age, never the body. It needs no `--as`, and it cannot be used with `--as` or `--stale-minutes` (exit 64):
 
   ```text
@@ -368,6 +368,8 @@ asleep name=B by=lead reason="done for today" watcher=stopped why="no pid file" 
 | 64 | Bad arguments or bad JSON input, `done` input without `--reply` or `--reject`, `watch --to-inbox` without `CLAUDE_CODE_MESSAGING_SOCKET` or `CLAUDE_CODE_MESSAGING_TOKEN`, or `watch --to-codex` with an empty thread, an empty prompt or a Codex executable that cannot be found, or `watch --to-agy` with an empty conversation ID, an empty prompt or an `agy` executable that cannot be found, or `watch --agy-broker` without `--agy-allow-from`, with a bad exchange folder or path, a prompt without `{request}` and `{reply}`, or, on Windows, without a valid `--agy-sandbox-sid`. `watch --to-agy-session` with any other flag, off Windows, in a build without `CQ_DEFAULT_ROOT`, with a missing or bad `[agy-session.NAME]` table, with no conversation ID (neither `ANTIGRAVITY_CONVERSATION_ID` nor `conversation` in the table) or two that differ, or when a start check fails. A bad `CQ_OVERDUE_UNCLAIMED_MINUTES` or `CQ_OVERDUE_CLAIMED_MINUTES` value for `list --overdue`, a coordinator's `watch` or `cq-top`. A bad `CQ_LOCK_STALE_MINUTES` value for `lock` or a coordinator's `watch`. A problem in `config.toml` in the queue root is not an error: `cq` warns on stderr and ignores the bad part (see [Setup](SETUP.md#configtoml)). |
 | 70 | Dispatch timeout/interruption (task stays claimed), or any other error (I/O, `CQ_ROOT` missing or not initialised). |
 
+`send` and `done` exit 0 once the message is written or moved, even when stdout is closed and the ID or the `done` line cannot be printed. Before 1.18.1 they could exit 101 here, and a retried `send` sent a duplicate.
+
 
 ## Layout
 
@@ -382,7 +384,7 @@ CQ_ROOT/
   dlq/<name>/                invalid messages and reason files (never pruned)
   heartbeat/<name>           time of the watcher/dispatcher heartbeat (every 30 s)
   heartbeat/<name>.lock      locked by the running watcher or dispatcher
-  heartbeat/<name>.claim.lock serialises claims for this recipient
+  heartbeat/<name>.claim.lock serialises claim, done and requeue for this recipient
   heartbeat/<name>.pid       the running watcher/dispatcher process ID
   heartbeat/<name>.watcher   its record: pid, cq version and, for --to-inbox, the inbox address and a 16-digit SHA-256 prefix of the token (never the token)
   heartbeat/<name>.overdue   overdue task IDs a coordinator's watcher has reported, one per line
