@@ -58,18 +58,54 @@ pub fn prune(root: &Root, name: &str) {
     prune_dir(&root.rejected(name));
 }
 
+/// What `keep_after_done` did to a file's modified time.
+#[derive(Debug, PartialEq)]
+enum Kept {
+    /// The time was recent enough and stays.
+    Unchanged,
+    /// The time was raised; it held this claim time before.
+    Raised(SystemTime),
+    /// The time needed raising, but it could not be set.
+    Failed,
+}
+
 /// A finished file keeps its claim time as its modified time, which cq-top
 /// reads as the time it was claimed. A file claimed more than 13 days ago
 /// gets a time 13 days ago instead, so the prune keeps it for at least
-/// `KEEP_AFTER_DONE` after `cq done`. Run on the claimed file before the
-/// move, under the claim lock, so a prune never sees the finished file with
-/// its old time (#139). Gives the claim time it replaced, to put back if
-/// the move fails.
-fn keep_after_done(path: &Path) -> Option<SystemTime> {
+/// `KEEP_AFTER_DONE` after `cq done`.
+fn keep_after_done(path: &Path) -> Kept {
     let latest = SystemTime::now() - (PRUNE_AFTER - KEEP_AFTER_DONE);
-    let claimed = fsutil::modified(path).filter(|m| *m < latest)?;
-    fsutil::set_modified(path, latest).ok()?;
-    Some(claimed)
+    match fsutil::modified(path) {
+        Some(claimed) if claimed < latest => match fsutil::set_modified(path, latest) {
+            Ok(()) => Kept::Raised(claimed),
+            Err(_) => Kept::Failed,
+        },
+        _ => Kept::Unchanged,
+    }
+}
+
+/// Move the claimed file `src` to `dst` with `mv`, after `keep_after_done`
+/// on it. That runs before the move, under the claim lock, so a prune never
+/// sees the finished file with its old time (#139). When the time cannot
+/// be set before the move, it is tried once more on the moved file. A
+/// failed move puts the claim time back, because the message stays
+/// claimed. The flag is false when a needed raise failed both times.
+fn move_kept(
+    src: &Path,
+    dst: &Path,
+    mv: impl FnOnce(&Path, &Path) -> std::result::Result<(), MoveError>,
+) -> (std::result::Result<(), MoveError>, bool) {
+    let kept = keep_after_done(src);
+    let moved = mv(src, dst);
+    let ok = match (&moved, kept) {
+        (Err(_), Kept::Raised(claimed)) => {
+            let _ = fsutil::set_modified(src, claimed);
+            true
+        }
+        (Ok(()), Kept::Failed) => keep_after_done(dst) != Kept::Failed,
+        _ => true,
+    };
+    (moved, ok)
 }
 
 fn prune_dir(dir: &Path) {
@@ -184,13 +220,13 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     } else {
         (root.done(name), "done")
     };
-    let claimed = keep_after_done(&src);
-    let moved = fsutil::move_with_retry(&src, &message_file(&dir, id));
-    if moved.is_err()
-        && let Some(time) = claimed
-    {
-        // The message stays claimed, so it keeps its claim time.
-        let _ = fsutil::set_modified(&src, time);
+    let (moved, kept) = move_kept(&src, &message_file(&dir, id), |s, d| {
+        fsutil::move_with_retry(s, d)
+    });
+    if !kept {
+        eprintln!(
+            "cq: warning: could not set the modified time of {moved_to}/{name}/{id}.json; the next prune may delete it"
+        );
     }
     match moved {
         Ok(()) => {}
@@ -355,4 +391,81 @@ fn add_note(note: &mut Option<String>, text: String) {
         Some(first) => format!("{first}; {text}"),
         None => text,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kept, MoveError, PRUNE_AFTER, keep_after_done, move_kept};
+    use crate::fsutil;
+    use std::fs;
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// A file whose modified time is `days` ago.
+    fn file_aged(path: &Path, days: u32) {
+        fs::write(path, "{}").unwrap();
+        fsutil::set_modified(path, SystemTime::now() - DAY * days).unwrap();
+    }
+
+    fn age(path: &Path) -> Duration {
+        SystemTime::now()
+            .duration_since(fsutil::modified(path).unwrap())
+            .unwrap()
+    }
+
+    fn set_readonly(path: &Path, on: bool) {
+        let mut p = fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(on);
+        fs::set_permissions(path, p).unwrap();
+    }
+
+    /// The time is raised while the file is still claimed: the move sees
+    /// the new time, so a prune never sees the finished file with its old
+    /// one (#139).
+    #[test]
+    fn the_time_is_raised_before_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        file_aged(&src, 20);
+        let (moved, kept) = move_kept(&src, &dst, |s, d| {
+            assert!(age(s) < PRUNE_AFTER - DAY + Duration::from_secs(60));
+            fs::rename(s, d).map_err(MoveError::Failed)
+        });
+        assert!(moved.is_ok() && kept);
+        assert!(age(&dst) < PRUNE_AFTER - DAY + Duration::from_secs(60));
+    }
+
+    /// A recent claim keeps its time; a failed move puts an old one back.
+    #[test]
+    fn a_failed_move_keeps_the_claim_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        file_aged(&src, 1);
+        assert_eq!(keep_after_done(&src), Kept::Unchanged);
+        file_aged(&src, 20);
+        let (moved, kept) = move_kept(&src, &dst, |_, _| Err(MoveError::Exists));
+        assert!(moved.is_err() && kept);
+        let off = age(&src).abs_diff(DAY * 20);
+        assert!(off < Duration::from_secs(60), "{off:?}");
+    }
+
+    /// When the claimed file's time cannot be set (here a read-only file,
+    /// where the platform refuses), the moved file gets it.
+    #[test]
+    fn a_failed_raise_is_tried_again_after_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        file_aged(&src, 20);
+        set_readonly(&src, true);
+        let (moved, kept) = move_kept(&src, &dst, |s, d| {
+            fs::rename(s, d).map_err(MoveError::Failed)?;
+            set_readonly(d, false);
+            Ok(())
+        });
+        assert!(moved.is_ok() && kept);
+        assert!(age(&dst) < PRUNE_AFTER - DAY + Duration::from_secs(60));
+    }
 }
