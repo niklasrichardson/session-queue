@@ -6,6 +6,7 @@
 //! was itself a rejection, so two sessions cannot reject back and forth.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -65,7 +66,7 @@ enum Kept {
     Unchanged,
     /// The time was raised; it held this claim time before.
     Raised(SystemTime),
-    /// The time needed raising, but it could not be set.
+    /// The time could not be read, or needed raising but could not be set.
     Failed,
 }
 
@@ -73,6 +74,10 @@ enum Kept {
 /// reads as the time it was claimed. A file claimed more than 13 days ago
 /// gets a time 13 days ago instead, so the prune keeps it for at least
 /// `KEEP_AFTER_DONE` after `cq done`.
+///
+/// Limit: when the time cannot be set on the claimed file, `move_kept`
+/// tries again only after the move, so a prune that runs between the two
+/// can still delete the finished file. `cq done` then warns.
 fn keep_after_done(path: &Path) -> Kept {
     let latest = SystemTime::now() - (PRUNE_AFTER - KEEP_AFTER_DONE);
     match fsutil::modified(path) {
@@ -80,7 +85,9 @@ fn keep_after_done(path: &Path) -> Kept {
             Ok(()) => Kept::Raised(claimed),
             Err(_) => Kept::Failed,
         },
-        _ => Kept::Unchanged,
+        Some(_) => Kept::Unchanged,
+        // Gone (a prune deleted it) or unreadable: not kept.
+        None => Kept::Failed,
     }
 }
 
@@ -89,7 +96,8 @@ fn keep_after_done(path: &Path) -> Kept {
 /// sees the finished file with its old time (#139). When the time cannot
 /// be set before the move, it is tried once more on the moved file. A
 /// failed move puts the claim time back, because the message stays
-/// claimed. The flag is false when a needed raise failed both times.
+/// claimed. The flag is false when a needed raise failed both times,
+/// also when the moved file has gone by the second try.
 fn move_kept(
     src: &Path,
     dst: &Path,
@@ -224,7 +232,9 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         fsutil::move_with_retry(s, d)
     });
     if !kept {
-        eprintln!(
+        // The message has moved: a closed stderr must not stop the reply.
+        let _ = writeln!(
+            std::io::stderr(),
             "cq: warning: could not set the modified time of {moved_to}/{name}/{id}.json; the next prune may delete it"
         );
     }
@@ -467,5 +477,27 @@ mod tests {
         });
         assert!(moved.is_ok() && kept);
         assert!(age(&dst) < PRUNE_AFTER - DAY + Duration::from_secs(60));
+    }
+
+    /// A moved file that has gone by the second try (a prune deleted it)
+    /// counts as not kept, so `cq done` warns.
+    #[test]
+    fn a_moved_file_gone_before_the_retry_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, dst) = (dir.path().join("a.json"), dir.path().join("b.json"));
+        file_aged(&src, 20);
+        set_readonly(&src, true);
+        // Where the platform sets the time anyway (root on Unix), the
+        // first raise succeeds and there is nothing to test.
+        if fsutil::set_modified(&src, SystemTime::now() - DAY * 20).is_ok() {
+            return;
+        }
+        let (moved, kept) = move_kept(&src, &dst, |s, d| {
+            fs::rename(s, d).map_err(MoveError::Failed)?;
+            set_readonly(d, false);
+            fs::remove_file(d).map_err(MoveError::Failed)
+        });
+        assert!(moved.is_ok());
+        assert!(!kept);
     }
 }
