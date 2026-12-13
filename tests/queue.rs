@@ -1019,7 +1019,8 @@ fn send_and_done_ignore_a_closed_stdout() {
 }
 
 /// `cq done` never replaces a file of the same name in `done/` or
-/// `rejected/`: it fails with exit 70 and the message stays claimed.
+/// `rejected/`: it fails with exit 70 and the message stays claimed, with
+/// its claim time.
 #[test]
 fn done_never_replaces_a_finished_message() {
     let env = Env::new();
@@ -1027,6 +1028,12 @@ fn done_never_replaces_a_finished_message() {
     for (flag, dir, stdin) in [(None, "done", None), (Some("--reject"), "rejected", reason)] {
         let id = env.send("a", "b", "info", "s", "x");
         assert_eq!(code(&env.claim("b", &id)), 0);
+        // Claimed long ago, so `cq done` raises the time before the move.
+        let claimed = env.path(&format!("inbox/b/.processing/{id}.json"));
+        let claim_time = SystemTime::now() - Duration::from_secs(20 * 24 * 3600);
+        let f = fs::OpenOptions::new().write(true).open(&claimed).unwrap();
+        f.set_modified(claim_time).unwrap();
+        drop(f);
         fs::create_dir_all(env.path(&format!("{dir}/b"))).unwrap();
         let taken = env.path(&format!("{dir}/b/{id}.json"));
         fs::write(&taken, "older").unwrap();
@@ -1041,6 +1048,12 @@ fn done_never_replaces_a_finished_message() {
         );
         assert_eq!(fs::read_to_string(&taken).unwrap(), "older");
         assert!(env.ids("inbox/b/.processing").contains(&id));
+        // A failed move puts the claim time back (#139).
+        let kept = fs::metadata(&claimed).unwrap().modified().unwrap();
+        let off = kept
+            .duration_since(claim_time)
+            .unwrap_or_else(|e| e.duration());
+        assert!(off < Duration::from_secs(2), "{off:?}");
     }
 }
 

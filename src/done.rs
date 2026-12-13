@@ -61,12 +61,15 @@ pub fn prune(root: &Root, name: &str) {
 /// A finished file keeps its claim time as its modified time, which cq-top
 /// reads as the time it was claimed. A file claimed more than 13 days ago
 /// gets a time 13 days ago instead, so the prune keeps it for at least
-/// `KEEP_AFTER_DONE` after `cq done`.
-fn keep_after_done(path: &Path) {
+/// `KEEP_AFTER_DONE` after `cq done`. Run on the claimed file before the
+/// move, under the claim lock, so a prune never sees the finished file with
+/// its old time (#139). Gives the claim time it replaced, to put back if
+/// the move fails.
+fn keep_after_done(path: &Path) -> Option<SystemTime> {
     let latest = SystemTime::now() - (PRUNE_AFTER - KEEP_AFTER_DONE);
-    if fsutil::modified(path).is_some_and(|m| m < latest) {
-        let _ = fsutil::set_modified(path, latest);
-    }
+    let claimed = fsutil::modified(path).filter(|m| *m < latest)?;
+    fsutil::set_modified(path, latest).ok()?;
+    Some(claimed)
 }
 
 fn prune_dir(dir: &Path) {
@@ -181,8 +184,16 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     } else {
         (root.done(name), "done")
     };
-    match fsutil::move_with_retry(&src, &message_file(&dir, id)) {
-        Ok(()) => keep_after_done(&message_file(&dir, id)),
+    let claimed = keep_after_done(&src);
+    let moved = fsutil::move_with_retry(&src, &message_file(&dir, id));
+    if moved.is_err()
+        && let Some(time) = claimed
+    {
+        // The message stays claimed, so it keeps its claim time.
+        let _ = fsutil::set_modified(&src, time);
+    }
+    match moved {
+        Ok(()) => {}
         Err(MoveError::Gone) => {
             return Err(CqError::new(
                 exit::NOT_FOUND,
