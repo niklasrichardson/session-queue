@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use common::*;
+use cq::message::{RATE_LIMIT, RECIPIENT_LIMIT, SENDER_LIMIT};
 use serde_json::{Value, json};
 
 /// T1: a reader polling the inbox never sees a partial file.
@@ -142,7 +143,8 @@ fn t3_hop_limit() {
     assert_eq!(env.read_json(&format!("inbox/b/{id}.json"))["hops"], 0);
 }
 
-/// T4: the 21st message in an hour between one pair is refused, counting
+/// T4: the message after `RATE_LIMIT` (40) in an hour between one pair is
+/// refused, counting
 /// messages that have moved on to `done/` and `rejected/`.
 #[test]
 fn t4_rate_limit() {
@@ -160,7 +162,7 @@ fn t4_rate_limit() {
         let out = env.run(&args, input);
         assert_eq!(code(&out), 0, "{}", stderr(&out));
     }
-    for _ in 4..20 {
+    for _ in 4..RATE_LIMIT {
         env.send("a", "b", "info", "r", "b");
     }
     let out = env.send_raw(&["--from", "a", "--to", "b", "--type", "info"], "r", "b");
@@ -171,15 +173,18 @@ fn t4_rate_limit() {
     env.send("a", "d", "info", "r", "b");
 }
 
-/// The 41st message in an hour to one recipient is refused, though each
-/// sender is under the pair limit. Messages that moved on to `.processing/`,
+/// The message after `RECIPIENT_LIMIT` (80) in an hour to one recipient is
+/// refused, though each sender is under the pair limit. Messages that moved on to `.processing/`,
 /// `done/`, `rejected/` and `dlq/` still count.
 #[test]
 fn recipient_limit() {
     let env = Env::new();
     let mut sent = Vec::new();
-    for s in ["s0", "s1", "s2", "s3"] {
-        for _ in 0..10 {
+    let senders = ["s0", "s1", "s2", "s3"];
+    const { assert!(RECIPIENT_LIMIT / 4 < RATE_LIMIT) };
+    let each = RECIPIENT_LIMIT / senders.len();
+    for s in senders {
+        for _ in 0..each {
             sent.push(env.send(s, "b", "info", "r", "b"));
         }
     }
@@ -203,20 +208,31 @@ fn recipient_limit() {
     let out = env.send_raw(&["--from", "s4", "--to", "b", "--type", "info"], "r", "b");
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     assert!(stderr(&out).contains("recipient limit"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("limit 40"), "{}", stderr(&out));
-    assert_eq!(env.ids("inbox/b").len(), 36, "nothing written");
+    assert!(
+        stderr(&out).contains(&format!("limit {RECIPIENT_LIMIT}")),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        env.ids("inbox/b").len(),
+        RECIPIENT_LIMIT - 4,
+        "nothing written"
+    );
     // Another recipient is not affected.
     env.send("s4", "c", "info", "r", "b");
 }
 
-/// The 61st message in an hour from one sender is refused, though each
-/// recipient is under the pair and recipient limits.
+/// The message after `SENDER_LIMIT` (120) in an hour from one sender is
+/// refused, though each recipient is under the pair and recipient limits.
 #[test]
 fn sender_limit() {
     let env = Env::new();
     let mut first = None;
-    for r in ["r0", "r1", "r2", "r3"] {
-        for _ in 0..15 {
+    let recipients = ["r0", "r1", "r2", "r3"];
+    const { assert!(SENDER_LIMIT / 4 < RATE_LIMIT) };
+    let each = SENDER_LIMIT / recipients.len();
+    for r in recipients {
+        for _ in 0..each {
             let id = env.send("a", r, "info", "s", "b");
             first.get_or_insert((r, id));
         }
@@ -230,7 +246,11 @@ fn sender_limit() {
     let out = env.send_raw(&["--from", "a", "--to", "r4", "--type", "info"], "s", "b");
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     assert!(stderr(&out).contains("sender limit"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("limit 60"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(&format!("limit {SENDER_LIMIT}")),
+        "{}",
+        stderr(&out)
+    );
     assert!(env.ids("inbox/r4").is_empty(), "nothing written");
     // Another sender is not affected.
     env.send("b", "r4", "info", "s", "b");
@@ -241,8 +261,10 @@ fn sender_limit() {
 fn old_messages_do_not_count() {
     let env = Env::new();
     let old = |from: &str, n: usize| format!("20200101T000000Z-{from}-{n:04x}");
-    // 40 old messages to b, from a among others, in every directory.
-    for n in 0..40 {
+    // `RECIPIENT_LIMIT` old messages to b, half (`RATE_LIMIT`) from a, in
+    // every directory.
+    const { assert!(RECIPIENT_LIMIT / 2 >= RATE_LIMIT) };
+    for n in 0..RECIPIENT_LIMIT {
         let from = if n % 2 == 0 { "a" } else { "x" };
         let id = old(from, n);
         let dir = [
@@ -255,8 +277,8 @@ fn old_messages_do_not_count() {
         fs::create_dir_all(env.path(dir)).unwrap();
         fs::write(env.path(&format!("{dir}/{id}.json")), b"{}").unwrap();
     }
-    // 60 more old messages from a, to other recipients.
-    for n in 40..100 {
+    // `SENDER_LIMIT` more old messages from a, to other recipients.
+    for n in RECIPIENT_LIMIT..RECIPIENT_LIMIT + SENDER_LIMIT {
         env.plant(&format!("r{}", n % 3), &old("a", n), b"{}");
     }
     env.send("a", "b", "info", "s", "b");

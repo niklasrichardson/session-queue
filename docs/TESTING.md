@@ -24,6 +24,7 @@ cq 1.18.4: issues [#138](https://github.com/niklasrichardson/session-queue/issue
 - Unit tests in `src/done.rs`: the move sees the claimed file with its raised time; a failed move puts the claim time back; when the time of a read-only claimed file cannot be set, the moved file gets it; when the moved file has gone before that second try, it counts as not kept, so `cq done` warns (#139, review of #142). The warning is written with a fallible write, so a closed stderr cannot stop the reply. `tests/queue.rs`: a read-only message claimed 20 days ago finishes with exit 0, and `cq done` prints one `cq: warning:` line naming it when its time could not be set. Where the platform sets the time anyway (root on Unix), it checks that the time was raised and no warning was printed.
 - `tests/dispatch.rs`: a `state.json` cut inside a multibyte character refuses the start with exit 5, as invalid JSON does (#140).
 - Unit test in `src/fsutil.rs`: an entry error or a file-type error fails a strict listing; a file type that reads as not found leaves out only that entry; a lenient listing leaves out the failed entries (#141).
+- The hourly send limits are doubled (owner, 13 December 2026): 40 per pair, 80 per recipient, 120 per sender. `tests/queue.rs` and `tests/dispatch.rs` now take their counts from `RATE_LIMIT`, `RECIPIENT_LIMIT` and `SENDER_LIMIT`: the message after each limit is refused with exit 5, and old messages count toward none.
 
 ## cq-top fixes from code reviews on Windows, 11 December 2026
 

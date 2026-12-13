@@ -110,8 +110,8 @@ EOF
 | --- | --- |
 | Body, reply or reason | 20,480 UTF-8 bytes |
 | Hops | Sending a fifth hop is refused |
-| Sender to one recipient | 20 messages per hour |
-| All senders to one recipient | 40 messages per hour |
-| One sender to all recipients | 60 messages per hour |
+| Sender to one recipient | 40 messages per hour |
+| All senders to one recipient | 80 messages per hour |
+| One sender to all recipients | 120 messages per hour |
 
 PAUSE stops sends and watcher announcements. A dispatcher also waits before completing work while PAUSE exists. Refusals exit 5. Do not work around these limits by changing names or repeatedly retrying. Ask the user to review a persistent refusal.

@@ -1,6 +1,7 @@
 //! Native dispatch integration tests. The fake executable makes no model calls.
 mod common;
 use common::*;
+use cq::message::RATE_LIMIT;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -230,7 +231,7 @@ fn pause_during_agent_run_preserves_completion_until_resume() {
 #[test]
 fn reply_failure_stops_and_restart_cannot_replay_the_finished_task() {
     let env = Env::new();
-    for _ in 0..20 {
+    for _ in 0..RATE_LIMIT {
         let out = env.send_raw(
             &[
                 "--from", "b", "--to", "a", "--type", "result", "--status", "ok",
@@ -267,7 +268,7 @@ fn reply_failure_stops_and_restart_cannot_replay_the_finished_task() {
 #[test]
 fn unlisted_flood_past_the_rate_limit_keeps_the_dispatcher_running() {
     let env = Env::new();
-    for _ in 0..20 {
+    for _ in 0..RATE_LIMIT {
         let out = env.send_raw(
             &[
                 "--from", "b", "--to", "other", "--type", "result", "--status", "ok",

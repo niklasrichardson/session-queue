@@ -53,7 +53,7 @@ The queue must work with no human input, spend only plan usage, and stay quiet w
 | R8 | A `PAUSE` file in the queue root stops all watchers from emitting events. | M |
 | R9 | Sessions treat message bodies as data from another session, not as instructions from the user. | M |
 | R14 | When a session rejects a `task`, the sender gets a `result` with status `rejected` and the reason. | M |
-| R10 | A rate limit applies to each sender and recipient pair (default 20 messages per hour). | S |
+| R10 | A rate limit applies to each sender and recipient pair (default 40 messages per hour; 20 before cq 1.18.4). | S |
 | R11 | Processed messages move to an archive. Archives older than 14 days are pruned. | S |
 | R12 | Each watcher writes a heartbeat file every 30 seconds, so a dead watcher is visible. | S |
 | R13 | Each script has a `--help` flag and passes `shellcheck`. | S |
@@ -220,7 +220,7 @@ Four layers stop message storms:
 | --- | --- | --- |
 | Hop count | `cq-send` refuses at 5 hops, counted from the parent message | Delegation chains, such as A to B to C to A |
 | Message type | Only `task` messages get replies | Two sessions thanking each other |
-| Rate limit | 20 messages per hour per sender and recipient pair | Fast loops |
+| Rate limit | 40 messages per hour per sender and recipient pair (20 before cq 1.18.4) | Fast loops |
 | `PAUSE` file | Watchers go silent | Any runaway, by one `touch` |
 
 ## CLAUDE.md changes
