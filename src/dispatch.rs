@@ -162,8 +162,9 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
             // A missing or invalid state is unresolved too: refuse, as for
             // any phase but completed. Any other read error keeps its cause.
             let state = path.join("state.json");
-            let phase = match fs::read_to_string(&state) {
-                Ok(s) => serde_json::from_str::<serde_json::Value>(&s)
+            // Bytes, so invalid UTF-8 is invalid JSON too (#140).
+            let phase = match fs::read(&state) {
+                Ok(b) => serde_json::from_slice::<serde_json::Value>(&b)
                     .ok()
                     .map(|record| record["phase"].clone()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

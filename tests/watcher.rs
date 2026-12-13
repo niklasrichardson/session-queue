@@ -445,6 +445,36 @@ fn takeover_leaves_a_pid_that_the_record_does_not_name() {
     );
 }
 
+/// An old watcher that ignores SIGTERM (here stopped with SIGSTOP, so the
+/// signal stays pending) is killed after 5 seconds. `--takeover` then
+/// still waits for the lock and runs, instead of exiting 5 while the old
+/// watcher dies (#138).
+#[cfg(unix)]
+#[test]
+fn takeover_waits_for_the_lock_after_sigkill() {
+    let env = Env::new();
+    let mut first = env.watch("b", &["--max-seconds", "60"]);
+    ready(&env, "b");
+    let first_pid = first.child.id();
+    let stopped = std::process::Command::new("kill")
+        .args(["-STOP", &first_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success());
+
+    let second = env.watch("b", &["--takeover", "--max-seconds", "60"]);
+    assert!(
+        first.closed_within(Duration::from_secs(15)),
+        "--takeover killed the stopped watcher"
+    );
+    first.child.wait().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || env.pid_of_watcher("b")
+            == Some(second.child.id())),
+        "--takeover runs after the old watcher was killed"
+    );
+}
+
 /// An install renames the live `cq` executable and copies the new one in.
 /// `--takeover` still stops a watcher that runs from the renamed file.
 #[test]

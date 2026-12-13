@@ -197,22 +197,27 @@ impl Overdue {
 }
 
 /// The names with an inbox folder, sorted. A folder that cannot be
-/// listed gives none.
+/// listed gives none, and an entry that cannot be read is left out.
 fn inbox_names(root: &Root) -> Vec<String> {
-    try_inbox_names(root).unwrap_or_default()
+    names(root, false).unwrap_or_default()
 }
 
 /// `inbox_names`, with a failed listing as an error. A missing `inbox/`
-/// gives none.
+/// gives none. An entry that cannot be read fails the whole listing, so a
+/// partial list never looks complete (#141).
 fn try_inbox_names(root: &Root) -> io::Result<Vec<String>> {
+    names(root, true)
+}
+
+fn names(root: &Root, strict: bool) -> io::Result<Vec<String>> {
     let rd = match fs::read_dir(root.path().join("inbox")) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut out: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+    let dirs = fsutil::entries_where(rd, |e| e.file_type().map(|t| t.is_dir()), strict)?;
+    let mut out: Vec<String> = dirs
+        .into_iter()
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| is_valid_name(n))
         .collect();

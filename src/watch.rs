@@ -566,7 +566,8 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
     let me = std::process::id();
     let mut tried = None;
     let mut refused = None;
-    let until = Instant::now() + TAKEOVER_WAIT;
+    let started = Instant::now();
+    let mut until = started + TAKEOVER_WAIT;
     loop {
         if let Some(p) = read_pid(root, name).filter(|p| *p != me && tried != Some(*p)) {
             // A record that names another process belongs to a holder that
@@ -581,6 +582,10 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
                     if let Err(e) = platform::terminate(p, recorded) {
                         refused = Some(e);
                     }
+                    // `terminate` can take up to 5 seconds and, on Unix,
+                    // returns right after SIGKILL without waiting for the
+                    // exit. The wait for the lock starts after it (#138).
+                    until = Instant::now() + TAKEOVER_WAIT;
                 }
             }
         }
@@ -594,8 +599,8 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
                     return Err(e);
                 }
                 return Err(CqError::refused(format!(
-                    "--takeover: the old watcher for {name} ({old_text}) still holds the lock after {}s",
-                    TAKEOVER_WAIT.as_secs()
+                    "--takeover: the old watcher for {name} ({old_text}) still holds the lock after waiting {}s",
+                    started.elapsed().as_secs()
                 )));
             }
             Err(TryLockError::Error(e)) => {

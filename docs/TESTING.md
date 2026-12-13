@@ -15,6 +15,17 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Fixes from a Codex review on Windows, 13 December 2026
+
+cq 1.18.4: issues [#138](https://github.com/niklasrichardson/session-queue/issues/138), [#139](https://github.com/niklasrichardson/session-queue/issues/139), [#140](https://github.com/niklasrichardson/session-queue/issues/140) and [#141](https://github.com/niklasrichardson/session-queue/issues/141). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (563 tests with cq-top, 0 failed, 1 ignored). Nothing was run live.
+
+- `tests/watcher.rs`, macOS and Linux only: an old watcher stopped with SIGSTOP ignores SIGTERM and is killed after 5 seconds; `--takeover` still takes the lock and runs (#138). Not run here; Linux CI runs it. The refusal now gives the real time waited (`after waiting Ns`), which can be about 10 seconds.
+- `tests/queue.rs`: when `cq done` cannot move a message claimed 20 days ago, the claimed file keeps its claim time (#139). The race with a prune itself is not tested.
+- Unit tests in `src/done.rs`: the move sees the claimed file with its raised time; a failed move puts the claim time back; when the time of a read-only claimed file cannot be set, the moved file gets it; when the moved file has gone before that second try, it counts as not kept, so `cq done` warns (#139, review of #142). The warning is written with a fallible write, so a closed stderr cannot stop the reply. `tests/queue.rs`: a read-only message claimed 20 days ago finishes with exit 0, and `cq done` prints one `cq: warning:` line naming it when its time could not be set. Where the platform sets the time anyway (root on Unix), it checks that the time was raised and no warning was printed.
+- `tests/dispatch.rs`: a `state.json` cut inside a multibyte character refuses the start with exit 5, as invalid JSON does (#140).
+- Unit test in `src/fsutil.rs`: an entry error or a file-type error fails a strict listing; a file type that reads as not found leaves out only that entry; a lenient listing leaves out the failed entries (#141).
+- The hourly send limits are doubled (owner, 13 December 2026): 40 per pair, 80 per recipient, 120 per sender. `tests/queue.rs` and `tests/dispatch.rs` now take their counts from `RATE_LIMIT`, `RECIPIENT_LIMIT` and `SENDER_LIMIT`: the message after each limit is refused with exit 5, and old messages count toward none.
+
 ## cq-top fixes from code reviews on Windows, 11 December 2026
 
 cq-top 0.5.2: issues [#97](https://github.com/niklasrichardson/session-queue/issues/97), [#96](https://github.com/niklasrichardson/session-queue/issues/96), [#95](https://github.com/niklasrichardson/session-queue/issues/95), [#70](https://github.com/niklasrichardson/session-queue/issues/70) and item 3 of [#129](https://github.com/niklasrichardson/session-queue/issues/129). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (555 tests with cq-top, 0 failed, 1 ignored). Nothing was run live, and no live terminal was checked.

@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use common::*;
+use cq::message::{RATE_LIMIT, RECIPIENT_LIMIT, SENDER_LIMIT};
 use serde_json::{Value, json};
 
 /// T1: a reader polling the inbox never sees a partial file.
@@ -142,7 +143,8 @@ fn t3_hop_limit() {
     assert_eq!(env.read_json(&format!("inbox/b/{id}.json"))["hops"], 0);
 }
 
-/// T4: the 21st message in an hour between one pair is refused, counting
+/// T4: the message after `RATE_LIMIT` (40) in an hour between one pair is
+/// refused, counting
 /// messages that have moved on to `done/` and `rejected/`.
 #[test]
 fn t4_rate_limit() {
@@ -160,7 +162,7 @@ fn t4_rate_limit() {
         let out = env.run(&args, input);
         assert_eq!(code(&out), 0, "{}", stderr(&out));
     }
-    for _ in 4..20 {
+    for _ in 4..RATE_LIMIT {
         env.send("a", "b", "info", "r", "b");
     }
     let out = env.send_raw(&["--from", "a", "--to", "b", "--type", "info"], "r", "b");
@@ -171,15 +173,18 @@ fn t4_rate_limit() {
     env.send("a", "d", "info", "r", "b");
 }
 
-/// The 41st message in an hour to one recipient is refused, though each
-/// sender is under the pair limit. Messages that moved on to `.processing/`,
+/// The message after `RECIPIENT_LIMIT` (80) in an hour to one recipient is
+/// refused, though each sender is under the pair limit. Messages that moved on to `.processing/`,
 /// `done/`, `rejected/` and `dlq/` still count.
 #[test]
 fn recipient_limit() {
     let env = Env::new();
     let mut sent = Vec::new();
-    for s in ["s0", "s1", "s2", "s3"] {
-        for _ in 0..10 {
+    let senders = ["s0", "s1", "s2", "s3"];
+    const { assert!(RECIPIENT_LIMIT / 4 < RATE_LIMIT) };
+    let each = RECIPIENT_LIMIT / senders.len();
+    for s in senders {
+        for _ in 0..each {
             sent.push(env.send(s, "b", "info", "r", "b"));
         }
     }
@@ -203,20 +208,31 @@ fn recipient_limit() {
     let out = env.send_raw(&["--from", "s4", "--to", "b", "--type", "info"], "r", "b");
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     assert!(stderr(&out).contains("recipient limit"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("limit 40"), "{}", stderr(&out));
-    assert_eq!(env.ids("inbox/b").len(), 36, "nothing written");
+    assert!(
+        stderr(&out).contains(&format!("limit {RECIPIENT_LIMIT}")),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        env.ids("inbox/b").len(),
+        RECIPIENT_LIMIT - 4,
+        "nothing written"
+    );
     // Another recipient is not affected.
     env.send("s4", "c", "info", "r", "b");
 }
 
-/// The 61st message in an hour from one sender is refused, though each
-/// recipient is under the pair and recipient limits.
+/// The message after `SENDER_LIMIT` (120) in an hour from one sender is
+/// refused, though each recipient is under the pair and recipient limits.
 #[test]
 fn sender_limit() {
     let env = Env::new();
     let mut first = None;
-    for r in ["r0", "r1", "r2", "r3"] {
-        for _ in 0..15 {
+    let recipients = ["r0", "r1", "r2", "r3"];
+    const { assert!(SENDER_LIMIT / 4 < RATE_LIMIT) };
+    let each = SENDER_LIMIT / recipients.len();
+    for r in recipients {
+        for _ in 0..each {
             let id = env.send("a", r, "info", "s", "b");
             first.get_or_insert((r, id));
         }
@@ -230,7 +246,11 @@ fn sender_limit() {
     let out = env.send_raw(&["--from", "a", "--to", "r4", "--type", "info"], "s", "b");
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     assert!(stderr(&out).contains("sender limit"), "{}", stderr(&out));
-    assert!(stderr(&out).contains("limit 60"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(&format!("limit {SENDER_LIMIT}")),
+        "{}",
+        stderr(&out)
+    );
     assert!(env.ids("inbox/r4").is_empty(), "nothing written");
     // Another sender is not affected.
     env.send("b", "r4", "info", "s", "b");
@@ -241,8 +261,10 @@ fn sender_limit() {
 fn old_messages_do_not_count() {
     let env = Env::new();
     let old = |from: &str, n: usize| format!("20200101T000000Z-{from}-{n:04x}");
-    // 40 old messages to b, from a among others, in every directory.
-    for n in 0..40 {
+    // `RECIPIENT_LIMIT` old messages to b, half (`RATE_LIMIT`) from a, in
+    // every directory.
+    const { assert!(RECIPIENT_LIMIT / 2 >= RATE_LIMIT) };
+    for n in 0..RECIPIENT_LIMIT {
         let from = if n % 2 == 0 { "a" } else { "x" };
         let id = old(from, n);
         let dir = [
@@ -255,8 +277,8 @@ fn old_messages_do_not_count() {
         fs::create_dir_all(env.path(dir)).unwrap();
         fs::write(env.path(&format!("{dir}/{id}.json")), b"{}").unwrap();
     }
-    // 60 more old messages from a, to other recipients.
-    for n in 40..100 {
+    // `SENDER_LIMIT` more old messages from a, to other recipients.
+    for n in RECIPIENT_LIMIT..RECIPIENT_LIMIT + SENDER_LIMIT {
         env.plant(&format!("r{}", n % 3), &old("a", n), b"{}");
     }
     env.send("a", "b", "info", "s", "b");
@@ -470,6 +492,41 @@ fn a_task_claimed_long_ago_is_kept_after_done() {
         .duration_since(fs::metadata(&recent).unwrap().modified().unwrap())
         .unwrap();
     assert!(age > Duration::from_secs(23 * 3600), "{age:?}");
+}
+
+/// When the modified time of a long-claimed message cannot be set (here a
+/// read-only file), `cq done` still finishes it with exit 0 and prints one
+/// warning naming it. Where the platform lets the time be set anyway, as
+/// for root on Unix, the time is raised and nothing is printed.
+#[test]
+fn done_warns_when_the_time_cannot_be_raised() {
+    let env = Env::new();
+    let task = env.send("a", "b", "info", "s", "x");
+    assert_eq!(code(&env.claim("b", &task)), 0);
+    let claimed = env.path(&format!("inbox/b/.processing/{task}.json"));
+    let f = fs::OpenOptions::new().write(true).open(&claimed).unwrap();
+    f.set_modified(SystemTime::now() - Duration::from_secs(20 * 24 * 3600))
+        .unwrap();
+    drop(f);
+    let set_readonly = |path: &std::path::Path, on: bool| {
+        let mut p = fs::metadata(path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(on);
+        fs::set_permissions(path, p).unwrap();
+    };
+    set_readonly(&claimed, true);
+    let out = env.run(&["done", "--as", "b", &task], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let finished = env.path(&format!("done/b/{task}.json"));
+    let age = SystemTime::now()
+        .duration_since(fs::metadata(&finished).unwrap().modified().unwrap())
+        .unwrap();
+    let raised = age < Duration::from_secs(13 * 24 * 3600 + 60);
+    let warned = stderr(&out).contains(&format!(
+        "cq: warning: could not set the modified time of done/b/{task}.json"
+    ));
+    assert_eq!(warned, !raised, "{}", stderr(&out));
+    set_readonly(&finished, false);
 }
 
 /// A reply to a task carries the status and `reply_to`.
@@ -1019,7 +1076,8 @@ fn send_and_done_ignore_a_closed_stdout() {
 }
 
 /// `cq done` never replaces a file of the same name in `done/` or
-/// `rejected/`: it fails with exit 70 and the message stays claimed.
+/// `rejected/`: it fails with exit 70 and the message stays claimed, with
+/// its claim time.
 #[test]
 fn done_never_replaces_a_finished_message() {
     let env = Env::new();
@@ -1027,6 +1085,12 @@ fn done_never_replaces_a_finished_message() {
     for (flag, dir, stdin) in [(None, "done", None), (Some("--reject"), "rejected", reason)] {
         let id = env.send("a", "b", "info", "s", "x");
         assert_eq!(code(&env.claim("b", &id)), 0);
+        // Claimed long ago, so `cq done` raises the time before the move.
+        let claimed = env.path(&format!("inbox/b/.processing/{id}.json"));
+        let claim_time = SystemTime::now() - Duration::from_secs(20 * 24 * 3600);
+        let f = fs::OpenOptions::new().write(true).open(&claimed).unwrap();
+        f.set_modified(claim_time).unwrap();
+        drop(f);
         fs::create_dir_all(env.path(&format!("{dir}/b"))).unwrap();
         let taken = env.path(&format!("{dir}/b/{id}.json"));
         fs::write(&taken, "older").unwrap();
@@ -1041,6 +1105,12 @@ fn done_never_replaces_a_finished_message() {
         );
         assert_eq!(fs::read_to_string(&taken).unwrap(), "older");
         assert!(env.ids("inbox/b/.processing").contains(&id));
+        // A failed move puts the claim time back (#139).
+        let kept = fs::metadata(&claimed).unwrap().modified().unwrap();
+        let off = kept
+            .duration_since(claim_time)
+            .unwrap_or_else(|e| e.duration());
+        assert!(off < Duration::from_secs(2), "{off:?}");
     }
 }
 

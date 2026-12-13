@@ -20,11 +20,11 @@ pub const MAX_BODY_BYTES: usize = 20 * 1024;
 /// may have exactly this many, and nothing can follow it.
 pub const MAX_HOPS: u32 = 5;
 /// Messages per `RATE_WINDOW` for one (from, to) pair.
-pub const RATE_LIMIT: usize = 20;
+pub const RATE_LIMIT: usize = 40;
 /// Messages per `RATE_WINDOW` to one recipient, from all senders together.
-pub const RECIPIENT_LIMIT: usize = 40;
+pub const RECIPIENT_LIMIT: usize = 80;
 /// Messages per `RATE_WINDOW` from one sender, to all recipients together.
-pub const SENDER_LIMIT: usize = 60;
+pub const SENDER_LIMIT: usize = 120;
 /// The window for the three rate limits.
 pub const RATE_WINDOW: Duration = Duration::from_secs(3600);
 /// Subject length in an event line, in characters.

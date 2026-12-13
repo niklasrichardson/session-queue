@@ -1,6 +1,7 @@
 //! Native dispatch integration tests. The fake executable makes no model calls.
 mod common;
 use common::*;
+use cq::message::RATE_LIMIT;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -230,7 +231,7 @@ fn pause_during_agent_run_preserves_completion_until_resume() {
 #[test]
 fn reply_failure_stops_and_restart_cannot_replay_the_finished_task() {
     let env = Env::new();
-    for _ in 0..20 {
+    for _ in 0..RATE_LIMIT {
         let out = env.send_raw(
             &[
                 "--from", "b", "--to", "a", "--type", "result", "--status", "ok",
@@ -267,7 +268,7 @@ fn reply_failure_stops_and_restart_cannot_replay_the_finished_task() {
 #[test]
 fn unlisted_flood_past_the_rate_limit_keeps_the_dispatcher_running() {
     let env = Env::new();
-    for _ in 0..20 {
+    for _ in 0..RATE_LIMIT {
         let out = env.send_raw(
             &[
                 "--from", "b", "--to", "other", "--type", "result", "--status", "ok",
@@ -382,9 +383,11 @@ fn continuous_worker_handles_later_arrivals_and_pause_resume() {
 
 /// Issue #129: a job folder without a readable, valid `state.json` is an
 /// unresolved dispatch record, so a restart is refused with exit 5, not 70.
+/// A state cut inside a multibyte character is invalid UTF-8 (#140).
 #[test]
 fn job_folder_without_a_valid_state_refuses_restart() {
-    for state in [None, Some("not json")] {
+    let cut: &[u8] = b"{\"phase\":\"completed\",\"detail\":\"\xc3";
+    for state in [None, Some(b"not json".as_slice()), Some(cut)] {
         let env = Env::new();
         let dir = env.path("dispatch/b/20261028T091000Z-a-0001");
         fs::create_dir_all(&dir).unwrap();

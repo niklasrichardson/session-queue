@@ -40,9 +40,9 @@ The details are in [Commands](COMMANDS.md#rejections).
 | Body | 20480 bytes (20 KB) |
 | Hops | refused at 5. An answer to a task (a reply, a rejection, or a `result` sent with `--reply-to`) may have 5, and nothing can follow it |
 | Replies | only `task` messages get replies: `--reply-to` must name a task |
-| Pair | 20 messages per hour from one sender to one recipient |
-| Recipient | 40 messages per hour to one recipient, from all senders together |
-| Sender | 60 messages per hour from one sender, to all recipients together |
+| Pair | 40 messages per hour from one sender to one recipient |
+| Recipient | 80 messages per hour to one recipient, from all senders together |
+| Sender | 120 messages per hour from one sender, to all recipients together |
 | `PAUSE` | while `CQ_ROOT/PAUSE` exists, every send is refused |
 
 The pair, recipient and sender limits count the messages already sent, then write the new one, with no lock. So they bound a sequential loop: one session that sends again and again. They do not bound parallel senders. Many `cq send` processes that start at the same moment can all pass the count.
