@@ -208,22 +208,29 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// Names of the `*.json` files in `dir` whose stem passes `keep`, sorted.
-/// A directory that cannot be listed gives an empty list.
+/// A directory that cannot be listed gives an empty list, and an entry that
+/// cannot be read is left out.
 pub fn json_stems(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<String> {
-    try_json_stems(dir, keep).unwrap_or_default()
+    stems(dir, keep, false).unwrap_or_default()
 }
 
 /// `json_stems`, for a caller that must tell a failed listing from an
-/// empty directory. A missing directory gives an empty list.
+/// empty directory. A missing directory gives an empty list. An entry that
+/// cannot be read fails the whole listing, so a partial list never looks
+/// complete (#141).
 pub fn try_json_stems(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+    stems(dir, keep, true)
+}
+
+fn stems(dir: &Path, keep: impl Fn(&str) -> bool, strict: bool) -> io::Result<Vec<String>> {
     let rd = match fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut out: Vec<String> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+    let files = entries_where(rd, |e| e.file_type().map(|t| t.is_file()), strict)?;
+    let mut out: Vec<String> = files
+        .into_iter()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
             let stem = name.strip_suffix(".json")?;
@@ -231,6 +238,33 @@ pub fn try_json_stems(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<Vec
         })
         .collect();
     out.sort();
+    Ok(out)
+}
+
+/// The entries of a directory listing for which `wanted` is true. An entry
+/// whose type reads as not found has gone since the listing and is left
+/// out. Any other error fails the listing when `strict`, and otherwise
+/// leaves out the entry.
+pub fn entries_where<E>(
+    entries: impl IntoIterator<Item = io::Result<E>>,
+    wanted: impl Fn(&E) -> io::Result<bool>,
+    strict: bool,
+) -> io::Result<Vec<E>> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) if strict => return Err(e),
+            Err(_) => continue,
+        };
+        match wanted(&entry) {
+            Ok(true) => out.push(entry),
+            Ok(false) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if strict => return Err(e),
+            Err(_) => {}
+        }
+    }
     Ok(out)
 }
 
@@ -258,8 +292,9 @@ pub fn random_u16() -> u16 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MoveError, move_with_retry, try_json_stems};
+    use super::{MoveError, entries_where, move_with_retry, try_json_stems};
     use std::fs;
+    use std::io;
     use std::sync::{Arc, Barrier};
 
     /// A missing folder is empty; one that cannot be listed is an error.
@@ -273,6 +308,37 @@ mod tests {
         assert!(try_json_stems(&file, |_| true).is_err());
         fs::write(dir.path().join("a.json"), "").unwrap();
         assert_eq!(try_json_stems(dir.path(), |_| true).unwrap(), ["a"]);
+    }
+
+    /// An entry or file-type error fails a strict listing, and leaves out
+    /// only that entry otherwise. A type that reads as not found is an
+    /// entry that has gone (#141).
+    #[test]
+    fn an_entry_error_fails_a_strict_listing() {
+        let gone = || io::Error::from(io::ErrorKind::NotFound);
+        let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let wanted = |e: &u8| match e {
+            1 => Ok(true),
+            2 => Ok(false),
+            3 => Err(gone()),
+            _ => Err(denied()),
+        };
+        let listing = |bad: Option<io::Error>, last: u8| {
+            let mut v: Vec<io::Result<u8>> = vec![Ok(1), Ok(2), Ok(3)];
+            v.extend(bad.map(Err));
+            v.push(Ok(last));
+            v
+        };
+        assert_eq!(
+            entries_where(listing(None, 1), wanted, true).unwrap(),
+            [1, 1]
+        );
+        assert!(entries_where(listing(Some(denied()), 1), wanted, true).is_err());
+        assert!(entries_where(listing(None, 4), wanted, true).is_err());
+        assert_eq!(
+            entries_where(listing(Some(denied()), 4), wanted, false).unwrap(),
+            [1]
+        );
     }
 
     #[test]
