@@ -566,7 +566,7 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
     let me = std::process::id();
     let mut tried = None;
     let mut refused = None;
-    let until = Instant::now() + TAKEOVER_WAIT;
+    let mut until = Instant::now() + TAKEOVER_WAIT;
     loop {
         if let Some(p) = read_pid(root, name).filter(|p| *p != me && tried != Some(*p)) {
             // A record that names another process belongs to a holder that
@@ -581,6 +581,10 @@ pub(crate) fn take_lock(root: &Root, name: &str, takeover: bool) -> Result<(File
                     if let Err(e) = platform::terminate(p, recorded) {
                         refused = Some(e);
                     }
+                    // `terminate` can take up to 5 seconds and, on Unix,
+                    // returns right after SIGKILL without waiting for the
+                    // exit. The wait for the lock starts after it (#138).
+                    until = Instant::now() + TAKEOVER_WAIT;
                 }
             }
         }
