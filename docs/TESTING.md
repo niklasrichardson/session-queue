@@ -15,6 +15,15 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Fixes from a Codex review on Windows, 13 December 2026
+
+cq 1.18.4: issues [#138](https://github.com/niklasrichardson/session-queue/issues/138), [#139](https://github.com/niklasrichardson/session-queue/issues/139), [#140](https://github.com/niklasrichardson/session-queue/issues/140) and [#141](https://github.com/niklasrichardson/session-queue/issues/141). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (563 tests with cq-top, 0 failed, 1 ignored). Nothing was run live.
+
+- `tests/watcher.rs`, macOS and Linux only: an old watcher stopped with SIGSTOP ignores SIGTERM and is killed after 5 seconds; `--takeover` still takes the lock and runs (#138). Not run here; Linux CI runs it.
+- `tests/queue.rs`: when `cq done` cannot move a message claimed 20 days ago, the claimed file keeps its claim time (#139). The race with a prune itself is not tested.
+- `tests/dispatch.rs`: a `state.json` cut inside a multibyte character refuses the start with exit 5, as invalid JSON does (#140).
+- Unit test in `src/fsutil.rs`: an entry error or a file-type error fails a strict listing; a file type that reads as not found leaves out only that entry; a lenient listing leaves out the failed entries (#141).
+
 ## cq-top fixes from code reviews on Windows, 11 December 2026
 
 cq-top 0.5.2: issues [#97](https://github.com/niklasrichardson/session-queue/issues/97), [#96](https://github.com/niklasrichardson/session-queue/issues/96), [#95](https://github.com/niklasrichardson/session-queue/issues/95), [#70](https://github.com/niklasrichardson/session-queue/issues/70) and item 3 of [#129](https://github.com/niklasrichardson/session-queue/issues/129). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (555 tests with cq-top, 0 failed, 1 ignored). Nothing was run live, and no live terminal was checked.
