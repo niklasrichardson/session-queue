@@ -264,7 +264,7 @@ CQ_DEFAULT_TZ_LABEL = 'UK'
 
 On macOS or Linux, use an absolute path, such as `CQ_DEFAULT_ROOT = '/Users/you/cq-data'`. Cargo reads `.cargo/config.toml` from the folder where you run it and from that folder's parents, so run `cargo install` from the repo. Install `cq-top` again after you create the file: it takes the default from its own build.
 
-`CQ_DEFAULT_ROOT` changes where your build looks for the queue root. Antigravity [session mode](agents/ANTIGRAVITY.md#session-mode) needs it: it reads its root only from the build. The release binaries do not set it. Scripts that do not run `cq`, such as [`start-watchers.ps1`](WATCHERS.md), do not know it.
+`CQ_DEFAULT_ROOT` changes where your build looks for the queue root. Antigravity [session mode](agents/ANTIGRAVITY.md#session-mode) needs it: it reads its root only from the build. The release binaries do not set it. Scripts that look up the queue root themselves, such as [`start-watchers.ps1`](WATCHERS.md) when it looks for `watchers.json`, do not know it.
 
 ### Move an existing queue root
 

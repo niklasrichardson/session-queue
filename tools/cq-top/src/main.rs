@@ -228,6 +228,10 @@ impl Snapshot {
 
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("{}", version_line());
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "cq-top: live, read-only view of a cq queue.\n\
@@ -243,7 +247,9 @@ fn main() -> std::io::Result<()> {
              \x20                    PATH when it ends in .html or .htm, else to\n\
              \x20                    PATH/cq-report-YYYYMMDD-HHMM.html (local time)\n\
              None may point inside the queue root. Message bodies are never exported, and the\n\
-             report shows no subjects either."
+             report shows no subjects either.\n\
+             \n\
+             -V, --version        print cq-top's version, then exit"
         );
         return Ok(());
     }
@@ -394,6 +400,11 @@ fn save_view(screen: Screen, theme: usize) {
     }
     // LAZY: a failed save is ignored; the view just is not remembered next run.
     let _ = fs::write(path, format_view(screen, theme));
+}
+
+/// `cq-top X.Y.Z`, for `--version` and the header line.
+fn version_line() -> String {
+    format!("cq-top {}", env!("CARGO_PKG_VERSION"))
 }
 
 // ---------- one-shot exports ----------
@@ -1882,6 +1893,27 @@ mod tests {
             assert!(!page.contains("A&B"));
             assert!(page.contains("&lt;script src=//a&gt;A&amp;B"));
         }
+    }
+
+    #[test]
+    fn the_version_shows_in_the_header_and_the_exports() {
+        let version = format!("cq-top {}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(version_line(), version);
+        // First on the header line, so a narrow terminal cuts the end, not the version.
+        for screen in Screen::ALL {
+            for (w, h) in [(140, 42), (40, 20)] {
+                let top = &screen_lines(&sample(), screen, &THEMES[0], w, h)[0];
+                assert!(
+                    top.starts_with(&format!(" {version} ")),
+                    "{screen:?} {w}: {top}"
+                );
+            }
+        }
+        let (_dir, root) = temp_queue();
+        let dashboard = html::dashboard(Path::new("/queue"), &sample());
+        assert!(dashboard.contains(&format!("Written by {version} with --html.")));
+        let report = report::page(&root, NOW);
+        assert!(report.contains(&format!("Written by {version} with --report.")));
     }
 
     #[test]

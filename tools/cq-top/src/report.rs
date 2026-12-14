@@ -2068,9 +2068,10 @@ fn render(d: &Data) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"light dark\">\
          <title>cq queue analysis</title>\n<style>{CSS}</style></head>\n\
-         <body><main>{body}<footer>Written by cq-top --report. A read-only snapshot: times are \
+         <body><main>{body}<footer>Written by {version} with --report. A read-only snapshot: times are \
          in {zone} time, sizes are file lengths on disk, and done/ keeps 14 days.</footer></main>\
          <div id=\"tip\" role=\"tooltip\"></div><script>{JS}</script></body></html>\n",
+        version = version_line(),
         zone = esc(&zone_name())
     )
 }
