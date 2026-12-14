@@ -145,7 +145,9 @@ Windows first, in Rust, as `tools/cq-tray` in the workspace.
 ### Phase 0 spike result
 
 - Library moves: done; `cq status` and cq-top output are unchanged.
-- Toolkit spike: the code for option A is written (`tools/cq-tray`: `tray-icon` 0.25, `eframe` 0.36 with the glow renderer, `tauri-winrt-notification` 0.8) but not yet built or run. On the build computer, `cargo.exe` could not reach crates.io (each connection failed with "Bad access"), and the lock file needs crates that are not in the local cache.
+- Toolkit spike: built on Windows 11 on 14 Dec 2026 (`tools/cq-tray`: `tray-icon` 0.25, `eframe` 0.36 with the glow renderer, `tauri-winrt-notification` 0.8). The code compiled as first written. `cargo clippy -p cq-tray --all-targets -- -D warnings` passes, and a release build works. Not yet run live: showing the tray and the window needs the owner's desktop.
+- The status list (`tools/cq-tray/src/rows.rs`) has unit tests on a temporary queue root. The tray, the window and the toast have no automated tests.
+- CI: `cq-tray` is not a default member, so CI's `cargo build`, `clippy` and `test` skip it; `cargo fmt --all` covers it. Its dependencies are Windows only, and on other platforms it builds a stub `main`, so a `--workspace` build there should not need GTK. That is not yet checked on Linux or macOS.
 - Loop design in the spike: the tray's menu and click handlers send to a channel and call `request_repaint`. eframe 0.36 then calls `App::logic` even while the window is hidden, and `logic` shows the window, sends the toast or quits. The close button hides the window; only **Quit** ends the app. This is still to be checked live.
 
 ## Owner decisions (11 Dec 2026)
