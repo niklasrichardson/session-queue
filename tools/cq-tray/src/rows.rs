@@ -1,5 +1,9 @@
-//! The window's list: every watcher name in the queue root with its
-//! `cq status` state. It only reads the root.
+//! The window's list: every name with a member record in the queue root,
+//! with its `cq status` state. A watcher without a member record is not
+//! listed. It only reads the root.
+
+use std::fs;
+use std::io;
 
 use cq::Root;
 use cq::status::{self, State};
@@ -13,15 +17,24 @@ pub struct Row {
 }
 
 /// One row per name in `members/`, sorted by name. A name that more than
-/// one session key records is listed once.
-pub fn read(root: &Root) -> Vec<Row> {
+/// one session key records is listed once. A missing `members/` gives no
+/// rows; any other error listing it is returned, so that the window does
+/// not show it as an empty list.
+pub fn read(root: &Root) -> io::Result<Vec<Row>> {
+    // `members()` treats a listing error as no members, so list it here
+    // first to see the error.
+    match fs::read_dir(root.members()) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    }
     let mut names: Vec<String> = cq::members::members(root)
         .into_iter()
         .map(|(_, n)| n)
         .collect();
     names.sort();
     names.dedup();
-    names
+    Ok(names
         .into_iter()
         .map(|name| {
             let s = status::read(root, &name);
@@ -31,7 +44,7 @@ pub fn read(root: &Root) -> Vec<Row> {
                 line: s.line,
             }
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -67,7 +80,23 @@ mod tests {
     #[test]
     fn no_members_gives_no_rows() {
         let (_dir, root) = temp_queue();
-        assert!(read(&root).is_empty());
+        assert!(read(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_missing_members_folder_gives_no_rows() {
+        let (_dir, root) = temp_queue();
+        fs::remove_dir(root.members()).unwrap();
+        assert!(read(&root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_members_listing_error_is_returned_not_shown_as_empty() {
+        let (_dir, root) = temp_queue();
+        // A file where the folder should be: listing it fails.
+        fs::remove_dir(root.members()).unwrap();
+        fs::write(root.members(), "not a folder").unwrap();
+        assert!(read(&root).is_err());
     }
 
     #[test]
@@ -78,7 +107,7 @@ mod tests {
         member(&root, "k3", "web");
         cq::sleep::sleep(&root, "api", "api", Some("lunch")).unwrap();
 
-        let rows = read(&root);
+        let rows = read(&root).unwrap();
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["api", "web"]);
         assert_eq!(rows[0].state, State::Asleep);
