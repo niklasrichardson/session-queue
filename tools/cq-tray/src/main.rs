@@ -8,6 +8,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod rows;
+
+#[cfg(windows)]
 fn main() -> eframe::Result {
     tray::run()
 }
@@ -23,8 +26,9 @@ mod tray {
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
+    use crate::rows::{self, Row};
     use cq::Root;
-    use cq::status::{self, State};
+    use cq::status::State;
     use eframe::egui;
     use tauri_winrt_notification::Toast;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -44,13 +48,6 @@ mod tray {
         Open,
         Toast,
         Quit,
-    }
-
-    /// One watcher name and its state.
-    struct Row {
-        name: String,
-        state: State,
-        line: String,
     }
 
     struct App {
@@ -138,25 +135,9 @@ mod tray {
         /// Read every member name's state from the queue root.
         fn refresh(&mut self) {
             self.read_at = Some(Instant::now());
-            self.rows = Root::open().map_err(|e| e.to_string()).map(|root| {
-                let mut names: Vec<String> = cq::members::members(&root)
-                    .into_iter()
-                    .map(|(_, n)| n)
-                    .collect();
-                names.sort();
-                names.dedup();
-                names
-                    .into_iter()
-                    .map(|name| {
-                        let s = status::read(&root, &name);
-                        Row {
-                            name,
-                            state: s.state,
-                            line: s.line,
-                        }
-                    })
-                    .collect()
-            });
+            self.rows = Root::open()
+                .map(|root| rows::read(&root))
+                .map_err(|e| e.to_string());
         }
 
         fn show_toast(&mut self) {

@@ -15,3 +15,6 @@ cq = { path = "../.." }
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
 tauri-winrt-notification = "0.8.1"
 tray-icon = "0.25.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+tempfile = "3.27.0"

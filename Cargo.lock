@@ -646,6 +646,7 @@ dependencies = [
  "cq",
  "eframe",
  "tauri-winrt-notification",
+ "tempfile",
  "tray-icon",
 ]
 
