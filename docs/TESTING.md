@@ -17,9 +17,10 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 ## Tray app spike build on Windows, 14 December 2026
 
-cq-tray phase 0 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). Checked on Windows 11 with `cargo build`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (578 tests with cq-top, 0 failed, 1 ignored), and with `cargo clippy -p cq-tray --all-targets -- -D warnings`, `cargo test -p cq-tray` (2 tests, 0 failed) and `cargo build -p cq-tray --release`.
+cq-tray phase 0 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). Checked on Windows 11 with `cargo build`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (578 tests with cq-top, 0 failed, 1 ignored), and with `cargo clippy -p cq-tray --all-targets -- -D warnings`, `cargo test -p cq-tray` (4 tests, 0 failed) and `cargo build -p cq-tray --release`.
 
-- Unit tests in `tools/cq-tray/src/rows.rs`: the status list on a temporary queue root is sorted, lists a name once, and shows `asleep` and `stopped`.
+- Unit tests in `tools/cq-tray/src/rows.rs`: the status list on a temporary queue root is sorted, lists a name once, and shows `asleep` and `stopped`. A missing `members/` gives no rows. An error listing `members/` is returned as an error, not as an empty list.
+- Review fixes, 14 December 2026: the window reads the root on a scan thread. Not tested by an automated test; only built and checked with clippy.
 - Not run live. The tray icon, the window and the toast are not checked. The stub `main` for Linux and macOS is not built.
 
 ## Version display on Windows, 14 December 2026
