@@ -189,7 +189,7 @@ fn header(
         n => Span::styled(format!("{OVERDUE_MARK} {n} overdue"), t.warn),
     };
     let mut spans = vec![
-        Span::styled(" cq-top ", t.head),
+        Span::styled(format!(" {} ", version_line()), t.head),
         Span::styled(format!(" {}  ", root.display()), t.text),
         Span::styled(state, style),
         Span::raw("  "),

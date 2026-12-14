@@ -35,6 +35,8 @@ The queue root is `CQ_ROOT`, or the per-user default listed in [Setup](SETUP.md#
 | `b` | Show or hide message bodies. They are hidden at start. |
 | `q`, `Esc`, `Ctrl-C` | Quit. |
 
+The header line starts with the program and its version, for example `cq-top 0.6.0`. It comes first, so a narrow terminal cuts the end of the line, not the version. `cq-top --version` (or `-V`) prints the same text and exits with code 0. `cq-top --help` lists the options.
+
 `cq-top` remembers the last screen and theme in a one-line file, such as `overview classic`. The file names the screen, not its number, so a file saved before the screens were reordered still opens the same screen. The file is `cq-top/state` in `%APPDATA%` on Windows, and in `$XDG_CONFIG_HOME` or `~/.config` on other systems. Without a saved choice, `cq-top` starts on Overview with the classic theme. If no config folder is known, nothing is saved.
 
 ## Export
@@ -52,6 +54,7 @@ cq-top --report reports             # reports/cq-report-20261109-1742.html, an a
 - `--report PATH` writes one self-contained analysis of the queue's history: headline figures, who talks to whom (chord diagram and sender by recipient matrix), claim wait per recipient, task turnaround and reply rate per worker, states by type, reject reasons, messages in flight, messages by day and hour, a table of sessions with a sparkline of messages sent per day, where the bytes are (treemap), byte anatomy and the 15 biggest messages, watcher exits per day and per session, session-ID restarts per name, the 6 largest threads and orphan links. PATH works as for `--html`; in a folder the file is `cq-report-YYYYMMDD-HHMM.html`, in local time. Times and days are in the same time zone as for `--html`. The report reads `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/`, `watch-exits.log` (and `.old`), heartbeats and member records; it ignores `archive/`. `done/` and `rejected/` keep 14 days, so the report covers at most 14 days of finished messages. The heatmap and sparklines show at most the newest 31 days.
 - The report shows metadata and sizes only: no message bodies and no subjects. Body and subject are measured in bytes. A reject reason shows only its first few words, and a watcher exit reason loses its PIDs and times. Session IDs are counted, never shown. The report has about 20 lines of inline script, for tooltips and the chord's hover; it reads fully without them and loads nothing from the network. The `--html` dashboard stays script-free.
 - The options can be given together. `--html` and `--html-screens` share one snapshot; `--report` reads the queue on its own, so `--report` alone does not scan sessions.
+- The footer of the `--html` and `--report` pages names the `cq-top` version that wrote them. The `--html-screens` pages show it in the header line, as on screen.
 - An export never includes message bodies. Every string from the queue is HTML-escaped.
 - `cq-top` refuses a path that is the queue root or inside it, and then writes nothing (exit 70). A bad argument exits with 64.
 - The output names sessions. The dashboard and screens also show message subjects, session titles and spend estimates. Keep it out of public places.

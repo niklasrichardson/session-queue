@@ -15,6 +15,14 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Version display on Windows, 14 December 2026
+
+cq-top 0.6.0: issue [#143](https://github.com/niklasrichardson/session-queue/issues/143). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (571 tests with cq-top, 0 failed, 1 ignored).
+
+- `tools/cq-top/tests/cli.rs`: `cq-top --version` and `-V` print `cq-top X.Y.Z` and exit 0; `--help` names `--version`.
+- Unit test in `tools/cq-top/src/main.rs`: on all four screens, at 140 and at 40 columns, the header line starts with `cq-top X.Y.Z`. The `--html` and `--report` footers name the same version.
+- `examples/start-watchers.ps1` with fake `cq.cmd` files, run by hand with PowerShell 7: a `cq` that answers `--version` prints `Starting watchers with cq 1.18.4 (PATH)`, also when the config names it on `PATH`; one that exits non-zero for `--version` prints the warning, and its watchers still start.
+
 ## Fixes from a Codex review on Windows, 13 December 2026
 
 cq 1.18.4: issues [#138](https://github.com/niklasrichardson/session-queue/issues/138), [#139](https://github.com/niklasrichardson/session-queue/issues/139), [#140](https://github.com/niklasrichardson/session-queue/issues/140) and [#141](https://github.com/niklasrichardson/session-queue/issues/141). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (563 tests with cq-top, 0 failed, 1 ignored). Nothing was run live.

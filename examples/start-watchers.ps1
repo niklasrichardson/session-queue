@@ -51,9 +51,12 @@ if ($cfg -isnot [pscustomobject]) { Stop-WithError "the config must be a JSON ob
 
 # Check the cq executable.
 $cq = if ($cfg.cq) { $cfg.cq } else { 'cq' }
-if (-not (Get-Command $cq -CommandType Application -ErrorAction SilentlyContinue)) {
+$cqCommand = Get-Command $cq -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $cqCommand) {
     Stop-WithError "cq executable not found: $cq (set ""cq"" in the config to its full path)"
 }
+# Every watcher runs this file, so the version printed below is the one that runs.
+$cq = $cqCommand.Source
 
 # Check each watcher entry.
 if ($cfg.watchers -isnot [array]) { Stop-WithError """watchers"" must be a list in $Config" }
@@ -111,6 +114,22 @@ foreach ($w in $cfg.watchers) {
     $watchers.Add(@{ Name = $w.name; Args = $wargs })
 }
 if ($watchers.Count -eq 0) { Stop-WithError "no enabled watchers in $Config" }
+
+# Say which cq the watchers run. The line only informs, so a failed check does not stop them:
+# a cq that cannot run makes each watcher print its exit code.
+$version = $null
+try {
+    # All lines, not Select-Object -First 1: stopping the pipeline early leaves $LASTEXITCODE unset.
+    $version = @(& $cq --version 2>$null)[0]
+    if ($LASTEXITCODE -ne 0) { $version = $null }
+}
+catch { $version = $null }
+if ("$version" -match '^cq \S+$') {
+    Write-Host "Starting watchers with $version ($cq)" -ForegroundColor Green
+}
+else {
+    Write-Host "start-watchers: warning: could not read the version of $cq (cq --version failed)" -ForegroundColor Yellow
+}
 
 # Start each watcher as a thread job, and print its output with its name.
 # The throttle limit is the number of watchers: with the default of 5, a

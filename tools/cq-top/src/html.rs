@@ -529,8 +529,9 @@ pub fn dashboard(root: &Path, s: &Snapshot) -> String {
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"color-scheme\" content=\"light dark\">\
          <title>cq queue dashboard</title>\n<style>{CSS}</style></head>\n\
-         <body><main>{body}<footer>Written by cq-top --html. A snapshot, not live: \
-         run it again to refresh.</footer></main></body></html>\n"
+         <body><main>{body}<footer>Written by {version} with --html. A snapshot, not live: \
+         run it again to refresh.</footer></main></body></html>\n",
+        version = version_line()
     )
 }
 

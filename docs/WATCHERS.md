@@ -6,6 +6,7 @@ Tested on Windows 11 with PowerShell 7.6 and a fake `cq` only: the config checks
 
 ## What the script does
 
+- Before it starts the watchers, it prints which `cq` they run, with the version from `cq --version` and the full path, for example `Starting watchers with cq 1.18.4 (D:\Code\Tools\cq\cq.exe)`. Every watcher runs that file. If `cq --version` fails, the script prints a warning and starts the watchers anyway.
 - It reads a JSON config and starts each enabled watcher with `--takeover`, as a thread job. `--takeover` replaces an older watcher of the same name.
 - It prints each watcher's output in the same window, with the watcher's name at the start of each line.
 - When a watcher exits, it prints `[NAME] exited with code N`. The codes are in [Commands](COMMANDS.md#exit-codes).
@@ -22,14 +23,14 @@ Tested on Windows 11 with PowerShell 7.6 and a fake `cq` only: the config checks
 
 1. Copy `examples/watchers.example.json` to `watchers.json` in the queue root, for example `%LOCALAPPDATA%\cq\watchers.json` on Windows. If your root is elsewhere because an agent's sandbox does not write the default root for real ([check](SETUP.md#check-that-agents-write-the-root-for-real)), put `watchers.json` in that root. Then start the script with `-Config PATH`, or with `CQ_ROOT` set. `-Config` only chooses the `watchers.json` file: the watchers still use cq's own queue root, so `CQ_ROOT` or the build's `CQ_DEFAULT_ROOT` must name that same root.
 2. Replace the example names and IDs with your own.
-3. Copy `examples/start-watchers.ps1` to any folder outside the repo, for example the queue root.
+3. Copy `examples/start-watchers.ps1` to any folder outside the repo, for example the queue root. Your copy does not change when the repo changes. If your copy does not print the `Starting watchers with cq` line, it is older: copy the new script over it.
 4. Run the script once from a terminal, to see any config error:
 
    ```powershell
    pwsh -NoLogo -File "$env:LOCALAPPDATA\cq\start-watchers.ps1"
    ```
 
-   Expected result: `Started N watcher(s).`, then each watcher's start line.
+   Expected result: `Starting watchers with cq X.Y.Z (PATH)`, then `Started N watcher(s).`, then each watcher's start line.
 5. In another terminal, check each watcher: `cq status --as NAME`. Expected result: `running`.
 
 The script finds its config in this order: `-Config PATH`, else the `CQ_WATCHERS` environment variable, else `watchers.json` in the queue root (`CQ_ROOT`, else the per-user default). A build with `CQ_DEFAULT_ROOT` uses a root that the script does not know: give it `-Config` or `CQ_WATCHERS`. Add `-NoWait` to close the window at the end without waiting for Enter.
