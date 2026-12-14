@@ -1,6 +1,7 @@
 //! The `cq status` rule: whether a name's watcher runs, is stopped or is
-//! asleep, and the one line `cq status` prints for it. `cq`, cq-top and the
-//! tray app share it, so all three call a watcher the same thing.
+//! asleep, and the one line `cq status` prints for it. `cq` and the
+//! tray app share it, so both call a watcher the same thing. cq-top does not
+//! use it yet.
 //!
 //! It only reads: the pid file, heartbeat and watcher record (see
 //! `watch::Liveness`), the members record, the sleep flag and the lock

@@ -1,6 +1,6 @@
 # Tray app for cq watchers (design draft)
 
-Status: draft for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 11 Dec 2026, against cq 1.18.2. Nothing here is built. Wireframes: [`tray-app-wireframes.html`](tray-app-wireframes.html).
+Status: draft for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 11 Dec 2026, against cq 1.18.2. Phase 0 is built (see "Phase 0 spike result"); later phases are not. Wireframes: [`tray-app-wireframes.html`](tray-app-wireframes.html).
 
 ## Problem
 
@@ -107,7 +107,7 @@ Each row shows name, kind, owner (app or session), state, heartbeat age, mode, P
 
 Same data, different job: cq-top is for looking, the app is for keeping watchers alive. Share code through the `cq` library:
 
-- Done in phase 0: `cq::status::read` holds the `cq status` rule (state, line and exit code), so cq, cq-top and the app use one liveness rule.
+- Done in phase 0: `cq::status::read` holds the `cq status` rule (state, line and exit code), so cq and the app use one liveness rule. cq-top does not use it yet; it can move to it later.
 - Done in phase 0: `cq::exitlog::read_all` and `parse_line` read `watch-exits.log`, and `reason_kind` folds a reason. cq-top uses them.
 - The app links the `cq` crate for reading only. It runs `cq.exe` for every action, so exit codes and locks behave as documented.
 

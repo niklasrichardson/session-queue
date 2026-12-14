@@ -87,6 +87,8 @@ mod tray {
             let menu = Menu::with_items(&[&open, &toast, &quit])?;
             let tray = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
+                // Left click opens the window; only right click shows the menu.
+                .with_menu_on_left_click(false)
                 .with_tooltip("cq")
                 .with_icon(icon()?)
                 .build()?;

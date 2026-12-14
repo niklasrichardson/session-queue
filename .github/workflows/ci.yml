@@ -49,3 +49,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      # cq-tray is not a default member, so the steps above skip it. On Windows
+      # this checks the app; elsewhere it checks the stub needs no GTK.
+      - name: cq-tray
+        run: cargo clippy --locked -p cq-tray --all-targets -- -D warnings && cargo test --locked -p cq-tray
