@@ -148,17 +148,8 @@ mod tray {
             let review = Review::new(app_dir(root.as_ref().ok().map(Root::path)));
             let scan: ScanFn = match root {
                 Ok(root) => {
-                    // A panic in a read can leave the cache half updated:
-                    // the next thread starts with an empty one.
                     let files = Mutex::new(Files::default());
-                    Arc::new(move || {
-                        let mut files = files.lock().unwrap_or_else(|poisoned| {
-                            let mut files = poisoned.into_inner();
-                            *files = Files::default();
-                            files
-                        });
-                        scan::scan(&root, &mut files, &[])
-                    })
+                    Arc::new(move || scan::scan(&root, &mut scan::lock_files(&files), &[]))
                 }
                 Err(e) => {
                     let e = e.to_string();

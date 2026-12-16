@@ -9,6 +9,7 @@ use std::any::Any;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,18 @@ pub fn scan(root: &Root, files: &mut Files, extra: &[String]) -> Scan {
             "Cannot list the members folder {}: {e}",
             root.members().display()
         )
+    })
+}
+
+/// Lock the cache that the scans share. A panic in a read can leave it
+/// half updated, which poisons the lock: the next read then starts with an
+/// empty cache, and clears the poison so that later reads keep the cache.
+pub fn lock_files(files: &Mutex<Files>) -> MutexGuard<'_, Files> {
+    files.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        *guard = Files::default();
+        files.clear_poison();
+        guard
     })
 }
 
@@ -283,6 +296,21 @@ mod tests {
         assert!(matches!(wait(&mut reader, t1), Some(Ok(_))));
         assert_eq!(reader.error(), None);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_poisoned_cache_is_reset_once_and_then_kept() {
+        let files = Mutex::new(Files::default());
+        let _ = thread::scope(|s| {
+            s.spawn(|| {
+                let _guard = files.lock().unwrap();
+                panic!("test read failed");
+            })
+            .join()
+        });
+        assert!(files.is_poisoned());
+        drop(lock_files(&files));
+        assert!(!files.is_poisoned());
     }
 
     #[test]

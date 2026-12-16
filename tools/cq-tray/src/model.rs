@@ -254,13 +254,15 @@ impl Files {
                 continue;
             };
             let st = stamp(entry.metadata());
-            let record = match self.members.remove(&key) {
-                Some((old, record)) if st.is_some() && old == st => record,
+            let (st, record) = match self.members.remove(&key) {
+                Some((old, record)) if st.is_some() && old == st => (st, record),
                 _ => match fs::read_to_string(entry.path()) {
-                    Ok(text) => parse_member(&text),
+                    Ok(text) => (st, parse_member(&text)),
                     // Removed while it was listed: not counted.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(_) => None,
+                    // A read error, such as a sharing violation, may pass:
+                    // no stamp, so the next read tries again.
+                    Err(_) => (None, None),
                 },
             };
             if record.is_none() {
@@ -419,10 +421,14 @@ impl Model {
     /// or not. A name in `facts` without a member record and not in
     /// `owned` gives no row.
     pub fn update(&mut self, facts: &Facts, owned: &[Owned], now: Timestamp) -> Listing {
-        if let Some(last) = self.last
-            && now.duration_since(last) > signed(self.options.interval + CLOCK_JUMP)
-        {
-            self.grace_until = Some(now + signed(RESUME_GRACE));
+        if let Some(last) = self.last {
+            if now.duration_since(last) > signed(self.options.interval + CLOCK_JUMP) {
+                self.grace_until = Some(now + signed(RESUME_GRACE));
+            } else if now < last {
+                // The clock was set back: a grace from before would
+                // otherwise last for the size of the step too.
+                self.grace_until = None;
+            }
         }
         self.last = Some(now);
         let grace = self.grace_until.is_some_and(|until| now < until);
@@ -745,6 +751,30 @@ mod tests {
         fs::remove_file(&path).unwrap();
         assert!(files.read(&root, &[]).unwrap().names.is_empty());
         assert!(files.members.is_empty());
+    }
+
+    /// A record that another process holds open with no sharing cannot be
+    /// read for that scan; the next scan reads it, with the same stamp.
+    #[cfg(windows)]
+    #[test]
+    fn a_member_record_that_fails_to_read_is_read_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, root) = temp_queue();
+        member(&root, "k1", "web", "inbox");
+        let path = root.members().join("k1");
+        let mut files = Files::default();
+        let held = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let facts = files.read(&root, &[]).unwrap();
+        assert!(facts.names.is_empty());
+        assert_eq!(facts.unreadable, 1);
+        drop(held);
+        let facts = files.read(&root, &[]).unwrap();
+        assert_eq!(facts.unreadable, 0);
+        assert!(facts.names.contains_key("web"));
     }
 
     // --- Building the rows, on a fake clock ---
@@ -1092,6 +1122,22 @@ mod tests {
         assert!(!listing.resume_grace);
         assert_eq!(listing.rows[0].state, State::Stale);
         assert_eq!(listing.rows[0].went_stale, Some(t(1090)));
+    }
+
+    #[test]
+    fn a_clock_set_back_in_the_grace_ends_it() {
+        let mut m = model();
+        m.update(&lead(Running, 0), &[], t(0));
+        assert!(m.update(&lead(Running, 0), &[], t(1000)).resume_grace);
+        // Set back by an hour: no grace for an hour and a half.
+        assert!(
+            !m.update(&lead(Running, 0), &[], t(1000 - 3600))
+                .resume_grace
+        );
+        assert!(
+            !m.update(&lead(Running, 0), &[], t(1002 - 3600))
+                .resume_grace
+        );
     }
 
     #[test]

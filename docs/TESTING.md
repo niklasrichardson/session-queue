@@ -21,6 +21,7 @@ Tray app phase 1, slice S6 (issue [#63](https://github.com/niklasrichardson/sess
 
 - `model.rs` unit tests on temporary queue roots: member records listed once per name, the first key's record, an unreadable record counted (also from the cache), a missing or unlistable `members/`, a config name with no record; the heartbeat, PID and version from the files; exit lines for one name from the log and `.old`, newest first, at most 20; the member records and the exit log read again only when their size or modification time changes.
 - `model.rs` unit tests on a fake clock: each owner (`app`, `session`, `other`) and kind; owned rows show the policy state and never turn stale; the stale rule (over 90 s, stopped, a member record, a heartbeat) and its setting; stale at the first scan never counts as going stale; running then stale recorded once, with its time, and again after a new run; asleep in between does not count; the 90 s resume grace after a clock jump of over 30 s.
+- After the S6 review: a member record that fails to read (held open with no sharing) is read again on the next scan; a clock set back ends the resume grace; a poisoned cache lock is reset once and then cleared.
 - Not run live: the window shows the same names and states as before; it has no owned rows until S8.
 
 ## Tray app restart policy on Windows, 16 December 2026

@@ -135,6 +135,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - **Quit** stops all owned watchers (decision 3) as Q4 decides. At sign-out or shutdown, the app acts as Q7 decides.
 - Load the config off the UI thread, as the scan does, so a slow or missing drive never blocks the app's start. (Up to S3 the window reads it once at start, on the UI thread.)
 - Files: `main.rs`, `supervisor.rs`. The decisions live in `policy` (tested); this slice is glue.
+- From the S6 review (16 Dec 2026): pass the accepted config's names as `extra` to `model::Files::read`, and the policy states as `owned` to `Model::update`; `main.rs` passes neither yet. Later, if scans are slow: `cq::status::read_live` calls `members::mode_of_name` for each name (about N×N small reads per scan); add a variant that takes the known mode, so the member cache covers it.
 - Live check needed: start, stop, take over and Quit with one test watcher, `CQ_TRAY_DIR` and a test root.
 
 ### S9. Main window
@@ -163,6 +164,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Icon colour: the worst state of any row, by the role table: `bad` over `warn` over `ok`; PAUSE as Q2 decides. Tooltip: "cq: 6 running, 1 failing". From the S2 review: a role's `fg` is not a solid colour in amber (`bad.fg` is the near-black background; `ok` and `warn` share `fg` and differ only by bold). Add a solid-colour accessor (`bg` when set, else `fg`) and give the icon a way to tell `ok` from `warn` in amber.
 - Menu (wireframe 1): a heading with the versions; counts ("6 running", "1 failing: NAME", "1 stale: NAME (inbox)") as disabled items; **Open watcher list**, **Restart failing watchers**, **Start all auto-start**, **Stop all owned watchers**; **Settings** (disabled until S13); **Quit (stops owned watchers)**. The spike's **Test toast** moves to Settings. The text changes after each scan.
 - Files: `src/ui/tray.rs` (new), `main.rs`.
+- From the S6 review (16 Dec 2026): the model updates only when the UI's `logic` runs. Check live that the 2 s repaint timer fires while the window is hidden. If not, drive the scan and the model update from the scan thread (or a repaint request from it); else every **Open** starts a 90 s resume grace, and no toast fires while the window is hidden. Applies to S12 too.
 - Tests: the count lines and the worst state are pure and get unit tests.
 
 ### S12. Toasts with cq-tray's own ID
@@ -170,6 +172,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Register the AppUserModelID `cq.Tray` with the display name "cq" under `HKCU\Software\Classes\AppUserModelId`. If Windows ignores it for an unpackaged app, use a Start menu shortcut that carries the ID (issue #63 item 3).
 - Toasts, each at most once per state change, and not in the 90 s resume grace: owned `failing`, `needs review`, `held elsewhere`; a supervised inbox watcher that this run saw go from running to stale for `stale_after_s` (S6). A click opens the window on that row.
 - Files: `src/notify.rs` (new).
+- From the S6 review (16 Dec 2026): `went_stale` is also set on `other` rows (`codex`, `agy`); toast only for supervised session inbox rows, as above. Open questions for the owner at the S12 live check: (a) a name that was asleep, is woken and never restarts turns stale with no toast; (b) a name missing from one scan (an unreadable record) loses what the model saw, so it can miss a toast, never give a false one.
 - Tests: "once per state change" and "only after running" are pure. The sender name needs a live check.
 
 ### S13. Settings
