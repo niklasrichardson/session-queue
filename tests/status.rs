@@ -3,6 +3,7 @@
 mod common;
 
 use std::fs;
+use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -280,8 +281,12 @@ fn exit_log_on_max_seconds_and_asleep() {
 
     // The first watcher's heartbeat stays: without this, `ready` passes at
     // once and `cq sleep` can win the race with the start, which then
-    // exits 7 with no line.
-    fs::remove_file(env.path("heartbeat/demo-a")).unwrap();
+    // exits 7 with no line. It may be missing: the deadline counts from
+    // before the lock and the pid file, so on a slow start the watcher
+    // reaches it before its first beat.
+    if let Err(e) = fs::remove_file(env.path("heartbeat/demo-a")) {
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+    }
     let mut w = env.watch("demo-a", &["--max-seconds", "30"]);
     ready(&env, "demo-a");
     let pid = w.child.id();
