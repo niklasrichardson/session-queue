@@ -72,3 +72,26 @@ The config names programs to run, so the app starts nothing from a config that y
 - If the accepted config no longer passes the config check (for example, its `bin` was removed), the window shows the error.
 
 The hash is as writable as the config. This catches mistakes and careless agents, not a determined process.
+
+## Restart policy
+
+`src/policy.rs` decides when the app starts an owned watcher again. It is a pure state machine with tests on a fake clock; the app does not use it yet (S8 wires it to the process code).
+
+| Exit | `restart: on-failure` (default) |
+| --- | --- |
+| 0 | Start again, not sooner than 30 s after the last start. A second 0 in a row within 60 s of its start is a failure. |
+| 5 | `held elsewhere`; no retry. Only **Start** or **Take over** starts it again. |
+| 7 | `asleep`; start again when `sleep/<name>` goes. |
+| 9 | Backoff. |
+| 11 | Backoff; stop if the `cq:` line says the `agy` turn ran in another conversation. |
+| 64, 70 | Stop; the detail shows the `cq:` line. |
+| Any other code, or none | Backoff. This covers 1 (ended by `--takeover` or Task Manager), 101 (a panic) and `0xC000013A` (Ctrl+Break not caught). |
+
+- `restart: always` also retries 64 and 70 with backoff. It never retries 5 or another conversation.
+- `restart: never` starts nothing after an exit. After 7 the watcher shows `asleep` until `sleep/<name>` goes, then `stopped`.
+- Backoff: 5 s, 30 s, 2 min, 10 min, then every 30 min. A run of 10 min resets it.
+- After 3 failures in a row the state is `failing` (one notice). Retries go on for 4 hours from then, then stop until **Restart now** (a second notice).
+- **Stop** cancels a pending start (backoff, `failing`, or waiting for `sleep/<name>`). An exit after **Stop** is `stopped`, with no restart.
+- **Take over** adds `--takeover` to that one start. No automatic start takes over.
+- At sign-out or shutdown, nothing starts again, and the exits that follow are neither failures nor notices.
+- `may_start` lets an entry start only if it is in the accepted copy exactly, and `watchers.json` is that copy or leaves the entry and the `cq` path unchanged. A changed entry waits for **Accept**.

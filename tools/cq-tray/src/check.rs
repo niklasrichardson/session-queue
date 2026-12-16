@@ -47,6 +47,10 @@ pub struct Change {
     /// The accepted copy, parsed, if there is one and it still passes the
     /// config check. The app keeps running it while the change waits.
     pub accepted: Option<Config>,
+    /// `watchers.json`, parsed, if it is there and passes the config
+    /// check. The policy compares it with the accepted copy, so an entry
+    /// that the change leaves alone can still start (`policy::may_start`).
+    pub current: Option<Config>,
     /// Why `watchers.json` cannot be accepted: the config check's line.
     pub error: Option<String>,
     /// What changed, one line each, in the order to show.
@@ -160,6 +164,7 @@ pub fn compare(
                 hash: new.map(hash),
                 first_run: accepted.is_none(),
                 accepted: old,
+                current: new_config,
                 error,
                 lines,
             }))
@@ -527,6 +532,8 @@ mod tests {
         assert!(!c.first_run && c.can_accept() && c.can_revert());
         // The app keeps running the accepted copy while the change waits.
         assert_eq!(c.accepted.as_ref().unwrap().watchers[0].bin, f.codex);
+        // The file as it is now, for the policy's "unchanged entry" test.
+        assert_eq!(c.current.as_ref().unwrap().watchers[0].bin, f.codex2);
         assert_eq!(
             texts(&c, LineKind::Changed),
             [format!(
@@ -629,6 +636,7 @@ mod tests {
         f.write(&v);
         let c = f.change();
         assert!(!c.can_accept() && c.can_revert());
+        assert!(c.current.is_none());
         assert!(c.error.as_deref().unwrap().contains("\"bin\""), "{c:?}");
         assert!(c.lines.is_empty());
         let before = fs::read(f.app.accepted()).unwrap();

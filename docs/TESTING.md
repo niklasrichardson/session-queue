@@ -15,6 +15,13 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app restart policy on Windows, 16 December 2026
+
+Tray app phase 1, slice S5 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The restart policy (`tools/cq-tray/src/policy.rs`), a pure state machine. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.
+
+- `policy.rs` unit tests, on a fake clock (no processes, threads or real waits): every row of the exit table, including 1, 101, `0xC000013A`, an unknown code and no code; the real `cq watch --to-agy` stop line for another conversation; the 30 s floor after an exit 0, two quick 0s as a failure, and a long 0 or another exit breaking the pair; the backoff steps, no early retry, and the reset after 10 min; `failing` after 3 failures with one notice, 9 retries in the 4 hours, then a stop with a notice until **Restart now**; `restart: never` and `always`; **Stop** while running, in backoff, while `failing` and while asleep; a due retry while the name is asleep; **Restart now** while running; **Take over** for one start only; sign-out (Q7); `may_start` for an unchanged, changed and removed entry, a new `cq` path, a missing or bad `watchers.json`, no accepted copy, and the state.
+- Not run live: nothing uses the policy yet (S8).
+
 ## Tray app config change check on Windows, 16 December 2026
 
 Tray app phase 1, slice S4 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The config change check (`tools/cq-tray/src/check.rs`) and a minimal Review panel (`tools/cq-tray/src/ui/review.rs`). Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.
