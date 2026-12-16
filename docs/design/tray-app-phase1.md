@@ -136,6 +136,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Load the config off the UI thread, as the scan does, so a slow or missing drive never blocks the app's start. (Up to S3 the window reads it once at start, on the UI thread.)
 - Files: `main.rs`, `supervisor.rs`. The decisions live in `policy` (tested); this slice is glue.
 - From the S6 review (16 Dec 2026): pass the accepted config's names as `extra` to `model::Files::read`, and the policy states as `owned` to `Model::update`; `main.rs` passes neither yet. Later, if scans are slow: `cq::status::read_live` calls `members::mode_of_name` for each name (about N×N small reads per scan); add a variant that takes the known mode, so the member cache covers it.
+- From the S7 review (16 Dec 2026): if the single-instance mutex or event fails, show or log the error (the app then runs unguarded; a second app's watchers exit 5). Quit's 70 s limit counts from the Quit, not per helper: a hung helper holds the one-helper lock for up to 10 s. `Running::has_exited()` can be true up to 1 s before the exit `Event` arrives.
 - Live check needed: start, stop, take over and Quit with one test watcher, `CQ_TRAY_DIR` and a test root.
 
 ### S9. Main window

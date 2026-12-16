@@ -44,8 +44,6 @@ pub const LOG_MAX: u64 = 1_000_000;
 /// How long a watcher may take to end after Ctrl+Break before the app ends
 /// its job. A Codex call can take 60 s.
 pub const STOP_AFTER: Duration = Duration::from_secs(70);
-/// The longest line kept, in bytes. The rest of a longer line is dropped.
-const LINE_MAX: usize = 4096;
 
 /// The command for `watcher`: the absolute `cq` path and its arguments,
 /// `CQ_ROOT` set to `root`, the session variables removed, and its working
@@ -76,12 +74,19 @@ pub fn keep(line: &str) -> bool {
 
 /// The name of the single-instance mutex for the app folder `dir`:
 /// `cq-tray-` and a hash of the folder, so a test instance on its own
-/// folder never clashes with the live app. The folder is resolved when it
-/// exists and compared without case, so two spellings of one folder give
-/// one name.
+/// folder never clashes with the live app. The folder is made absolute by
+/// name only (on Windows, `..` and `/` are resolved too; links are not),
+/// without a `\\?\` prefix, and compared without case. So two spellings
+/// of one folder give one name, and the name does not change when the
+/// folder is created.
 pub fn instance_name(dir: &Path) -> String {
-    let path = fs::canonicalize(dir).unwrap_or_else(|_| dir.components().collect());
-    let key = path.to_string_lossy().to_lowercase();
+    let path = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+    let text = path.to_string_lossy();
+    let text = match text.strip_prefix(r"\\?\UNC\") {
+        Some(rest) => format!(r"\\{rest}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned(),
+    };
+    let key = text.to_lowercase();
     let hash = Sha256::digest(key.as_bytes());
     let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
     format!("cq-tray-{hex}")
@@ -149,7 +154,11 @@ impl Log {
             self.file = None;
             let mut old = self.path.clone().into_os_string();
             old.push(".old");
-            fs::rename(&self.path, old)?;
+            if fs::rename(&self.path, old).is_err() {
+                // The old log may be open elsewhere. Start this one again
+                // instead, so later lines are not lost too.
+                File::create(&self.path)?;
+            }
         }
         if self.file.is_none() {
             if let Some(dir) = self.path.parent() {
@@ -192,7 +201,7 @@ mod win {
 
     use cq::platform::{self, Job};
 
-    use super::{LINE_MAX, Lines, Log, STOP_AFTER, keep};
+    use super::{Lines, Log, STOP_AFTER, keep};
     use crate::policy::Exit;
 
     /// How long the app waits for the rest of the output once a watcher
@@ -203,6 +212,8 @@ mod win {
     const HELPER_AFTER: Duration = Duration::from_secs(10);
     /// The helper gets a console without a window, which it leaves.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    /// The longest line kept, in bytes. The rest of a longer line is dropped.
+    const LINE_MAX: usize = 4096;
 
     /// Settings for tests; the app uses `Options::new`.
     #[derive(Debug, Clone)]
@@ -267,9 +278,9 @@ mod win {
             let (mut child, job) = platform::spawn_watcher(&mut command)?;
             let started = Instant::now();
             let pid = child.id();
-            // Held while the watcher or its stop runs, so Windows cannot
-            // give its process ID to another process before the stop ends.
-            let process = child.as_handle().try_clone_to_owned();
+            // Held by `Running` and by a stop thread, so Windows cannot give
+            // the process ID to another process before the helper used it.
+            let process = child.as_handle().try_clone_to_owned().map(Arc::new);
             let shared = Arc::new(Shared {
                 name: name.to_owned(),
                 pid,
@@ -329,7 +340,7 @@ mod win {
             Ok(Running {
                 shared,
                 job,
-                _process: process,
+                process,
                 stopping: AtomicBool::new(false),
                 options: self.options.clone(),
                 log: self.log.clone(),
@@ -344,7 +355,7 @@ mod win {
     pub struct Running {
         shared: Arc<Shared>,
         job: Arc<Job>,
-        _process: OwnedHandle,
+        process: Arc<OwnedHandle>,
         stopping: AtomicBool,
         options: Arc<Options>,
         log: Arc<Mutex<Log>>,
@@ -377,7 +388,11 @@ mod win {
             let (shared, job, helper) =
                 (self.shared.clone(), self.job.clone(), self.helper.clone());
             let (options, log) = (self.options.clone(), self.log.clone());
-            thread::spawn(move || stop(&shared, &job, &helper, &options, &log));
+            let process = self.process.clone();
+            thread::spawn(move || {
+                stop(&shared, &job, &helper, &options, &log);
+                drop(process);
+            });
         }
 
         /// End the watcher's job now: no Ctrl+Break, no exit line from the
@@ -674,7 +689,38 @@ mod tests {
             let upper = PathBuf::from(t.path().to_string_lossy().to_uppercase());
             assert_eq!(instance_name(&upper), a);
             assert_eq!(instance_name(&t.path().join("x").join("..")), a);
+            let verbatim = PathBuf::from(format!(r"\\?\{}", t.path().display()));
+            assert_eq!(instance_name(&verbatim), a);
         }
+    }
+
+    /// The app makes its folder after the mutex; a second start then still
+    /// finds the same name.
+    #[test]
+    fn the_instance_name_does_not_change_when_the_folder_is_made() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("app");
+        let before = instance_name(&dir);
+        fs::create_dir(&dir).unwrap();
+        assert_eq!(instance_name(&dir), before);
+    }
+
+    /// If the old log cannot be replaced, the log starts again and keeps
+    /// logging.
+    #[test]
+    fn the_log_goes_on_when_it_cannot_rotate() {
+        let t = tempfile::tempdir().unwrap();
+        // A folder with a file in it: no file can be renamed onto it.
+        let old = t.path().join("cq-tray.log.old");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("keep"), "x").unwrap();
+        let mut log = Log::with_max(t.path(), 100);
+        for i in 0..10 {
+            log.write("t-codex", 42, &format!("cq: line {i}")).unwrap();
+        }
+        let now = fs::read_to_string(t.path().join(LOG_NAME)).unwrap();
+        assert!(now.len() <= 100, "{now}");
+        assert!(now.ends_with("cq: line 9\n"), "{now}");
     }
 
     #[cfg(windows)]
