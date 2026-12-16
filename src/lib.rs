@@ -33,6 +33,7 @@ pub mod send;
 pub mod session;
 pub mod sleep;
 pub mod status;
+pub mod theme;
 pub mod timefmt;
 pub mod wake;
 pub mod watch;

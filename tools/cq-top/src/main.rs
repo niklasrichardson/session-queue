@@ -2827,4 +2827,83 @@ mod tests {
         assert_eq!(page.matches(">overdue<").count(), 1, "{page}");
         assert!(!page.contains(BODY));
     }
+
+    /// The colours moved to `cq::theme`; each theme still draws with the styles it had.
+    #[test]
+    fn themes_keep_their_old_styles() {
+        use cq::theme::{PALETTES, Role};
+        use ratatui::style::{Color, Modifier, Style};
+        let amber = Color::Rgb(255, 176, 0);
+        let amber_dim = Color::Rgb(160, 104, 0);
+        let amber_bg = Color::Rgb(18, 11, 0);
+        let neon_bg = Color::Rgb(13, 17, 33);
+        let bold = Modifier::BOLD;
+        // The table cq-top had before, in the order of `Role::ALL`.
+        let old: [(&str, Option<Color>, [Style; 11]); 3] = [
+            (
+                "classic",
+                None,
+                [
+                    Style::new(),
+                    Style::new().fg(Color::DarkGray),
+                    Style::new().add_modifier(bold),
+                    Style::new().fg(Color::Green),
+                    Style::new().fg(Color::Yellow),
+                    Style::new().fg(Color::Red),
+                    Style::new().fg(Color::Cyan),
+                    Style::new().fg(Color::Magenta),
+                    Style::new().fg(Color::LightBlue),
+                    Style::new().fg(Color::Indexed(208)),
+                    Style::new().add_modifier(Modifier::REVERSED),
+                ],
+            ),
+            (
+                "amber",
+                Some(amber_bg),
+                [
+                    Style::new().fg(amber),
+                    Style::new().fg(amber_dim),
+                    Style::new().fg(amber).add_modifier(bold),
+                    Style::new().fg(amber),
+                    Style::new().fg(amber).add_modifier(bold),
+                    Style::new().fg(amber_bg).bg(amber).add_modifier(bold),
+                    Style::new().fg(amber).add_modifier(Modifier::UNDERLINED),
+                    Style::new().fg(amber_dim).add_modifier(Modifier::ITALIC),
+                    Style::new().fg(Color::Rgb(255, 222, 150)),
+                    Style::new().fg(Color::Rgb(255, 128, 0)).add_modifier(bold),
+                    Style::new().fg(amber_bg).bg(amber).add_modifier(bold),
+                ],
+            ),
+            (
+                "neon",
+                Some(neon_bg),
+                [
+                    Style::new().fg(Color::Rgb(200, 210, 255)),
+                    Style::new().fg(Color::Rgb(86, 98, 140)),
+                    Style::new().fg(Color::Rgb(255, 64, 200)).add_modifier(bold),
+                    Style::new().fg(Color::Rgb(57, 255, 160)),
+                    Style::new().fg(Color::Rgb(255, 222, 64)),
+                    Style::new().fg(Color::Rgb(255, 72, 96)).add_modifier(bold),
+                    Style::new().fg(Color::Rgb(0, 224, 255)),
+                    Style::new().fg(Color::Rgb(184, 124, 255)),
+                    Style::new().fg(Color::Rgb(255, 150, 60)),
+                    Style::new().fg(Color::Rgb(255, 128, 0)),
+                    Style::new()
+                        .fg(neon_bg)
+                        .bg(Color::Rgb(255, 64, 200))
+                        .add_modifier(bold),
+                ],
+            ),
+        ];
+        assert_eq!(THEMES.len(), old.len());
+        assert_eq!(PALETTES.len(), old.len());
+        for ((theme, palette), (name, bg, styles)) in THEMES.iter().zip(&PALETTES).zip(&old) {
+            assert_eq!(theme.name, *name);
+            assert_eq!(palette.name, *name);
+            assert_eq!(theme.bg, *bg, "{name}");
+            for (role, want) in Role::ALL.into_iter().zip(styles) {
+                assert_eq!(theme.role(role), *want, "{role:?} in {name}");
+            }
+        }
+    }
 }

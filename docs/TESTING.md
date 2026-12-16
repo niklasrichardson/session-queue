@@ -15,6 +15,15 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Shared colour roles on Windows, 16 December 2026
+
+Tray app phase 1, slice S2 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). cq-top's theme colours moved to `src/theme.rs`. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray` and `-p cq-top`.
+
+- `tools/cq-top/src/main.rs`: in each theme, every role's style and the background equal the values cq-top had before.
+- `src/theme.rs`: the table of states to roles follows cq-top.
+- One-off check, not kept as a test: the four exported screens, in all three themes, at three sizes, with and without `PAUSE`, a stale watcher and overdue tasks, gave byte-identical HTML before and after the change.
+- Not looked at live in a terminal.
+
 ## Tray app spike build on Windows, 14 December 2026
 
 cq-tray phase 0 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). Checked on Windows 11 with `cargo build`, `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (578 tests with cq-top, 0 failed, 1 ignored), and with `cargo clippy -p cq-tray --all-targets -- -D warnings`, `cargo test -p cq-tray` (4 tests, 0 failed) and `cargo build -p cq-tray --release`.
