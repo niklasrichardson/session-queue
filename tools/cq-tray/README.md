@@ -2,9 +2,9 @@
 
 The cq tray app (issue #63, design in [docs/design/tray-app.md](../../docs/design/tray-app.md), phase 1 plan in [docs/design/tray-app-phase1.md](../../docs/design/tray-app-phase1.md)). Windows only. Phase 1 is being built; this is not a release.
 
-It shows a tray icon with **Open**, **Test toast** and **Quit**, and a window that lists the watcher names in the queue root with their `cq status` state. It only reads the queue root (`CQ_ROOT`, or cq's default). It writes only in the app folder, when you accept or revert a config change. It never starts, stops or takes over a watcher yet: the supervisor exists (see [Supervisor](#supervisor)), but the app does not use it until S8.
+It shows a tray icon with **Open**, **Test toast** and **Quit (stops owned watchers)**, and a window that lists the watchers of the accepted config and the names in the queue root with their state. It starts, stops and restarts the watchers of the accepted config (see [Owned watchers](#owned-watchers)). It reads the queue root (`CQ_ROOT`, or cq's default) and writes nothing there. It writes in the app folder when you accept or revert a config change, and its log.
 
-One app runs per app folder. A second start shows the first one's window and exits.
+One app runs per app folder. A second start shows the first one's window and exits. If the single-instance guard cannot be made, the app runs anyway and says so in the window and the log.
 
 ```bash
 cargo run -p cq-tray
@@ -15,7 +15,7 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 ## Layout
 
 - `src/lib.rs`: the pure modules, with no window, tray or process code. They build and test on every platform, so CI runs their tests on Linux and macOS too. `supervisor.rs` is in the library too: its process code is Windows only; its command, line filter and log build everywhere.
-- `src/main.rs`, `scan.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`.
+- `src/main.rs`, `scan.rs`, `session.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`. `main.rs` only carries out what `owned.rs` decides.
 
 ## App folder
 
@@ -23,7 +23,7 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 
 ## Config
 
-`watchers.json` version 2 lists the watchers that the app will own. The window reads it at start, each time it opens, and when the file's size or time changes (checked every 2 s), and shows one line: how many watchers it lists, "No watchers config yet", the first error, or a banner when a change waits (see [Change check](#change-check)). Nothing starts from it yet.
+`watchers.json` version 2 lists the watchers that the app owns. The app reads it on a thread of its own (so a slow drive never blocks the window): at start, each time the window opens, and when the file's size or time changes (checked every 2 s). The window shows one line: how many watchers it lists, "No watchers config yet", the first error, or a banner when a change waits (see [Change check](#change-check)). Watchers start only from the accepted copy.
 
 ```json
 {
@@ -59,7 +59,7 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 
 Any other field is an error. Broker fields (`broker`, `allow_from`, `exchange`, `sandbox_sid`) and `helpers` come in phase 2, and are refused with a line that says so. `notify` moved to `settings.json`. The script's `enabled` is `autostart` here.
 
-Each watcher runs as `cq watch --as NAME --to-codex ID --codex-bin BIN [--codex-prompt PROMPT] [--codex-resume]`, or `cq watch --as NAME --to-agy ID --agy-bin BIN [--agy-prompt PROMPT]`, with each argument passed separately, never through a shell. `--takeover` is never part of it.
+Each watcher runs as `cq watch --as NAME --to-codex ID --codex-bin BIN [--codex-prompt PROMPT] [--codex-resume]`, or `cq watch --as NAME --to-agy ID --agy-bin BIN [--agy-prompt PROMPT]`, with each argument passed separately, never through a shell. Only **Take over** adds `--takeover`, for that one start.
 
 ## Change check
 
@@ -77,7 +77,7 @@ The hash is as writable as the config. This catches mistakes and careless agents
 
 ## Restart policy
 
-`src/policy.rs` decides when the app starts an owned watcher again. It is a pure state machine with tests on a fake clock; the app does not use it yet (S8 wires it to the process code).
+`src/policy.rs` decides when the app starts an owned watcher again. It is a pure state machine with tests on a fake clock; `src/owned.rs` keeps one per owned watcher.
 
 | Exit | `restart: on-failure` (default) |
 | --- | --- |
@@ -103,7 +103,7 @@ The hash is as writable as the config. This catches mistakes and careless agents
 
 ## Row model
 
-`src/model.rs` builds the window's rows. The app shows them, but passes no owned watchers yet (S8 does).
+`src/model.rs` builds the window's rows. The app passes it the owned watchers and their policy states, and the scan reads the owned names too, also before they have a member record.
 
 - One row per name in the accepted config (owner `app`) or in `members/`: `session` for a member mode `inbox`, `monitor` or `agy-session`; `other` for a `codex` or `agy` name that is not in the config, such as one that `start-watchers.ps1` runs. `session` and `other` rows are status only.
 - Owned rows take their state from the restart policy. The others take the `cq status` state, or `stale`: the watcher is stopped, its heartbeat is over 90 s old, and it has a member record.
@@ -113,10 +113,24 @@ The hash is as writable as the config. This catches mistakes and careless agents
 
 ## Supervisor
 
-`src/supervisor.rs` starts and stops the watchers that the app owns (Windows only). The app does not use it yet (S8 does).
+`src/supervisor.rs` starts and stops the watchers that the app owns (Windows only).
 
 - **Start:** the absolute `cq` path and the entry's arguments, never a shell line. `CQ_ROOT` is set to the root the app reads. The session variables and the Claude Code inbox variables are removed, so a watcher is never recorded as the terminal session that started the app. The working folder is the entry's `cwd`.
 - **Job:** `cq::platform::spawn_watcher` starts the watcher suspended, puts it in its own job, then lets it run. The job ends the watcher when the app ends, also on a crash. Processes that the watcher starts (`agy` turns, `codex queue` calls) are not in the job and run on.
 - **Output:** stdout and stderr are always read, so a watcher never blocks on a full pipe. Lines that start with `cq` are kept: the last 50 per watcher in memory, and all in `cq-tray.log` (`TIME NAME PID TEXT`, rotated at 1 MB to `cq-tray.log.old`). Other lines are dropped. The log also says when a watcher started and ended, and why the app ended a job.
 - **Stop:** the helper `cq-tray --send-break PID` attaches to the watcher's console and sends it Ctrl+Break (never to group 0), so the watcher writes its exit line. One helper runs at a time. If the helper fails, or the watcher still runs 70 s later, the app ends the job.
 - **Single instance:** a named mutex `Local\cq-tray-HASH`, where HASH comes from the app folder, so a test instance with its own `CQ_TRAY_DIR` never clashes with the live app.
+
+## Owned watchers
+
+`src/owned.rs` ties the config check, the restart policies and the supervisor together. It is pure and tested; the app carries out what it decides.
+
+- Every start, also a backoff restart, uses the parsed accepted copy, never the file on disk. It needs `may_start` first, then `Start` from the policy (a due retry or a button).
+- A `watchers.json` that fails the config check (a half-saved edit) blocks no accepted entry. A change that passes the check blocks only the entries it changes or removes, and every entry if it changes `cq`.
+- At app start, once the first change check is back, every `autostart` entry starts, without `--takeover`. An entry that a waiting change blocks starts after **Accept**, or once **Revert** makes it the same again.
+- **Accept** restarts the changed entries that run, starts new `autostart` entries (and changed ones that never ran), and stops removed ones. A changed entry that waits for a retry uses the new entry for it. An entry that you stopped stays stopped.
+- If `accepted.json` itself changes (not through **Accept**), the app follows it: removed entries stop, and nothing new starts by itself.
+- Buttons on each owned row: **Start**, **Stop**, **Restart now**, **Take over**. **Take over** asks "Stop the other watcher for NAME?" first, and adds `--takeover` to that one start. A button is off while its action runs (a start, a stop, a restart), and a start button is off while `may_start` says no.
+- **Quit** stops every owned watcher at once, in parallel, and shows how many still stop. Any still running 70 s after the Quit is ended (its job); the app closes when all have exited, or 5 s after that.
+- At sign-out or shutdown, a hidden window hears `WM_ENDSESSION`: nothing starts again, and the exits that follow are neither failures nor notices. If the shutdown is cancelled (`WM_ENDSESSION` with `FALSE`), those watchers start again.
+- The log, `cq-tray.log`, also records Quit, **Accept**, **Take over**, failed starts and the end of the session.

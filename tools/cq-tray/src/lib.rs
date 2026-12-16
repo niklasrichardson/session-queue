@@ -7,5 +7,6 @@ pub mod appdir;
 pub mod check;
 pub mod config;
 pub mod model;
+pub mod owned;
 pub mod policy;
 pub mod supervisor;

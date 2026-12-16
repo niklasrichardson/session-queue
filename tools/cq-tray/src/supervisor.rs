@@ -268,6 +268,12 @@ mod win {
             }
         }
 
+        /// Add a line about the app itself to the log, as `cq-tray` with
+        /// the app's process ID.
+        pub fn note(&self, text: &str) {
+            let _ = lock(&self.log).write("cq-tray", std::process::id(), text);
+        }
+
         /// Start `command` (from `super::command`) as watcher `name`. Its
         /// stdin is empty; its stdout and stderr are read on threads.
         pub fn spawn(&self, name: &str, mut command: Command) -> std::io::Result<Running> {
