@@ -47,6 +47,7 @@ Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), i
       "bin": "C:/Users/me/AppData/Local/Programs/codex/codex.exe",
       "codex_resume": true, "autostart": true, "restart": "on-failure" },
     { "name": "worker-b-agy", "mode": "agy", "id": "CONVERSATION_ID",
+      "bin": "C:/Users/me/AppData/Local/Programs/agy/agy.exe",
       "autostart": true, "restart": "on-failure" }
   ],
   "helpers": [
@@ -58,7 +59,7 @@ Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), i
 
 - `restart`: `never`, `on-failure` (default) or `always`.
 - `autostart`: start at app start. Default `true`, as `enabled` today.
-- Executable paths (`cq`, `bin`) must be absolute in the app. No `PATH` lookup, so a planted `codex.exe` earlier on `PATH` is not run.
+- Executable paths (`cq`, `bin`) are required on every entry and must be absolute. The app always passes `--codex-bin` or `--agy-bin`, so `cq` never looks one up on `PATH`, and a planted `codex.exe` earlier on `PATH` is not run.
 - The app never puts message text in a prompt; `prompt` stays a fixed string.
 
 **Where it lives.** Recommended: `%APPDATA%\cq-tray\watchers.json`, outside the queue root. The queue root is writable by every session (see Security). The app can import an existing `watchers.json` from the root once.
