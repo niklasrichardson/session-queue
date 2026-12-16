@@ -137,6 +137,8 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 
 ### S9. Main window
 
+- From the S2 review (16 Dec 2026): add `Color` to RGB in `cq::theme` by moving cq-top's ANSI and 256-colour table (`tools/cq-top/src/screens.rs:163-181`) there, so the tools cannot drift. Resolve `Default` from the window's light or dark colours, and handle `inverse` on `Default`/`Default` (classic `head`). Keep a light classic palette out of `PALETTES` (cq-top pairs it by index with `THEMES`): use a separate `CLASSIC_LIGHT` or `Palette::resolve(dark)`. A watcher with no heartbeat uses `Role::Dim` directly (`Kind` has no `off`).
+
 - Layout from wireframe 2: a header with "cq watchers", the root path, and the cq-tray and `cq` versions; banners; a toolbar; the table; the legend.
 - Banners, top to bottom: PAUSE (only when the `PAUSE` file exists); config error (its first line); config change waiting (**Review**, from S4); errors from S1.
 - Toolbar: a filter (all, needs attention, owned, sessions) and **Start all auto-start**.
@@ -156,7 +158,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 
 ### S11. Tray icon and menu
 
-- Icon colour: the worst state of any row, by the role table: `bad` over `warn` over `ok`; PAUSE as Q2 decides. Tooltip: "cq: 6 running, 1 failing".
+- Icon colour: the worst state of any row, by the role table: `bad` over `warn` over `ok`; PAUSE as Q2 decides. Tooltip: "cq: 6 running, 1 failing". From the S2 review: a role's `fg` is not a solid colour in amber (`bad.fg` is the near-black background; `ok` and `warn` share `fg` and differ only by bold). Add a solid-colour accessor (`bg` when set, else `fg`) and give the icon a way to tell `ok` from `warn` in amber.
 - Menu (wireframe 1): a heading with the versions; counts ("6 running", "1 failing: NAME", "1 stale: NAME (inbox)") as disabled items; **Open watcher list**, **Restart failing watchers**, **Start all auto-start**, **Stop all owned watchers**; **Settings** (disabled until S13); **Quit (stops owned watchers)**. The spike's **Test toast** moves to Settings. The text changes after each scan.
 - Files: `src/ui/tray.rs` (new), `main.rs`.
 - Tests: the count lines and the worst state are pure and get unit tests.
