@@ -61,6 +61,8 @@ mod tray {
         reader: Reader,
         /// The last scan; `None` until the first one ends.
         rows: Option<Scan>,
+        /// When the last scan came back, and that time as `HH:MM <zone>`.
+        rows_at: Option<(Instant, String)>,
         /// When the last scan was asked for.
         read_at: Option<Instant>,
         /// Set by Quit, so that the close is not turned into a hide.
@@ -150,6 +152,7 @@ mod tray {
                 asks,
                 reader,
                 rows: None,
+                rows_at: None,
                 read_at: None,
                 quitting: false,
                 toast: None,
@@ -197,8 +200,10 @@ mod tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
-            if let Some(scan) = self.reader.poll(Instant::now()) {
+            let now = Instant::now();
+            if let Some(scan) = self.reader.poll(now) {
                 self.rows = Some(scan);
+                self.rows_at = Some((now, cq::timefmt::local_hhmm(cq::timefmt::now())));
             }
             if self.read_at.is_none_or(|t| t.elapsed() >= REFRESH) {
                 self.refresh();
@@ -221,6 +226,19 @@ mod tray {
                 ui.label("A watcher without a member record is not listed.");
                 if let Some(e) = self.reader.error() {
                     ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                // The rows are old while the reader has stopped and no scan
+                // has come back since: dim them and say when they were read.
+                let old = match (self.reader.error_at(), &self.rows_at) {
+                    (Some(stop), Some((read, _))) => *read < stop,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                if old && let Some((_, at)) = &self.rows_at {
+                    ui.label(format!("Last read {at}; these rows may be out of date."));
+                }
+                if old {
+                    ui.multiply_opacity(0.5);
                 }
                 if let Some(Ok(listing)) = &self.rows
                     && listing.unreadable > 0

@@ -31,7 +31,7 @@ pub const RESTART_GAP: Duration = Duration::from_secs(60);
 pub fn scan(root: &Root) -> Scan {
     if !root.ready() {
         return Err(format!(
-            "The queue root {} is missing or not initialised.",
+            "The queue root {} is missing or not initialised; run `cq init` first.",
             root.path().display()
         ));
     }
@@ -51,9 +51,10 @@ pub struct Reader {
     thread: Option<Thread>,
     /// When the last thread was started, or its start failed.
     started: Instant,
-    /// Why the last thread stopped. Cleared by the first read of a new
-    /// thread.
-    error: Option<String>,
+    /// Why the last thread stopped, and when the reader saw it. Cleared
+    /// by a read that comes back at least `RESTART_GAP` after that, so
+    /// that the owner sees it even when the new thread starts at once.
+    error: Option<(String, Instant)>,
 }
 
 impl Reader {
@@ -75,9 +76,15 @@ impl Reader {
         }
     }
 
-    /// Why the thread stopped, until a new thread has read the root.
+    /// Why the thread stopped, until a new thread has read the root and
+    /// at least `RESTART_GAP` has passed since the stop.
     pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
+        self.error.as_ref().map(|(e, _)| e.as_str())
+    }
+
+    /// When the reader saw the stop that `error` names.
+    pub fn error_at(&self) -> Option<Instant> {
+        self.error.as_ref().map(|(_, at)| *at)
     }
 
     /// The newest read since the last call, if any. Sees a stopped thread,
@@ -89,12 +96,17 @@ impl Reader {
             match t.take() {
                 Ok(scan) => latest = scan,
                 Err(why) => {
-                    self.error = Some(format!("The status reader stopped: {why}"));
+                    self.error = Some((format!("The status reader stopped: {why}"), now));
                     self.thread = None;
                 }
             }
         }
-        if latest.is_some() {
+        if latest.is_some()
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|(_, at)| now.duration_since(*at) >= RESTART_GAP)
+        {
             self.error = None;
         }
         if self.thread.is_none() && now.duration_since(self.started) >= RESTART_GAP {
@@ -105,7 +117,7 @@ impl Reader {
                     self.ask();
                 }
                 Err(e) => {
-                    self.error = Some(format!("Cannot start the status reader: {e}"));
+                    self.error = Some((format!("Cannot start the status reader: {e}"), now));
                 }
             }
         }
@@ -124,7 +136,8 @@ impl Thread {
     /// Each send on `ask` asks for one read. Asks that come in during a
     /// read wait in the channel and are folded into one more read, so at
     /// most one read runs and at most one more is queued. Each result goes
-    /// back on `scans`, and wakes the window. The thread is never joined
+    /// back on `scans`, and wakes the window; so does the thread's end, so
+    /// that a panic shows at once. The thread is never joined
     /// while it runs: Quit does not wait for a read, and the thread ends
     /// with the process.
     fn spawn(scan: ScanFn, wake: WakeFn) -> io::Result<Self> {
@@ -133,6 +146,10 @@ impl Thread {
         let handle = thread::Builder::new()
             .name("cq-tray-scan".to_owned())
             .spawn(move || {
+                // Declared first, so it drops last: the wake comes after
+                // `scan_tx` is dropped, and the window sees the end.
+                let _wake_at_end = WakeOnDrop(wake.clone());
+                let scan_tx = scan_tx;
                 // Ends when the app drops its `Sender`.
                 while ask_rx.recv().is_ok() {
                     while ask_rx.try_recv().is_ok() {}
@@ -172,6 +189,15 @@ impl Thread {
     }
 }
 
+/// Calls the wake when dropped, also while a panic unwinds.
+struct WakeOnDrop(WakeFn);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 fn panic_text(panic: &(dyn Any + Send)) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         (*s).to_owned()
@@ -189,6 +215,16 @@ mod tests {
 
     fn no_wake() -> WakeFn {
         Arc::new(|| {})
+    }
+
+    /// A scan that panics on its first call only.
+    fn panics_once(calls: Arc<AtomicUsize>) -> ScanFn {
+        Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("test scan failed");
+            }
+            empty()
+        })
     }
 
     /// Poll until a read comes back or the thread has stopped, for at most
@@ -225,13 +261,7 @@ mod tests {
     #[test]
     fn a_panic_in_a_read_gives_the_error_and_a_restart_a_minute_later() {
         let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
-        let scan: ScanFn = Arc::new(move || {
-            if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                panic!("test scan failed");
-            }
-            empty()
-        });
+        let scan = panics_once(calls.clone());
         let t0 = Instant::now();
         let mut reader = Reader::start(scan, no_wake(), t0).unwrap();
         reader.ask();
@@ -248,7 +278,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Restarted after the gap; the new thread reads at once, and its
-        // read clears the error.
+        // read clears the error, a gap after the stop.
         let t1 = t0 + RESTART_GAP;
         assert!(reader.poll(t1).is_none());
         assert!(reader.thread.is_some());
@@ -265,5 +295,46 @@ mod tests {
         assert!(err.contains("missing or not initialised"), "{err}");
         root.init().unwrap();
         assert!(scan(&root).is_ok());
+    }
+
+    #[test]
+    fn a_late_panic_restarts_at_once_but_its_error_stays_for_a_gap() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let t0 = Instant::now();
+        let mut reader = Reader::start(panics_once(calls.clone()), no_wake(), t0).unwrap();
+        reader.ask();
+        // The panic is seen a gap after the start, so the same poll starts
+        // a new thread, whose read comes back. It does not clear the error.
+        let t1 = t0 + RESTART_GAP;
+        assert!(matches!(wait(&mut reader, t1), Some(Ok(_))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            reader.error(),
+            Some("The status reader stopped: test scan failed")
+        );
+        assert_eq!(reader.error_at(), Some(t1));
+
+        // A read a gap after the stop clears it.
+        let t2 = t1 + RESTART_GAP;
+        reader.ask();
+        assert!(matches!(wait(&mut reader, t2), Some(Ok(_))));
+        assert_eq!(reader.error(), None);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn the_end_of_the_thread_wakes_the_window() {
+        let woken = Arc::new(AtomicUsize::new(0));
+        let counted = woken.clone();
+        let wake: WakeFn = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let mut reader =
+            Reader::start(panics_once(Arc::new(AtomicUsize::new(0))), wake, t0).unwrap();
+        reader.ask();
+        assert!(wait(&mut reader, t0).is_none());
+        // No read came back, so only the end woke it.
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 }
