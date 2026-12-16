@@ -13,7 +13,7 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 ## Layout
 
 - `src/lib.rs`: the pure modules, with no window, tray or process code. They build and test on every platform, so CI runs their tests on Linux and macOS too.
-- `src/main.rs`, `rows.rs`, `scan.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`.
+- `src/main.rs`, `scan.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`.
 
 ## App folder
 
@@ -98,3 +98,13 @@ The hash is as writable as the config. This catches mistakes and careless agents
 - **Take over** adds `--takeover` to that one start. No automatic start takes over.
 - At sign-out or shutdown, nothing starts again, and the exits that follow are neither failures nor notices. If the shutdown is cancelled, those watchers are due a start again.
 - `may_start` lets an entry start only if it is in the accepted copy exactly, and `watchers.json` is that copy, or leaves the entry and the `cq` path unchanged, or is gone or fails the config check (a half-saved edit). A changed or removed entry waits for **Accept**.
+
+## Row model
+
+`src/model.rs` builds the window's rows. The app shows them, but passes no owned watchers yet (S8 does).
+
+- One row per name in the accepted config (owner `app`) or in `members/`: `session` for a member mode `inbox`, `monitor` or `agy-session`; `other` for a `codex` or `agy` name that is not in the config, such as one that `start-watchers.ps1` runs. `session` and `other` rows are status only.
+- Owned rows take their state from the restart policy. The others take the `cq status` state, or `stale`: the watcher is stopped, its heartbeat is over 90 s old, and it has a member record.
+- Only a row that this run saw go from running to stale can toast later (S12). A row already stale at the first scan never does.
+- If a scan comes more than 30 s later than expected (the PC slept), nothing turns stale for 90 s.
+- Each row has its exit lines from `watch-exits.log` and `.old`, newest first, at most 20. The log and the member records are read again only when their size or modification time changes.

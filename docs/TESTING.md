@@ -15,6 +15,14 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app row model on Windows, 16 December 2026
+
+Tray app phase 1, slice S6 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The row model (`tools/cq-tray/src/model.rs`), which replaces `rows.rs`. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.
+
+- `model.rs` unit tests on temporary queue roots: member records listed once per name, the first key's record, an unreadable record counted (also from the cache), a missing or unlistable `members/`, a config name with no record; the heartbeat, PID and version from the files; exit lines for one name from the log and `.old`, newest first, at most 20; the member records and the exit log read again only when their size or modification time changes.
+- `model.rs` unit tests on a fake clock: each owner (`app`, `session`, `other`) and kind; owned rows show the policy state and never turn stale; the stale rule (over 90 s, stopped, a member record, a heartbeat) and its setting; stale at the first scan never counts as going stale; running then stale recorded once, with its time, and again after a new run; asleep in between does not count; the 90 s resume grace after a clock jump of over 30 s.
+- Not run live: the window shows the same names and states as before; it has no owned rows until S8.
+
 ## Tray app restart policy on Windows, 16 December 2026
 
 Tray app phase 1, slice S5 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The restart policy (`tools/cq-tray/src/policy.rs`), a pure state machine. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.

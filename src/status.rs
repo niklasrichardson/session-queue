@@ -60,6 +60,13 @@ pub struct Status {
 /// own (from the environment), and only when the caller is this name's
 /// session.
 pub fn read(root: &Root, name: &str) -> Status {
+    read_live(root, name).0
+}
+
+/// As `read`, and the files the state was read from, so that a reader
+/// that shows the heartbeat, process ID or version (the tray app) does not
+/// read them a second time, and sees the same values as the line.
+pub fn read_live(root: &Root, name: &str) -> (Status, Liveness) {
     let live = Liveness::read(root, name);
     let why = live.why_stopped();
     let mut facts = String::new();
@@ -123,7 +130,7 @@ pub fn read(root: &Root, name: &str) -> Status {
             format!("stopped name={name}{facts} mode={mode}{tags}"),
         ),
     };
-    Status { state, why, line }
+    (Status { state, why, line }, live)
 }
 
 #[cfg(test)]

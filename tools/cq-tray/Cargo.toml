@@ -13,6 +13,8 @@ publish = false
 # build it with `-p cq-tray`.
 [dependencies]
 cq = { path = "../.." }
+# Wall-clock times in the row model (the heartbeat and the exit log).
+jiff = "0.2.38"
 serde_json = "1.0.154"
 # The hash of the accepted config.
 sha2 = "0.10.9"

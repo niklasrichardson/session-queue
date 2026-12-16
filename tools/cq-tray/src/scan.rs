@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use cq::Root;
 
-use crate::rows::{self, Listing};
+use cq_tray::model::{Facts, Files};
 
-/// The rows, or why the root could not be read.
-pub type Scan = Result<Listing, String>;
+/// What the root holds, or why it could not be read.
+pub type Scan = Result<Facts, String>;
 
 /// One read of the root. Shared by every thread the reader starts.
 pub type ScanFn = Arc<dyn Fn() -> Scan + Send + Sync>;
@@ -27,15 +27,16 @@ pub type WakeFn = Arc<dyn Fn() + Send + Sync>;
 /// The shortest time between two starts of the scan thread.
 pub const RESTART_GAP: Duration = Duration::from_secs(60);
 
-/// Read every member name's state from `root`.
-pub fn scan(root: &Root) -> Scan {
+/// Read every member name, and each name in `extra`, from `root`. `files`
+/// keeps the member records and the exit log between reads.
+pub fn scan(root: &Root, files: &mut Files, extra: &[String]) -> Scan {
     if !root.ready() {
         return Err(format!(
             "The queue root {} is missing or not initialised; run `cq init` first.",
             root.path().display()
         ));
     }
-    rows::read(root).map_err(|e| {
+    files.read(root, extra).map_err(|e| {
         format!(
             "Cannot list the members folder {}: {e}",
             root.members().display()
@@ -243,10 +244,7 @@ mod tests {
     }
 
     fn empty() -> Scan {
-        Ok(Listing {
-            rows: Vec::new(),
-            unreadable: 0,
-        })
+        Ok(Facts::default())
     }
 
     #[test]
@@ -291,10 +289,11 @@ mod tests {
     fn a_root_that_is_not_initialised_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let root = Root::at(dir.path().to_path_buf());
-        let err = scan(&root).err().unwrap();
+        let mut files = Files::default();
+        let err = scan(&root, &mut files, &[]).err().unwrap();
         assert!(err.contains("missing or not initialised"), "{err}");
         root.init().unwrap();
-        assert!(scan(&root).is_ok());
+        assert!(scan(&root, &mut files, &[]).is_ok());
     }
 
     #[test]
