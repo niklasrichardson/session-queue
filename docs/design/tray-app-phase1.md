@@ -212,6 +212,8 @@ On Windows 11, with `CQ_TRAY_DIR` and a test queue root unless it says otherwise
 
 ## 5. Questions for the owner
 
+**Decided by the owner, 16 Dec 2026: option (a) for all seven questions (Q1 to Q7).** Where a slice says "as Qn decides", it means option (a) below. S14a (import) is in phase 1.
+
 **Q1. Window colours, light or dark.** Amber and neon have dark backgrounds; classic has no text or background colour, so the window must pick them anyway.
 
 - (a) Classic follows the Windows light or dark setting, with cq-top's hues, darker on light (for example dark yellow, not yellow). Amber and neon always use their own dark background. Default classic. **Recommended.**
