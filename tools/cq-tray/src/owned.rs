@@ -84,6 +84,9 @@ struct Entry {
     autostart: bool,
     /// **Accept** removed it while it ran: it goes at its exit.
     removed: bool,
+    /// When removed, the owner's **Stop** already ran: added back, it
+    /// stays stopped.
+    owner_stopped: bool,
     /// Quit ended its job.
     killed: bool,
     /// The last notice, for the toasts (S12).
@@ -100,6 +103,7 @@ impl Entry {
             pid: None,
             autostart,
             removed: false,
+            owner_stopped: false,
             killed: false,
             notice: None,
             start_error: None,
@@ -200,6 +204,9 @@ impl Owned {
         for name in gone {
             let e = self.entries.get_mut(&name).expect("listed above");
             if e.busy() {
+                // A pending `autostart` means the stop that runs is not
+                // the owner's (an earlier removal, then added back).
+                e.owner_stopped = e.policy.owner_stopping() && !e.autostart;
                 e.removed = true;
                 e.autostart = false;
                 e.policy.stop(now);
@@ -226,8 +233,9 @@ impl Owned {
                     e.autostart &= w.autostart;
                     if back {
                         // Removed while it ran, and its stop still runs:
-                        // start it again once the stop ends.
-                        e.autostart = true;
+                        // start it again once the stop ends, unless the
+                        // owner stopped it.
+                        e.autostart = !e.owner_stopped;
                     } else if changed && accept {
                         // Not while the owner's **Stop** runs, and not one
                         // the owner stopped or another watcher holds.
@@ -1233,6 +1241,31 @@ mod tests {
         let out = o.exited("a", 10, code(0), now + secs(1));
         assert_eq!(starts(&out), names(&["a"]));
         assert!(o.contains("a"));
+    }
+
+    #[test]
+    fn an_owner_stopped_entry_added_back_stays_stopped() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", true)]);
+        let out = o.set_check(Some(Check::Accepted(c.clone())), now);
+        start_all(&mut o, &out, 10, now);
+        assert_eq!(stops(&o.stop("a", now)), ["a"]);
+        // Removed and added back while the owner's stop runs (the second
+        // Stop is a no-op for the supervisor).
+        assert_eq!(stops(&o.accept(Some(config(vec![])), now)), ["a"]);
+        assert!(starts(&o.accept(Some(c.clone()), now)).is_empty());
+        assert!(o.exited("a", 10, code(0), now + secs(1)).is_empty());
+        assert_eq!(o.state("a"), Some(State::Stopped(Reason::Owner)));
+        // Not stopped by the owner: removed, added back, removed and added
+        // back again still starts at the exit.
+        let out = o.start("a", now + secs(2));
+        start_all(&mut o, &out, 20, now + secs(2));
+        for config in [config(vec![]), c.clone(), config(vec![]), c] {
+            o.accept(Some(config), now + secs(2));
+        }
+        let out = o.exited("a", 20, code(0), now + secs(3));
+        assert_eq!(starts(&out), names(&["a"]));
     }
 
     #[test]

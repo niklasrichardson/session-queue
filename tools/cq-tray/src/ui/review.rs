@@ -340,10 +340,16 @@ impl Loader {
                         continue;
                     }
                     let checked = check::check(&dir);
-                    // After a failure, check again at each ask: the cause
-                    // (a file locked by an editor, a `bin` put back) may
-                    // pass without a change to either file.
-                    last = checked.is_ok().then_some(stamp);
+                    // After a failure, or a `watchers.json` that cannot be
+                    // read, check again at each ask: the cause (a file
+                    // locked by an editor, a `bin` put back) may pass
+                    // without a change to either file.
+                    let failed = match &checked {
+                        Ok(Check::Changed(c)) => c.hash.is_none() && c.error.is_some(),
+                        Ok(_) => false,
+                        Err(_) => true,
+                    };
+                    last = (!failed).then_some(stamp);
                     if check_tx.send((n, checked)).is_err() {
                         return;
                     }
@@ -384,5 +390,23 @@ mod tests {
         assert_eq!((n, result), (3, Ok(Check::NoConfig)));
         asks.send((4, false)).unwrap();
         assert!(checks.recv_timeout(Duration::from_millis(300)).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_watchers_file_is_checked_again_at_the_next_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let app = AppDir::resolve(Some(app.into_os_string()), None, None).unwrap();
+        // A folder in its place: a change that cannot be accepted.
+        fs::create_dir(app.watchers()).unwrap();
+        let (asks, checks) = Loader::spawn(app.clone(), std::sync::Arc::new(|| {})).unwrap();
+        let wait = Duration::from_secs(5);
+        let unreadable = |result: &Result<Check, String>| matches!(result, Ok(Check::Changed(c)) if c.hash.is_none() && c.error.is_some());
+        for n in 1..=2 {
+            asks.send((n, false)).unwrap();
+            let (m, result) = checks.recv_timeout(wait).unwrap();
+            assert!(m == n && unreadable(&result), "{result:?}");
+        }
     }
 }

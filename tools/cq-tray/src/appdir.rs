@@ -98,11 +98,14 @@ impl AppDir {
     /// Refuse folders inside the queue root `root`, or the root itself:
     /// every session can write there, and the config names programs to
     /// run. Both sides are compared as resolved paths, so a link or a
-    /// different spelling does not hide it.
+    /// different spelling does not hide it. On Windows and macOS, whose
+    /// file systems ignore case by default, the comparison ignores case
+    /// too: a root that does not exist yet is not resolved, so its case
+    /// may differ from the app folder's.
     pub fn check_outside(&self, root: &Path) -> Result<(), String> {
         let root = resolved(root);
         for dir in [&self.config, &self.log] {
-            if resolved(dir).starts_with(&root) {
+            if inside(&resolved(dir), &root) {
                 return Err(format!(
                     "the app folder {} is inside the queue root {}; set {ENV} to a folder outside it",
                     dir.display(),
@@ -114,39 +117,44 @@ impl AppDir {
     }
 }
 
-/// `path`, absolute, with its longest existing part resolved by the file
-/// system (links followed), and the rest, which does not exist yet, added
-/// with `.` and `..` resolved by name. So `root/new/../app` under a linked
-/// `root` (macOS `/var` is a link to `/private/var`) resolves like
-/// `root/app`.
+/// `path`, absolute, resolved one part at a time: each part that exists
+/// by the file system (links followed), each that does not by name, with
+/// `..` going up one. So `root/new/../app` under a linked `root` (macOS
+/// `/var` is a link to `/private/var`) resolves like `root/app`, and a
+/// link after a missing part, as in `t/new/../link/app`, is followed too.
 fn resolved(path: &Path) -> PathBuf {
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    // The path as written so far, and as resolved so far.
-    let mut written = PathBuf::new();
     let mut real = PathBuf::new();
-    let mut exists = true;
     for part in path.components() {
-        written.push(part);
-        // A drive prefix alone (`C:`) names a current folder: wait for the
-        // root after it.
-        if exists && !matches!(part, Component::Prefix(_)) {
-            match written.canonicalize() {
-                Ok(path) => {
-                    real = path;
-                    continue;
-                }
-                Err(_) => exists = false,
-            }
-        }
+        let next = real.join(part);
         match part {
+            // A drive prefix alone (`C:`) names a current folder: wait for
+            // the root after it.
+            Component::Prefix(_) => real = next,
             Component::CurDir => {}
-            Component::ParentDir => {
-                real.pop();
-            }
-            _ => real.push(part),
+            _ => match next.canonicalize() {
+                Ok(path) => real = path,
+                Err(_) if part == Component::ParentDir => {
+                    real.pop();
+                }
+                Err(_) => real = next,
+            },
         }
     }
     real
+}
+
+/// Whether `dir` is `root` or inside it, both resolved. Without case on
+/// Windows and macOS. A case-sensitive macOS volume could then refuse a
+/// folder that differs from the root only in case; that refusal is safe,
+/// and the error names `CQ_TRAY_DIR` to move it.
+fn inside(dir: &Path, root: &Path) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        lower(dir).starts_with(lower(root))
+    } else {
+        dir.starts_with(root)
+    }
 }
 
 /// `value`, unless it is unset or empty.
@@ -270,6 +278,11 @@ mod tests {
             (&real, link.join("cq-tray")),
             (&link, link.join("x").join("..").join("cq-tray")),
             (&real, link.join("x").join("..").join("cq-tray")),
+            // A link after a missing part.
+            (
+                &real,
+                t.path().join("x").join("..").join("link").join("cq-tray"),
+            ),
         ] {
             let e = AppDir::at(dir.clone()).check_outside(root).unwrap_err();
             assert!(e.contains("is inside the queue root"), "{dir:?}: {e}");
@@ -281,6 +294,21 @@ mod tests {
         AppDir::at(link.join("..").join("app"))
             .check_outside(&real)
             .unwrap();
+    }
+
+    #[test]
+    fn a_root_that_does_not_exist_yet_is_compared_by_case_where_case_is_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("Root");
+        let dir = AppDir::at(t.path().join("root").join("cq-tray"));
+        let result = dir.check_outside(&root);
+        if cfg!(any(windows, target_os = "macos")) {
+            let e = result.unwrap_err();
+            assert!(e.contains("is inside the queue root"), "{e}");
+        } else {
+            // Linux: two different folders.
+            result.unwrap();
+        }
     }
 
     #[test]

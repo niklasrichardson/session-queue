@@ -281,6 +281,16 @@ impl Policy {
         matches!(self.state, State::Running { .. } | State::Stopping { .. })
     }
 
+    /// Whether the owner's **Stop** runs: it stops, or stops once started,
+    /// and is not started again (not **Restart now**).
+    pub fn owner_stopping(&self) -> bool {
+        match self.state {
+            State::Stopping { .. } => !self.restart_after_stop,
+            State::Starting => self.stop_on_start,
+            _ => false,
+        }
+    }
+
     /// Whether a process runs, or a start is under way.
     fn busy(&self) -> bool {
         self.running() || self.state == State::Starting
@@ -1484,6 +1494,23 @@ mod tests {
         p.session_resumed(c.now());
         assert_eq!(p.state(), State::Stopped(Reason::NotStarted));
         assert_eq!(p.tick(c.now(), false), Action::None);
+    }
+
+    #[test]
+    fn owner_stopping_is_a_stop_not_a_restart() {
+        let c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        assert!(!p.owner_stopping());
+        p.restart_now(c.now());
+        assert!(!p.owner_stopping());
+        p.stop(c.now());
+        assert!(p.owner_stopping());
+        // Stop while starting.
+        let mut p = Policy::new(Restart::OnFailure);
+        p.start();
+        assert!(!p.owner_stopping());
+        p.stop(c.now());
+        assert!(p.owner_stopping());
     }
 
     #[test]
