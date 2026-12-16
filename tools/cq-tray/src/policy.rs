@@ -31,7 +31,8 @@
 //! decision Q5 (a)).
 //!
 //! When the Windows session ends (Q7 (a)), nothing starts again, and the
-//! exits that follow are neither failures nor notices.
+//! exits that follow are neither failures nor notices. A cancelled
+//! shutdown makes those watchers due again.
 
 use std::time::{Duration, Instant};
 
@@ -64,6 +65,10 @@ pub const ZERO_FLOOR: Duration = Duration::from_secs(30);
 /// An exit 0 sooner than this after its start is quick; a second quick 0
 /// in a row is a failure.
 pub const QUICK_ZERO: Duration = Duration::from_secs(60);
+
+/// After exit 7, if no scan saw `sleep/<name>`, the watcher starts again
+/// no sooner than this after the exit.
+pub const WAKE_FLOOR: Duration = Duration::from_secs(5);
 
 /// Windows' exit code for a process ended by Ctrl+C or Ctrl+Break that it
 /// did not catch (`STATUS_CONTROL_C_EXIT`).
@@ -110,10 +115,10 @@ pub fn classify(exit: &Exit) -> Class {
 }
 
 /// Whether a `cq:` line says that an `agy` turn ran in another
-/// conversation. `cq watch --to-agy` says "agy ran the turn in
-/// conversation X, not Y"; the broker says "in another conversation".
+/// conversation, as `cq watch --to-agy` prints it: "... (agy ran the turn
+/// in conversation X, not Y) ...".
 fn other_conversation(line: &str) -> bool {
-    line.contains("ran the turn in conversation") || line.contains("another conversation")
+    line.contains("(agy ran the turn in conversation ")
 }
 
 /// Why a watcher is stopped.
@@ -138,7 +143,15 @@ pub enum Reason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Stopped(Reason),
+    /// The policy handed out `Start`; the app reports `started` or
+    /// `start_failed`. No second `Start` comes until then.
+    Starting,
     Running {
+        since: Instant,
+    },
+    /// The owner pressed **Stop** or **Restart now**; the process runs
+    /// until it exits.
+    Stopping {
         since: Instant,
     },
     /// Waits to start again at `at`. Also the short wait after an exit 0.
@@ -149,8 +162,15 @@ pub enum State {
     Failing {
         at: Instant,
     },
-    /// Waits for `sleep/<name>` to go.
-    Asleep,
+    /// Waits for `sleep/<name>` to go. `resume_at` is the retry that was
+    /// pending when the sleep began, if any: it is kept, with the failures.
+    Asleep {
+        resume_at: Option<Instant>,
+        /// When the wait began.
+        since: Instant,
+        /// A scan after `since` saw `sleep/<name>`.
+        seen: bool,
+    },
     /// Exit 5: another process holds the name. Only the owner starts it
     /// again.
     HeldElsewhere,
@@ -159,14 +179,16 @@ pub enum State {
 /// What the app does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    /// Start the watcher now. `takeover` is true only for the owner's
-    /// **Take over**: an automatic start never takes over.
+    /// Start the watcher now, then report `started` or `start_failed`.
+    /// `takeover` is true only for the owner's **Take over**: an automatic
+    /// start never takes over.
     Start {
         takeover: bool,
     },
-    /// Start it at this time; ask again then.
+    /// Ask `tick` again at this time, which may be now.
     StartAt(Instant),
-    /// Start it when `sleep/<name>` goes; ask again then.
+    /// Ask `tick` again on the next scan: it waits for `sleep/<name>` to
+    /// go.
     WaitForWake,
     None,
 }
@@ -181,14 +203,25 @@ pub enum Notice {
     HeldElsewhere,
 }
 
-/// The result of an exit.
+/// The result of an exit or a failed start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Step {
     pub action: Action,
     pub notice: Option<Notice>,
 }
 
+impl Step {
+    const NONE: Step = Step {
+        action: Action::None,
+        notice: None,
+    };
+}
+
 /// The restart policy of one owned watcher.
+///
+/// Only `tick` and the owner's buttons hand out `Start`. Before the app
+/// asks either, it checks `may_start`; when it gets `Start`, it reports
+/// `started` or `start_failed`.
 #[derive(Debug, Clone)]
 pub struct Policy {
     restart: Restart,
@@ -201,12 +234,12 @@ pub struct Policy {
     failing_since: Option<Instant>,
     /// The last exit was a quick 0.
     quick_zero: bool,
-    /// **Stop** or **Restart now** was pressed while it ran: the next exit
-    /// is the owner's.
-    stopping: bool,
     /// **Restart now** was pressed while it ran: start again after the
     /// exit.
     restart_after_stop: bool,
+    /// **Stop** was pressed while `Starting`: stop the process once it
+    /// starts.
+    stop_on_start: bool,
     /// The Windows session is ending.
     ending: bool,
     last_exit: Option<Exit>,
@@ -221,8 +254,8 @@ impl Policy {
             failures: 0,
             failing_since: None,
             quick_zero: false,
-            stopping: false,
             restart_after_stop: false,
+            stop_on_start: false,
             ending: false,
             last_exit: None,
         }
@@ -245,24 +278,65 @@ impl Policy {
     /// Whether a process runs: the app started it and has not seen it
     /// exit.
     pub fn running(&self) -> bool {
-        matches!(self.state, State::Running { .. })
+        matches!(self.state, State::Running { .. } | State::Stopping { .. })
     }
 
-    /// The `restart` setting changed, for example after **Accept**.
+    /// Whether a process runs, or a start is under way.
+    fn busy(&self) -> bool {
+        self.running() || self.state == State::Starting
+    }
+
+    /// The `restart` setting changed, for example after **Accept**. To
+    /// `never`, it cancels a pending retry.
     pub fn set_restart(&mut self, restart: Restart) {
         self.restart = restart;
+        if restart == Restart::Never {
+            match &mut self.state {
+                State::Backoff { .. } | State::Failing { .. } => {
+                    self.state = State::Stopped(Reason::NoRestart);
+                }
+                State::Asleep { resume_at, .. } => *resume_at = None,
+                _ => {}
+            }
+        }
     }
 
-    /// The app started the watcher at `now`.
-    pub fn started(&mut self, now: Instant) {
-        self.state = State::Running { since: now };
+    /// The app started the watcher at `now`. True if the owner pressed
+    /// **Stop** while it started: the app stops it at once.
+    pub fn started(&mut self, now: Instant) -> bool {
         self.started = Some(now);
-        self.stopping = false;
         self.restart_after_stop = false;
+        let stop = std::mem::take(&mut self.stop_on_start);
+        self.state = if stop {
+            State::Stopping { since: now }
+        } else {
+            State::Running { since: now }
+        };
+        stop
+    }
+
+    /// The app could not start the watcher (the spawn failed). This counts
+    /// as a failure, with no reset, unless the owner pressed **Stop**
+    /// meanwhile or the session is ending.
+    pub fn start_failed(&mut self, now: Instant) -> Step {
+        if self.state != State::Starting {
+            return Step::NONE;
+        }
+        let (state, step) = if std::mem::take(&mut self.stop_on_start) {
+            (State::Stopped(Reason::Owner), Step::NONE)
+        } else if self.ending {
+            (State::Stopped(Reason::SessionEnd), Step::NONE)
+        } else if self.restart == Restart::Never {
+            (State::Stopped(Reason::NoRestart), Step::NONE)
+        } else {
+            self.failed(now, None)
+        };
+        self.state = state;
+        step
     }
 
     /// The owner's **Start**: start now, with the failures forgotten.
-    /// Nothing if it runs or the session is ending.
+    /// Nothing if it runs or starts, or the session is ending.
     pub fn start(&mut self) -> Action {
         self.owner_start(false)
     }
@@ -274,21 +348,22 @@ impl Policy {
     }
 
     fn owner_start(&mut self, takeover: bool) -> Action {
-        if self.running() || self.ending {
+        if self.busy() || self.ending {
             return Action::None;
         }
         self.forget_failures();
+        self.state = State::Starting;
         Action::Start { takeover }
     }
 
     /// The owner's **Restart now**. If it runs, the app stops it and the
     /// exit starts it again; else as **Start**.
-    pub fn restart_now(&mut self) -> Action {
-        if self.ending {
+    pub fn restart_now(&mut self, now: Instant) -> Action {
+        if self.ending || self.state == State::Starting {
             return Action::None;
         }
         if self.running() {
-            self.stopping = true;
+            self.stopping(now);
             self.restart_after_stop = true;
             return Action::None;
         }
@@ -296,23 +371,43 @@ impl Policy {
     }
 
     /// The owner's **Stop**. A pending start (backoff, `failing`, waiting
-    /// for `sleep/<name>`) is cancelled at once. If it runs, the app stops
-    /// it and the exit is `stopped`, with no restart.
-    pub fn stop(&mut self) {
-        if self.running() {
-            self.stopping = true;
-            self.restart_after_stop = false;
-        } else {
-            self.state = State::Stopped(Reason::Owner);
+    /// for `sleep/<name>`) is cancelled at once. If it runs, or starts, the
+    /// app stops it and the exit is `stopped`, with no restart.
+    pub fn stop(&mut self, now: Instant) {
+        self.restart_after_stop = false;
+        match self.state {
+            State::Starting => self.stop_on_start = true,
+            State::Running { .. } | State::Stopping { .. } => self.stopping(now),
+            _ => self.state = State::Stopped(Reason::Owner),
         }
     }
 
-    /// The Windows session is ending (Q7 (a)): cancel pending starts, and
-    /// start nothing again. The watchers' exits are not failures.
+    fn stopping(&mut self, now: Instant) {
+        if let State::Running { .. } = self.state {
+            self.state = State::Stopping { since: now };
+        }
+    }
+
+    /// The Windows session is ending (Q7 (a)): call it on `WM_ENDSESSION`
+    /// with `wParam` TRUE. It cancels pending starts, and nothing starts
+    /// again until `session_resumed`. The watchers' exits are not failures.
     pub fn session_ending(&mut self) {
         self.ending = true;
-        if !self.running() {
+        if matches!(
+            self.state,
+            State::Backoff { .. } | State::Failing { .. } | State::Asleep { .. }
+        ) {
             self.state = State::Stopped(Reason::SessionEnd);
+        }
+    }
+
+    /// The session did not end after all (a cancelled shutdown). Each
+    /// watcher that the end stopped is due a start at `now`, with its
+    /// failures kept and none added.
+    pub fn session_resumed(&mut self, now: Instant) {
+        self.ending = false;
+        if self.state == State::Stopped(Reason::SessionEnd) {
+            self.state = self.pending(now);
         }
     }
 
@@ -323,26 +418,20 @@ impl Policy {
             .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
         let class = classify(&exit);
         self.last_exit = Some(exit);
-        let quiet = |state, action| {
-            (
-                state,
-                Step {
-                    action,
-                    notice: None,
-                },
-            )
-        };
         let (state, step) = if self.ending {
-            quiet(State::Stopped(Reason::SessionEnd), Action::None)
-        } else if self.stopping {
+            (State::Stopped(Reason::SessionEnd), Step::NONE)
+        } else if let State::Stopping { .. } = self.state {
             if self.restart_after_stop {
                 self.forget_failures();
-                quiet(
-                    State::Stopped(Reason::Owner),
-                    Action::Start { takeover: false },
+                (
+                    State::Backoff { at: now },
+                    Step {
+                        action: Action::StartAt(now),
+                        notice: None,
+                    },
                 )
             } else {
-                quiet(State::Stopped(Reason::Owner), Action::None)
+                (State::Stopped(Reason::Owner), Step::NONE)
             }
         } else {
             if ran >= RESET_AFTER {
@@ -354,7 +443,6 @@ impl Policy {
             self.after(class, now)
         };
         self.state = state;
-        self.stopping = false;
         self.restart_after_stop = false;
         step
     }
@@ -362,68 +450,87 @@ impl Policy {
     /// The next state and step after an exit of `class` that the owner
     /// did not ask for.
     fn after(&mut self, class: Class, now: Instant) -> (State, Step) {
-        let step = |action, notice| Step { action, notice };
-        let none = step(Action::None, None);
+        let floor = self.started.map(|start| start + ZERO_FLOOR);
         match class {
             Class::HeldElsewhere => (
                 State::HeldElsewhere,
-                step(Action::None, Some(Notice::HeldElsewhere)),
+                Step {
+                    action: Action::None,
+                    notice: Some(Notice::HeldElsewhere),
+                },
             ),
-            Class::Asleep => (State::Asleep, step(Action::WaitForWake, None)),
-            _ if self.restart == Restart::Never => (State::Stopped(Reason::NoRestart), none),
-            Class::OtherConversation => (State::Stopped(Reason::Error), none),
+            Class::Asleep => (
+                State::Asleep {
+                    resume_at: None,
+                    since: now,
+                    seen: false,
+                },
+                Step {
+                    action: Action::WaitForWake,
+                    notice: None,
+                },
+            ),
+            _ if self.restart == Restart::Never => (State::Stopped(Reason::NoRestart), Step::NONE),
+            Class::OtherConversation => (State::Stopped(Reason::Error), Step::NONE),
             Class::Error if self.restart != Restart::Always => {
-                (State::Stopped(Reason::Error), none)
+                (State::Stopped(Reason::Error), Step::NONE)
             }
             Class::Clean if !self.quick_zero => {
                 // A quick 0 is remembered: the next one is a failure.
                 self.quick_zero = self
                     .started
                     .is_some_and(|start| now.saturating_duration_since(start) < QUICK_ZERO);
-                let at = self
-                    .started
-                    .map_or(now, |start| (start + ZERO_FLOOR).max(now));
-                (State::Backoff { at }, step(start_at(at, now), None))
+                let at = floor.map_or(now, |floor| floor.max(now));
+                (
+                    State::Backoff { at },
+                    Step {
+                        action: Action::StartAt(at),
+                        notice: None,
+                    },
+                )
             }
-            Class::Clean | Class::Error | Class::Failure => self.failed(now),
+            Class::Clean => self.failed(now, floor),
+            Class::Error | Class::Failure => self.failed(now, None),
         }
     }
 
-    /// Count a failure at `now` and plan the retry.
-    fn failed(&mut self, now: Instant) -> (State, Step) {
+    /// Count a failure at `now` and plan the retry, not before `floor`.
+    fn failed(&mut self, now: Instant, floor: Option<Instant>) -> (State, Step) {
         self.failures += 1;
         let wait = BACKOFF[(self.failures as usize - 1).min(BACKOFF.len() - 1)];
-        let at = now + wait;
-        if self.failures < FAILING_AFTER {
-            return (
-                State::Backoff { at },
-                Step {
-                    action: start_at(at, now),
-                    notice: None,
-                },
-            );
-        }
+        let at = floor.map_or(now + wait, |floor| floor.max(now + wait));
         let mut notice = None;
-        let since = *self.failing_since.get_or_insert_with(|| {
-            notice = Some(Notice::Failing);
-            now
-        });
-        if at > since + FAILING_FOR {
-            return (
-                State::Stopped(Reason::GaveUp),
-                Step {
-                    action: Action::None,
-                    notice: Some(Notice::GaveUp),
-                },
-            );
+        if self.failures >= FAILING_AFTER {
+            let since = *self.failing_since.get_or_insert_with(|| {
+                notice = Some(Notice::Failing);
+                now
+            });
+            if at > since + FAILING_FOR {
+                return (
+                    State::Stopped(Reason::GaveUp),
+                    Step {
+                        action: Action::None,
+                        notice: Some(Notice::GaveUp),
+                    },
+                );
+            }
         }
         (
-            State::Failing { at },
+            self.pending(at),
             Step {
-                action: start_at(at, now),
+                action: Action::StartAt(at),
                 notice,
             },
         )
+    }
+
+    /// A pending start at `at`: `failing` or backoff, by the failures.
+    fn pending(&self, at: Instant) -> State {
+        if self.failing_since.is_some() {
+            State::Failing { at }
+        } else {
+            State::Backoff { at }
+        }
     }
 
     fn forget_failures(&mut self) {
@@ -432,9 +539,11 @@ impl Policy {
         self.quick_zero = false;
     }
 
-    /// Ask what to do at `now`; `asleep` is whether `sleep/<name>` exists.
-    /// The app asks on each scan, and when a time from `StartAt` comes.
-    /// `Start` comes again on each call until the app reports `started`.
+    /// Ask what to do at `now`; `asleep` is whether `sleep/<name>` exists,
+    /// as read by this scan. The app asks on each scan, and when a time
+    /// from `StartAt` comes. After exit 7, the watcher starts again only
+    /// once a scan after the exit saw `sleep/<name>` and a later one sees
+    /// it gone, or `WAKE_FLOOR` after the exit if no scan saw it.
     pub fn tick(&mut self, now: Instant, asleep: bool) -> Action {
         if self.ending {
             return Action::None;
@@ -443,37 +552,76 @@ impl Policy {
             State::Backoff { at } | State::Failing { at } => {
                 if asleep {
                     // A start now would only exit 7.
-                    self.state = State::Asleep;
+                    self.state = State::Asleep {
+                        resume_at: Some(at),
+                        since: now,
+                        seen: true,
+                    };
                     Action::WaitForWake
                 } else {
-                    start_at(at, now)
+                    self.start_at(at, now)
                 }
             }
-            State::Asleep if asleep => Action::WaitForWake,
-            State::Asleep if self.restart == Restart::Never => {
-                self.state = State::Stopped(Reason::NoRestart);
-                Action::None
+            State::Asleep {
+                resume_at,
+                since,
+                seen,
+            } => {
+                if asleep {
+                    if now > since {
+                        self.state = State::Asleep {
+                            resume_at,
+                            since,
+                            seen: true,
+                        };
+                    }
+                    return Action::WaitForWake;
+                }
+                if !seen && now < since + WAKE_FLOOR {
+                    return Action::WaitForWake;
+                }
+                match resume_at {
+                    Some(at) => {
+                        self.state = self.pending(at);
+                        self.start_at(at, now)
+                    }
+                    None if self.restart == Restart::Never => {
+                        self.state = State::Stopped(Reason::NoRestart);
+                        Action::None
+                    }
+                    None => {
+                        self.state = State::Starting;
+                        Action::Start { takeover: false }
+                    }
+                }
             }
-            State::Asleep => Action::Start { takeover: false },
             _ => Action::None,
+        }
+    }
+
+    /// `Start` if `at` has come (the state becomes `Starting`), else
+    /// `StartAt(at)`.
+    fn start_at(&mut self, at: Instant, now: Instant) -> Action {
+        if at <= now {
+            self.state = State::Starting;
+            Action::Start { takeover: false }
+        } else {
+            Action::StartAt(at)
         }
     }
 }
 
-/// `Start` if `at` has come, else `StartAt(at)`.
-fn start_at(at: Instant, now: Instant) -> Action {
-    if at <= now {
-        Action::Start { takeover: false }
-    } else {
-        Action::StartAt(at)
-    }
-}
-
-/// Whether `entry` may start now. It must be an entry of the parsed
-/// accepted copy, exactly; `watchers.json` must still be that copy, or
-/// leave the entry (and the `cq` path) as it is; and no process of it may
-/// run, nor the session be ending. The file on disk never starts a
-/// watcher: a changed entry waits for **Accept**.
+/// Whether `entry` may start now, by the config. It must be an entry of
+/// the parsed accepted copy, exactly. If `watchers.json` differs and
+/// passes the config check, it must leave the entry and the `cq` path as
+/// they are: a changed or removed entry waits for **Accept**. If
+/// `watchers.json` is gone or fails the check (a half-saved edit), the
+/// accepted entries may still start, since nothing unreviewed runs. No
+/// process of it may run, nor the session be ending.
+///
+/// It does not check the rest of the state, such as a backoff time: an
+/// automatic start also needs `Action::Start` from `Policy::tick`. The app
+/// checks this first, then asks the policy.
 pub fn may_start(entry: &Watcher, check: &Check, policy: &Policy) -> bool {
     if policy.running() || policy.ending {
         return false;
@@ -486,7 +634,8 @@ pub fn may_start(entry: &Watcher, check: &Check, policy: &Policy) -> bool {
             (Some(accepted), Some(current)) => {
                 in_copy(accepted) && current.cq == accepted.cq && in_copy(current)
             }
-            _ => false,
+            (Some(accepted), None) => in_copy(accepted),
+            (None, _) => false,
         },
     }
 }
@@ -555,7 +704,7 @@ mod tests {
     fn running(restart: Restart, c: &Clock) -> Policy {
         let mut p = Policy::new(restart);
         assert_eq!(p.start(), START);
-        p.started(c.now());
+        assert!(!p.started(c.now()));
         p
     }
 
@@ -563,6 +712,38 @@ mod tests {
     fn run_and_exit(p: &mut Policy, c: &mut Clock, run: Duration, exit: Exit) -> Step {
         c.advance(run);
         p.exited(exit, c.now())
+    }
+
+    /// Wait for the pending start, take it and report it started.
+    /// Returns the wait.
+    fn retry(p: &mut Policy, c: &mut Clock) -> Duration {
+        let (State::Backoff { at } | State::Failing { at }) = p.state() else {
+            panic!("no retry pending: {:?}", p.state());
+        };
+        let wait = at.saturating_duration_since(c.now());
+        c.advance(wait);
+        assert_eq!(p.tick(c.now(), false), START);
+        assert_eq!(p.state(), State::Starting);
+        assert!(!p.started(c.now()));
+        wait
+    }
+
+    /// Wait for the pending start, take it, and report that it failed.
+    fn retry_failed(p: &mut Policy, c: &mut Clock) -> Step {
+        let (State::Backoff { at } | State::Failing { at }) = p.state() else {
+            panic!("no retry pending: {:?}", p.state());
+        };
+        c.advance(at.saturating_duration_since(c.now()));
+        assert_eq!(p.tick(c.now(), false), START);
+        p.start_failed(c.now())
+    }
+
+    /// Fail with exit 9 after `run`, and start again when the retry is
+    /// due. Returns the wait before the retry.
+    fn fail_and_retry(p: &mut Policy, c: &mut Clock, run: Duration) -> Duration {
+        let step = run_and_exit(p, c, run, code(9));
+        assert!(matches!(step.action, Action::StartAt(_)), "{step:?}");
+        retry(p, c)
     }
 
     /// The real stop line of `cq watch --to-agy` for another conversation
@@ -589,9 +770,10 @@ mod tests {
             classify(&with_line(11, OTHER_CONVERSATION)),
             Class::OtherConversation
         );
+        // Only cq's own wording counts.
         assert_eq!(
             classify(&with_line(11, "agy ran the turn in another conversation")),
-            Class::OtherConversation
+            Class::Failure
         );
         assert_eq!(classify(&code(64)), Class::Error);
         assert_eq!(classify(&code(70)), Class::Error);
@@ -612,13 +794,13 @@ mod tests {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
         let step = run_and_exit(&mut p, &mut c, mins(5), code(0));
-        assert_eq!(step.action, START);
+        assert_eq!(step.action, Action::StartAt(c.now()));
         assert_eq!(step.notice, None);
         assert_eq!(p.failures(), 0);
+        assert_eq!(retry(&mut p, &mut c), Duration::ZERO);
         // And a second one, also long, is no failure.
-        p.started(c.now());
         let step = run_and_exit(&mut p, &mut c, secs(90), code(0));
-        assert_eq!(step.action, START);
+        assert_eq!(step.action, Action::StartAt(c.now()));
         assert_eq!(p.failures(), 0);
     }
 
@@ -643,15 +825,29 @@ mod tests {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
         run_and_exit(&mut p, &mut c, secs(40), code(0));
-        p.started(c.now());
+        retry(&mut p, &mut c);
         let step = run_and_exit(&mut p, &mut c, secs(59), code(0));
         assert_eq!(p.failures(), 1);
         assert_eq!(step.action, Action::StartAt(c.at(5)));
         // A third quick 0 is the second failure.
-        p.started(c.now());
-        let step = run_and_exit(&mut p, &mut c, secs(1), code(0));
+        retry(&mut p, &mut c);
+        let step = run_and_exit(&mut p, &mut c, secs(31), code(0));
         assert_eq!(p.failures(), 2);
         assert_eq!(step.action, Action::StartAt(c.at(30)));
+    }
+
+    #[test]
+    fn a_quick_0_failure_keeps_the_30_s_floor() {
+        // The backoff after a quick 0 is 5 s, but the floor is 30 s after
+        // the start.
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(0));
+        retry(&mut p, &mut c);
+        let start = c.now();
+        let step = run_and_exit(&mut p, &mut c, secs(2), code(0));
+        assert_eq!(p.failures(), 1);
+        assert_eq!(step.action, Action::StartAt(start + ZERO_FLOOR));
     }
 
     #[test]
@@ -659,16 +855,16 @@ mod tests {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
         run_and_exit(&mut p, &mut c, secs(60), code(0));
-        p.started(c.now());
+        retry(&mut p, &mut c);
         let step = run_and_exit(&mut p, &mut c, secs(31), code(0));
         assert_eq!(p.failures(), 0);
-        assert_eq!(step.action, START);
+        assert_eq!(step.action, Action::StartAt(c.now()));
         // Another exit between two quick 0s also breaks the pair.
         let mut p = running(Restart::OnFailure, &c);
         run_and_exit(&mut p, &mut c, secs(10), code(0));
-        p.started(c.now());
+        retry(&mut p, &mut c);
         run_and_exit(&mut p, &mut c, secs(10), code(9));
-        p.started(c.now());
+        retry(&mut p, &mut c);
         run_and_exit(&mut p, &mut c, secs(10), code(0));
         assert_eq!(p.failures(), 1, "only the exit 9");
     }
@@ -694,10 +890,40 @@ mod tests {
         let mut p = running(Restart::OnFailure, &c);
         let step = run_and_exit(&mut p, &mut c, secs(1), code(7));
         assert_eq!(step.action, Action::WaitForWake);
-        assert_eq!(p.state(), State::Asleep);
+        assert!(matches!(p.state(), State::Asleep { .. }));
         assert_eq!(p.failures(), 0, "sleep is no failure");
+        c.advance(secs(2));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
         c.advance(mins(600));
         assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        assert_eq!(p.tick(c.now(), false), START);
+        assert_eq!(p.state(), State::Starting);
+    }
+
+    #[test]
+    fn exit_7_needs_the_flag_seen_or_the_floor() {
+        // A scan at the exit's own time that reads no flag (a read from
+        // before the sleep) does not start it.
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(7));
+        assert_eq!(p.tick(c.now(), false), Action::WaitForWake);
+        // Nor does a flag read at the exit's own time count as seen.
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        assert_eq!(p.tick(c.now(), false), Action::WaitForWake);
+        c.advance(WAKE_FLOOR - Duration::from_millis(1));
+        assert_eq!(p.tick(c.now(), false), Action::WaitForWake);
+        // With no scan that saw the flag, the floor ends the wait (a quick
+        // `cq wake`).
+        c.advance(Duration::from_millis(1));
+        assert_eq!(p.tick(c.now(), false), START);
+        // A scan after the exit that saw the flag ends the wait as soon as
+        // the flag goes.
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(7));
+        c.advance(Duration::from_millis(1));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(Duration::from_millis(1));
         assert_eq!(p.tick(c.now(), false), START);
     }
 
@@ -725,7 +951,7 @@ mod tests {
         for restart in [Restart::OnFailure, Restart::Always] {
             let mut p = running(restart, &c);
             let step = run_and_exit(&mut p, &mut c, secs(20), with_line(11, OTHER_CONVERSATION));
-            assert_eq!(step.action, Action::None);
+            assert_eq!(step, Step::NONE);
             assert_eq!(p.state(), State::Stopped(Reason::Error));
             assert_eq!(
                 p.last_exit().unwrap().line.as_deref(),
@@ -741,13 +967,7 @@ mod tests {
             let mut p = running(Restart::OnFailure, &c);
             let line = "cq: watch --to-codex: the Codex executable cannot be found";
             let step = run_and_exit(&mut p, &mut c, secs(1), with_line(exit, line));
-            assert_eq!(
-                step,
-                Step {
-                    action: Action::None,
-                    notice: None
-                }
-            );
+            assert_eq!(step, Step::NONE);
             assert_eq!(p.state(), State::Stopped(Reason::Error));
             assert_eq!(p.last_exit().unwrap().code, Some(exit));
             assert_eq!(p.last_exit().unwrap().line.as_deref(), Some(line));
@@ -783,30 +1003,13 @@ mod tests {
         let mut p = running(Restart::OnFailure, &c);
         let step = run_and_exit(&mut p, &mut c, mins(20), code(1));
         assert_eq!(step.action, Action::StartAt(c.at(5)));
-        c.advance(secs(5));
-        assert_eq!(p.tick(c.now(), false), START);
-        p.started(c.now());
+        retry(&mut p, &mut c);
         let step = run_and_exit(&mut p, &mut c, secs(1), code(5));
         assert_eq!(step.notice, Some(Notice::HeldElsewhere));
         assert_eq!(p.state(), State::HeldElsewhere);
     }
 
     // Backoff.
-
-    /// Fail with exit 9 after `run`, and start again when the retry is
-    /// due. Returns the wait before the retry.
-    fn fail_and_retry(p: &mut Policy, c: &mut Clock, run: Duration) -> Duration {
-        c.advance(run);
-        let failed_at = c.now();
-        let step = p.exited(code(9), failed_at);
-        let Action::StartAt(at) = step.action else {
-            panic!("no retry: {step:?}");
-        };
-        c.advance(at - failed_at);
-        assert_eq!(p.tick(c.now(), false), START);
-        p.started(c.now());
-        at - failed_at
-    }
 
     #[test]
     fn backoff_steps() {
@@ -830,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_is_not_started_early() {
+    fn a_retry_is_not_started_early_nor_twice() {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
         let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
@@ -840,9 +1043,13 @@ mod tests {
         assert_eq!(p.tick(c.now(), false), Action::StartAt(at));
         c.advance(secs(1));
         assert_eq!(p.tick(c.now(), false), START);
-        // Again until the app reports the start.
-        assert_eq!(p.tick(c.now(), false), START);
-        p.started(c.now());
+        // No second Start until the app reports the start.
+        assert_eq!(p.state(), State::Starting);
+        assert_eq!(p.tick(c.now(), false), Action::None);
+        assert_eq!(p.start(), Action::None);
+        assert_eq!(p.take_over(), Action::None);
+        assert_eq!(p.restart_now(c.now()), Action::None);
+        assert!(!p.started(c.now()));
         assert_eq!(p.tick(c.now(), false), Action::None);
     }
 
@@ -866,18 +1073,16 @@ mod tests {
     fn three_failures_in_a_row_are_failing_with_one_notice() {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
-        let a = run_and_exit(&mut p, &mut c, secs(1), code(9));
-        assert_eq!(a.notice, None);
-        p.started(c.now());
-        let b = run_and_exit(&mut p, &mut c, secs(1), code(9));
-        assert_eq!(b.notice, None);
+        assert_eq!(run_and_exit(&mut p, &mut c, secs(1), code(9)).notice, None);
+        retry(&mut p, &mut c);
+        assert_eq!(run_and_exit(&mut p, &mut c, secs(1), code(9)).notice, None);
         assert!(matches!(p.state(), State::Backoff { .. }));
-        p.started(c.now());
+        retry(&mut p, &mut c);
         let third = run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert_eq!(third.notice, Some(Notice::Failing));
         assert_eq!(p.state(), State::Failing { at: c.at(120) });
         assert_eq!(third.action, Action::StartAt(c.at(120)));
-        p.started(c.now());
+        retry(&mut p, &mut c);
         let fourth = run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert_eq!(fourth.notice, None, "one notice per failing spell");
         assert_eq!(p.state(), State::Failing { at: c.at(600) });
@@ -896,11 +1101,9 @@ mod tests {
         assert_eq!(step.notice, Some(Notice::Failing));
         let mut retries = 0;
         let mut notices = Vec::new();
-        while let Action::StartAt(at) = p.state_action(&c) {
+        while let State::Failing { at } = p.state() {
             assert!(at <= since + FAILING_FOR);
-            c.advance(at - c.now());
-            assert_eq!(p.tick(c.now(), false), START);
-            p.started(c.now());
+            retry(&mut p, &mut c);
             retries += 1;
             let step = run_and_exit(&mut p, &mut c, Duration::ZERO, code(9));
             notices.extend(step.notice);
@@ -912,23 +1115,63 @@ mod tests {
         c.advance(mins(600));
         assert_eq!(p.tick(c.now(), false), Action::None);
         // **Restart now** starts it again, with the failures forgotten.
-        assert_eq!(p.restart_now(), START);
+        assert_eq!(p.restart_now(c.now()), START);
         p.started(c.now());
         assert_eq!(p.failures(), 0);
         let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert_eq!(step.action, Action::StartAt(c.at(5)));
     }
 
-    impl Policy {
-        /// The pending start, as `tick` would see it before its time.
-        fn state_action(&self, c: &Clock) -> Action {
-            match self.state {
-                State::Backoff { at } | State::Failing { at } if at > c.now() => {
-                    Action::StartAt(at)
-                }
-                _ => Action::None,
-            }
-        }
+    // A start that fails.
+
+    #[test]
+    fn a_failed_start_is_a_failure() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        c.advance(secs(5));
+        assert_eq!(p.tick(c.now(), false), START);
+        let step = p.start_failed(c.now());
+        assert_eq!(step.action, Action::StartAt(c.at(30)));
+        assert_eq!(p.failures(), 2);
+        // A third failed start is `failing`.
+        let step = retry_failed(&mut p, &mut c);
+        assert_eq!(step.notice, Some(Notice::Failing));
+        assert_eq!(p.failures(), 3);
+        assert!(matches!(p.state(), State::Failing { .. }));
+        // Not counted when no Start was handed out.
+        assert_eq!(p.start_failed(c.now()), Step::NONE);
+        assert_eq!(p.failures(), 3);
+    }
+
+    #[test]
+    fn a_failed_start_has_no_10_minute_reset() {
+        // The last start was long ago, but a failed spawn ran nothing.
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        fail_and_retry(&mut p, &mut c, secs(1));
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        c.advance(mins(60));
+        assert_eq!(p.tick(c.now(), false), START);
+        p.start_failed(c.now());
+        assert_eq!(p.failures(), 3);
+    }
+
+    #[test]
+    fn a_failed_owner_start_backs_off() {
+        let mut c = Clock::new();
+        let mut p = Policy::new(Restart::OnFailure);
+        assert_eq!(p.restart_now(c.now()), START);
+        let step = p.start_failed(c.now());
+        assert_eq!(step.action, Action::StartAt(c.at(5)));
+        assert_eq!(p.failures(), 1);
+        c.advance(secs(5));
+        assert_eq!(p.tick(c.now(), false), START);
+        // `restart: never`: stopped.
+        let mut p = Policy::new(Restart::Never);
+        assert_eq!(p.start(), START);
+        assert_eq!(p.start_failed(c.now()), Step::NONE);
+        assert_eq!(p.state(), State::Stopped(Reason::NoRestart));
     }
 
     // The restart setting.
@@ -948,12 +1191,35 @@ mod tests {
         let mut c = Clock::new();
         let mut p = running(Restart::Never, &c);
         run_and_exit(&mut p, &mut c, secs(1), code(7));
-        assert_eq!(p.state(), State::Asleep);
+        c.advance(secs(1));
         assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
         assert_eq!(p.tick(c.now(), false), Action::None);
         assert_eq!(p.state(), State::Stopped(Reason::NoRestart));
         // The owner can still start it.
         assert_eq!(p.start(), START);
+    }
+
+    #[test]
+    fn restart_set_to_never_cancels_a_pending_retry() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        p.set_restart(Restart::Never);
+        assert_eq!(p.state(), State::Stopped(Reason::NoRestart));
+        c.advance(mins(60));
+        assert_eq!(p.tick(c.now(), false), Action::None);
+        // Also a retry kept over a sleep.
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        p.set_restart(Restart::Never);
+        c.advance(secs(1));
+        assert_eq!(p.tick(c.now(), false), Action::None);
+        assert_eq!(p.state(), State::Stopped(Reason::NoRestart));
+        // A running watcher runs on.
+        let mut p = running(Restart::OnFailure, &c);
+        p.set_restart(Restart::Never);
+        assert!(p.running());
     }
 
     #[test]
@@ -971,7 +1237,10 @@ mod tests {
         assert_eq!(p.state(), State::HeldElsewhere);
         // Exit 0 and the others as with on-failure.
         let mut p = running(Restart::Always, &c);
-        assert_eq!(run_and_exit(&mut p, &mut c, mins(2), code(0)).action, START);
+        assert_eq!(
+            run_and_exit(&mut p, &mut c, mins(2), code(0)).action,
+            Action::StartAt(c.now())
+        );
     }
 
     // The owner's buttons and the session.
@@ -981,19 +1250,40 @@ mod tests {
         for exit in [0, 1, 9, CTRL_C_EXIT] {
             let mut c = Clock::new();
             let mut p = running(Restart::Always, &c);
-            p.stop();
+            p.stop(c.now());
             assert!(p.running(), "runs until it exits");
+            assert_eq!(p.state(), State::Stopping { since: c.now() });
             let step = run_and_exit(&mut p, &mut c, secs(5), code(exit));
-            assert_eq!(
-                step,
-                Step {
-                    action: Action::None,
-                    notice: None
-                }
-            );
+            assert_eq!(step, Step::NONE);
             assert_eq!(p.state(), State::Stopped(Reason::Owner));
             assert_eq!(p.failures(), 0);
         }
+    }
+
+    #[test]
+    fn stop_while_starting_stops_it_once_started() {
+        let mut c = Clock::new();
+        let mut p = Policy::new(Restart::OnFailure);
+        assert_eq!(p.start(), START);
+        p.stop(c.now());
+        assert_eq!(p.state(), State::Starting);
+        c.advance(secs(1));
+        assert!(p.started(c.now()), "the app must stop it");
+        assert_eq!(p.state(), State::Stopping { since: c.now() });
+        let step = run_and_exit(&mut p, &mut c, secs(2), code(CTRL_C_EXIT));
+        assert_eq!(step, Step::NONE);
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        // Or the spawn fails: stopped, no failure.
+        let mut p = Policy::new(Restart::OnFailure);
+        assert_eq!(p.start(), START);
+        p.stop(c.now());
+        assert_eq!(p.start_failed(c.now()), Step::NONE);
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        assert_eq!(p.failures(), 0);
+        // The mark is used once.
+        assert_eq!(p.start(), START);
+        assert!(!p.started(c.now()));
+        assert!(matches!(p.state(), State::Running { .. }));
     }
 
     #[test]
@@ -1001,19 +1291,18 @@ mod tests {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
         run_and_exit(&mut p, &mut c, secs(1), code(9));
-        p.stop();
+        p.stop(c.now());
         assert_eq!(p.state(), State::Stopped(Reason::Owner));
         c.advance(mins(60));
         assert_eq!(p.tick(c.now(), false), Action::None);
         // Also while failing.
         let mut p = running(Restart::OnFailure, &c);
         for _ in 0..3 {
-            run_and_exit(&mut p, &mut c, secs(1), code(9));
-            p.started(c.now());
+            fail_and_retry(&mut p, &mut c, secs(1));
         }
         run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert!(matches!(p.state(), State::Failing { .. }));
-        p.stop();
+        p.stop(c.now());
         c.advance(mins(60));
         assert_eq!(p.tick(c.now(), false), Action::None);
         assert_eq!(p.state(), State::Stopped(Reason::Owner));
@@ -1024,38 +1313,69 @@ mod tests {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
         run_and_exit(&mut p, &mut c, secs(1), code(7));
-        p.stop();
+        p.stop(c.now());
         assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        c.advance(mins(1));
         assert_eq!(p.tick(c.now(), false), Action::None);
     }
 
     #[test]
-    fn a_due_retry_waits_while_the_name_is_asleep() {
+    fn a_retry_waits_over_a_sleep_and_keeps_its_time() {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
+        for _ in 0..3 {
+            fail_and_retry(&mut p, &mut c, secs(1));
+        }
         run_and_exit(&mut p, &mut c, secs(1), code(9));
-        c.advance(secs(5));
+        let at = c.at(600);
+        assert_eq!(p.state(), State::Failing { at });
+        // Sleep comes, then goes before the retry is due.
+        c.advance(secs(60));
         assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
-        assert_eq!(p.state(), State::Asleep);
+        assert!(matches!(
+            p.state(),
+            State::Asleep {
+                resume_at: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(p.failures(), 4, "the failures are kept");
+        c.advance(secs(60));
+        assert_eq!(p.tick(c.now(), false), Action::StartAt(at));
+        assert_eq!(p.state(), State::Failing { at });
+        c.advance(at - c.now());
         assert_eq!(p.tick(c.now(), false), START);
+        // A retry that came due while asleep starts at the wake.
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(mins(30));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        assert_eq!(p.tick(c.now(), false), START);
+        assert_eq!(p.failures(), 1);
     }
 
     #[test]
     fn restart_now_while_running_starts_after_the_exit() {
         let mut c = Clock::new();
         let mut p = running(Restart::OnFailure, &c);
-        run_and_exit(&mut p, &mut c, secs(1), code(9));
-        p.started(c.now());
-        assert_eq!(p.restart_now(), Action::None, "the app stops it first");
-        let step = run_and_exit(&mut p, &mut c, secs(5), code(CTRL_C_EXIT));
+        fail_and_retry(&mut p, &mut c, secs(1));
         assert_eq!(
-            step,
-            Step {
-                action: START,
-                notice: None
-            }
+            p.restart_now(c.now()),
+            Action::None,
+            "the app stops it first"
         );
+        assert!(matches!(p.state(), State::Stopping { .. }));
+        let step = run_and_exit(&mut p, &mut c, secs(5), code(CTRL_C_EXIT));
+        assert_eq!(step.action, Action::StartAt(c.now()));
         assert_eq!(p.failures(), 0);
+        assert_eq!(p.tick(c.now(), false), START);
+        // **Stop** after **Restart now** wins.
+        p.started(c.now());
+        p.restart_now(c.now());
+        p.stop(c.now());
+        assert_eq!(run_and_exit(&mut p, &mut c, secs(1), code(0)), Step::NONE);
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
     }
 
     #[test]
@@ -1074,19 +1394,19 @@ mod tests {
         assert_eq!(p.state(), State::HeldElsewhere);
         assert_eq!(p.take_over(), Action::Start { takeover: true });
         p.started(c.now());
-        // The next exit's retry, and the start after it, never take over.
+        // The next exit's retry, and the starts after it, never take over.
         let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert_eq!(step.action, Action::StartAt(c.at(5)));
-        c.advance(secs(5));
-        assert_eq!(p.tick(c.now(), false), START);
-        p.started(c.now());
-        assert_eq!(run_and_exit(&mut p, &mut c, mins(2), code(0)).action, START);
-        p.started(c.now());
+        retry(&mut p, &mut c);
+        run_and_exit(&mut p, &mut c, mins(2), code(0));
+        retry(&mut p, &mut c);
         run_and_exit(&mut p, &mut c, secs(1), code(7));
+        c.advance(WAKE_FLOOR);
         assert_eq!(p.tick(c.now(), false), START);
         p.started(c.now());
-        assert_eq!(p.restart_now(), Action::None);
-        assert_eq!(run_and_exit(&mut p, &mut c, secs(1), code(0)).action, START);
+        assert_eq!(p.restart_now(c.now()), Action::None);
+        run_and_exit(&mut p, &mut c, secs(1), code(0));
+        assert_eq!(p.tick(c.now(), false), START);
     }
 
     #[test]
@@ -1099,14 +1419,7 @@ mod tests {
             fail_and_retry(&mut p, &mut c, secs(1));
             p.session_ending();
             let step = run_and_exit(&mut p, &mut c, secs(1), code(exit));
-            assert_eq!(
-                step,
-                Step {
-                    action: Action::None,
-                    notice: None
-                },
-                "exit {exit}"
-            );
+            assert_eq!(step, Step::NONE, "exit {exit}");
             assert_eq!(p.state(), State::Stopped(Reason::SessionEnd));
             assert_eq!(p.failures(), 2, "exit {exit} was counted");
         }
@@ -1122,10 +1435,49 @@ mod tests {
         let mut p = running(Restart::OnFailure, &c);
         run_and_exit(&mut p, &mut c, secs(1), code(7));
         p.session_ending();
+        c.advance(mins(1));
         assert_eq!(p.tick(c.now(), false), Action::None);
         assert_eq!(p.start(), Action::None);
         assert_eq!(p.take_over(), Action::None);
-        assert_eq!(p.restart_now(), Action::None);
+        assert_eq!(p.restart_now(c.now()), Action::None);
+        // A watcher the owner stopped stays so.
+        let mut p = Policy::new(Restart::OnFailure);
+        p.stop(c.now());
+        p.session_ending();
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        // A start under way: its spawn failure is no failure.
+        let mut p = Policy::new(Restart::OnFailure);
+        assert_eq!(p.start(), START);
+        p.session_ending();
+        assert_eq!(p.start_failed(c.now()), Step::NONE);
+        assert_eq!(p.state(), State::Stopped(Reason::SessionEnd));
+        assert_eq!(p.failures(), 0);
+    }
+
+    #[test]
+    fn a_cancelled_shutdown_makes_the_watchers_due_again() {
+        let mut c = Clock::new();
+        // Pending in backoff, with its failures kept.
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        p.session_ending();
+        c.advance(secs(30));
+        p.session_resumed(c.now());
+        assert_eq!(p.failures(), 1);
+        assert_eq!(p.tick(c.now(), false), START);
+        // Running, then ended by Windows.
+        let mut p = running(Restart::OnFailure, &c);
+        p.session_ending();
+        run_and_exit(&mut p, &mut c, secs(1), code(CTRL_C_EXIT));
+        p.session_resumed(c.now());
+        assert_eq!(p.failures(), 0);
+        assert_eq!(p.tick(c.now(), false), START);
+        // Never started: stays so.
+        let mut p = Policy::new(Restart::OnFailure);
+        p.session_ending();
+        p.session_resumed(c.now());
+        assert_eq!(p.state(), State::Stopped(Reason::NotStarted));
+        assert_eq!(p.tick(c.now(), false), Action::None);
     }
 
     // may_start.
@@ -1151,13 +1503,13 @@ mod tests {
         }
     }
 
-    fn changed(accepted: Option<Config>, current: Option<Config>) -> Check {
+    fn changed(accepted: Option<Config>, current: Option<Config>, error: bool) -> Check {
         Check::Changed(Change {
             hash: Some("h".into()),
             first_run: accepted.is_none(),
             accepted,
             current,
-            error: None,
+            error: error.then(|| "watchers.json: bad".to_owned()),
             lines: Vec::new(),
         })
     }
@@ -1169,18 +1521,12 @@ mod tests {
         assert!(may_start(&a, &Check::Accepted(config(vec![a.clone()])), &p));
         assert!(!may_start(&a, &Check::NoConfig, &p));
         // Not in the copy, or not exactly as in the copy.
-        assert!(!may_start(
-            &a,
-            &Check::Accepted(config(vec![watcher("b")])),
-            &p
-        ));
+        let others = Check::Accepted(config(vec![watcher("b")]));
+        assert!(!may_start(&a, &others, &p));
         let mut edited = a.clone();
         edited.bin = PathBuf::from("C:/elsewhere/codex.exe");
-        assert!(!may_start(
-            &edited,
-            &Check::Accepted(config(vec![a.clone()])),
-            &p
-        ));
+        let copy = Check::Accepted(config(vec![a.clone()]));
+        assert!(!may_start(&edited, &copy, &p));
     }
 
     #[test]
@@ -1192,41 +1538,57 @@ mod tests {
         // Unchanged: the change is to another entry.
         let mut b2 = b.clone();
         b2.id = "OTHER".into();
-        let check = changed(
-            Some(accepted.clone()),
-            Some(config(vec![a.clone(), b2.clone()])),
-        );
+        let now = config(vec![a.clone(), b2.clone()]);
+        let check = changed(Some(accepted.clone()), Some(now), false);
         assert!(may_start(&a, &check, &p));
         // Changed: neither the old entry nor the new one starts.
         assert!(!may_start(&b, &check, &p));
         assert!(!may_start(&b2, &check, &p));
         // Removed from watchers.json.
-        let check = changed(Some(accepted.clone()), Some(config(vec![b.clone()])));
+        let check = changed(Some(accepted.clone()), Some(config(vec![b.clone()])), false);
         assert!(!may_start(&a, &check, &p));
         // A new `cq` path changes every entry.
         let mut moved = config(vec![a.clone(), b.clone()]);
         moved.cq = PathBuf::from("C:/new/cq.exe");
-        assert!(!may_start(
-            &a,
-            &changed(Some(accepted.clone()), Some(moved)),
-            &p
-        ));
-        // watchers.json gone, or failing the config check.
-        assert!(!may_start(&a, &changed(Some(accepted), None), &p));
+        let check = changed(Some(accepted.clone()), Some(moved), false);
+        assert!(!may_start(&a, &check, &p));
         // No accepted copy yet: nothing starts from the file.
-        let check = changed(None, Some(config(vec![a.clone()])));
+        let check = changed(None, Some(config(vec![a.clone()])), false);
         assert!(!may_start(&a, &check, &p));
     }
 
     #[test]
-    fn may_start_follows_the_state() {
+    fn may_start_from_the_copy_while_watchers_json_is_bad_or_gone() {
+        // A half-saved edit fails the config check: the accepted entries
+        // still start, as accepted; nothing unreviewed does.
+        let a = watcher("a");
+        let p = Policy::new(Restart::OnFailure);
+        let accepted = config(vec![a.clone()]);
+        let bad = changed(Some(accepted.clone()), None, true);
+        assert!(may_start(&a, &bad, &p));
+        let mut edited = a.clone();
+        edited.id = "OTHER".into();
+        assert!(!may_start(&edited, &bad, &p));
+        // watchers.json deleted: the same until **Accept**.
+        assert!(may_start(&a, &changed(Some(accepted), None, false), &p));
+        // No accepted copy and a bad file: nothing.
+        assert!(!may_start(&a, &changed(None, None, true), &p));
+    }
+
+    #[test]
+    fn may_start_follows_the_process_and_the_session() {
         let mut c = Clock::new();
         let a = watcher("a");
         let check = Check::Accepted(config(vec![a.clone()]));
         let mut p = running(Restart::OnFailure, &c);
         assert!(!may_start(&a, &check, &p), "it runs");
+        p.stop(c.now());
+        assert!(!may_start(&a, &check, &p), "it stops");
         run_and_exit(&mut p, &mut c, secs(1), code(9));
-        assert!(may_start(&a, &check, &p), "in backoff");
+        assert!(may_start(&a, &check, &p), "stopped");
+        let mut p = running(Restart::OnFailure, &c);
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(may_start(&a, &check, &p), "in backoff, not yet due");
         p.session_ending();
         assert!(!may_start(&a, &check, &p), "session ending");
     }

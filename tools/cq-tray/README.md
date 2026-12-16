@@ -83,7 +83,7 @@ The hash is as writable as the config. This catches mistakes and careless agents
 | 5 | `held elsewhere`; no retry. Only **Start** or **Take over** starts it again. |
 | 7 | `asleep`; start again when `sleep/<name>` goes. |
 | 9 | Backoff. |
-| 11 | Backoff; stop if the `cq:` line says the `agy` turn ran in another conversation. |
+| 11 | Backoff; stop if the `cq:` line has `(agy ran the turn in conversation ` (the `agy` turn ran in another conversation). |
 | 64, 70 | Stop; the detail shows the `cq:` line. |
 | Any other code, or none | Backoff. This covers 1 (ended by `--takeover` or Task Manager), 101 (a panic) and `0xC000013A` (Ctrl+Break not caught). |
 
@@ -91,7 +91,10 @@ The hash is as writable as the config. This catches mistakes and careless agents
 - `restart: never` starts nothing after an exit. After 7 the watcher shows `asleep` until `sleep/<name>` goes, then `stopped`.
 - Backoff: 5 s, 30 s, 2 min, 10 min, then every 30 min. A run of 10 min resets it.
 - After 3 failures in a row the state is `failing` (one notice). Retries go on for 4 hours from then, then stop until **Restart now** (a second notice).
-- **Stop** cancels a pending start (backoff, `failing`, or waiting for `sleep/<name>`). An exit after **Stop** is `stopped`, with no restart.
+- A failed spawn counts as a failure. No second start is handed out while one is under way.
+- **Stop** cancels a pending start (backoff, `failing`, or waiting for `sleep/<name>`). An exit after **Stop** is `stopped`, with no restart. **Stop** while a start is under way stops the watcher once it starts.
+- A retry that is pending when `sleep/<name>` appears keeps its time and the failure count. After exit 7, the watcher starts again only after a scan after the exit saw `sleep/<name>`, or 5 s after the exit if none did.
+- Setting `restart` to `never` cancels a pending retry.
 - **Take over** adds `--takeover` to that one start. No automatic start takes over.
-- At sign-out or shutdown, nothing starts again, and the exits that follow are neither failures nor notices.
-- `may_start` lets an entry start only if it is in the accepted copy exactly, and `watchers.json` is that copy or leaves the entry and the `cq` path unchanged. A changed entry waits for **Accept**.
+- At sign-out or shutdown, nothing starts again, and the exits that follow are neither failures nor notices. If the shutdown is cancelled, those watchers are due a start again.
+- `may_start` lets an entry start only if it is in the accepted copy exactly, and `watchers.json` is that copy, or leaves the entry and the `cq` path unchanged, or is gone or fails the config check (a half-saved edit). A changed or removed entry waits for **Accept**.

@@ -48,8 +48,10 @@ pub struct Change {
     /// config check. The app keeps running it while the change waits.
     pub accepted: Option<Config>,
     /// `watchers.json`, parsed, if it is there and passes the config
-    /// check. The policy compares it with the accepted copy, so an entry
-    /// that the change leaves alone can still start (`policy::may_start`).
+    /// check. `policy::may_start` compares it with the accepted copy: an
+    /// entry that it changes or removes waits for **Accept**. If it is
+    /// `None` (gone, or a half-saved edit), the accepted entries still
+    /// start, since nothing unreviewed runs.
     pub current: Option<Config>,
     /// Why `watchers.json` cannot be accepted: the config check's line.
     pub error: Option<String>,
