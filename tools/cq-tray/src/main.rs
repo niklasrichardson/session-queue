@@ -76,7 +76,8 @@ mod tray {
         /// The result of the last test toast.
         toast: Option<String>,
         /// The watchers config and its change check, read at start, when
-        /// the window opens and on **Review**.
+        /// the window opens, on **Review**, and when a file changes (checked
+        /// with each refresh).
         review: Review,
     }
 
@@ -220,6 +221,7 @@ mod tray {
             }
             if self.read_at.is_none_or(|t| t.elapsed() >= REFRESH) {
                 self.refresh();
+                self.review.tick();
             }
             ctx.request_repaint_after(REFRESH);
         }

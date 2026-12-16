@@ -17,11 +17,11 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 
 ## App folder
 
-`%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json` and `watchers.rejected.json`; `%LOCALAPPDATA%\cq-tray` will hold the log. `CQ_TRAY_DIR`, an absolute path, replaces both with one folder. Use it for tests and live checks, so the real app folder stays untouched.
+`%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json` and the `watchers.rejected-*.json` files; `%LOCALAPPDATA%\cq-tray` will hold the log. `CQ_TRAY_DIR`, an absolute path, replaces both with one folder. Use it for tests and live checks, so the real app folder stays untouched.
 
 ## Config
 
-`watchers.json` version 2 lists the watchers that the app will own. The window reads it at start and each time it opens, and shows one line: how many watchers it lists, "No watchers config yet", the first error, or a banner when a change waits (see [Change check](#change-check)). Nothing starts from it yet.
+`watchers.json` version 2 lists the watchers that the app will own. The window reads it at start, each time it opens, and when the file's size or time changes (checked every 2 s), and shows one line: how many watchers it lists, "No watchers config yet", the first error, or a banner when a change waits (see [Change check](#change-check)). Nothing starts from it yet.
 
 ```json
 {
@@ -65,9 +65,9 @@ The config names programs to run, so the app starts nothing from a config that y
 
 - `accepted.json` is a copy of the config you last accepted. The app compares the SHA-256 of `watchers.json` with it.
 - If they differ, the window shows a banner with **Review**. The first config is a change too: nothing starts until you accept it once.
-- **Review** lists each added, removed and changed watcher, with the `cq`, `bin` and `cwd` paths in full. A change to spacing or order only still needs **Accept**.
-- **Accept** copies `watchers.json` to `accepted.json`, but only if the file is still the one shown and it passes the config check. If `watchers.json` was deleted, **Accept** removes `accepted.json`.
-- **Revert** first saves the current `watchers.json` as `watchers.rejected.json` (replacing an older one), then writes the accepted copy back. It needs an accepted copy.
+- **Review** lists each added, removed and changed watcher: every field of a new watcher (the prompt in full, on one line), each changed field, and the `cq`, `bin` and `cwd` paths in full. A change to spacing or order only still needs **Accept**. If the file changes again while the panel is open, the panel says so.
+- **Accept** copies `watchers.json` to `accepted.json`, but only if the file is still the one shown and it passes the config check. Until then the app keeps the last accepted copy. If `watchers.json` was deleted, **Accept** removes `accepted.json`.
+- **Revert** first saves the current `watchers.json` as `watchers.rejected-YYYYMMDDTHHMMSSZ.json` (UTC; each revert keeps its own file), then writes the accepted copy back. It needs an accepted copy.
 - Each write goes to a temporary file in the app folder, then a rename, so no reader sees half a file.
 - If the accepted config no longer passes the config check (for example, its `bin` was removed), the window shows the error.
 

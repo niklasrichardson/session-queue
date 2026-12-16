@@ -70,7 +70,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 ### S4. Config change check and the Review panel
 
 - `check.rs`: the app keeps an accepted copy, `accepted.json`, and its SHA-256. If `watchers.json` differs, the app starts nothing from the change. It lists added, removed and changed entries, with executable paths and `cwd` in full.
-- **Accept** copies the file to `accepted.json`, if its hash still matches the one shown. **Revert** first saves the current file as `watchers.rejected.json`, then writes `accepted.json` back, so a hand edit is never lost.
+- **Accept** copies the file to `accepted.json`, if its hash still matches the one shown. **Revert** first saves the current file as `watchers.rejected-YYYYMMDDTHHMMSSZ.json` (one per revert), then writes `accepted.json` back, so a hand edit is never lost.
 - The first run with a config is a change too: nothing starts until the owner accepts it once.
 - A minimal **Review** panel in the window, opened from a banner, shows the list with **Accept** and **Revert**. The rest of Settings stays in S13. So from S8 on, live checks can accept a config.
 - Files: `src/check.rs`, `src/ui/review.rs` (new).
@@ -127,7 +127,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 
 ### S8. Wire the supervisor into the app
 
-- Every start, including backoff restarts, uses the parsed accepted copy and `may_start` (S5). The file on disk is never used to start a watcher.
+- Every start, including backoff restarts, uses the parsed accepted copy and `may_start` (S5). The file on disk is never used to start a watcher. The copy comes from `check::check`: `Check::Accepted(config)`, or `Change::accepted` while a change waits (`None` if there is no copy or it fails the config check). `check::accept` returns the config it accepted.
 - At app start, after the change check: start every `autostart` entry without `--takeover` (decision 2).
 - **Accept** restarts entries that changed, starts new `autostart` entries and stops removed ones.
 - Buttons for owned rows: **Start**, **Stop**, **Restart now**, **Take over**. Take over asks "Stop the other watcher for NAME?" first. It adds `--takeover` to that one start only; an automatic restart never uses it. A button is off while its action runs.
@@ -208,7 +208,7 @@ On Windows 11, with `CQ_TRAY_DIR` and a test queue root unless it says otherwise
 1. Window, list, detail, tray menu and icon colour look finished, in each theme.
 2. Accept a config; Start, Stop, Restart now and Take over on one test Codex watcher; Stop writes a `watch-exits.log` line.
 3. Quit stops the owned watchers; ending cq-tray in Task Manager leaves no watcher running, and an `agy` turn in progress runs on.
-4. A changed `bin` path starts nothing until Accept; Revert keeps `watchers.rejected.json`.
+4. A changed `bin` path starts nothing until Accept; Revert keeps a `watchers.rejected-*.json` file.
 5. Toasts show "cq" as the sender; a click opens the right row; no stale toasts right after start.
 6. Start at logon (real app folder): after sign-out and sign-in, the app starts the auto-start watchers.
 7. Finally, on the live root: the status list matches `cq status`.

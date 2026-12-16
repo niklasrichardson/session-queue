@@ -3,7 +3,7 @@
 //! `cq_tray::check`; this only shows it. S13 adds the panel to Settings.
 
 use cq_tray::appdir::AppDir;
-use cq_tray::check::{self, Change, Check, LineKind};
+use cq_tray::check::{self, Change, Check, LineKind, Stamp};
 use eframe::egui;
 
 /// The colour of added lines, as the window shows `running`.
@@ -19,6 +19,8 @@ pub struct Review {
     open: bool,
     /// What the last **Accept** or **Revert** did, or why it failed.
     outcome: Option<Result<String, String>>,
+    /// The files' size and time at the last check.
+    stamp: Option<Stamp>,
 }
 
 impl Review {
@@ -29,20 +31,48 @@ impl Review {
             check: Err(String::new()),
             open: false,
             outcome: None,
+            stamp: None,
         };
         review.recheck();
         review
     }
 
     /// Read `watchers.json` and the accepted copy again. The panel closes
-    /// when no change waits any more.
+    /// when no change waits any more, and says so if the file changed
+    /// while it was open.
     pub fn recheck(&mut self) {
+        let shown = match (&self.check, self.open) {
+            (Ok(Check::Changed(c)), true) => Some(c.hash.clone()),
+            _ => None,
+        };
         self.check = match &self.dir {
-            Ok(dir) => check::check(dir),
+            Ok(dir) => {
+                // The stamp before the read: an edit during the read gives
+                // one more check.
+                self.stamp = Some(check::stamp(dir));
+                check::check(dir)
+            }
             Err(e) => Err(e.clone()),
         };
-        if !matches!(self.check, Ok(Check::Changed(_))) {
-            self.open = false;
+        match &self.check {
+            Ok(Check::Changed(c)) => {
+                if shown.is_some_and(|h| h != c.hash) {
+                    self.outcome = Some(Err(
+                        "The file changed again; check the list before you accept.".to_owned(),
+                    ));
+                }
+            }
+            _ => self.open = false,
+        }
+    }
+
+    /// Check again if `watchers.json` or the accepted copy changed size or
+    /// time since the last check. Cheap enough for each scan refresh.
+    pub fn tick(&mut self) {
+        if let Ok(dir) = &self.dir
+            && self.stamp.as_ref() != Some(&check::stamp(dir))
+        {
+            self.recheck();
         }
     }
 
@@ -145,7 +175,7 @@ impl Review {
             if ui
                 .add_enabled(change.can_revert(), egui::Button::new("Revert"))
                 .on_hover_text(
-                    "Save this file as watchers.rejected.json, then put the accepted config back.",
+                    "Save this file as watchers.rejected-TIME.json, then put the accepted config back.",
                 )
                 .clicked()
             {
@@ -158,7 +188,7 @@ impl Review {
         let dir = dir.clone();
         match action {
             Some(Action::Accept(change)) => {
-                self.outcome = Some(check::accept(&dir, &change).map(|()| "Accepted.".to_owned()));
+                self.outcome = Some(check::accept(&dir, &change).map(|_| "Accepted.".to_owned()));
                 self.recheck();
             }
             Some(Action::Revert) => {
