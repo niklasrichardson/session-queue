@@ -2,7 +2,6 @@
 //! with its `cq status` state. A watcher without a member record is not
 //! listed. It only reads the root.
 
-use std::fs;
 use std::io;
 
 use cq::Root;
@@ -16,25 +15,24 @@ pub struct Row {
     pub line: String,
 }
 
+/// The rows, and how many member records could not be read. A record
+/// that cannot be read gives no row, so the window must say how many there
+/// are, or a short list looks complete.
+pub struct Listing {
+    pub rows: Vec<Row>,
+    pub unreadable: usize,
+}
+
 /// One row per name in `members/`, sorted by name. A name that more than
 /// one session key records is listed once. A missing `members/` gives no
 /// rows; any other error listing it is returned, so that the window does
 /// not show it as an empty list.
-pub fn read(root: &Root) -> io::Result<Vec<Row>> {
-    // `members()` treats a listing error as no members, so list it here
-    // first to see the error.
-    match fs::read_dir(root.members()) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    }
-    let mut names: Vec<String> = cq::members::members(root)
-        .into_iter()
-        .map(|(_, n)| n)
-        .collect();
+pub fn read(root: &Root) -> io::Result<Listing> {
+    let members = cq::members::members_checked(root)?;
+    let mut names: Vec<String> = members.records.into_iter().map(|(_, n)| n).collect();
     names.sort();
     names.dedup();
-    Ok(names
+    let rows = names
         .into_iter()
         .map(|name| {
             let s = status::read(root, &name);
@@ -44,7 +42,11 @@ pub fn read(root: &Root) -> io::Result<Vec<Row>> {
                 line: s.line,
             }
         })
-        .collect())
+        .collect();
+    Ok(Listing {
+        rows,
+        unreadable: members.unreadable,
+    })
 }
 
 #[cfg(test)]
@@ -52,16 +54,11 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// A temporary queue root. `Root` can only be made from `CQ_ROOT`, so
-    /// tests take a lock while they set it; the root keeps its own copy of
-    /// the path afterwards.
+    /// A temporary queue root. It never reads `CQ_ROOT`, so a test cannot
+    /// reach the live root.
     fn temp_queue() -> (tempfile::TempDir, Root) {
-        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
-        // SAFETY: every test that sets CQ_ROOT holds `ENV`, and nothing else reads it.
-        unsafe { std::env::set_var("CQ_ROOT", dir.path()) };
-        let root = Root::from_env().unwrap();
+        let root = Root::at(dir.path().to_path_buf());
         root.init().unwrap();
         (dir, root)
     }
@@ -80,14 +77,14 @@ mod tests {
     #[test]
     fn no_members_gives_no_rows() {
         let (_dir, root) = temp_queue();
-        assert!(read(&root).unwrap().is_empty());
+        assert!(read(&root).unwrap().rows.is_empty());
     }
 
     #[test]
     fn a_missing_members_folder_gives_no_rows() {
         let (_dir, root) = temp_queue();
         fs::remove_dir(root.members()).unwrap();
-        assert!(read(&root).unwrap().is_empty());
+        assert!(read(&root).unwrap().rows.is_empty());
     }
 
     #[test]
@@ -107,7 +104,9 @@ mod tests {
         member(&root, "k3", "web");
         cq::sleep::sleep(&root, "api", "api", Some("lunch")).unwrap();
 
-        let rows = read(&root).unwrap();
+        let listing = read(&root).unwrap();
+        assert_eq!(listing.unreadable, 0);
+        let rows = listing.rows;
         let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["api", "web"]);
         assert_eq!(rows[0].state, State::Asleep);
@@ -123,5 +122,17 @@ mod tests {
             "{}",
             rows[1].line
         );
+    }
+
+    #[test]
+    fn an_unreadable_record_is_counted_not_dropped() {
+        let (_dir, root) = temp_queue();
+        member(&root, "k1", "web");
+        // A folder with a record's name.
+        fs::create_dir(root.members().join("k2")).unwrap();
+
+        let listing = read(&root).unwrap();
+        assert_eq!(listing.rows.len(), 1);
+        assert_eq!(listing.unreadable, 1);
     }
 }

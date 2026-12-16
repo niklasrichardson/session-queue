@@ -9,6 +9,8 @@
 
 #[cfg(windows)]
 mod rows;
+#[cfg(windows)]
+mod scan;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
@@ -23,11 +25,11 @@ fn main() {
 
 #[cfg(windows)]
 mod tray {
-    use std::sync::mpsc::{self, Receiver, Sender};
-    use std::thread;
+    use std::sync::Arc;
+    use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
 
-    use crate::rows::{self, Row};
+    use crate::scan::{self, Reader, Scan, ScanFn};
     use cq::Root;
     use cq::status::State;
     use eframe::egui;
@@ -38,12 +40,9 @@ mod tray {
     };
 
     /// How often the window reads the queue root again.
-    const REFRESH: Duration = Duration::from_secs(5);
+    const REFRESH: Duration = Duration::from_secs(2);
     /// The tray icon's size in pixels.
     const ICON_SIZE: u32 = 32;
-
-    /// The rows, or why the root could not be read.
-    type Scan = Result<Vec<Row>, String>;
 
     /// What the tray asks the window to do. The tray's handlers run on the
     /// event loop's thread but outside egui, so they send these and wake
@@ -58,9 +57,8 @@ mod tray {
         /// Dropping it removes the icon.
         _tray: TrayIcon,
         asks: Receiver<Ask>,
-        /// Asks the scan thread for a new read of the root.
-        scan: Sender<()>,
-        scans: Receiver<Scan>,
+        /// Reads the root on its own thread.
+        reader: Reader,
         /// The last scan; `None` until the first one ends.
         rows: Option<Scan>,
         /// When the last scan was asked for.
@@ -132,13 +130,25 @@ mod tray {
                 }
             }));
 
-            let (scan, scans) = scanner(ctx.clone())?;
+            // The root is chosen once, here; each scan takes it as given.
+            let scan: ScanFn = match Root::from_env() {
+                Ok(root) => Arc::new(move || scan::scan(&root)),
+                Err(e) => {
+                    let e = e.to_string();
+                    Arc::new(move || Err(e.clone()))
+                }
+            };
+            let wake_ctx = ctx.clone();
+            let reader = Reader::start(
+                scan,
+                Arc::new(move || wake_ctx.request_repaint()),
+                Instant::now(),
+            )?;
 
             Ok(Self {
                 _tray: tray,
                 asks,
-                scan,
-                scans,
+                reader,
                 rows: None,
                 read_at: None,
                 quitting: false,
@@ -149,7 +159,7 @@ mod tray {
         /// Ask the scan thread to read the root again.
         fn refresh(&mut self) {
             self.read_at = Some(Instant::now());
-            let _ = self.scan.send(());
+            self.reader.ask();
         }
 
         fn show_toast(&mut self) {
@@ -187,7 +197,7 @@ mod tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
-            while let Ok(scan) = self.scans.try_recv() {
+            if let Some(scan) = self.reader.poll(Instant::now()) {
                 self.rows = Some(scan);
             }
             if self.read_at.is_none_or(|t| t.elapsed() >= REFRESH) {
@@ -209,6 +219,22 @@ mod tray {
                 ui.separator();
                 ui.heading("Names with a member record");
                 ui.label("A watcher without a member record is not listed.");
+                if let Some(e) = self.reader.error() {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                if let Some(Ok(listing)) = &self.rows
+                    && listing.unreadable > 0
+                {
+                    let n = listing.unreadable;
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        if n == 1 {
+                            "1 member record could not be read.".to_owned()
+                        } else {
+                            format!("{n} member records could not be read.")
+                        },
+                    );
+                }
                 match &self.rows {
                     None => {
                         ui.label("Reading the queue root...");
@@ -216,10 +242,13 @@ mod tray {
                     Some(Err(e)) => {
                         ui.colored_label(ui.visuals().error_fg_color, e);
                     }
-                    Some(Ok(rows)) if rows.is_empty() => {
-                        ui.label("No member records in the queue root.");
+                    Some(Ok(listing)) if listing.rows.is_empty() => {
+                        if listing.unreadable == 0 {
+                            ui.label("No member records in the queue root.");
+                        }
                     }
-                    Some(Ok(rows)) => {
+                    Some(Ok(listing)) => {
+                        let rows = &listing.rows;
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             egui::Grid::new("watchers").striped(true).show(ui, |ui| {
                                 for row in rows {
@@ -234,42 +263,6 @@ mod tray {
                 }
             });
         }
-    }
-
-    /// Start the thread that reads the root, so that slow lock reads never
-    /// block the tray or the window. Each send on the returned `Sender` asks
-    /// for one scan. Asks that come in during a scan wait in the channel and
-    /// are folded into one more scan, so at most one scan runs and at most
-    /// one more is queued. Each result goes back on the returned `Receiver`,
-    /// and wakes egui. The thread is never joined: Quit does not wait for a
-    /// scan, and the thread ends with the process.
-    fn scanner(ctx: egui::Context) -> std::io::Result<(Sender<()>, Receiver<Scan>)> {
-        let (ask_tx, ask_rx) = mpsc::channel::<()>();
-        let (scan_tx, scan_rx) = mpsc::channel();
-        thread::Builder::new()
-            .name("cq-tray-scan".to_owned())
-            .spawn(move || {
-                // Ends when the app drops its `Sender`.
-                while ask_rx.recv().is_ok() {
-                    while ask_rx.try_recv().is_ok() {}
-                    if scan_tx.send(scan()).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
-                }
-            })?;
-        Ok((ask_tx, scan_rx))
-    }
-
-    /// Read every member name's state from the queue root.
-    fn scan() -> Scan {
-        let root = Root::open().map_err(|e| e.to_string())?;
-        rows::read(&root).map_err(|e| {
-            format!(
-                "Cannot list the members folder {}: {e}",
-                root.members().display()
-            )
-        })
     }
 
     fn colour(state: State) -> egui::Color32 {
