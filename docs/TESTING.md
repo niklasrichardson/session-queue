@@ -22,7 +22,7 @@ Tray app phase 1, slice S2 (issue [#63](https://github.com/niklasrichardson/sess
 - `tools/cq-top/src/main.rs`: in each theme, every role's style and the background equal the values cq-top had before.
 - `src/theme.rs`: the table of states to roles follows cq-top.
 - One-off check, not kept as a test: the four exported screens, in all three themes, at three sizes, with and without `PAUSE`, a stale watcher and overdue tasks, gave byte-identical HTML before and after the change.
-- Not looked at live in a terminal.
+- Looked at live by the owner on 16 December 2026 (debug build, live root, all three themes): no visible change.
 
 ## Tray app spike build on Windows, 14 December 2026
 
