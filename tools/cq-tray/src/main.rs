@@ -550,16 +550,18 @@ mod tray {
                 self.run(commands, now);
             }
             // Without a starter nothing may start, so the policies never
-            // see a check.
-            if self.review.poll() && self.starter.is_some() {
-                let commands = self.owned.set_check(self.review.check().cloned(), now);
-                self.run(commands, now);
-            }
+            // see a check. **Accept** first: a check that shows the new
+            // copy must not reach the entries before it, or they would
+            // follow it as an edit and the new ones would not start.
             if let Some(config) = self.review.take_accepted()
                 && self.starter.is_some()
             {
                 self.note("Accept: the new config is accepted");
                 let commands = self.owned.accept(config, now);
+                self.run(commands, now);
+            }
+            if self.review.poll() && self.starter.is_some() {
+                let commands = self.owned.set_check(self.review.check().cloned(), now);
                 self.run(commands, now);
             }
             if let Some(scan) = self.reader.poll(now) {

@@ -16,9 +16,11 @@
 //!   `autostart` entry starts as soon as `may_start` allows, without
 //!   `--takeover` (decision 2). An entry that a waiting change blocks
 //!   starts after **Accept**, or after **Revert** makes it the same again.
-//! - **Accept** restarts the entries that changed and run (or wait for a
-//!   retry: the retry uses the new entry), starts new `autostart` entries,
-//!   and stops removed ones. A new `cq` path changes every entry.
+//! - **Accept** restarts the entries that changed and run, starts at once
+//!   those that changed and failed (error, gave up, or a retry waits),
+//!   starts new `autostart` entries, and stops removed ones. A new `cq`
+//!   path changes every entry. An entry that you stopped, or that another
+//!   watcher holds, stays stopped.
 //! - **Quit** stops every owned watcher at once, in parallel. Any still
 //!   running `QUIT_AFTER` after the Quit is ended (owner decision Q4 (a)).
 //! - **Sign-out or shutdown** (Q7 (a)): nothing starts, and the exits are
@@ -74,8 +76,11 @@ struct Entry {
     policy: Policy,
     /// The process ID, from `started` to its exit.
     pid: Option<u32>,
-    /// Start it once `may_start` allows: an `autostart` entry at app
-    /// start, or a new or changed one after **Accept**.
+    /// Start it fresh (failures forgotten, no takeover) once it is idle
+    /// and `may_start` allows: an `autostart` entry at app start, a new or
+    /// changed one after **Accept**, or one that **Accept** added back
+    /// while its stop ran. Kept while it runs; cleared by a button, Quit
+    /// or removal.
     autostart: bool,
     /// **Accept** removed it while it ran: it goes at its exit.
     removed: bool,
@@ -136,9 +141,14 @@ impl Owned {
     /// one the entries follow, and this app did not accept it (an edit of
     /// `accepted.json`), the entries follow it: removed ones stop, the
     /// rest start as their policy says, and no new one starts by itself.
+    /// An accepted copy that is there but fails the config check is not
+    /// followed: it only blocks starts (`may_start`), and the entries
+    /// stay as they are.
     pub fn set_check(&mut self, check: Option<Check>, now: Instant) -> Vec<Command> {
         let mut out = Vec::new();
-        if let Some(c) = &check {
+        if let Some(c) = &check
+            && !copy_fails(c)
+        {
             let accepted = accepted_copy(c).cloned();
             if !self.started_up {
                 self.started_up = true;
@@ -208,22 +218,34 @@ impl Owned {
                         .insert(w.name.clone(), Entry::new(w.clone(), autostart));
                 }
                 Some(e) => {
-                    let changed = e.removed || cq_changed || e.watcher != *w;
+                    let back = e.removed;
+                    let changed = back || cq_changed || e.watcher != *w;
                     e.removed = false;
                     e.watcher = w.clone();
                     e.policy.set_restart(w.restart);
                     e.autostart &= w.autostart;
-                    if changed && accept {
-                        // Not while the owner's **Stop** runs: that stop wins.
-                        if matches!(e.policy.state(), State::Running { .. }) {
-                            e.policy.restart_now(now);
-                            out.push(Command::Stop {
-                                name: w.name.clone(),
-                            });
-                        } else if w.autostart
-                            && e.policy.state() == State::Stopped(Reason::NotStarted)
-                        {
-                            e.autostart = true;
+                    if back {
+                        // Removed while it ran, and its stop still runs:
+                        // start it again once the stop ends.
+                        e.autostart = true;
+                    } else if changed && accept {
+                        // Not while the owner's **Stop** runs, and not one
+                        // the owner stopped or another watcher holds.
+                        match e.policy.state() {
+                            State::Running { .. } => {
+                                e.policy.restart_now(now);
+                                out.push(Command::Stop {
+                                    name: w.name.clone(),
+                                });
+                            }
+                            State::Stopped(Reason::NotStarted) => {
+                                e.autostart |= w.autostart;
+                            }
+                            // Failed with the old entry: try the new one now.
+                            State::Stopped(Reason::Error | Reason::GaveUp)
+                            | State::Backoff { .. }
+                            | State::Failing { .. } => e.autostart = true,
+                            _ => {}
                         }
                     }
                 }
@@ -339,11 +361,14 @@ impl Owned {
             if e.removed || !policy::may_start(&e.watcher, check, &e.policy) {
                 continue;
             }
-            let action = if e.autostart && e.policy.state() == State::Stopped(Reason::NotStarted) {
+            let action = if e.autostart {
+                // Kept while it starts or runs: it waits for the exit.
+                if e.busy() {
+                    continue;
+                }
                 e.autostart = false;
                 e.policy.start()
             } else {
-                e.autostart = false;
                 let due = matches!(
                     e.policy.state(),
                     State::Backoff { .. } | State::Failing { .. }
@@ -403,11 +428,18 @@ impl Owned {
         if e.removed {
             return Vec::new();
         }
-        e.autostart = false;
-        // A running watcher may restart; a start must pass the check.
-        if !e.policy.running() && !policy::may_start(&e.watcher, check, &e.policy) {
+        // A start must pass the check. A running watcher may restart only
+        // if the config lets it start again: else the stop would work and
+        // the start would not.
+        let allowed = if e.policy.running() {
+            policy::config_allows(&e.watcher, check)
+        } else {
+            policy::may_start(&e.watcher, check, &e.policy)
+        };
+        if !allowed {
             return Vec::new();
         }
+        e.autostart = false;
         match press(&mut e.policy, now) {
             Action::Start { takeover } => vec![start(name, &config.cq, &e.watcher, takeover)],
             _ => Vec::new(),
@@ -489,19 +521,28 @@ impl Owned {
 
     /// Which buttons of `name` are on.
     pub fn buttons(&self, name: &str) -> Buttons {
-        let (Some(check), Some(e)) = (&self.check, self.entries.get(name)) else {
+        let Some(e) = self.entries.get(name) else {
             return Buttons::default();
         };
         if self.quit_at.is_some() || self.ending || e.removed {
             return Buttons::default();
         }
         let state = e.policy.state();
+        // **Stop** needs no check: stopping is always safe.
+        let stop = !matches!(state, State::Stopped(_) | State::Stopping { .. });
+        let Some(check) = &self.check else {
+            return Buttons {
+                stop,
+                ..Buttons::default()
+            };
+        };
         let may = policy::may_start(&e.watcher, check, &e.policy);
         let idle = !e.busy() && !matches!(state, State::Stopping { .. });
+        let running = matches!(state, State::Running { .. });
         Buttons {
             start: idle && may,
-            stop: !matches!(state, State::Stopped(_) | State::Stopping { .. }),
-            restart: matches!(state, State::Running { .. }) || (idle && may),
+            stop,
+            restart: (running && policy::config_allows(&e.watcher, check)) || (idle && may),
             take_over: idle && may,
         }
     }
@@ -551,6 +592,11 @@ impl Owned {
     pub fn mode(&self, name: &str) -> Option<Mode> {
         self.entries.get(name).map(|e| e.watcher.mode)
     }
+}
+
+/// The accepted copy is there, but fails the config check.
+fn copy_fails(check: &Check) -> bool {
+    matches!(check, Check::Changed(c) if c.accepted.is_none() && !c.first_run)
 }
 
 /// The accepted copy in a check, if there is one that passes the config
@@ -1076,6 +1122,130 @@ mod tests {
         assert!(o.tick(now + secs(10)).is_empty());
         let out = o.scanned(BTreeSet::new(), now + secs(12));
         assert_eq!(starts(&out), names(&["a"]));
+    }
+
+    #[test]
+    fn a_failing_accepted_copy_blocks_starts_but_keeps_the_entries() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", true), watcher("b", true)]);
+        let out = o.set_check(Some(Check::Accepted(c.clone())), now);
+        start_all(&mut o, &out, 10, now);
+        // The copy is there but fails the config check: no stop, no removal.
+        let failing = Check::Changed(Change {
+            hash: Some("h".to_owned()),
+            first_run: false,
+            accepted: None,
+            current: Some(c.clone()),
+            error: None,
+            lines: Vec::new(),
+        });
+        assert!(o.set_check(Some(failing), now).is_empty());
+        assert_eq!(o.names(), ["a", "b"]);
+        assert!(matches!(o.state("a"), Some(State::Running { .. })));
+        // A failed watcher waits while the copy fails.
+        assert!(o.exited("b", 11, code(9), now + secs(1)).is_empty());
+        assert!(o.tick(now + secs(10)).is_empty());
+        // It passes again: the retry goes ahead; `a` was never touched.
+        let out = o.set_check(Some(Check::Accepted(c)), now + secs(12));
+        assert_eq!(starts(&out), names(&["b"]));
+        assert!(matches!(o.state("a"), Some(State::Running { .. })));
+    }
+
+    #[test]
+    fn stop_needs_no_check() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let out = o.set_check(Some(Check::Accepted(config(vec![watcher("a", true)]))), now);
+        start_all(&mut o, &out, 10, now);
+        // The next check fails: Stop stays on, the start buttons go off.
+        assert!(o.set_check(None, now).is_empty());
+        assert_eq!(
+            o.buttons("a"),
+            Buttons {
+                stop: true,
+                ..Buttons::default()
+            }
+        );
+        assert_eq!(stops(&o.stop("a", now)), ["a"]);
+    }
+
+    #[test]
+    fn restart_now_is_off_while_a_waiting_change_blocks_the_entry() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", true)]);
+        let out = o.set_check(Some(Check::Accepted(c.clone())), now);
+        start_all(&mut o, &out, 10, now);
+        let mut a2 = watcher("a", true);
+        a2.id = "new".to_owned();
+        let blocked = changed(Some(c.clone()), Some(config(vec![a2])));
+        assert!(o.set_check(Some(blocked), now).is_empty());
+        let b = o.buttons("a");
+        assert!(b.stop && !b.restart, "{b:?}");
+        // Pressed anyway: nothing stops.
+        assert!(o.restart_now("a", now).is_empty());
+        assert!(matches!(o.state("a"), Some(State::Running { .. })));
+        // Reverted: on again.
+        o.set_check(Some(Check::Accepted(c)), now);
+        assert!(o.buttons("a").restart);
+    }
+
+    #[test]
+    fn accept_starts_a_failed_changed_entry_fresh() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", false), watcher("b", true)]);
+        let out = o.set_check(Some(Check::Accepted(c)), now);
+        let out = start_all(&mut o, &out, 10, now);
+        assert!(out.is_empty());
+        let out = o.start("a", now);
+        start_all(&mut o, &out, 20, now);
+        // `a` stopped on an error; `b` waits for a retry.
+        assert!(o.exited("a", 20, code(64), now + secs(1)).is_empty());
+        assert_eq!(o.state("a"), Some(State::Stopped(Reason::Error)));
+        assert!(o.exited("b", 10, code(9), now + secs(1)).is_empty());
+        assert!(matches!(o.state("b"), Some(State::Backoff { .. })));
+        let (mut a2, mut b2) = (watcher("a", false), watcher("b", true));
+        a2.id = "new".to_owned();
+        b2.id = "new".to_owned();
+        let out = o.accept(Some(config(vec![a2, b2])), now + secs(2));
+        assert_eq!(starts(&out), names(&["a", "b"]));
+        start_all(&mut o, &out, 30, now + secs(2));
+        // The backoff starts again from the first step.
+        assert!(o.exited("b", 31, code(9), now + secs(3)).is_empty());
+        assert_eq!(o.next_due(), Some(now + secs(3) + secs(5)));
+    }
+
+    #[test]
+    fn an_entry_added_back_while_its_stop_runs_starts_at_the_exit() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", false)]);
+        let out = o.set_check(Some(Check::Accepted(c.clone())), now);
+        assert!(out.is_empty());
+        let out = o.start("a", now);
+        start_all(&mut o, &out, 10, now);
+        // Removed, then added back before it exits.
+        assert_eq!(stops(&o.accept(Some(config(vec![])), now)), ["a"]);
+        assert!(o.accept(Some(c), now).is_empty());
+        assert_eq!(o.buttons("a"), Buttons::default());
+        let out = o.exited("a", 10, code(0), now + secs(1));
+        assert_eq!(starts(&out), names(&["a"]));
+        assert!(o.contains("a"));
+    }
+
+    #[test]
+    fn accept_before_the_check_that_shows_it_starts_new_entries() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let old = config(vec![watcher("a", false)]);
+        assert!(o.set_check(Some(Check::Accepted(old)), now).is_empty());
+        let new = config(vec![watcher("a", false), watcher("b", true)]);
+        // The order main.rs keeps: Accept, then the check of the new copy.
+        let out = o.accept(Some(new.clone()), now);
+        assert_eq!(starts(&out), names(&["b"]));
+        assert!(o.set_check(Some(Check::Accepted(new)), now).is_empty());
     }
 
     #[test]

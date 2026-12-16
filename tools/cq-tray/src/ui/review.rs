@@ -339,13 +339,50 @@ impl Loader {
                     if !force && last.as_ref() == Some(&stamp) {
                         continue;
                     }
-                    last = Some(stamp);
-                    if check_tx.send((n, check::check(&dir))).is_err() {
+                    let checked = check::check(&dir);
+                    // After a failure, check again at each ask: the cause
+                    // (a file locked by an editor, a `bin` put back) may
+                    // pass without a change to either file.
+                    last = checked.is_ok().then_some(stamp);
+                    if check_tx.send((n, checked)).is_err() {
                         return;
                     }
                     wake();
                 }
             })?;
         Ok((ask_tx, check_rx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::Duration;
+
+    #[test]
+    fn a_failed_check_is_tried_again_at_the_next_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let app = AppDir::resolve(Some(app.into_os_string()), None, None).unwrap();
+        // An accepted copy that cannot be read: the check fails.
+        fs::create_dir(app.accepted()).unwrap();
+        let (asks, checks) = Loader::spawn(app.clone(), std::sync::Arc::new(|| {})).unwrap();
+        let wait = Duration::from_secs(5);
+        asks.send((1, false)).unwrap();
+        let (n, result) = checks.recv_timeout(wait).unwrap();
+        assert!(n == 1 && result.is_err(), "{result:?}");
+        // No file changed, but the failure is checked again.
+        asks.send((2, false)).unwrap();
+        let (n, result) = checks.recv_timeout(wait).unwrap();
+        assert!(n == 2 && result.is_err(), "{result:?}");
+        // Once it passes, an ask with the same stamp is skipped.
+        fs::remove_dir(app.accepted()).unwrap();
+        asks.send((3, false)).unwrap();
+        let (n, result) = checks.recv_timeout(wait).unwrap();
+        assert_eq!((n, result), (3, Ok(Check::NoConfig)));
+        asks.send((4, false)).unwrap();
+        assert!(checks.recv_timeout(Duration::from_millis(300)).is_err());
     }
 }

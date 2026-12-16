@@ -113,14 +113,31 @@ pub fn hash(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Compare `watchers.json` with the accepted copy in `dir`. An error is a
-/// file that cannot be read, or an accepted config that no longer passes
-/// the config check (for example, a `bin` that was removed): one line
-/// that starts with the file's path.
+/// Compare `watchers.json` with the accepted copy in `dir`. An error is an
+/// accepted copy that cannot be read, or an accepted config that no longer
+/// passes the config check (for example, a `bin` that was removed): one
+/// line that starts with the file's path. A `watchers.json` that cannot be
+/// read is a change that cannot be accepted, like a half-saved edit: it
+/// blocks no accepted entry.
 pub fn check(dir: &AppDir) -> Result<Check, String> {
-    let current = read(&dir.watchers())?;
     let accepted = read(&dir.accepted())?;
-    compare(dir, accepted.as_deref(), current.as_deref())
+    match read(&dir.watchers()) {
+        Ok(current) => compare(dir, accepted.as_deref(), current.as_deref()),
+        Err(error) => {
+            let mut lines = Vec::new();
+            let old = accepted
+                .as_deref()
+                .and_then(|bytes| parse_accepted(dir, bytes, &mut lines));
+            Ok(Check::Changed(Change {
+                hash: None,
+                first_run: accepted.is_none(),
+                accepted: old,
+                current: None,
+                error: Some(error),
+                lines,
+            }))
+        }
+    }
 }
 
 /// The check on given bytes: `accepted` is the accepted copy and `current`
@@ -140,15 +157,7 @@ pub fn compare(
             .map_err(|e| format!("{}: {e}", shown_path(&path))),
         (old, new) => {
             let mut lines = Vec::new();
-            let old = old.and_then(|bytes| match parse(bytes) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    lines.push(note(format!(
-                        "The accepted copy no longer passes the check ({e}); every watcher shows as new."
-                    )));
-                    None
-                }
-            });
+            let old = old.and_then(|bytes| parse_accepted(dir, bytes, &mut lines));
             let (new_config, error) = match new.map(parse) {
                 None => (None, None),
                 Some(Ok(c)) => (Some(c), None),
@@ -333,6 +342,20 @@ fn changed(text: String) -> Line {
     Line {
         kind: LineKind::Changed,
         text,
+    }
+}
+
+/// The accepted copy, parsed; if it fails the config check, `None` and a
+/// note in `lines`.
+fn parse_accepted(dir: &AppDir, bytes: &[u8], lines: &mut Vec<Line>) -> Option<Config> {
+    match parse(bytes, dir.config_dir()) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            lines.push(note(format!(
+                "The accepted copy no longer passes the check ({e}); every watcher shows as new."
+            )));
+            None
+        }
     }
 }
 
@@ -753,6 +776,35 @@ mod tests {
         fs::remove_file(&f.codex).unwrap();
         let e = check(&f.app).unwrap_err();
         assert!(e.contains("watchers.json") && e.contains("\"bin\""), "{e}");
+    }
+
+    #[test]
+    fn an_unreadable_file_blocks_no_accepted_entry_and_cannot_be_accepted() {
+        let f = Fixture::new();
+        f.accepted(&f.config());
+        // A folder in its place: reading it fails, but not as "not found".
+        fs::remove_file(f.app.watchers()).unwrap();
+        fs::create_dir(f.app.watchers()).unwrap();
+        let c = f.change();
+        assert_eq!(c.hash, None);
+        assert!(!c.first_run && c.current.is_none());
+        assert_eq!(c.accepted.as_ref().map(|c| c.watchers.len()), Some(2));
+        assert!(!c.can_accept(), "{c:?}");
+        // Accept refuses, so it cannot delete the accepted copy.
+        assert!(accept(&f.app, &c).is_err());
+        assert!(f.app.accepted().is_file());
+        // No copy yet: a first run that nothing starts from.
+        fs::remove_file(f.app.accepted()).unwrap();
+        let c = f.change();
+        assert!(c.first_run && c.accepted.is_none() && !c.can_accept());
+    }
+
+    #[test]
+    fn an_unreadable_accepted_copy_is_an_error() {
+        let f = Fixture::new();
+        f.write(&f.config());
+        fs::create_dir(f.app.accepted()).unwrap();
+        assert!(check(&f.app).is_err());
     }
 
     #[test]

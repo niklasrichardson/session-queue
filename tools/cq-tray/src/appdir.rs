@@ -8,7 +8,7 @@
 //! the queue root is not a trust boundary.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The environment variable that replaces both folders.
 pub const ENV: &str = "CQ_TRAY_DIR";
@@ -114,23 +114,39 @@ impl AppDir {
     }
 }
 
-/// `path` with its longest existing part resolved by the file system, and
-/// the rest, which does not exist yet, added back as written.
+/// `path`, absolute, with its longest existing part resolved by the file
+/// system (links followed), and the rest, which does not exist yet, added
+/// with `.` and `..` resolved by name. So `root/new/../app` under a linked
+/// `root` (macOS `/var` is a link to `/private/var`) resolves like
+/// `root/app`.
 fn resolved(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut head = path;
-    loop {
-        if let Ok(real) = head.canonicalize() {
-            return rest.iter().rev().fold(real, |p, part| p.join(part));
-        }
-        match (head.parent(), head.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_owned());
-                head = parent;
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    // The path as written so far, and as resolved so far.
+    let mut written = PathBuf::new();
+    let mut real = PathBuf::new();
+    let mut exists = true;
+    for part in path.components() {
+        written.push(part);
+        // A drive prefix alone (`C:`) names a current folder: wait for the
+        // root after it.
+        if exists && !matches!(part, Component::Prefix(_)) {
+            match written.canonicalize() {
+                Ok(path) => {
+                    real = path;
+                    continue;
+                }
+                Err(_) => exists = false,
             }
-            _ => return path.to_owned(),
+        }
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            _ => real.push(part),
         }
     }
+    real
 }
 
 /// `value`, unless it is unset or empty.
@@ -224,6 +240,47 @@ mod tests {
         let roaming = t.path().join("roaming");
         let dir = AppDir::resolve(None, os(&roaming), os(&root)).unwrap();
         assert!(dir.check_outside(&root).is_err());
+    }
+
+    /// Make `link` a link to the folder `target`. False where that needs
+    /// rights the test does not have (Windows without Developer Mode or
+    /// admin).
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(target, link);
+        made.is_ok()
+    }
+
+    #[test]
+    fn an_app_folder_under_a_linked_queue_root_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real");
+        let link = t.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        if !link_dir(&real, &link) {
+            eprintln!("skipped: this account cannot make a folder link");
+            return;
+        }
+        // The root by one name and the app folder, which does not exist
+        // yet, by the other; also spelt with `..` through a missing folder.
+        for (root, dir) in [
+            (&link, real.join("cq-tray")),
+            (&real, link.join("cq-tray")),
+            (&link, link.join("x").join("..").join("cq-tray")),
+            (&real, link.join("x").join("..").join("cq-tray")),
+        ] {
+            let e = AppDir::at(dir.clone()).check_outside(root).unwrap_err();
+            assert!(e.contains("is inside the queue root"), "{dir:?}: {e}");
+        }
+        // Beside the linked root: allowed.
+        AppDir::at(t.path().join("app"))
+            .check_outside(&link)
+            .unwrap();
+        AppDir::at(link.join("..").join("app"))
+            .check_outside(&real)
+            .unwrap();
     }
 
     #[test]

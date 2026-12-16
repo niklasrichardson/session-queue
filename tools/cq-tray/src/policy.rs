@@ -418,21 +418,23 @@ impl Policy {
             .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
         let class = classify(&exit);
         self.last_exit = Some(exit);
-        let (state, step) = if self.ending {
+        let stopping = matches!(self.state, State::Stopping { .. });
+        // The owner's **Stop** wins over the end of the session: a
+        // cancelled shutdown must not start it again.
+        let (state, step) = if stopping && !self.restart_after_stop {
+            (State::Stopped(Reason::Owner), Step::NONE)
+        } else if self.ending {
             (State::Stopped(Reason::SessionEnd), Step::NONE)
-        } else if let State::Stopping { .. } = self.state {
-            if self.restart_after_stop {
-                self.forget_failures();
-                (
-                    State::Backoff { at: now },
-                    Step {
-                        action: Action::StartAt(now),
-                        notice: None,
-                    },
-                )
-            } else {
-                (State::Stopped(Reason::Owner), Step::NONE)
-            }
+        } else if stopping {
+            // **Restart now**: start again at once.
+            self.forget_failures();
+            (
+                State::Backoff { at: now },
+                Step {
+                    action: Action::StartAt(now),
+                    notice: None,
+                },
+            )
         } else {
             if ran >= RESET_AFTER {
                 self.forget_failures();
@@ -623,9 +625,13 @@ impl Policy {
 /// automatic start also needs `Action::Start` from `Policy::tick`. The app
 /// checks this first, then asks the policy.
 pub fn may_start(entry: &Watcher, check: &Check, policy: &Policy) -> bool {
-    if policy.running() || policy.ending {
-        return false;
-    }
+    !policy.running() && !policy.ending && config_allows(entry, check)
+}
+
+/// The config part of `may_start`: whether `check` lets `entry` start,
+/// whatever its state. A running entry that this refuses must not be
+/// restarted: the stop would work, the start would not.
+pub fn config_allows(entry: &Watcher, check: &Check) -> bool {
     let in_copy = |config: &crate::config::Config| config.watchers.iter().any(|w| w == entry);
     match check {
         Check::NoConfig => false,
@@ -1478,6 +1484,27 @@ mod tests {
         p.session_resumed(c.now());
         assert_eq!(p.state(), State::Stopped(Reason::NotStarted));
         assert_eq!(p.tick(c.now(), false), Action::None);
+    }
+
+    #[test]
+    fn an_owner_stop_stays_stopped_after_a_cancelled_shutdown() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        p.stop(c.now());
+        p.session_ending();
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(CTRL_C_EXIT));
+        assert_eq!(step, Step::NONE);
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        p.session_resumed(c.now());
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        c.advance(secs(60));
+        assert_eq!(p.tick(c.now(), false), Action::None);
+        // **Restart now** before the shutdown: the session end wins.
+        let mut p = running(Restart::OnFailure, &c);
+        assert_eq!(p.restart_now(c.now()), Action::None);
+        p.session_ending();
+        run_and_exit(&mut p, &mut c, secs(1), code(CTRL_C_EXIT));
+        assert_eq!(p.state(), State::Stopped(Reason::SessionEnd));
     }
 
     // may_start.
