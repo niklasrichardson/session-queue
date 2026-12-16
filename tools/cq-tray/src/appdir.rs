@@ -87,6 +87,43 @@ impl AppDir {
     pub fn settings(&self) -> PathBuf {
         self.config.join("settings.json")
     }
+
+    /// Refuse folders inside the queue root `root`, or the root itself:
+    /// every session can write there, and the config names programs to
+    /// run. Both sides are compared as resolved paths, so a link or a
+    /// different spelling does not hide it.
+    pub fn check_outside(&self, root: &Path) -> Result<(), String> {
+        let root = resolved(root);
+        for dir in [&self.config, &self.log] {
+            if resolved(dir).starts_with(&root) {
+                return Err(format!(
+                    "the app folder {} is inside the queue root {}; set {ENV} to a folder outside it",
+                    dir.display(),
+                    root.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `path` with its longest existing part resolved by the file system, and
+/// the rest, which does not exist yet, added back as written.
+fn resolved(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut head = path;
+    loop {
+        if let Ok(real) = head.canonicalize() {
+            return rest.iter().rev().fold(real, |p, part| p.join(part));
+        }
+        match (head.parent(), head.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                head = parent;
+            }
+            _ => return path.to_owned(),
+        }
+    }
 }
 
 /// `value`, unless it is unset or empty.
@@ -155,6 +192,45 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let e = AppDir::resolve(None, Some("rel".into()), os(local.path())).unwrap_err();
         assert!(e.starts_with("APPDATA must be an absolute path"), "{e}");
+    }
+
+    #[test]
+    fn an_app_folder_inside_the_queue_root_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        // The root itself, a folder in it that does not exist yet, and the
+        // same folder spelt with `..`.
+        for dir in [
+            root.clone(),
+            root.join("cq-tray"),
+            root.join("x").join("..").join("cq-tray"),
+        ] {
+            let e = AppDir::at(dir).check_outside(&root).unwrap_err();
+            assert!(e.contains("is inside the queue root"), "{e}");
+        }
+        // Only the log folder inside the root.
+        let roaming = t.path().join("roaming");
+        let dir = AppDir::resolve(None, os(&roaming), os(&root)).unwrap();
+        assert!(dir.check_outside(&root).is_err());
+    }
+
+    #[test]
+    fn an_app_folder_beside_the_queue_root_is_allowed() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        AppDir::at(t.path().join("app"))
+            .check_outside(&root)
+            .unwrap();
+        // A name that only starts with the root's name is not inside it.
+        AppDir::at(t.path().join("root-tray"))
+            .check_outside(&root)
+            .unwrap();
+        // A queue root that does not exist yet.
+        AppDir::at(t.path().join("app"))
+            .check_outside(&t.path().join("gone"))
+            .unwrap();
     }
 
     #[test]

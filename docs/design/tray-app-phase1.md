@@ -61,7 +61,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 
 - Split cq-tray so that its pure modules (`config`, `check`, `policy`, `model`) build and test on every platform; the GUI, tray, registry and process code stay Windows only. CI then runs the pure tests on Linux and macOS too.
 - The app folder and `CQ_TRAY_DIR` (section 1).
-- `config.rs`: read and check `watchers.json` version 2. Rules: `version` is 2; unknown fields are an error (as in `start-watchers.ps1`); `cq` and every entry's `bin` are **required**, absolute, and exist; names valid by `cq::names`; no name twice; `mode` is `codex` or `agy`; broker and dispatch entries are rejected for phase 1; `restart` is `never`, `on-failure` or `always`; `prompt` is a non-empty fixed string; `cwd` as Q6 decides.
+- `config.rs`: read and check `watchers.json` version 2. Rules: `version` is 2; unknown fields are an error (as in `start-watchers.ps1`); `cq` and every entry's `bin` are **required**, absolute, and exist; names valid by `cq::names`; no name twice; `mode` is `codex` or `agy`; broker and dispatch entries are rejected for phase 1; `restart` is `never`, `on-failure` or `always`; `prompt` is a non-empty fixed string; `cwd` per Q6 (a): required for `agy`, optional for `codex` (default: the app folder), an existing folder. `cq`, `bin` and `cwd` must be on a local drive letter: network and device paths are refused. An optional field set to `null` counts as left out, as in `start-watchers.ps1`. A leading byte order mark is accepted. The app folder must be outside the queue root.
 - `args()` builds the `cq watch` argument list as separate arguments, never a shell line. It always passes `--codex-bin` or `--agy-bin`, so `cq` never looks up `codex` or `agy` on `PATH` (docs/COMMANDS.md, "The executable"). `--takeover` is never part of it; S8 adds it for one start only.
 - Files: `tools/cq-tray/Cargo.toml`, `src/config.rs` (new), `main.rs`, `.github/workflows/ci.yml` if needed.
 - Tests: each rule, including a missing `bin`; a missing file is "no config", not an error; `args()` for each mode.
@@ -132,6 +132,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - **Accept** restarts entries that changed, starts new `autostart` entries and stops removed ones.
 - Buttons for owned rows: **Start**, **Stop**, **Restart now**, **Take over**. Take over asks "Stop the other watcher for NAME?" first. It adds `--takeover` to that one start only; an automatic restart never uses it. A button is off while its action runs.
 - **Quit** stops all owned watchers (decision 3) as Q4 decides. At sign-out or shutdown, the app acts as Q7 decides.
+- Load the config off the UI thread, as the scan does, so a slow or missing drive never blocks the app's start. (Up to S3 the window reads it once at start, on the UI thread.)
 - Files: `main.rs`, `supervisor.rs`. The decisions live in `policy` (tested); this slice is glue.
 - Live check needed: start, stop, take over and Quit with one test watcher, `CQ_TRAY_DIR` and a test root.
 

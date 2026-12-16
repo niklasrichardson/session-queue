@@ -45,14 +45,16 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 | `watchers` | Required. A list; it may be empty. |
 | `name` | Required. A valid cq name; no name twice. |
 | `mode` | Required. `codex` or `agy`. `dispatch` comes in phase 2. |
-| `id` | Required. The Codex thread or the Antigravity conversation. Must not start with `-`. |
+| `id` | Required. The Codex thread or the Antigravity conversation, on one line, with no space at either end. Must not start with `-`. |
 | `bin` | Required. Absolute path to the existing `codex` or `agy` executable. |
 | `prompt` | Optional. A non-empty fixed string that does not start with `-`. Never message text. |
-| `codex_resume` | Optional, `codex` only. `true` or `false` (default). |
+| `codex_resume` | Optional. `true` (`codex` only) or `false` (default). |
 | `autostart` | Optional. `true` (default) or `false`. |
 | `restart` | Optional. `never`, `on-failure` (default) or `always`. |
 | `cwd` | Required for `agy` (the conversation's project folder); optional for `codex` (default: the app folder). Absolute path to an existing folder. |
 
-Any other field is an error. Broker fields (`broker`, `allow_from`, `exchange`, `sandbox_sid`) and `helpers` come in phase 2, and are refused with a line that says so. The script's `enabled` is `autostart` here.
+`cq`, `bin` and `cwd` must be on a local drive letter (`C:/...`); network shares and device paths are refused. An optional field set to `null` counts as left out. `codex_resume: false` is accepted on an `agy` entry. A leading byte order mark is accepted. The app folder must be outside the queue root.
+
+Any other field is an error. Broker fields (`broker`, `allow_from`, `exchange`, `sandbox_sid`) and `helpers` come in phase 2, and are refused with a line that says so. `notify` moved to `settings.json`. The script's `enabled` is `autostart` here.
 
 Each watcher runs as `cq watch --as NAME --to-codex ID --codex-bin BIN [--codex-prompt PROMPT] [--codex-resume]`, or `cq watch --as NAME --to-agy ID --agy-bin BIN [--agy-prompt PROMPT]`, with each argument passed separately, never through a shell. `--takeover` is never part of it.

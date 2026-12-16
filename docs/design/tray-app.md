@@ -52,8 +52,7 @@ Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), i
   ],
   "helpers": [
     { "kind": "codex-app-server", "bin": "C:/.../codex.exe", "autostart": false }
-  ],
-  "notify": { "stale_after_s": 180, "waiting_after_m": 30 }
+  ]
 }
 ```
 
@@ -61,6 +60,7 @@ Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), i
 - `autostart`: start at app start. Default `true`, as `enabled` today.
 - Executable paths (`cq`, `bin`) are required on every entry and must be absolute. The app always passes `--codex-bin` or `--agy-bin`, so `cq` never looks one up on `PATH`, and a planted `codex.exe` earlier on `PATH` is not run.
 - The app never puts message text in a prompt; `prompt` stays a fixed string.
+- The notification times (`stale_after_s`, `waiting_after_m`) moved to the app's `settings.json` (phase 1 plan, S13), because they name no program. `watchers.json` has no `notify` field.
 
 **Where it lives.** Recommended: `%APPDATA%\cq-tray\watchers.json`, outside the queue root. The queue root is writable by every session (see Security). The app can import an existing `watchers.json` from the root once.
 

@@ -139,7 +139,9 @@ mod tray {
             }));
 
             // The root is chosen once, here; each scan takes it as given.
-            let scan: ScanFn = match Root::from_env() {
+            let root = Root::from_env();
+            let config = config_line(root.as_ref().ok().map(Root::path));
+            let scan: ScanFn = match root {
                 Ok(root) => Arc::new(move || scan::scan(&root)),
                 Err(e) => {
                     let e = e.to_string();
@@ -162,7 +164,7 @@ mod tray {
                 read_at: None,
                 quitting: false,
                 toast: None,
-                config: config_line(),
+                config,
             })
         }
 
@@ -295,9 +297,13 @@ mod tray {
     }
 
     /// Read the config once and say what it holds. Nothing starts from it
-    /// yet.
-    fn config_line() -> Result<String, String> {
+    /// yet. `root` is the queue root, when it is known: the app folder must
+    /// be outside it.
+    fn config_line(root: Option<&std::path::Path>) -> Result<String, String> {
         let dir = AppDir::from_env()?;
+        if let Some(root) = root {
+            dir.check_outside(root)?;
+        }
         let path = dir.watchers();
         Ok(match config::load(&path, dir.config_dir())? {
             None => format!("No watchers config yet: {}", path.display()),

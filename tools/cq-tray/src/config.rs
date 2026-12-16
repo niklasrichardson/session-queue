@@ -139,16 +139,26 @@ pub fn load(path: &Path, default_cwd: &Path) -> Result<Option<Config>, String> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
+        Err(e) => {
+            return Err(format!(
+                "{}: {}",
+                shown_path(path),
+                one_line(&e.to_string())
+            ));
+        }
     };
     parse(&text, default_cwd)
         .map(Some)
-        .map_err(|e| format!("{}: {e}", path.display()))
+        .map_err(|e| format!("{}: {e}", shown_path(path)))
 }
 
 /// Check the config text. See `load`.
 pub fn parse(text: &str, default_cwd: &Path) -> Result<Config, String> {
-    let value: Value = serde_json::from_str(text).map_err(|e| format!("not valid JSON ({e})"))?;
+    // A leading byte order mark, as Windows PowerShell 5.1 writes with
+    // `Set-Content -Encoding UTF8`; `start-watchers.ps1` and cq accept it.
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let value: Value = serde_json::from_str(text)
+        .map_err(|e| format!("not valid JSON ({})", one_line(&e.to_string())))?;
     let Value::Object(top) = value else {
         return Err("the config must be a JSON object".to_owned());
     };
@@ -165,7 +175,13 @@ pub fn parse(text: &str, default_cwd: &Path) -> Result<Config, String> {
             "helpers" => {
                 return Err("\"helpers\" come in phase 2; this version cannot run them".to_owned());
             }
-            _ => return Err(format!("unknown field \"{key}\"")),
+            "notify" => {
+                return Err(
+                    "unknown field \"notify\" (the stale seconds moved to settings.json)"
+                        .to_owned(),
+                );
+            }
+            _ => return Err(format!("unknown field \"{}\"", one_line(key))),
         }
     }
     let cq = path_field(&top, "cq", Want::File)?
@@ -226,7 +242,7 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
             } else {
                 ""
             };
-            return Err(fail(format!("unknown field \"{key}\"{hint}")));
+            return Err(fail(format!("unknown field \"{}\"{hint}", one_line(key))));
         }
     }
 
@@ -248,8 +264,18 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
             ));
         }
     };
+    // cq refuses control characters and trims the ID. Refuse the spaces
+    // here, so the ID the app shows is the one cq uses.
+    if id.chars().any(char::is_control) {
+        return Err(fail(
+            "\"id\" must be on one line, with no control characters".to_owned(),
+        ));
+    }
+    if id.trim() != id {
+        return Err(fail("\"id\" must not start or end with a space".to_owned()));
+    }
     // cq would read a value that starts with `-` as a flag.
-    if id.starts_with('-') {
+    if id.trim().starts_with('-') {
         return Err(fail("\"id\" must not start with \"-\"".to_owned()));
     }
     let program = match mode {
@@ -263,8 +289,10 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
                 "\"bin\" is required: the absolute path to {program}"
             ))
         })?;
+    // An optional field set to `null` counts as left out, as in
+    // `start-watchers.ps1`.
     let prompt = match obj.get("prompt") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::String(p)) if !p.trim().is_empty() => {
             if p.starts_with('-') {
                 return Err(fail("\"prompt\" must not start with \"-\"".to_owned()));
@@ -278,8 +306,8 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
         }
     };
     let codex_resume = match obj.get("codex_resume") {
-        None => false,
-        Some(Value::Bool(_)) if mode != Mode::Codex => {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) if mode != Mode::Codex => {
             return Err(fail(
                 "\"codex_resume\" is for \"codex\" watchers only".to_owned(),
             ));
@@ -288,14 +316,15 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
         Some(_) => return Err(fail("\"codex_resume\" must be true or false".to_owned())),
     };
     let autostart = match obj.get("autostart") {
-        None => true,
+        None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(fail("\"autostart\" must be true or false".to_owned())),
     };
-    let restart = match obj.get("restart").map(|v| v.as_str()) {
-        None | Some(Some("on-failure")) => Restart::OnFailure,
-        Some(Some("never")) => Restart::Never,
-        Some(Some("always")) => Restart::Always,
+    let restart = match obj.get("restart") {
+        None | Some(Value::Null) => Restart::OnFailure,
+        Some(Value::String(s)) if s == "on-failure" => Restart::OnFailure,
+        Some(Value::String(s)) if s == "never" => Restart::Never,
+        Some(Value::String(s)) if s == "always" => Restart::Always,
         Some(_) => {
             return Err(fail(
                 "\"restart\" must be \"never\", \"on-failure\" or \"always\"".to_owned(),
@@ -332,39 +361,81 @@ enum Want {
     Folder,
 }
 
-/// The path in `field`, if it is there: an absolute path to an existing
-/// file or folder.
+/// The path in `field`, if it is there and not `null`: an absolute path on
+/// a local drive to an existing file or folder.
 fn path_field(
     obj: &Map<String, Value>,
     field: &str,
     want: Want,
 ) -> Result<Option<PathBuf>, String> {
-    let Some(value) = obj.get(field) else {
-        return Ok(None);
+    let value = match obj.get(field) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value,
     };
     let path = match value {
         Value::String(s) if !s.trim().is_empty() => PathBuf::from(s),
         _ => return Err(format!("\"{field}\" must be an absolute path")),
     };
+    let shown = shown_path(&path);
     if !path.is_absolute() {
+        return Err(format!("\"{field}\" must be an absolute path, not {shown}"));
+    }
+    if !on_local_drive(&path) {
         return Err(format!(
-            "\"{field}\" must be an absolute path, not {}",
-            path.display()
+            "\"{field}\" must be on a local drive (like C:/...), not a network or device path: {shown}"
         ));
     }
     match (fs::metadata(&path), want) {
         (Ok(m), Want::File) if m.is_file() => Ok(Some(path)),
         (Ok(m), Want::Folder) if m.is_dir() => Ok(Some(path)),
-        (Ok(_), Want::File) => Err(format!("\"{field}\" is not a file: {}", path.display())),
-        (Ok(_), Want::Folder) => Err(format!("\"{field}\" is not a folder: {}", path.display())),
+        (Ok(_), Want::File) => Err(format!("\"{field}\" is not a file: {shown}")),
+        (Ok(_), Want::Folder) => Err(format!("\"{field}\" is not a folder: {shown}")),
         (Err(e), _) if e.kind() == io::ErrorKind::NotFound => {
-            Err(format!("\"{field}\" not found: {}", path.display()))
+            Err(format!("\"{field}\" not found: {shown}"))
         }
         (Err(e), _) => Err(format!(
-            "\"{field}\" cannot be read: {}: {e}",
-            path.display()
+            "\"{field}\" cannot be read: {shown}: {}",
+            one_line(&e.to_string())
         )),
     }
+}
+
+/// On Windows, whether `path` starts with a drive letter (`C:\`, or
+/// `\\?\C:\`). A network share (`\\server\share`, `\\?\UNC\`) or a device
+/// path (`\\.\`) could run a program from another computer, or wait long
+/// on a slow network. Other platforms have no drive letters.
+fn on_local_drive(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// `s` with control characters escaped, so an error stays one line.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_debug().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// A path for an error line. See `one_line`.
+fn shown_path(path: &Path) -> String {
+    one_line(&path.display().to_string())
 }
 
 #[cfg(test)]
@@ -562,8 +633,13 @@ mod tests {
     #[test]
     fn an_unknown_top_field_is_an_error() {
         let f = Fixture::new();
+        let e = f.error_after(|v| v["colour"] = json!({}));
+        assert_eq!(e, "unknown field \"colour\"");
         let e = f.error_after(|v| v["notify"] = json!({}));
-        assert_eq!(e, "unknown field \"notify\"");
+        assert_eq!(
+            e,
+            "unknown field \"notify\" (the stale seconds moved to settings.json)"
+        );
     }
 
     #[test]
@@ -757,7 +833,7 @@ mod tests {
     fn prompt_must_be_a_non_empty_string() {
         let f = Fixture::new();
         let want = "watcher 'worker-a-codex': \"prompt\" must be a non-empty string, or left out";
-        for bad in [json!(""), json!(" "), json!(null), json!(["a"])] {
+        for bad in [json!(""), json!(" "), json!(["a"])] {
             let e = f.error_after(|v| v["watchers"][0]["prompt"] = bad);
             assert_eq!(e, want);
         }
@@ -776,7 +852,12 @@ mod tests {
             e,
             "watcher 'worker-a-codex': \"codex_resume\" must be true or false"
         );
-        let e = f.error_after(|v| v["watchers"][1]["codex_resume"] = json!(false));
+        let w = f.watcher_after(|v| {
+            v["watchers"].as_array_mut().unwrap().remove(0);
+            v["watchers"][0]["codex_resume"] = json!(false);
+        });
+        assert!(!w.codex_resume);
+        let e = f.error_after(|v| v["watchers"][1]["codex_resume"] = json!(true));
         assert_eq!(
             e,
             "watcher 'worker-b-agy': \"codex_resume\" is for \"codex\" watchers only"
@@ -860,6 +941,105 @@ mod tests {
                 f.agy.display()
             )
         );
+    }
+
+    #[test]
+    fn a_leading_byte_order_mark_is_accepted() {
+        let f = Fixture::new();
+        let text = format!("\u{FEFF}{}", f.config());
+        assert_eq!(parse(&text, &f.app).unwrap().watchers.len(), 2);
+        let path = f.app.join("watchers.json");
+        fs::write(&path, text).unwrap();
+        assert_eq!(load(&path, &f.app).unwrap().unwrap().watchers.len(), 2);
+    }
+
+    #[test]
+    fn id_must_be_on_one_line_without_surrounding_spaces() {
+        let f = Fixture::new();
+        for bad in ["A\nB", "A\tB", "A\u{7f}"] {
+            let e = f.error_after(|v| v["watchers"][0]["id"] = json!(bad));
+            assert_eq!(
+                e,
+                "watcher 'worker-a-codex': \"id\" must be on one line, with no control characters"
+            );
+        }
+        for bad in [" A", "A ", " -x"] {
+            let e = f.error_after(|v| v["watchers"][0]["id"] = json!(bad));
+            assert_eq!(
+                e,
+                "watcher 'worker-a-codex': \"id\" must not start or end with a space"
+            );
+        }
+    }
+
+    #[test]
+    fn null_counts_as_left_out() {
+        let f = Fixture::new();
+        let w = f.watcher_after(|v| {
+            for field in ["prompt", "cwd", "codex_resume", "autostart", "restart"] {
+                v["watchers"][0][field] = json!(null);
+            }
+        });
+        assert_eq!(w.prompt, None);
+        assert_eq!(w.cwd, f.app);
+        assert!(!w.codex_resume);
+        assert!(w.autostart);
+        assert_eq!(w.restart, Restart::OnFailure);
+        // A required field set to null is still missing.
+        let e = f.error_after(|v| v["watchers"][1]["cwd"] = json!(null));
+        assert!(
+            e.contains("\"cwd\" is required for \"agy\" watchers"),
+            "{e}"
+        );
+        let e = f.error_after(|v| v["watchers"][0]["bin"] = json!(null));
+        assert!(e.contains("\"bin\" is required"), "{e}");
+        let e = f.error_after(|v| v["cq"] = json!(null));
+        assert!(e.starts_with("\"cq\" is required"), "{e}");
+    }
+
+    #[test]
+    fn control_characters_in_keys_and_paths_are_escaped() {
+        let f = Fixture::new();
+        let e = f.error_after(|v| v["a\nb"] = json!(1));
+        assert_eq!(e, "unknown field \"a\\nb\"");
+        let e = f.error_after(|v| v["watchers"][0]["x\ny"] = json!(1));
+        assert_eq!(e, "watcher 'worker-a-codex': unknown field \"x\\ny\"");
+        let gone = f.dir.path().join("a\nb.exe");
+        let e = f.error_after(|v| v["watchers"][0]["bin"] = json!(gone));
+        let want = gone.display().to_string().replace('\n', "\\n");
+        // Not found, or on Windows an invalid name; either way one line.
+        assert!(e.starts_with("watcher 'worker-a-codex': \"bin\" "), "{e}");
+        assert!(e.contains(&want), "{e}");
+        let e = f.error_after(|v| v["cq"] = json!("rel\npath"));
+        assert_eq!(e, "\"cq\" must be an absolute path, not rel\\npath");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_and_device_paths_are_refused() {
+        let f = Fixture::new();
+        for bad in [
+            r"\\server\share\codex.exe",
+            r"\\?\UNC\server\share\codex.exe",
+            r"\\.\C:\codex.exe",
+            r"\\.\pipe\codex",
+        ] {
+            let e = f.error_after(|v| v["watchers"][0]["bin"] = json!(bad));
+            assert_eq!(
+                e,
+                format!(
+                    "watcher 'worker-a-codex': \"bin\" must be on a local drive (like C:/...), not a network or device path: {bad}"
+                )
+            );
+        }
+        let e = f.error_after(|v| v["cq"] = json!(r"\\server\share\cq.exe"));
+        assert!(e.starts_with("\"cq\" must be on a local drive"), "{e}");
+        let e = f.error_after(|v| v["watchers"][1]["cwd"] = json!(r"\\server\share\p"));
+        assert!(e.contains("\"cwd\" must be on a local drive"), "{e}");
+        // A verbatim drive path is a local drive.
+        let verbatim = format!(r"\\?\{}", f.codex.display());
+        let w = f.watcher_after(|v| v["watchers"][0]["bin"] = json!(verbatim));
+        assert_eq!(w.bin, PathBuf::from(verbatim));
     }
 
     fn os(args: &[&str]) -> Vec<OsString> {
