@@ -15,6 +15,13 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app config change check on Windows, 16 December 2026
+
+Tray app phase 1, slice S4 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The config change check (`tools/cq-tray/src/check.rs`) and a minimal Review panel (`tools/cq-tray/src/ui/review.rs`). Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.
+
+- `check.rs` unit tests, on temporary app folders made with `AppDir::resolve`: no config and no copy; the first config needs **Accept**; the same file is accepted; a changed `bin` and a changed `cq` show both full paths; an added and a removed entry; a layout-only change still needs **Accept**; a file changed between the check and **Accept** is not accepted; a config that fails the check cannot be accepted; **Revert** keeps `watchers.rejected.json` and leaves no temporary files; **Revert** without a copy is an error; a deleted config; an accepted config whose `bin` was removed.
+- Not checked live: the banner, the Review panel and its buttons. Nothing starts from the config yet (S8).
+
 ## Tray app config on Windows, 16 December 2026
 
 Tray app phase 1, slice S3 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). cq-tray's pure modules moved to a library (`tools/cq-tray/src/lib.rs`): the app folder and the `watchers.json` version 2 config. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.

@@ -1,8 +1,9 @@
 //! The app folder: where cq-tray keeps its files.
 //!
-//! `%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json` and
-//! `settings.json`; `%LOCALAPPDATA%\cq-tray` holds the log. `CQ_TRAY_DIR`
-//! replaces both with one folder, for tests and live checks on a test root.
+//! `%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json`,
+//! `watchers.rejected.json` and `settings.json`; `%LOCALAPPDATA%\cq-tray`
+//! holds the log. `CQ_TRAY_DIR` replaces both with one folder, for tests
+//! and live checks on a test root.
 //! It is never inside the queue root: the config names programs to run, and
 //! the queue root is not a trust boundary.
 
@@ -83,6 +84,12 @@ impl AppDir {
         self.config.join("accepted.json")
     }
 
+    /// Where **Revert** keeps the edited config that it replaced, so a hand
+    /// edit is never lost.
+    pub fn rejected(&self) -> PathBuf {
+        self.config.join("watchers.rejected.json")
+    }
+
     /// The app's own settings.
     pub fn settings(&self) -> PathBuf {
         self.config.join("settings.json")
@@ -161,6 +168,7 @@ mod tests {
         assert_eq!(dir.watchers(), t.path().join("watchers.json"));
         assert_eq!(dir.accepted(), t.path().join("accepted.json"));
         assert_eq!(dir.settings(), t.path().join("settings.json"));
+        assert_eq!(dir.rejected(), t.path().join("watchers.rejected.json"));
     }
 
     #[test]

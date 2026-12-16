@@ -3,4 +3,5 @@
 //! for now.
 
 pub mod appdir;
+pub mod check;
 pub mod config;

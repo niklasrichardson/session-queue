@@ -421,7 +421,7 @@ fn on_local_drive(path: &Path) -> bool {
 }
 
 /// `s` with control characters escaped, so an error stays one line.
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_control() {
@@ -434,7 +434,7 @@ fn one_line(s: &str) -> String {
 }
 
 /// A path for an error line. See `one_line`.
-fn shown_path(path: &Path) -> String {
+pub(crate) fn shown_path(path: &Path) -> String {
     one_line(&path.display().to_string())
 }
 

@@ -2,7 +2,7 @@
 
 The cq tray app (issue #63, design in [docs/design/tray-app.md](../../docs/design/tray-app.md), phase 1 plan in [docs/design/tray-app-phase1.md](../../docs/design/tray-app-phase1.md)). Windows only. Phase 1 is being built; this is not a release.
 
-It shows a tray icon with **Open**, **Test toast** and **Quit**, and a window that lists the watcher names in the queue root with their `cq status` state. It only reads the queue root (`CQ_ROOT`, or cq's default). It never starts, stops or takes over a watcher yet.
+It shows a tray icon with **Open**, **Test toast** and **Quit**, and a window that lists the watcher names in the queue root with their `cq status` state. It only reads the queue root (`CQ_ROOT`, or cq's default). It writes only in the app folder, when you accept or revert a config change. It never starts, stops or takes over a watcher yet.
 
 ```bash
 cargo run -p cq-tray
@@ -13,15 +13,15 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 ## Layout
 
 - `src/lib.rs`: the pure modules, with no window, tray or process code. They build and test on every platform, so CI runs their tests on Linux and macOS too.
-- `src/main.rs`, `rows.rs`, `scan.rs`: the app, Windows only. Other platforms build a stub `main`.
+- `src/main.rs`, `rows.rs`, `scan.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`.
 
 ## App folder
 
-`%APPDATA%\cq-tray` holds `watchers.json`; `%LOCALAPPDATA%\cq-tray` will hold the log. `CQ_TRAY_DIR`, an absolute path, replaces both with one folder. Use it for tests and live checks, so the real app folder stays untouched.
+`%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json` and `watchers.rejected.json`; `%LOCALAPPDATA%\cq-tray` will hold the log. `CQ_TRAY_DIR`, an absolute path, replaces both with one folder. Use it for tests and live checks, so the real app folder stays untouched.
 
 ## Config
 
-`watchers.json` version 2 lists the watchers that the app will own. The window reads it once at start and shows one line: how many watchers it lists, "No watchers config yet", or the first error. Nothing starts from it yet.
+`watchers.json` version 2 lists the watchers that the app will own. The window reads it at start and each time it opens, and shows one line: how many watchers it lists, "No watchers config yet", the first error, or a banner when a change waits (see [Change check](#change-check)). Nothing starts from it yet.
 
 ```json
 {
@@ -58,3 +58,17 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 Any other field is an error. Broker fields (`broker`, `allow_from`, `exchange`, `sandbox_sid`) and `helpers` come in phase 2, and are refused with a line that says so. `notify` moved to `settings.json`. The script's `enabled` is `autostart` here.
 
 Each watcher runs as `cq watch --as NAME --to-codex ID --codex-bin BIN [--codex-prompt PROMPT] [--codex-resume]`, or `cq watch --as NAME --to-agy ID --agy-bin BIN [--agy-prompt PROMPT]`, with each argument passed separately, never through a shell. `--takeover` is never part of it.
+
+## Change check
+
+The config names programs to run, so the app starts nothing from a config that you have not accepted.
+
+- `accepted.json` is a copy of the config you last accepted. The app compares the SHA-256 of `watchers.json` with it.
+- If they differ, the window shows a banner with **Review**. The first config is a change too: nothing starts until you accept it once.
+- **Review** lists each added, removed and changed watcher, with the `cq`, `bin` and `cwd` paths in full. A change to spacing or order only still needs **Accept**.
+- **Accept** copies `watchers.json` to `accepted.json`, but only if the file is still the one shown and it passes the config check. If `watchers.json` was deleted, **Accept** removes `accepted.json`.
+- **Revert** first saves the current `watchers.json` as `watchers.rejected.json` (replacing an older one), then writes the accepted copy back. It needs an accepted copy.
+- Each write goes to a temporary file in the app folder, then a rename, so no reader sees half a file.
+- If the accepted config no longer passes the config check (for example, its `bin` was removed), the window shows the error.
+
+The hash is as writable as the config. This catches mistakes and careless agents, not a determined process.

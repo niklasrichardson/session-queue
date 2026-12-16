@@ -1,9 +1,10 @@
 //! cq-tray (issue #63), being built in phase 1: a tray icon with a menu, a
 //! window that lists the names with a member record and their `cq status`
-//! state, the state of the watchers config, and one test toast. It only
-//! reads the queue root, through the `cq` library, and the config; it never
-//! starts, stops or takes over a watcher yet. The pure modules are in the
-//! library (`lib.rs`).
+//! state, the state of the watchers config with its change check and
+//! Review panel, and one test toast. It only reads the queue root, through
+//! the `cq` library. It writes only in the app folder, when the owner
+//! accepts or reverts a config change. It never starts, stops or takes over
+//! a watcher yet. The pure modules are in the library (`lib.rs`).
 
 // No console window in a release build.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -12,6 +13,8 @@
 mod rows;
 #[cfg(windows)]
 mod scan;
+#[cfg(windows)]
+mod ui;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
@@ -31,10 +34,10 @@ mod tray {
     use std::time::{Duration, Instant};
 
     use crate::scan::{self, Reader, Scan, ScanFn};
+    use crate::ui::review::Review;
     use cq::Root;
     use cq::status::State;
     use cq_tray::appdir::AppDir;
-    use cq_tray::config;
     use eframe::egui;
     use tauri_winrt_notification::Toast;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -72,9 +75,9 @@ mod tray {
         quitting: bool,
         /// The result of the last test toast.
         toast: Option<String>,
-        /// One line about the watchers config, read once at start, or why
-        /// it could not be read.
-        config: Result<String, String>,
+        /// The watchers config and its change check, read at start, when
+        /// the window opens and on **Review**.
+        review: Review,
     }
 
     pub fn run() -> eframe::Result {
@@ -140,7 +143,7 @@ mod tray {
 
             // The root is chosen once, here; each scan takes it as given.
             let root = Root::from_env();
-            let config = config_line(root.as_ref().ok().map(Root::path));
+            let review = Review::new(app_dir(root.as_ref().ok().map(Root::path)));
             let scan: ScanFn = match root {
                 Ok(root) => Arc::new(move || scan::scan(&root)),
                 Err(e) => {
@@ -164,7 +167,7 @@ mod tray {
                 read_at: None,
                 quitting: false,
                 toast: None,
-                config,
+                review,
             })
         }
 
@@ -196,6 +199,7 @@ mod tray {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         self.read_at = None;
+                        self.review.recheck();
                     }
                     Ask::Toast => self.show_toast(),
                     Ask::Quit => {
@@ -230,11 +234,12 @@ mod tray {
                         ui.label(t);
                     }
                 });
-                match &self.config {
-                    Ok(line) => ui.label(line),
-                    Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
-                };
+                self.review.banner(ui);
                 ui.separator();
+                if self.review.is_open() {
+                    self.review.panel(ui);
+                    return;
+                }
                 ui.heading("Names with a member record");
                 ui.label("A watcher without a member record is not listed.");
                 if let Some(e) = self.reader.error() {
@@ -296,22 +301,14 @@ mod tray {
         }
     }
 
-    /// Read the config once and say what it holds. Nothing starts from it
-    /// yet. `root` is the queue root, when it is known: the app folder must
-    /// be outside it.
-    fn config_line(root: Option<&std::path::Path>) -> Result<String, String> {
+    /// The app folder. `root` is the queue root, when it is known: the app
+    /// folder must be outside it.
+    fn app_dir(root: Option<&std::path::Path>) -> Result<AppDir, String> {
         let dir = AppDir::from_env()?;
         if let Some(root) = root {
             dir.check_outside(root)?;
         }
-        let path = dir.watchers();
-        Ok(match config::load(&path, dir.config_dir())? {
-            None => format!("No watchers config yet: {}", path.display()),
-            Some(c) => match c.watchers.len() {
-                1 => format!("Config: 1 watcher in {}", path.display()),
-                n => format!("Config: {n} watchers in {}", path.display()),
-            },
-        })
+        Ok(dir)
     }
 
     fn colour(state: State) -> egui::Color32 {

@@ -646,6 +646,7 @@ dependencies = [
  "cq",
  "eframe",
  "serde_json",
+ "sha2",
  "tauri-winrt-notification",
  "tempfile",
  "tray-icon",
