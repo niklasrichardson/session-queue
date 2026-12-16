@@ -15,6 +15,16 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app process supervisor on Windows, 16 December 2026
+
+Tray app phase 1, slice S7 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The process supervisor (`tools/cq-tray/src/supervisor.rs`), `cq::platform::spawn_watcher`, `send_break` and `single_instance`, and the `cq-tray --send-break PID` helper. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`. No test runs `cq watch`; `cmd.exe`, `ping.exe` and the test binary stand in for it.
+
+- `supervisor.rs` unit tests: the command (the `cq` path, the arguments, `CQ_ROOT`, the folder, the session variables removed, `--takeover` only when asked); only lines that start with `cq` are kept; the last 50 lines; the log rotates at its limit, also a full log from a run before; one single-instance name per folder, whatever its spelling.
+- `supervisor.rs` unit tests with real processes: an exit code comes back (`cmd.exe /c exit 9`); output is filtered and logged from stdout and stderr; the root, the folder and a removed session variable reach the child; dropping the watcher ends the child (the job closes); a failing helper ends the job at once; a watcher still running after the wait (short in the test, 70 s in the app) is ended; a stop after the exit does nothing; a missing program is an error.
+- `tests/send_break.rs`: a real stop. The supervisor runs the built `cq-tray --send-break PID`, which sends Ctrl+Break to a child that catches it as `cq watch` does. The child exits 0 and the job is not ended. The plan expected the console attach to fail under `cargo test`; it works.
+- `src/platform.rs` unit tests: a second `single_instance` gets `None` and wakes the first; `send_break` refuses group 0.
+- Not run live: a Ctrl+Break stop of a real `cq watch` writes a `watch-exits.log` line; an `agy` turn outlives a killed watcher; the helper from a release build (no console of its own); a second app start shows the first window.
+
 ## Tray app row model on Windows, 16 December 2026
 
 Tray app phase 1, slice S6 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The row model (`tools/cq-tray/src/model.rs`), which replaces `rows.rs`. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.

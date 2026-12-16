@@ -2,7 +2,9 @@
 
 The cq tray app (issue #63, design in [docs/design/tray-app.md](../../docs/design/tray-app.md), phase 1 plan in [docs/design/tray-app-phase1.md](../../docs/design/tray-app-phase1.md)). Windows only. Phase 1 is being built; this is not a release.
 
-It shows a tray icon with **Open**, **Test toast** and **Quit**, and a window that lists the watcher names in the queue root with their `cq status` state. It only reads the queue root (`CQ_ROOT`, or cq's default). It writes only in the app folder, when you accept or revert a config change. It never starts, stops or takes over a watcher yet.
+It shows a tray icon with **Open**, **Test toast** and **Quit**, and a window that lists the watcher names in the queue root with their `cq status` state. It only reads the queue root (`CQ_ROOT`, or cq's default). It writes only in the app folder, when you accept or revert a config change. It never starts, stops or takes over a watcher yet: the supervisor exists (see [Supervisor](#supervisor)), but the app does not use it until S8.
+
+One app runs per app folder. A second start shows the first one's window and exits.
 
 ```bash
 cargo run -p cq-tray
@@ -12,12 +14,12 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 
 ## Layout
 
-- `src/lib.rs`: the pure modules, with no window, tray or process code. They build and test on every platform, so CI runs their tests on Linux and macOS too.
+- `src/lib.rs`: the pure modules, with no window, tray or process code. They build and test on every platform, so CI runs their tests on Linux and macOS too. `supervisor.rs` is in the library too: its process code is Windows only; its command, line filter and log build everywhere.
 - `src/main.rs`, `scan.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`.
 
 ## App folder
 
-`%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json` and the `watchers.rejected-*.json` files; `%LOCALAPPDATA%\cq-tray` will hold the log. `CQ_TRAY_DIR`, an absolute path, replaces both with one folder. Use it for tests and live checks, so the real app folder stays untouched.
+`%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json` and the `watchers.rejected-*.json` files; `%LOCALAPPDATA%\cq-tray` holds the log, `cq-tray.log`. `CQ_TRAY_DIR`, an absolute path, replaces both with one folder. Use it for tests and live checks, so the real app folder stays untouched.
 
 ## Config
 
@@ -108,3 +110,13 @@ The hash is as writable as the config. This catches mistakes and careless agents
 - Only a row that this run saw go from running to stale can toast later (S12). A row already stale at the first scan never does.
 - If a scan comes more than 30 s later than expected (the PC slept), nothing turns stale for 90 s.
 - Each row has its exit lines from `watch-exits.log` and `.old`, newest first, at most 20. The log and the member records are read again only when their size or modification time changes.
+
+## Supervisor
+
+`src/supervisor.rs` starts and stops the watchers that the app owns (Windows only). The app does not use it yet (S8 does).
+
+- **Start:** the absolute `cq` path and the entry's arguments, never a shell line. `CQ_ROOT` is set to the root the app reads. The session variables and the Claude Code inbox variables are removed, so a watcher is never recorded as the terminal session that started the app. The working folder is the entry's `cwd`.
+- **Job:** `cq::platform::spawn_watcher` starts the watcher suspended, puts it in its own job, then lets it run. The job ends the watcher when the app ends, also on a crash. Processes that the watcher starts (`agy` turns, `codex queue` calls) are not in the job and run on.
+- **Output:** stdout and stderr are always read, so a watcher never blocks on a full pipe. Lines that start with `cq` are kept: the last 50 per watcher in memory, and all in `cq-tray.log` (`TIME NAME PID TEXT`, rotated at 1 MB to `cq-tray.log.old`). Other lines are dropped. The log also says when a watcher started and ended, and why the app ended a job.
+- **Stop:** the helper `cq-tray --send-break PID` attaches to the watcher's console and sends it Ctrl+Break (never to group 0), so the watcher writes its exit line. One helper runs at a time. If the helper fails, or the watcher still runs 70 s later, the app ends the job.
+- **Single instance:** a named mutex `Local\cq-tray-HASH`, where HASH comes from the app folder, so a test instance with its own `CQ_TRAY_DIR` never clashes with the live app.

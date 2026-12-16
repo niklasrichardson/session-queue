@@ -5,6 +5,11 @@
 //! the `cq` library. It writes only in the app folder, when the owner
 //! accepts or reverts a config change. It never starts, stops or takes over
 //! a watcher yet. The pure modules are in the library (`lib.rs`).
+//!
+//! One app runs per app folder (a named mutex); a second start shows the
+//! first one's window and exits. `cq-tray --send-break PID` is the stop
+//! helper of the supervisor (`supervisor.rs`): it sends Ctrl+Break to the
+//! watcher PID and exits, with no window.
 
 // No console window in a release build.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -16,7 +21,43 @@ mod ui;
 
 #[cfg(windows)]
 fn main() -> eframe::Result {
-    tray::run()
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--send-break") {
+        std::process::exit(send_break(&args[1..]));
+    }
+    // With no app folder there is nothing to start; the window shows why.
+    // If the mutex cannot be made, the app runs anyway: cq's own lock
+    // still stops a second watcher for a name.
+    let instance = match cq_tray::appdir::AppDir::from_env().map(|dir| {
+        cq::platform::single_instance(&cq_tray::supervisor::instance_name(dir.config_dir()))
+    }) {
+        Ok(Ok(Some(instance))) => Some(instance),
+        // The first instance shows its window.
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(_)) | Err(_) => None,
+    };
+    tray::run(instance)
+}
+
+/// `cq-tray --send-break PID`: exit 0 once Ctrl+Break is sent, 1 if it
+/// could not be sent, 2 for wrong arguments.
+#[cfg(windows)]
+fn send_break(args: &[std::ffi::OsString]) -> i32 {
+    let pid = match args {
+        [pid] => pid.to_str().and_then(|p| p.parse::<u32>().ok()),
+        _ => None,
+    };
+    let Some(pid) = pid.filter(|&p| p != 0) else {
+        eprintln!("usage: cq-tray --send-break PID");
+        return 2;
+    };
+    match cq::platform::send_break(pid) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("cq-tray: could not send Ctrl+Break to {pid}: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -34,6 +75,7 @@ mod tray {
     use crate::scan::{self, Reader, ScanFn};
     use crate::ui::review::Review;
     use cq::Root;
+    use cq::platform::Instance;
     use cq::status;
     use cq_tray::appdir::AppDir;
     use cq_tray::model::{self, Files, Listing, Model, State};
@@ -80,9 +122,11 @@ mod tray {
         /// the window opens, on **Review**, and when a file changes (checked
         /// with each refresh).
         review: Review,
+        /// Held for the app's life: one app per app folder.
+        _instance: Option<Arc<Instance>>,
     }
 
-    pub fn run() -> eframe::Result {
+    pub fn run(instance: Option<Instance>) -> eframe::Result {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("cq")
@@ -92,14 +136,17 @@ mod tray {
         eframe::run_native(
             "cq-tray",
             options,
-            Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)?))),
+            Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, instance)?))),
         )
     }
 
     impl App {
         /// Build the tray icon on the event loop's thread, which runs the
         /// Win32 message loop the icon needs.
-        fn new(ctx: &egui::Context) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        fn new(
+            ctx: &egui::Context,
+            instance: Option<Instance>,
+        ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
             let open = MenuItem::new("Open", true, None);
             let toast = MenuItem::new("Test toast", true, None);
             let quit = MenuItem::new("Quit", true, None);
@@ -130,6 +177,17 @@ mod tray {
                 let _ = menu_tx.send(ask);
                 menu_ctx.request_repaint();
             }));
+            // A second start asks this app to show its window.
+            let instance = instance.map(Arc::new);
+            if let Some(instance) = instance.clone() {
+                let (open_tx, open_ctx) = (tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    while instance.wait_open(None) {
+                        let _ = open_tx.send(Ask::Open);
+                        open_ctx.request_repaint();
+                    }
+                });
+            }
             let icon_ctx = ctx.clone();
             TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
                 if let TrayIconEvent::Click {
@@ -177,6 +235,7 @@ mod tray {
                 quitting: false,
                 toast: None,
                 review,
+                _instance: instance,
             })
         }
 
