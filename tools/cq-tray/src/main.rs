@@ -1,8 +1,9 @@
-//! cq-tray, phase 0 spike (issue #63): a tray icon with a menu, a window
-//! that lists the names with a member record and their `cq status` state,
-//! and one test toast. It proves that the tray, the egui window loop and a
-//! toast work together on Windows. It only reads the queue root, through the `cq`
-//! library; it never starts, stops or takes over a watcher.
+//! cq-tray (issue #63), being built in phase 1: a tray icon with a menu, a
+//! window that lists the names with a member record and their `cq status`
+//! state, the state of the watchers config, and one test toast. It only
+//! reads the queue root, through the `cq` library, and the config; it never
+//! starts, stops or takes over a watcher yet. The pure modules are in the
+//! library (`lib.rs`).
 
 // No console window in a release build.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -32,6 +33,8 @@ mod tray {
     use crate::scan::{self, Reader, Scan, ScanFn};
     use cq::Root;
     use cq::status::State;
+    use cq_tray::appdir::AppDir;
+    use cq_tray::config;
     use eframe::egui;
     use tauri_winrt_notification::Toast;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -69,6 +72,9 @@ mod tray {
         quitting: bool,
         /// The result of the last test toast.
         toast: Option<String>,
+        /// One line about the watchers config, read once at start, or why
+        /// it could not be read.
+        config: Result<String, String>,
     }
 
     pub fn run() -> eframe::Result {
@@ -156,6 +162,7 @@ mod tray {
                 read_at: None,
                 quitting: false,
                 toast: None,
+                config: config_line(),
             })
         }
 
@@ -221,6 +228,10 @@ mod tray {
                         ui.label(t);
                     }
                 });
+                match &self.config {
+                    Ok(line) => ui.label(line),
+                    Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
+                };
                 ui.separator();
                 ui.heading("Names with a member record");
                 ui.label("A watcher without a member record is not listed.");
@@ -281,6 +292,20 @@ mod tray {
                 }
             });
         }
+    }
+
+    /// Read the config once and say what it holds. Nothing starts from it
+    /// yet.
+    fn config_line() -> Result<String, String> {
+        let dir = AppDir::from_env()?;
+        let path = dir.watchers();
+        Ok(match config::load(&path, dir.config_dir())? {
+            None => format!("No watchers config yet: {}", path.display()),
+            Some(c) => match c.watchers.len() {
+                1 => format!("Config: 1 watcher in {}", path.display()),
+                n => format!("Config: {n} watchers in {}", path.display()),
+            },
+        })
     }
 
     fn colour(state: State) -> egui::Color32 {

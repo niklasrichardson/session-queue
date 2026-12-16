@@ -645,6 +645,7 @@ version = "0.0.0"
 dependencies = [
  "cq",
  "eframe",
+ "serde_json",
  "tauri-winrt-notification",
  "tempfile",
  "tray-icon",

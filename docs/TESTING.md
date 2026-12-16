@@ -15,6 +15,14 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app config on Windows, 16 December 2026
+
+Tray app phase 1, slice S3 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). cq-tray's pure modules moved to a library (`tools/cq-tray/src/lib.rs`): the app folder and the `watchers.json` version 2 config. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`.
+
+- `tools/cq-tray/src/config.rs`: a unit test for each config rule, on temporary folders, and the exact `cq watch` arguments for each mode. A missing file is "no config"; each error is one line that names the field.
+- `tools/cq-tray/src/appdir.rs`: `CQ_TRAY_DIR` replaces both folders; `APPDATA` and `LOCALAPPDATA` get a `cq-tray` folder; relative or missing values are errors. The tests pass the values in; they never read the real variables.
+- Not checked: the library on Linux and macOS (CI runs it there). The window's config line is not checked live.
+
 ## Shared colour roles on Windows, 16 December 2026
 
 Tray app phase 1, slice S2 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). cq-top's theme colours moved to `src/theme.rs`. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray` and `-p cq-top`.
