@@ -1,6 +1,7 @@
 //! cq-tray (issue #63), being built in phase 1: a tray icon with a menu, a
 //! main window (a header, banners, a toolbar, the watcher table and a
 //! legend; `ui/list.rs` draws it, `cq_tray::list` holds its rules), the
+//! detail panel of the selected row (`ui/detail.rs`, `cq_tray::detail`), the
 //! state of the watchers config with its change check and Review panel,
 //! and one test toast. It starts, stops and restarts the watchers of the accepted
 //! config (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this
@@ -85,6 +86,7 @@ mod tray {
 
     use crate::scan::{self, Reader, ScanFn};
     use crate::session;
+    use crate::ui::detail::{self as detail_view, Act, Detail};
     use crate::ui::list::{self as view, Clicked, Look, Press};
     use crate::ui::review::Review;
     use cq::Root;
@@ -92,6 +94,7 @@ mod tray {
     use cq::status;
     use cq::theme::Role;
     use cq_tray::appdir::AppDir;
+    use cq_tray::detail;
     use cq_tray::list::{self, Filter};
     use cq_tray::model::{self, Files, Listing, Model};
     use cq_tray::owned::{Command, Owned};
@@ -169,6 +172,8 @@ mod tray {
         starter: Option<Starter>,
         /// The owned watchers that run, by name.
         procs: HashMap<String, Running>,
+        /// The kept `cq` lines of each owned watcher's last run that ended.
+        outputs: HashMap<String, Vec<String>>,
         /// How each owned watcher ended, from the supervisor.
         exits: Receiver<Event>,
         session: Arc<SessionFlag>,
@@ -182,12 +187,12 @@ mod tray {
         root_path: String,
         /// The rows the list shows.
         filter: Filter,
-        /// The row clicked last; the detail panel (S10) shows it.
+        /// The row clicked last; the detail panel shows it until closed.
         selected: Option<String>,
-        /// Why **Open config folder** failed.
+        /// Why **Open config folder** or **Open log folder** failed.
         open_error: Option<String>,
-        /// **Open config folder** runs on its own thread; its error, if
-        /// any, comes back here.
+        /// **Open config folder** and **Open log folder** run on their own
+        /// thread; its error, if any, comes back here.
         opening: Option<Receiver<Option<String>>>,
         /// Held for the app's life: one app per app folder.
         _instance: Option<Arc<Instance>>,
@@ -197,7 +202,7 @@ mod tray {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("cq")
-                .with_inner_size([720.0, 420.0]),
+                .with_inner_size([1120.0, 560.0]),
             ..Default::default()
         };
         eframe::run_native(
@@ -384,6 +389,7 @@ mod tray {
                 owned: Owned::new(),
                 starter,
                 procs: HashMap::new(),
+                outputs: HashMap::new(),
                 exits,
                 session,
                 ending: false,
@@ -514,18 +520,30 @@ mod tray {
             self.run(commands, now);
         }
 
-        /// **Open config folder**: the app folder in Explorer, made first
-        /// if it is not there yet. Both run on a short-lived thread, so a
-        /// slow drive never blocks the window; a click while one runs does
-        /// nothing.
+        /// **Open config folder**: the app folder in Explorer.
         fn open_config_folder(&mut self, ctx: &egui::Context) {
-            let Some(dir) = self.review.dir() else {
-                return;
-            };
+            if let Some(dir) = self.review.dir() {
+                let path = dir.config_dir().to_owned();
+                self.open_folder(ctx, path, "the config folder");
+            }
+        }
+
+        /// **Open log folder**: the folder of `cq-tray.log` in Explorer.
+        fn open_log_folder(&mut self, ctx: &egui::Context) {
+            if let Some(dir) = self.review.dir() {
+                let path = dir.log_dir().to_owned();
+                self.open_folder(ctx, path, "the log folder");
+            }
+        }
+
+        /// Show `path` in Explorer, made first if it is not there yet.
+        /// Both run on a short-lived thread, so a slow drive never blocks
+        /// the window; a click while one runs does nothing. `what` names
+        /// the folder in an error.
+        fn open_folder(&mut self, ctx: &egui::Context, path: std::path::PathBuf, what: &str) {
             if self.opening.is_some() {
                 return;
             }
-            let path = dir.config_dir().to_owned();
             let explorer = explorer_path(std::env::var_os("SystemRoot"));
             let (tx, rx) = mpsc::channel();
             let ctx = ctx.clone();
@@ -549,7 +567,7 @@ mod tray {
                     self.open_error = None;
                     self.opening = Some(rx);
                 }
-                Err(e) => self.open_error = Some(format!("Cannot open the config folder: {e}")),
+                Err(e) => self.open_error = Some(format!("Cannot open {what}: {e}")),
             }
         }
 
@@ -613,8 +631,10 @@ mod tray {
                     .procs
                     .get(&event.name)
                     .is_some_and(|r| r.pid() == event.pid)
+                    && let Some(running) = self.procs.remove(&event.name)
                 {
-                    self.procs.remove(&event.name);
+                    // The lines are all in: the exit comes after the drain.
+                    self.outputs.insert(event.name.clone(), running.lines());
                 }
                 let commands = self.owned.exited(&event.name, event.pid, event.exit, now);
                 self.run(commands, now);
@@ -676,6 +696,7 @@ mod tray {
             let mut confirmed: Option<bool> = None;
             let mut start_all = false;
             let mut open_folder = false;
+            let mut act: Option<Act> = None;
 
             egui::Panel::top("header").show(ui, |ui| {
                 ui.add_space(4.0);
@@ -690,6 +711,33 @@ mod tray {
                 }
                 ui.add_space(2.0);
             });
+            // The detail of the selected row, while the Review panel is
+            // closed and the row is in the last scan.
+            let selected = match (&self.rows, &self.selected) {
+                (Some(Ok(listing)), Some(name)) if !self.review.is_open() => {
+                    listing.rows.iter().find(|r| &r.name == name)
+                }
+                _ => None,
+            };
+            if let Some(row) = selected {
+                let live = self.procs.get(&row.name).map(Running::lines);
+                let before = self.outputs.get(&row.name).map(Vec::as_slice);
+                let d = Detail {
+                    row,
+                    state: list::state_now(row, self.owned.state(&row.name)),
+                    owned: &self.owned,
+                    confirming: self.confirm.is_some(),
+                    output: detail::last_output(live, before),
+                    log_folder: self.review.dir().is_some(),
+                };
+                egui::Panel::right("detail")
+                    .resizable(true)
+                    .default_size(460.0)
+                    .min_size(320.0)
+                    .show(ui, |ui| {
+                        act = detail_view::panel(ui, &look, &d, now);
+                    });
+            }
             egui::CentralPanel::default_margins().show(ui, |ui| {
                 // Banners, top to bottom: Quit's progress, PAUSE, the
                 // config error, a config change, then the app's errors.
@@ -818,6 +866,16 @@ mod tray {
             match clicked {
                 Some(Clicked::Select(name)) => self.selected = Some(name),
                 Some(Clicked::Press(name, press)) => self.press(&name, press, now),
+                None => {}
+            }
+            match act {
+                Some(Act::Press(press)) => {
+                    if let Some(name) = self.selected.clone() {
+                        self.press(&name, press, now);
+                    }
+                }
+                Some(Act::OpenLogFolder) => self.open_log_folder(&ui.ctx().clone()),
+                Some(Act::Close) => self.selected = None,
                 None => {}
             }
         }

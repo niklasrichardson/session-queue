@@ -1,7 +1,7 @@
 //! The main window's parts (wireframe 2): the header, the banners, the
 //! toolbar, the watcher table and the legend. The rules (filter, order,
 //! cell words, colour roles, empty states) are in `cq_tray::list`; this
-//! only draws them. The detail panel is S10.
+//! only draws them. The detail panel is in `detail.rs`.
 
 use cq::theme::{self, Ink, Palette, Rgb, Role};
 use cq_tray::list::{self, Empty, Filter, Shown};
@@ -247,7 +247,7 @@ fn hover(row: &cq_tray::model::Row, owned: &Owned) -> String {
 }
 
 /// An owned row's buttons; the one pressed, if any.
-fn buttons(ui: &mut egui::Ui, on: Buttons) -> Option<Press> {
+pub fn buttons(ui: &mut egui::Ui, on: Buttons) -> Option<Press> {
     let mut pressed = None;
     ui.horizontal(|ui| {
         if ui

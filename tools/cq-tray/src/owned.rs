@@ -26,8 +26,8 @@
 //! - **Sign-out or shutdown** (Q7 (a)): nothing starts, and the exits are
 //!   neither failures nor notices, until the session resumes.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::check::Check;
@@ -70,6 +70,18 @@ pub struct Buttons {
     pub take_over: bool,
 }
 
+/// An exit of an owned watcher that this run saw, for the detail's
+/// "Recent exits": the app's action is the policy's state just after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seen {
+    pub pid: u32,
+    pub code: Option<i32>,
+    /// The policy's state just after the exit, before any start.
+    pub state: State,
+    /// When the app handled the exit.
+    pub at: Instant,
+}
+
 #[derive(Debug)]
 struct Entry {
     watcher: Watcher,
@@ -93,6 +105,8 @@ struct Entry {
     notice: Option<Notice>,
     /// Why the last start failed, until the next start.
     start_error: Option<String>,
+    /// The exits this run saw, newest first, at most `model::EXITS_KEPT`.
+    seen: VecDeque<Seen>,
 }
 
 impl Entry {
@@ -107,6 +121,7 @@ impl Entry {
             killed: false,
             notice: None,
             start_error: None,
+            seen: VecDeque::new(),
         }
     }
 
@@ -310,8 +325,16 @@ impl Owned {
             return Vec::new();
         }
         e.pid = None;
+        let code = exit.code;
         let step = e.policy.exited(exit, now);
         e.notice = step.notice.or(e.notice);
+        e.seen.push_front(Seen {
+            pid,
+            code,
+            state: e.policy.state(),
+            at: now,
+        });
+        e.seen.truncate(model::EXITS_KEPT);
         if e.removed {
             self.entries.remove(name);
         }
@@ -627,6 +650,23 @@ impl Owned {
     /// The mode of `name`.
     pub fn mode(&self, name: &str) -> Option<Mode> {
         self.entries.get(name).map(|e| e.watcher.mode)
+    }
+
+    /// The entry of `name` that the app runs, for the detail panel.
+    pub fn watcher(&self, name: &str) -> Option<&Watcher> {
+        self.entries.get(name).map(|e| &e.watcher)
+    }
+
+    /// The `cq` path of the accepted copy that the entries follow.
+    pub fn cq(&self) -> Option<&Path> {
+        self.config.as_ref().map(|c| c.cq.as_path())
+    }
+
+    /// The exits of `name` that this run saw, newest first.
+    pub fn seen(&self, name: &str) -> Vec<Seen> {
+        self.entries
+            .get(name)
+            .map_or_else(Vec::new, |e| e.seen.iter().copied().collect())
     }
 }
 
@@ -1219,6 +1259,47 @@ mod tests {
         start_all(&mut o, &out, 10, now);
         assert!(o.exited("a", 99, code(9), now).is_empty());
         assert!(matches!(o.state("a"), Some(State::Running { .. })));
+        assert!(o.seen("a").is_empty());
+    }
+
+    #[test]
+    fn each_exit_keeps_the_state_just_after_it_newest_first() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", true)]);
+        let out = o.set_check(Some(Check::Accepted(c.clone())), now);
+        start_all(&mut o, &out, 10, now);
+        assert!(o.exited("a", 10, code(9), now + secs(1)).is_empty());
+        let first = Seen {
+            pid: 10,
+            code: Some(9),
+            state: State::Backoff {
+                at: now + secs(1) + policy::BACKOFF[0],
+            },
+            at: now + secs(1),
+        };
+        assert_eq!(o.seen("a"), [first]);
+        // The retry starts it; the next exit is the second failure.
+        let t = now + secs(6);
+        let out = o.tick(t);
+        start_all(&mut o, &out, 11, t);
+        o.exited("a", 11, code(64), t);
+        let seen = o.seen("a");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].pid, 11);
+        assert_eq!(seen[0].state, State::Stopped(Reason::Error));
+        assert_eq!(seen[1], first);
+        // At most `EXITS_KEPT`.
+        for i in 0..model::EXITS_KEPT as u32 + 3 {
+            o.start("a", t);
+            o.started("a", 100 + i, t);
+            o.exited("a", 100 + i, code(64), t);
+        }
+        assert_eq!(o.seen("a").len(), model::EXITS_KEPT);
+        assert_eq!(o.seen("a")[0].pid, 100 + model::EXITS_KEPT as u32 + 2);
+        assert!(o.seen("b").is_empty());
+        assert_eq!(o.watcher("a"), Some(&c.watchers[0]));
+        assert_eq!(o.cq(), Some(Path::new("C:/bin/cq.exe")));
     }
 
     #[test]
