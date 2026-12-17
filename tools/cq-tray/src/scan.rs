@@ -33,7 +33,7 @@ pub const RESTART_GAP: Duration = Duration::from_secs(60);
 pub fn scan(root: &Root, files: &mut Files, extra: &[String]) -> Scan {
     if !root.ready() {
         return Err(format!(
-            "The queue root {} is missing or not initialised; run `cq init` first.",
+            "Queue root {} not found. Run `cq init` or set `CQ_ROOT`.",
             root.path().display()
         ));
     }
@@ -319,7 +319,11 @@ mod tests {
         let root = Root::at(dir.path().to_path_buf());
         let mut files = Files::default();
         let err = scan(&root, &mut files, &[]).err().unwrap();
-        assert!(err.contains("missing or not initialised"), "{err}");
+        assert!(
+            err.starts_with("Queue root ")
+                && err.ends_with("not found. Run `cq init` or set `CQ_ROOT`."),
+            "{err}"
+        );
         root.init().unwrap();
         assert!(scan(&root, &mut files, &[]).is_ok());
     }

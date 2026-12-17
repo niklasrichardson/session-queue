@@ -167,6 +167,8 @@ pub struct Facts {
     /// Entries in `members/` that are not a readable record. The window
     /// says how many, or a short list looks complete.
     pub unreadable: usize,
+    /// The queue's `PAUSE` file exists.
+    pub paused: bool,
 }
 
 /// The size and modification time of a file; `None` if it cannot be read.
@@ -222,7 +224,11 @@ impl Files {
                 (name.to_owned(), facts)
             })
             .collect();
-        Ok(Facts { names, unreadable })
+        Ok(Facts {
+            names,
+            unreadable,
+            paused: root.pause().exists(),
+        })
     }
 
     /// The member records by name (the first key that names it), and the
@@ -378,6 +384,8 @@ pub struct Listing {
     /// In the resume grace after a clock jump: nothing turns stale, and
     /// nothing may toast.
     pub resume_grace: bool,
+    /// The queue's `PAUSE` file exists.
+    pub paused: bool,
 }
 
 /// The model's settings.
@@ -508,6 +516,7 @@ impl Model {
             rows,
             unreadable: facts.unreadable,
             resume_grace: grace,
+            paused: facts.paused,
         }
     }
 }
@@ -608,6 +617,23 @@ mod tests {
         assert_eq!(cfg.member, None);
         assert_eq!(cfg.status.state, status::State::Stopped);
         assert_eq!((cfg.pid, cfg.beat, cfg.outdated), (None, None, false));
+    }
+
+    #[test]
+    fn pause_is_read_and_passed_to_the_listing() {
+        let (_dir, root) = temp_queue();
+        let mut files = Files::default();
+        let mut model = Model::new(Options {
+            interval: Duration::from_secs(2),
+            stale_after: STALE_AFTER,
+        });
+        let facts = files.read(&root, &[]).unwrap();
+        assert!(!facts.paused);
+        assert!(!model.update(&facts, &[], Timestamp::UNIX_EPOCH).paused);
+        fs::write(root.pause(), "").unwrap();
+        let facts = files.read(&root, &[]).unwrap();
+        assert!(facts.paused);
+        assert!(model.update(&facts, &[], Timestamp::UNIX_EPOCH).paused);
     }
 
     #[test]
@@ -820,6 +846,7 @@ mod tests {
         Facts {
             names: list.into_iter().map(|(n, f)| (n.to_owned(), f)).collect(),
             unreadable: 0,
+            paused: false,
         }
     }
 

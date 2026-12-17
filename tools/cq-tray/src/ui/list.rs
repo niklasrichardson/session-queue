@@ -1,0 +1,286 @@
+//! The main window's parts (wireframe 2): the header, the banners, the
+//! toolbar, the watcher table and the legend. The rules (filter, order,
+//! cell words, colour roles, empty states) are in `cq_tray::list`; this
+//! only draws them. The detail panel is S10.
+
+use cq::theme::{self, Ink, Palette, Rgb, Role};
+use cq_tray::list::{self, Empty, Filter, Shown};
+use cq_tray::model::Owner;
+use cq_tray::owned::{Buttons, Owned};
+use eframe::egui::{self, Color32, RichText};
+
+/// A button the owner pressed on an owned row.
+pub enum Press {
+    Start,
+    Stop,
+    Restart,
+    /// Asks "Stop the other watcher for NAME?" first.
+    TakeOver,
+}
+
+/// What the owner did in the table.
+pub enum Clicked {
+    /// A click on a row's name: it becomes the selected row.
+    Select(String),
+    Press(String, Press),
+}
+
+/// The theme's roles as the window's colours. Classic until S13 adds the
+/// theme setting; classic follows the window's light or dark look (owner
+/// decision Q1 (a)).
+pub struct Look {
+    palette: Palette,
+    /// The window's own text and background colours, which a theme's
+    /// `Default` stands for.
+    fg: Rgb,
+    bg: Rgb,
+}
+
+impl Look {
+    pub fn new(visuals: &egui::Visuals) -> Look {
+        Look {
+            palette: theme::CLASSIC.resolve(visuals.dark_mode),
+            fg: rgb(visuals.text_color()),
+            bg: rgb(visuals.panel_fill),
+        }
+    }
+
+    pub fn ink(&self, role: Role) -> Ink {
+        self.palette.paint(role).ink(self.fg, self.bg)
+    }
+
+    /// `text` in the role's colours.
+    pub fn text(&self, text: impl Into<String>, role: Role) -> RichText {
+        let ink = self.ink(role);
+        let mut t = RichText::new(text).color(color(ink.fg));
+        if let Some(bg) = ink.bg {
+            t = t.background_color(color(bg));
+        }
+        if ink.bold {
+            t = t.strong();
+        }
+        if ink.underline {
+            t = t.underline();
+        }
+        if ink.italic {
+            t = t.italics();
+        }
+        t
+    }
+}
+
+fn rgb(c: Color32) -> Rgb {
+    (c.r(), c.g(), c.b())
+}
+
+fn color((r, g, b): Rgb) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+/// "cq watchers", the root path and the versions; under it, the config
+/// line.
+pub fn header(ui: &mut egui::Ui, look: &Look, root: &str, config: &str) {
+    ui.horizontal(|ui| {
+        ui.heading("cq watchers");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(look.text(
+                format!(
+                    "cq-tray {} · cq {}",
+                    env!("CARGO_PKG_VERSION"),
+                    cq::record::VERSION
+                ),
+                Role::Dim,
+            ));
+        });
+    });
+    ui.label(look.text(format!("Root: {root}"), Role::Dim));
+    if !config.is_empty() {
+        ui.label(look.text(config, Role::Dim));
+    }
+}
+
+/// A banner: one line in the role's colour, in a frame, with an optional
+/// button. True if the button was clicked.
+pub fn banner(
+    ui: &mut egui::Ui,
+    look: &Look,
+    role: Role,
+    text: &str,
+    button: Option<&str>,
+) -> bool {
+    let mut clicked = false;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(look.text(text, role));
+            if let Some(b) = button {
+                clicked = ui.button(b).clicked();
+            }
+        });
+    });
+    clicked
+}
+
+/// The filter and **Start all auto-start**. True if that button was
+/// clicked.
+pub fn toolbar(ui: &mut egui::Ui, filter: &mut Filter, start_all: bool) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("filter")
+            .selected_text(format!("Filter: {}", filter.label()))
+            .show_ui(ui, |ui| {
+                for f in Filter::ALL {
+                    ui.selectable_value(filter, f, f.label());
+                }
+            });
+        clicked = ui
+            .add_enabled(start_all, egui::Button::new("Start all auto-start"))
+            .on_hover_text("Start each auto-start watcher of the config that is not running.")
+            .on_disabled_hover_text("No auto-start watcher can start now.")
+            .clicked();
+    });
+    clicked
+}
+
+/// The list area's state in place of the table. True if **Open config
+/// folder** was clicked.
+pub fn empty(ui: &mut egui::Ui, look: &Look, empty: &Empty) -> bool {
+    let mut open = false;
+    ui.add_space(8.0);
+    match empty {
+        Empty::Error(e) => {
+            ui.label(look.text(e, Role::Bad));
+        }
+        Empty::NoConfig => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(empty.text());
+                open = ui.button("Open config folder").clicked();
+            });
+        }
+        Empty::NoRows => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(empty.text());
+                ui.hyperlink_to("How to set up watchers", list::WATCHERS_DOC);
+            });
+        }
+        Empty::Reading | Empty::Filtered => {
+            ui.label(look.text(empty.text(), Role::Dim));
+        }
+    }
+    open
+}
+
+/// The table: Name, Kind, Owner, State, Heartbeat, Mode, Last exit,
+/// Actions. `confirming` is true while the **Take over** confirm is open.
+pub fn table(
+    ui: &mut egui::Ui,
+    look: &Look,
+    rows: &[Shown],
+    owned: &Owned,
+    confirming: bool,
+    selected: Option<&str>,
+) -> Option<Clicked> {
+    let mut clicked = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            egui::Grid::new("watchers")
+                .striped(true)
+                .spacing([16.0, 6.0])
+                .show(ui, |ui| {
+                    for title in [
+                        "Name",
+                        "Kind",
+                        "Owner",
+                        "State",
+                        "Heartbeat",
+                        "Mode",
+                        "Last exit",
+                        "Actions",
+                    ] {
+                        ui.label(RichText::new(title).strong());
+                    }
+                    ui.end_row();
+                    for s in rows {
+                        let row = s.row;
+                        if ui
+                            .selectable_label(selected == Some(row.name.as_str()), &row.name)
+                            .clicked()
+                        {
+                            clicked = Some(Clicked::Select(row.name.clone()));
+                        }
+                        ui.label(row.kind.as_str());
+                        ui.label(row.owner.as_str());
+                        let state = ui.label(look.text(s.state.as_str(), list::role(s.state)));
+                        let hover = hover(row, owned);
+                        if !hover.is_empty() {
+                            state.on_hover_text(hover);
+                        }
+                        ui.label(list::heartbeat(row.heartbeat_age));
+                        ui.label(RichText::new(row.mode.as_str()).monospace());
+                        ui.label(list::last_exit(row.last_exit(), cq::timefmt::local_hhmm));
+                        if row.owner == Owner::App && owned.contains(&row.name) {
+                            let on = list::row_buttons(owned.buttons(&row.name), confirming);
+                            if let Some(p) = buttons(ui, on) {
+                                clicked = Some(Clicked::Press(row.name.clone(), p));
+                            }
+                        } else {
+                            ui.label(look.text(list::hint(row.owner, s.state), Role::Dim));
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
+    clicked
+}
+
+/// The State cell's hover: why the last start failed, the last exit's
+/// `cq` line, or the `cq status` line.
+fn hover(row: &cq_tray::model::Row, owned: &Owned) -> String {
+    if let Some(e) = owned.start_error(&row.name) {
+        return format!("Could not start: {e}");
+    }
+    if let Some(line) = owned.last_exit(&row.name).and_then(|x| x.line.as_ref()) {
+        return line.clone();
+    }
+    row.line.clone()
+}
+
+/// An owned row's buttons; the one pressed, if any.
+fn buttons(ui: &mut egui::Ui, on: Buttons) -> Option<Press> {
+    let mut pressed = None;
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(on.start, egui::Button::new("Start"))
+            .clicked()
+        {
+            pressed = Some(Press::Start);
+        }
+        if ui.add_enabled(on.stop, egui::Button::new("Stop")).clicked() {
+            pressed = Some(Press::Stop);
+        }
+        if ui
+            .add_enabled(on.restart, egui::Button::new("Restart now"))
+            .clicked()
+        {
+            pressed = Some(Press::Restart);
+        }
+        if ui
+            .add_enabled(on.take_over, egui::Button::new("Take over"))
+            .on_hover_text("Stop the watcher that holds this name elsewhere, and start this one.")
+            .clicked()
+        {
+            pressed = Some(Press::TakeOver);
+        }
+    });
+    pressed
+}
+
+/// Each state's word in its colour.
+pub fn legend(ui: &mut egui::Ui, look: &Look) {
+    ui.horizontal_wrapped(|ui| {
+        for (word, role) in list::legend() {
+            ui.label(look.text(word, role));
+        }
+    });
+}

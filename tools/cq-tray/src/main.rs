@@ -1,7 +1,8 @@
 //! cq-tray (issue #63), being built in phase 1: a tray icon with a menu, a
-//! window that lists the watcher names with their state, the state of the
-//! watchers config with its change check and Review panel, and one test
-//! toast. It starts, stops and restarts the watchers of the accepted
+//! main window (a header, banners, a toolbar, the watcher table and a
+//! legend; `ui/list.rs` draws it, `cq_tray::list` holds its rules), the
+//! state of the watchers config with its change check and Review panel,
+//! and one test toast. It starts, stops and restarts the watchers of the accepted
 //! config (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this
 //! file only carries the decisions out. It reads the queue root through
 //! the `cq` library and writes nothing there. It writes in the app folder
@@ -84,13 +85,16 @@ mod tray {
 
     use crate::scan::{self, Reader, ScanFn};
     use crate::session;
+    use crate::ui::list::{self as view, Clicked, Look, Press};
     use crate::ui::review::Review;
     use cq::Root;
     use cq::platform::Instance;
     use cq::status;
+    use cq::theme::Role;
     use cq_tray::appdir::AppDir;
-    use cq_tray::model::{self, Files, Listing, Model, Owner, State};
-    use cq_tray::owned::{Buttons, Command, Owned};
+    use cq_tray::list::{self, Filter};
+    use cq_tray::model::{self, Files, Listing, Model};
+    use cq_tray::owned::{Command, Owned};
     use cq_tray::supervisor::{self, Event, Running, Supervisor};
     use eframe::egui;
     use tauri_winrt_notification::Toast;
@@ -114,15 +118,6 @@ mod tray {
         Open,
         Toast,
         Quit,
-    }
-
-    /// A button the owner pressed on an owned row.
-    enum Press {
-        Start,
-        Stop,
-        Restart,
-        /// Asks "Stop the other watcher for NAME?" first.
-        TakeOver,
     }
 
     /// The end of the Windows session, from the session window's thread.
@@ -183,6 +178,14 @@ mod tray {
         confirm: Option<String>,
         /// Errors that stop the app from guarding or starting watchers.
         errors: Vec<String>,
+        /// The queue root's path, for the header.
+        root_path: String,
+        /// The rows the list shows.
+        filter: Filter,
+        /// The row clicked last; the detail panel (S10) shows it.
+        selected: Option<String>,
+        /// Why **Open config folder** failed.
+        open_error: Option<String>,
         /// Held for the app's life: one app per app folder.
         _instance: Option<Arc<Instance>>,
     }
@@ -272,6 +275,10 @@ mod tray {
             // The root is chosen once, here; each scan and each watcher
             // takes it as given.
             let root = Root::from_env();
+            let root_path = match &root {
+                Ok(root) => root.path().display().to_string(),
+                Err(e) => format!("unknown ({e})"),
+            };
             let dir = app_dir(root.as_ref().ok().map(Root::path));
 
             // The supervisor's events wake the window.
@@ -379,6 +386,10 @@ mod tray {
                 ending: false,
                 confirm: None,
                 errors,
+                root_path,
+                filter: Filter::default(),
+                selected: None,
+                open_error: None,
                 _instance: instance,
             })
         }
@@ -499,6 +510,24 @@ mod tray {
             self.run(commands, now);
         }
 
+        /// **Open config folder**: the app folder in Explorer, made first
+        /// if it is not there yet.
+        fn open_config_folder(&mut self) {
+            let Some(dir) = self.review.dir() else {
+                return;
+            };
+            let path = dir.config_dir().to_owned();
+            let opened = std::fs::create_dir_all(&path).and_then(|()| {
+                std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()
+                    .map(drop)
+            });
+            self.open_error = opened
+                .err()
+                .map(|e| format!("Cannot open {}: {e}", path.display()));
+        }
+
         /// A button on an owned row.
         fn press(&mut self, name: &str, press: Press, now: Instant) {
             let commands = match press {
@@ -601,40 +630,80 @@ mod tray {
 
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let now = Instant::now();
-            let mut pressed: Option<(String, Press)> = None;
+            let look = Look::new(ui.visuals());
+            let mut clicked: Option<Clicked> = None;
             let mut confirmed: Option<bool> = None;
-            egui::CentralPanel::default_margins().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Test toast").clicked() {
-                        self.show_toast();
-                    }
-                    if let Some(t) = &self.toast {
-                        ui.label(t);
-                    }
-                });
-                for e in &self.errors {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+            let mut start_all = false;
+            let mut open_folder = false;
+
+            egui::Panel::top("header").show(ui, |ui| {
+                ui.add_space(4.0);
+                view::header(ui, &look, &self.root_path, &self.review.config_line());
+                ui.add_space(4.0);
+            });
+            egui::Panel::bottom("legend").show(ui, |ui| {
+                ui.add_space(4.0);
+                view::legend(ui, &look);
+                if let Some(t) = &self.toast {
+                    ui.label(look.text(t, Role::Dim));
                 }
+                ui.add_space(2.0);
+            });
+            egui::CentralPanel::default_margins().show(ui, |ui| {
+                // Banners, top to bottom: Quit's progress, PAUSE, the
+                // config error, a config change, then the app's errors.
                 if let Some((running, left)) = self.owned.quit_left(now) {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!(
-                            "Quitting: {running} owned watcher(s) still stopping. \
-                             Any still running in {} s is ended.",
-                            left.as_secs()
-                        ),
+                    let text = format!(
+                        "Quitting: {running} owned watcher(s) still stopping. \
+                         Any still running in {} s is ended.",
+                        left.as_secs()
+                    );
+                    view::banner(ui, &look, Role::Warn, &text, None);
+                }
+                if let Some(Ok(listing)) = &self.rows
+                    && listing.paused
+                {
+                    view::banner(
+                        ui,
+                        &look,
+                        cq::theme::Kind::Paused.role(),
+                        "PAUSE is on: the queue root has a PAUSE file, so watchers wake no session until it goes.",
+                        None,
                     );
                 }
-                self.review.banner(ui);
-                ui.separator();
+                self.review.error_banner(ui, &look);
+                self.review.change_banner(ui, &look);
+                for e in &self.errors {
+                    view::banner(ui, &look, Role::Bad, list::first_line(e), None);
+                }
+                if let Some(e) = self.reader.error() {
+                    view::banner(ui, &look, Role::Bad, list::first_line(e), None);
+                }
+                if let Some(Ok(listing)) = &self.rows
+                    && listing.unreadable > 0
+                {
+                    let n = listing.unreadable;
+                    let text = if n == 1 {
+                        "1 member record could not be read.".to_owned()
+                    } else {
+                        format!("{n} member records could not be read.")
+                    };
+                    view::banner(ui, &look, Role::Bad, &text, None);
+                }
+                if let Some(e) = &self.open_error {
+                    view::banner(ui, &look, Role::Bad, e, None);
+                }
                 if self.review.is_open() {
-                    self.review.panel(ui);
+                    ui.separator();
+                    self.review.panel(ui, &look);
                     return;
                 }
                 if let Some(name) = &self.confirm {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("Stop the other watcher for {name}?"));
+                            ui.label(
+                                look.text(format!("Stop the other watcher for {name}?"), Role::Warn),
+                            );
                             if ui.button("Take over").clicked() {
                                 confirmed = Some(true);
                             }
@@ -644,14 +713,11 @@ mod tray {
                         });
                     });
                 }
-                ui.heading("Watchers");
-                ui.label(
-                    "Owned watchers (owner app) and names with a member record. \
-                     The app starts and stops only its own.",
-                );
-                if let Some(e) = self.reader.error() {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
+                ui.add_space(4.0);
+                let can_start_all = !self.owned.autostart_ready().is_empty();
+                start_all = view::toolbar(ui, &mut self.filter, can_start_all);
+                ui.add_space(4.0);
+
                 // The rows are old while the reader has stopped and no scan
                 // has come back since: dim them and say when they were read.
                 let old = match (self.reader.error_at(), &self.rows_at) {
@@ -660,76 +726,36 @@ mod tray {
                     (None, _) => false,
                 };
                 if old && let Some((_, at)) = &self.rows_at {
-                    ui.label(format!("Last read {at}; these rows may be out of date."));
+                    ui.label(look.text(
+                        format!("Last read {at}; these rows may be out of date."),
+                        Role::Warn,
+                    ));
                 }
                 if old {
                     ui.multiply_opacity(0.5);
                 }
-                if let Some(Ok(listing)) = &self.rows
-                    && listing.unreadable > 0
-                {
-                    let n = listing.unreadable;
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        if n == 1 {
-                            "1 member record could not be read.".to_owned()
-                        } else {
-                            format!("{n} member records could not be read.")
-                        },
-                    );
-                }
-                match &self.rows {
+                let owned = &self.owned;
+                let shown = match &self.rows {
+                    Some(Ok(listing)) => list::shown(&listing.rows, self.filter, |n| owned.state(n)),
+                    _ => Vec::new(),
+                };
+                match list::empty(self.rows.as_ref(), self.review.no_config(), shown.len()) {
+                    Some(empty) => open_folder = view::empty(ui, &look, &empty),
                     None => {
-                        ui.label("Reading the queue root...");
-                    }
-                    Some(Err(e)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
-                    }
-                    Some(Ok(listing)) if listing.rows.is_empty() => {
-                        if listing.unreadable == 0 {
-                            ui.label("No watchers in the config and no member records.");
-                        }
-                    }
-                    Some(Ok(listing)) => {
-                        let rows = &listing.rows;
-                        let owned = &self.owned;
-                        let confirm = self.confirm.as_deref();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            egui::Grid::new("watchers").striped(true).show(ui, |ui| {
-                                for row in rows {
-                                    ui.label(&row.name);
-                                    ui.label(row.owner.as_str());
-                                    // An owned row's state is the policy's
-                                    // now, not the one at the scan.
-                                    let state = match (row.owner, owned.state(&row.name)) {
-                                        (Owner::App, Some(s)) => State::Owned(s),
-                                        _ => row.state,
-                                    };
-                                    let mut hover = row.line.clone();
-                                    if let Some(e) = owned.start_error(&row.name) {
-                                        hover = format!("Could not start: {e}");
-                                    } else if let Some(line) =
-                                        owned.last_exit(&row.name).and_then(|x| x.line.as_ref())
-                                    {
-                                        hover = line.clone();
-                                    }
-                                    let label = ui.colored_label(colour(state), state.as_str());
-                                    if !hover.is_empty() {
-                                        label.on_hover_text(hover);
-                                    }
-                                    if row.owner == Owner::App && owned.contains(&row.name) {
-                                        let mut b = owned.buttons(&row.name);
-                                        if confirm.is_some() {
-                                            b.take_over = false;
-                                        }
-                                        if let Some(p) = buttons(ui, b) {
-                                            pressed = Some((row.name.clone(), p));
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
+                        if self.review.no_config() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(list::Empty::NoConfig.text());
+                                open_folder = ui.button("Open config folder").clicked();
                             });
-                        });
+                        }
+                        clicked = view::table(
+                            ui,
+                            &look,
+                            &shown,
+                            owned,
+                            self.confirm.is_some(),
+                            self.selected.as_deref(),
+                        );
                     }
                 }
             });
@@ -740,42 +766,20 @@ mod tray {
                 let commands = self.owned.take_over(&name, now);
                 self.run(commands, now);
             }
-            if let Some((name, press)) = pressed {
-                self.press(&name, press, now);
+            if start_all {
+                self.note("Start all auto-start");
+                let commands = self.owned.start_autostart(now);
+                self.run(commands, now);
+            }
+            if open_folder {
+                self.open_config_folder();
+            }
+            match clicked {
+                Some(Clicked::Select(name)) => self.selected = Some(name),
+                Some(Clicked::Press(name, press)) => self.press(&name, press, now),
+                None => {}
             }
         }
-    }
-
-    /// An owned row's buttons; the one pressed, if any.
-    fn buttons(ui: &mut egui::Ui, on: Buttons) -> Option<Press> {
-        let mut pressed = None;
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(on.start, egui::Button::new("Start"))
-                .clicked()
-            {
-                pressed = Some(Press::Start);
-            }
-            if ui.add_enabled(on.stop, egui::Button::new("Stop")).clicked() {
-                pressed = Some(Press::Stop);
-            }
-            if ui
-                .add_enabled(on.restart, egui::Button::new("Restart now"))
-                .clicked()
-            {
-                pressed = Some(Press::Restart);
-            }
-            if ui
-                .add_enabled(on.take_over, egui::Button::new("Take over"))
-                .on_hover_text(
-                    "Stop the watcher that holds this name elsewhere, and start this one.",
-                )
-                .clicked()
-            {
-                pressed = Some(Press::TakeOver);
-            }
-        });
-        pressed
     }
 
     /// A lock that a panicked thread left poisoned still holds good data.
@@ -791,24 +795,6 @@ mod tray {
             dir.check_outside(root)?;
         }
         Ok(dir)
-    }
-
-    /// Until S9 takes the colours from `cq::theme`.
-    fn colour(state: State) -> egui::Color32 {
-        use cq_tray::policy::State as Policy;
-        match state {
-            State::Status(status::State::Running) | State::Owned(Policy::Running { .. }) => {
-                egui::Color32::from_rgb(0x2e, 0xa0, 0x43)
-            }
-            State::Status(status::State::Asleep)
-            | State::Owned(Policy::Asleep { .. } | Policy::Stopped(_)) => {
-                egui::Color32::from_rgb(0x80, 0x80, 0x80)
-            }
-            State::Owned(Policy::Starting | Policy::Stopping { .. } | Policy::Backoff { .. }) => {
-                egui::Color32::from_rgb(0xc0, 0x80, 0x00)
-            }
-            _ => egui::Color32::from_rgb(0xd0, 0x3b, 0x3b),
-        }
     }
 
     /// A plain filled circle, until the app has a real icon.

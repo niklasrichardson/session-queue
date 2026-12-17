@@ -2,7 +2,7 @@
 
 The cq tray app (issue #63, design in [docs/design/tray-app.md](../../docs/design/tray-app.md), phase 1 plan in [docs/design/tray-app-phase1.md](../../docs/design/tray-app-phase1.md)). Windows only. Phase 1 is being built; this is not a release.
 
-It shows a tray icon with **Open**, **Test toast** and **Quit (stops owned watchers)**, and a window that lists the watchers of the accepted config and the names in the queue root with their state. It starts, stops and restarts the watchers of the accepted config (see [Owned watchers](#owned-watchers)). It reads the queue root (`CQ_ROOT`, or cq's default) and writes nothing there. It writes in the app folder when you accept or revert a config change, and its log.
+It shows a tray icon with **Open**, **Test toast** and **Quit (stops owned watchers)**, and a main window that lists the watchers of the accepted config and the names in the queue root with their state (see [Main window](#main-window)). It starts, stops and restarts the watchers of the accepted config (see [Owned watchers](#owned-watchers)). It reads the queue root (`CQ_ROOT`, or cq's default) and writes nothing there. It writes in the app folder when you accept or revert a config change, and its log.
 
 One app runs per app folder. A second start shows the first one's window and exits. If the single-instance guard cannot be made, the app runs anyway and says so in the window and the log.
 
@@ -15,6 +15,7 @@ Closing the window hides it; the app keeps running in the tray until **Quit**.
 ## Layout
 
 - `src/lib.rs`: the pure modules, with no window, tray or process code. They build and test on every platform, so CI runs their tests on Linux and macOS too. `supervisor.rs` is in the library too: its process code is Windows only; its command, line filter and log build everywhere.
+- `src/list.rs`: the main window's rules (filter, order, cell words, colour roles, empty states), pure and tested; `ui/list.rs` only draws them.
 - `src/main.rs`, `scan.rs`, `session.rs`, `ui/`: the app, Windows only. Other platforms build a stub `main`. `main.rs` only carries out what `owned.rs` decides.
 
 ## App folder
@@ -134,3 +135,15 @@ The hash is as writable as the config. This catches mistakes and careless agents
 - **Quit** stops every owned watcher at once, in parallel, and shows how many still stop. Any still running 70 s after the Quit is ended (its job); the app closes when all have exited, or 5 s after that.
 - At sign-out or shutdown, a hidden window hears `WM_ENDSESSION`: nothing starts again, and the exits that follow are neither failures nor notices. If the shutdown is cancelled (`WM_ENDSESSION` with `FALSE`), those watchers start again; one that you stopped stays stopped.
 - The log, `cq-tray.log`, also records Quit, **Accept**, **Take over**, failed starts and the end of the session.
+
+## Main window
+
+The layout follows wireframe 2 in [docs/design/tray-app-wireframes.html](../../docs/design/tray-app-wireframes.html). The detail panel (S10), the tray menu (S11), toasts (S12) and Settings (S13) are not built yet.
+
+- **Header:** "cq watchers", the queue root, the cq-tray and `cq` versions (the `cq` library it is built with), and one line about the config.
+- **Banners**, top to bottom: Quit's progress; PAUSE, while the queue root has a `PAUSE` file; a config error (its first line, with **Review** when `watchers.json` fails the config check); a config change that waits (**Review**); then the app's errors (the single-instance guard, the status reader, unreadable member records, **Open config folder**).
+- **Toolbar:** a filter (all, needs attention, owned, sessions) and **Start all auto-start**, which presses **Start** on each `autostart` entry whose **Start** is on. "Needs attention" shows the rows whose state is red or amber.
+- **Table:** Name, Kind, Owner, State, Heartbeat, Mode, Last exit, Actions. The app's rows come first, then the sessions', then the others', each by name; the order never follows the state, so a row does not move under the pointer. A click on a name selects the row (the detail panel is S10). Owned rows have the S8 buttons; a session row that is stopped or stale says "Run /cq-start in that session"; the others say "status only". The State cell shows its word in its colour, so the meaning never rests on colour alone; its hover shows the last `cq` line or start error.
+- **Legend:** each state's word in its colour.
+- **Empty and error states:** "Reading the queue root…"; "No watchers config yet." with **Open config folder** (it makes the app folder if needed and opens it in Explorer); "No watchers yet." with a link to `docs/WATCHERS.md`; "Queue root PATH not found. Run `cq init` or set `CQ_ROOT`."; "No watchers match this filter."
+- **Colours:** the classic theme from `cq::theme`, until S13 adds the theme setting. Classic follows the Windows light or dark setting: on a light window it uses `cq::theme::CLASSIC_LIGHT`, cq-top's hues made darker (each state colour is at least 4.5:1 on white). States map to roles as in cq-top: `running` green; `asleep` cyan; `starting`, `stopping` and `backoff` amber; `stale`, `failing`, `held elsewhere` and PAUSE red; a stopped status-only watcher grey. An owned watcher stopped by an error or after 4 hours of failing shows "stopped" in red, not grey, since the owner must act.

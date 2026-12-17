@@ -16,6 +16,62 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
+/// A colour as red, green and blue.
+pub type Rgb = (u8, u8, u8);
+
+/// The 16 named colours, as Windows Terminal's default scheme (Campbell) shows them, in the
+/// order of `Named`.
+pub const ANSI: [Rgb; 16] = [
+    (12, 12, 12),
+    (197, 15, 31),
+    (19, 161, 14),
+    (193, 156, 0),
+    (0, 55, 218),
+    (136, 23, 152),
+    (58, 150, 221),
+    (204, 204, 204),
+    (118, 118, 118),
+    (231, 72, 86),
+    (22, 198, 12),
+    (249, 241, 165),
+    (59, 120, 255),
+    (180, 0, 158),
+    (97, 214, 214),
+    (242, 242, 242),
+];
+
+/// One of the 256 terminal colours: the 16 named ones, the 6x6x6 cube, then 24 greys.
+pub const fn indexed(i: u8) -> Rgb {
+    match i {
+        0..=15 => ANSI[i as usize],
+        16..=231 => {
+            let i = i - 16;
+            (step(i / 36), step(i / 6 % 6), step(i % 6))
+        }
+        _ => {
+            let v = 8 + (i - 232) * 10;
+            (v, v, v)
+        }
+    }
+}
+
+/// One level of the 256-colour cube.
+const fn step(v: u8) -> u8 {
+    if v == 0 { 0 } else { 55 + v * 40 }
+}
+
+impl Color {
+    /// The colour as RGB; `default` stands for `Color::Default`.
+    pub const fn rgb(self, default: Rgb) -> Rgb {
+        match self {
+            Color::Default => default,
+            Color::Named(n) => ANSI[n as usize],
+            Color::Indexed(i) => indexed(i),
+            Color::Rgb(r, g, b) => (r, g, b),
+        }
+    }
+}
+
 /// The 16 named terminal colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Named {
@@ -92,6 +148,42 @@ impl Paint {
             ..self
         }
     }
+
+    /// The paint as solid colours, for a window. `fg` and `bg` are the window's own text and
+    /// background colours, which `Color::Default` stands for. `inverse` swaps the two, also
+    /// on `Default`/`Default` (classic `head`): the window's background on its text colour.
+    pub const fn ink(self, fg: Rgb, bg: Rgb) -> Ink {
+        let (front, back) = (self.fg.rgb(fg), self.bg.rgb(bg));
+        let (fg, bg) = if self.inverse {
+            (back, Some(front))
+        } else {
+            (
+                front,
+                match self.bg {
+                    Color::Default => None,
+                    c => Some(c.rgb(bg)),
+                },
+            )
+        };
+        Ink {
+            fg,
+            bg,
+            bold: self.bold,
+            underline: self.underline,
+            italic: self.italic,
+        }
+    }
+}
+
+/// A `Paint` as a window draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ink {
+    pub fg: Rgb,
+    /// A filled background, as for amber's `bad`; `None` keeps the window's.
+    pub bg: Option<Rgb>,
+    pub bold: bool,
+    pub underline: bool,
+    pub italic: bool,
 }
 
 /// What a colour means.
@@ -169,6 +261,17 @@ impl Palette {
     pub const fn kind(&self, kind: Kind) -> Paint {
         self.paint(kind.role())
     }
+
+    /// The palette for a window with a light or dark background. Classic has no background
+    /// of its own, so on a light window it becomes `CLASSIC_LIGHT`; amber and neon keep their
+    /// own dark background either way.
+    pub fn resolve(self, dark: bool) -> Palette {
+        if !dark && self == CLASSIC {
+            CLASSIC_LIGHT
+        } else {
+            self
+        }
+    }
 }
 
 const fn fg(c: Color) -> Paint {
@@ -200,6 +303,25 @@ pub const CLASSIC: Palette = Palette {
     alt: fg(Color::Named(Named::Magenta)),
     codex: fg(Color::Named(Named::LightBlue)),
     hot: fg(Color::Indexed(208)),
+    head: Paint::PLAIN.inverse(),
+};
+
+/// Classic on a light window: cq-top's hues, darker so they read on white (dark yellow, not
+/// yellow). Not in `PALETTES`, which cq-top pairs by index with its own themes;
+/// `Palette::resolve` picks it.
+pub const CLASSIC_LIGHT: Palette = Palette {
+    name: "classic",
+    bg: Color::Default,
+    text: Paint::PLAIN,
+    dim: fg(rgb(96, 96, 96)),
+    accent: Paint::PLAIN.bold(),
+    ok: fg(rgb(16, 124, 16)),
+    warn: fg(rgb(138, 109, 0)),
+    bad: fg(rgb(197, 15, 31)),
+    info: fg(rgb(0, 122, 140)),
+    alt: fg(rgb(136, 23, 152)),
+    codex: fg(rgb(0, 55, 218)),
+    hot: fg(rgb(179, 80, 0)),
     head: Paint::PLAIN.inverse(),
 };
 
@@ -324,6 +446,72 @@ mod tests {
         assert_eq!(PALETTES[0].name, "classic");
         for (i, a) in PALETTES.iter().enumerate() {
             assert!(PALETTES[i + 1..].iter().all(|b| b.name != a.name));
+        }
+    }
+
+    #[test]
+    fn colours_resolve_to_rgb() {
+        let default = (1, 2, 3);
+        assert_eq!(Color::Default.rgb(default), default);
+        assert_eq!(Color::Named(Named::Black).rgb(default), (12, 12, 12));
+        assert_eq!(Color::Named(Named::White).rgb(default), (242, 242, 242));
+        assert_eq!(Color::Indexed(9).rgb(default), ANSI[9]);
+        // The cube: 16 is black, 208 is orange, 231 is white.
+        assert_eq!(indexed(16), (0, 0, 0));
+        assert_eq!(indexed(208), (255, 135, 0));
+        assert_eq!(indexed(231), (255, 255, 255));
+        // The greys.
+        assert_eq!(indexed(232), (8, 8, 8));
+        assert_eq!(indexed(255), (238, 238, 238));
+        assert_eq!(Color::Rgb(4, 5, 6).rgb(default), (4, 5, 6));
+    }
+
+    #[test]
+    fn ink_uses_the_window_colours_for_default_and_swaps_on_inverse() {
+        let (fg, bg) = ((200, 200, 200), (20, 20, 20));
+        let text = CLASSIC.text.ink(fg, bg);
+        assert_eq!((text.fg, text.bg), (fg, None));
+        // Classic `head` is inverse on Default/Default: a filled tag.
+        let head = CLASSIC.head.ink(fg, bg);
+        assert_eq!((head.fg, head.bg), (bg, Some(fg)));
+        // Amber `bad` is filled by its own background, with no inverse flag.
+        let bad = AMBER.bad.ink(fg, bg);
+        assert_eq!(
+            (bad.fg, bad.bg, bad.bold),
+            ((18, 11, 0), Some((255, 176, 0)), true)
+        );
+        let info = AMBER.info.ink(fg, bg);
+        assert!(info.underline && info.bg.is_none());
+    }
+
+    #[test]
+    fn classic_follows_a_light_window_and_the_others_keep_their_own() {
+        assert_eq!(CLASSIC.resolve(true), CLASSIC);
+        assert_eq!(CLASSIC.resolve(false), CLASSIC_LIGHT);
+        assert_eq!(AMBER.resolve(false), AMBER);
+        assert_eq!(NEON.resolve(false), NEON);
+        assert!(!PALETTES.contains(&CLASSIC_LIGHT));
+    }
+
+    #[test]
+    fn classic_light_states_read_on_white() {
+        // WCAG relative luminance and contrast ratio.
+        fn lum((r, g, b): Rgb) -> f64 {
+            let c = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
+        }
+        let white = lum((255, 255, 255));
+        for kind in Kind::ALL {
+            let fg = CLASSIC_LIGHT.kind(kind).fg.rgb((0, 0, 0));
+            let ratio = (white + 0.05) / (lum(fg) + 0.05);
+            assert!(ratio >= 4.5, "{kind:?}: {ratio:.2}");
         }
     }
 

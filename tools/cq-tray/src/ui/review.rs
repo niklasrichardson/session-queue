@@ -1,17 +1,18 @@
-//! The config line, the "config changed" banner and the minimal Review
-//! panel with **Accept** and **Revert**. The logic is in
+//! The config line, the config error and "config changed" banners, and
+//! the minimal Review panel with **Accept** and **Revert**. The logic is in
 //! `cq_tray::check`; this only shows it. S13 adds the panel to Settings.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
+use cq::theme::Role;
 use cq_tray::appdir::AppDir;
 use cq_tray::check::{self, Change, Check, LineKind, Stamp};
 use cq_tray::config::Config;
+use cq_tray::list;
 use eframe::egui;
 
-/// The colour of added lines, as the window shows `running`.
-const ADDED: egui::Color32 = egui::Color32::from_rgb(0x2e, 0xa0, 0x43);
+use super::list::Look;
 
 /// Wakes the window after each check.
 pub type WakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -161,50 +162,66 @@ impl Review {
         self.open
     }
 
-    /// One line about the config, or the banner when a change waits.
-    pub fn banner(&mut self, ui: &mut egui::Ui) {
+    /// The app folder, if it can be used.
+    pub fn dir(&self) -> Option<&AppDir> {
+        self.dir.as_ref().ok()
+    }
+
+    /// The app folder has no `watchers.json` and no accepted copy.
+    pub fn no_config(&self) -> bool {
+        matches!(self.check, Some(Ok(Check::NoConfig)))
+    }
+
+    /// One line about the config, for the header: where it is and whether
+    /// it is accepted. Empty when a banner says more.
+    pub fn config_line(&self) -> String {
         let path = match &self.dir {
             Ok(dir) => dir.watchers().display().to_string(),
-            Err(_) => String::new(),
+            Err(_) => return String::new(),
         };
         match &self.check {
-            None => {
-                ui.label("Reading the watchers config...");
-            }
-            Some(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-            Some(Ok(Check::NoConfig)) => {
-                ui.label(format!("No watchers config yet: {path}"));
-            }
-            Some(Ok(Check::Accepted(c))) => {
-                ui.label(match c.watchers.len() {
-                    1 => format!("Config: 1 watcher in {path}, accepted"),
-                    n => format!("Config: {n} watchers in {path}, accepted"),
-                });
-            }
-            Some(Ok(Check::Changed(change))) => {
-                let text = if change.first_run {
-                    "A new watchers config waits. Nothing starts until you accept it once."
-                } else {
-                    "The watchers config changed. Nothing from the change starts until you accept it."
-                };
-                let mut review = false;
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(ui.visuals().warn_fg_color, text);
-                        if !self.open {
-                            review = ui.button("Review").clicked();
-                        }
-                    });
-                });
-                if review {
-                    // The file may have changed since the last check: the
-                    // panel says so when the new check comes back.
-                    self.open = true;
-                    self.outcome = None;
-                    self.recheck();
-                }
+            None => "Reading the watchers config…".to_owned(),
+            Some(Ok(Check::NoConfig)) => format!("Config: none yet ({path})"),
+            Some(Ok(Check::Accepted(c))) => match c.watchers.len() {
+                1 => format!("Config: 1 watcher in {path}, accepted"),
+                n => format!("Config: {n} watchers in {path}, accepted"),
+            },
+            Some(Ok(Check::Changed(_))) => format!("Config: {path}"),
+            Some(Err(_)) => String::new(),
+        }
+    }
+
+    /// The config error banner, with its first line: the check failed, or
+    /// `watchers.json` fails the config check (with **Review**, which shows
+    /// the error and offers **Revert**).
+    pub fn error_banner(&mut self, ui: &mut egui::Ui, look: &Look) {
+        let (text, review) = match &self.check {
+            Some(Err(e)) => (format!("Config error: {}", list::first_line(e)), false),
+            Some(Ok(Check::Changed(c))) => match &c.error {
+                Some(e) => (format!("Config error: {}", list::first_line(e)), !self.open),
+                None => return,
+            },
+            _ => return,
+        };
+        if super::list::banner(ui, look, Role::Bad, &text, review.then_some("Review")) {
+            self.open_review();
+        }
+    }
+
+    /// The banner when a change waits that can be accepted, with
+    /// **Review**; then what the last **Accept** or **Revert** did.
+    pub fn change_banner(&mut self, ui: &mut egui::Ui, look: &Look) {
+        if let Some(Ok(Check::Changed(change))) = &self.check
+            && change.error.is_none()
+        {
+            let text = if change.first_run {
+                "A new watchers config waits. Nothing starts until you accept it once."
+            } else {
+                "The watchers config changed. Nothing from the change starts until you accept it."
+            };
+            let button = (!self.open).then_some("Review");
+            if super::list::banner(ui, look, Role::Warn, text, button) {
+                self.open_review();
             }
         }
         match &self.outcome {
@@ -212,15 +229,23 @@ impl Review {
                 ui.label(text);
             }
             Some(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.label(look.text(e, Role::Bad));
             }
             None => {}
         }
     }
 
+    fn open_review(&mut self) {
+        // The file may have changed since the last check: the panel says
+        // so when the new check comes back.
+        self.open = true;
+        self.outcome = None;
+        self.recheck();
+    }
+
     /// The Review panel: what changed, with **Accept**, **Revert** and
     /// **Close**. Shown in place of the list while open.
-    pub fn panel(&mut self, ui: &mut egui::Ui) {
+    pub fn panel(&mut self, ui: &mut egui::Ui, look: &Look) {
         let (Ok(dir), Some(Ok(Check::Changed(change)))) = (&self.dir, &self.check) else {
             self.open = false;
             return;
@@ -228,10 +253,7 @@ impl Review {
         ui.heading("Review config change");
         ui.label(format!("File: {}", dir.watchers().display()));
         if let Some(e) = &change.error {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("This file cannot be accepted: {e}"),
-            );
+            ui.label(look.text(format!("This file cannot be accepted: {e}"), Role::Bad));
         }
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - 40.0)
@@ -239,13 +261,13 @@ impl Review {
                 for line in &change.lines {
                     // A sign as well as a colour, so the meaning never
                     // rests on colour alone.
-                    let (sign, colour) = match line.kind {
-                        LineKind::Added => ("+", ADDED),
-                        LineKind::Removed => ("-", ui.visuals().error_fg_color),
-                        LineKind::Changed => ("~", ui.visuals().warn_fg_color),
-                        LineKind::Note => (" ", ui.visuals().text_color()),
+                    let (sign, role) = match line.kind {
+                        LineKind::Added => ("+", Role::Ok),
+                        LineKind::Removed => ("-", Role::Bad),
+                        LineKind::Changed => ("~", Role::Warn),
+                        LineKind::Note => (" ", Role::Text),
                     };
-                    ui.colored_label(colour, format!("{sign} {}", line.text));
+                    ui.label(look.text(format!("{sign} {}", line.text), role));
                 }
             });
         let mut action = None;

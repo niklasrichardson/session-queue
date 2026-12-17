@@ -15,6 +15,16 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app main window on Windows, 17 December 2026
+
+Tray app phase 1, slice S9 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The main window: `tools/cq-tray/src/list.rs` (its rules, pure), `ui/list.rs` (drawing), `main.rs`, and the colour resolution in `cq::theme`. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`. No test opens the window.
+
+- `list.rs` unit tests: the role of every row state (owned, status-only and `stale`), and "needs attention" for exactly the red and amber ones; each filter; the order (owner, then name, never the state); an owned row shows the policy's state now; the Heartbeat and Last exit cells; the Actions hint of rows without buttons; **Take over** off while its confirm is open; each empty and error state; the legend's words and roles; a banner's first line.
+- `owned.rs`: **Start all auto-start** starts only idle `autostart` entries whose **Start** is on, and nothing after Quit.
+- `model.rs`: the `PAUSE` file is read and passed to the listing. `scan.rs`: the root-missing text.
+- `cq::theme` unit tests: named, 256-colour and RGB colours to RGB (the table moved from cq-top's `screens.rs`, which now uses it); `Default` from the window's colours; inverse on `Default`/`Default` (classic `head`); amber's filled `bad`; classic on a light window becomes `CLASSIC_LIGHT`, amber and neon keep their own; every `CLASSIC_LIGHT` state colour is at least 4.5:1 on white. cq-top's own tests pass unchanged.
+- Not run live: the window's look in light and dark Windows mode; the PAUSE banner; **Open config folder**; **Start all auto-start**; the filter; the S8 buttons and the **Take over** confirm in the new table.
+
 ## Tray app owned watchers on Windows, 16 December 2026
 
 Tray app phase 1, slice S8 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The supervisor wired into the app: `tools/cq-tray/src/owned.rs` (the decisions), `main.rs` (the glue), `session.rs` (sign-out), and the config read on its own thread (`ui/review.rs`). Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`. No test runs `cq watch` or the window.

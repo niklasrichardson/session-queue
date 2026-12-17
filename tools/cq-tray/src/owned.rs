@@ -398,6 +398,27 @@ impl Owned {
         self.owner(name, now, |p, _| p.start())
     }
 
+    /// The `autostart` entries whose **Start** is on, for **Start all
+    /// auto-start**: the button is on if this is not empty.
+    pub fn autostart_ready(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(name, e)| e.watcher.autostart && self.buttons(name).start)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// The owner's **Start all auto-start**: **Start** on each entry of
+    /// `autostart_ready`. Entries that run, stop, or wait for **Accept**
+    /// are left alone.
+    pub fn start_autostart(&mut self, now: Instant) -> Vec<Command> {
+        let mut out = Vec::new();
+        for name in self.autostart_ready() {
+            out.extend(self.start(&name, now));
+        }
+        out
+    }
+
     /// The owner's **Take over**, after the confirm: `--takeover` for this
     /// one start only.
     pub fn take_over(&mut self, name: &str, now: Instant) -> Vec<Command> {
@@ -730,6 +751,38 @@ mod tests {
         // A second check of the same copy starts nothing more.
         assert!(o.set_check(Some(Check::Accepted(c)), now).is_empty());
         assert!(o.scanned(BTreeSet::new(), now).is_empty());
+    }
+
+    #[test]
+    fn start_all_autostart_starts_only_idle_autostart_entries() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        assert!(o.autostart_ready().is_empty());
+        let c = config(vec![
+            watcher("a", true),
+            watcher("b", true),
+            watcher("c", false),
+        ]);
+        let out = o.set_check(Some(Check::Accepted(c)), now);
+        // While a and b start, the button is off.
+        assert!(o.autostart_ready().is_empty());
+        assert!(start_all(&mut o, &out, 10, now).is_empty());
+        assert!(o.start_autostart(now).is_empty());
+        // The owner stopped a; c is not `autostart`.
+        assert_eq!(stops(&o.stop("a", now)), ["a"]);
+        assert!(o.autostart_ready().is_empty(), "a still stops");
+        assert!(o.exited("a", 10, code(0), now).is_empty());
+        assert_eq!(o.autostart_ready(), ["a"]);
+        let out = o.start_autostart(now);
+        assert_eq!(starts(&out), names(&["a"]));
+        assert!(o.autostart_ready().is_empty());
+        // Not after Quit.
+        start_all(&mut o, &out, 20, now);
+        o.stop("b", now);
+        o.exited("b", 11, code(0), now);
+        o.quit(now);
+        assert!(o.autostart_ready().is_empty());
+        assert!(o.start_autostart(now).is_empty());
     }
 
     #[test]
