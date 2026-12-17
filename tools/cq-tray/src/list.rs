@@ -125,7 +125,8 @@ pub fn kind(state: State) -> Option<Kind> {
                 Reason::Owner | Reason::NotStarted | Reason::NoRestart | Reason::SessionEnd,
             ) => Kind::Stopped,
             // Stopped on an error, or gave up after 4 hours of failing:
-            // the owner must act, so it is not shown as a quiet stop.
+            // the owner must act, so it is not shown as a quiet stop (and
+            // has its own word: "stopped (error)", "gave up").
             P::Stopped(Reason::Error | Reason::GaveUp) => Kind::Failing,
             P::Starting => Kind::Starting,
             P::Running { .. } => Kind::Running,
@@ -160,19 +161,22 @@ pub fn needs_attention(state: State) -> bool {
     matches!(role(state), Role::Bad | Role::Warn)
 }
 
-/// The states the legend shows, with their roles, in the order shown.
-/// Each is a word the State column can show.
+/// The states the legend shows, with their roles, in the order shown:
+/// every word the State column can show, each with the one role it has.
 pub fn legend() -> Vec<(&'static str, Role)> {
     use policy::State as P;
     let now = std::time::Instant::now();
     [
         State::Status(status::State::Running),
         State::Owned(P::Starting),
+        State::Owned(P::Stopping { since: now }),
         State::Owned(P::Backoff { at: now }),
         State::Status(status::State::Asleep),
         State::Status(status::State::Stopped),
         State::Stale,
         State::Owned(P::Failing { at: now }),
+        State::Owned(P::Stopped(Reason::Error)),
+        State::Owned(P::Stopped(Reason::GaveUp)),
         State::Owned(P::HeldElsewhere),
     ]
     .into_iter()
@@ -515,33 +519,102 @@ mod tests {
         assert_eq!(Empty::Reading.text(), "Reading the queue root…");
     }
 
+    /// Every state a row can have: one of each variant, and each
+    /// `Reason`. The match fails to build when a variant is added.
+    fn all_states(now: Instant) -> Vec<State> {
+        let reasons = [
+            Reason::NotStarted,
+            Reason::Owner,
+            Reason::NoRestart,
+            Reason::Error,
+            Reason::GaveUp,
+            Reason::SessionEnd,
+        ];
+        for r in reasons {
+            match r {
+                Reason::NotStarted
+                | Reason::Owner
+                | Reason::NoRestart
+                | Reason::Error
+                | Reason::GaveUp
+                | Reason::SessionEnd => {}
+            }
+        }
+        let mut all: Vec<State> = reasons
+            .into_iter()
+            .map(|r| State::Owned(P::Stopped(r)))
+            .collect();
+        all.extend([
+            State::Owned(P::Starting),
+            State::Owned(P::Running { since: now }),
+            State::Owned(P::Stopping { since: now }),
+            State::Owned(P::Backoff { at: now }),
+            State::Owned(P::Failing { at: now }),
+            State::Owned(P::Asleep {
+                resume_at: None,
+                since: now,
+                seen: false,
+            }),
+            State::Owned(P::HeldElsewhere),
+            RUNNING,
+            STOPPED,
+            ASLEEP,
+            State::Stale,
+        ]);
+        for s in &all {
+            match s {
+                State::Owned(
+                    P::Stopped(_)
+                    | P::Starting
+                    | P::Running { .. }
+                    | P::Stopping { .. }
+                    | P::Backoff { .. }
+                    | P::Failing { .. }
+                    | P::Asleep { .. }
+                    | P::HeldElsewhere,
+                )
+                | State::Status(
+                    status::State::Running | status::State::Stopped | status::State::Asleep,
+                )
+                | State::Stale => {}
+            }
+        }
+        all
+    }
+
     #[test]
-    fn the_legend_shows_each_role_with_its_word() {
+    fn every_word_the_state_column_shows_is_in_the_legend_with_its_one_role() {
         let legend = legend();
+        for state in all_states(Instant::now()) {
+            let word = state.as_str();
+            assert!(
+                legend.contains(&(word, role(state))),
+                "{word} ({:?}) is not in the legend as {:?}",
+                state,
+                role(state)
+            );
+        }
+        // No word twice, so a word never shows in two colours.
+        for (i, (word, _)) in legend.iter().enumerate() {
+            assert!(legend[i + 1..].iter().all(|(w, _)| w != word), "{word}");
+        }
         let words: Vec<&str> = legend.iter().map(|(w, _)| *w).collect();
         assert_eq!(
             words,
             [
                 "running",
                 "starting",
+                "stopping",
                 "backoff",
                 "asleep",
                 "stopped",
                 "stale",
                 "failing",
+                "stopped (error)",
+                "gave up",
                 "held elsewhere"
             ]
         );
-        for (word, r) in legend {
-            let want = match word {
-                "running" => Role::Ok,
-                "starting" | "backoff" => Role::Warn,
-                "asleep" => Role::Info,
-                "stopped" => Role::Dim,
-                _ => Role::Bad,
-            };
-            assert_eq!(r, want, "{word}");
-        }
     }
 
     #[test]

@@ -398,12 +398,19 @@ impl Owned {
         self.owner(name, now, |p, _| p.start())
     }
 
-    /// The `autostart` entries whose **Start** is on, for **Start all
-    /// auto-start**: the button is on if this is not empty.
+    /// The `autostart` entries that are stopped (not started yet, stopped
+    /// by the owner, or stopped for good) and whose **Start** is on, for
+    /// **Start all auto-start**: the button is on if this is not empty.
+    /// An entry that waits (backoff, `failing`, asleep) or that another
+    /// watcher holds is left to its own button.
     pub fn autostart_ready(&self) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|(name, e)| e.watcher.autostart && self.buttons(name).start)
+            .filter(|(name, e)| {
+                e.watcher.autostart
+                    && matches!(e.policy.state(), State::Stopped(_))
+                    && self.buttons(name).start
+            })
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -783,6 +790,50 @@ mod tests {
         o.quit(now);
         assert!(o.autostart_ready().is_empty());
         assert!(o.start_autostart(now).is_empty());
+    }
+
+    #[test]
+    fn start_all_autostart_leaves_waiting_and_held_entries_alone() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![
+            watcher("asleep", true),
+            watcher("held", true),
+            watcher("backoff", true),
+        ]);
+        let out = o.set_check(Some(Check::Accepted(c)), now);
+        start_all(&mut o, &out, 10, now);
+        // PIDs by name: asleep 10, backoff 11, held 12.
+        o.exited("asleep", 10, code(7), now);
+        o.exited("backoff", 11, code(9), now);
+        o.exited("held", 12, code(5), now);
+        assert!(matches!(o.state("asleep"), Some(State::Asleep { .. })));
+        assert_eq!(o.state("held"), Some(State::HeldElsewhere));
+        assert!(matches!(o.state("backoff"), Some(State::Backoff { .. })));
+        // Each has **Start** on, but Start all leaves them alone.
+        assert!(o.buttons("held").start && o.buttons("backoff").start);
+        assert!(o.autostart_ready().is_empty(), "{:?}", o.autostart_ready());
+        assert!(o.start_autostart(now).is_empty());
+
+        // `failing`: three failures in a row, each retry started and
+        // exiting 9.
+        let mut o = Owned::new();
+        let out = o.set_check(
+            Some(Check::Accepted(config(vec![watcher("failing", true)]))),
+            now,
+        );
+        start_all(&mut o, &out, 20, now);
+        let (mut at, mut pid) = (now, 20);
+        o.exited("failing", pid, code(9), at);
+        while !matches!(o.state("failing"), Some(State::Failing { .. })) {
+            at += secs(3600);
+            assert_eq!(starts(&o.tick(at)), names(&["failing"]));
+            pid += 1;
+            o.started("failing", pid, at);
+            o.exited("failing", pid, code(9), at);
+        }
+        assert!(o.autostart_ready().is_empty());
+        assert!(o.start_autostart(at).is_empty());
     }
 
     #[test]

@@ -284,3 +284,33 @@ pub fn legend(ui: &mut egui::Ui, look: &Look) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every state colour, and the dim hints, read at 4.5:1 or more on
+    /// egui's own panel colour, in its dark and its light look.
+    #[test]
+    fn state_colours_read_on_the_window_panel() {
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let look = Look::new(&visuals);
+            let panel = rgb(visuals.panel_fill);
+            let roles = theme::Kind::ALL
+                .map(theme::Kind::role)
+                .into_iter()
+                .chain(list::legend().into_iter().map(|(_, role)| role))
+                .chain([Role::Dim]);
+            for role in roles {
+                let ink = look.ink(role);
+                let back = ink.bg.unwrap_or(panel);
+                let ratio = theme::contrast(ink.fg, back);
+                assert!(
+                    ratio >= 4.5,
+                    "{role:?} on {panel:?} (dark: {}): {ratio:.2}",
+                    visuals.dark_mode
+                );
+            }
+        }
+    }
+}

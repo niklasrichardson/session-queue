@@ -186,6 +186,9 @@ mod tray {
         selected: Option<String>,
         /// Why **Open config folder** failed.
         open_error: Option<String>,
+        /// **Open config folder** runs on its own thread; its error, if
+        /// any, comes back here.
+        opening: Option<Receiver<Option<String>>>,
         /// Held for the app's life: one app per app folder.
         _instance: Option<Arc<Instance>>,
     }
@@ -390,6 +393,7 @@ mod tray {
                 filter: Filter::default(),
                 selected: None,
                 open_error: None,
+                opening: None,
                 _instance: instance,
             })
         }
@@ -511,21 +515,57 @@ mod tray {
         }
 
         /// **Open config folder**: the app folder in Explorer, made first
-        /// if it is not there yet.
-        fn open_config_folder(&mut self) {
+        /// if it is not there yet. Both run on a short-lived thread, so a
+        /// slow drive never blocks the window; a click while one runs does
+        /// nothing.
+        fn open_config_folder(&mut self, ctx: &egui::Context) {
             let Some(dir) = self.review.dir() else {
                 return;
             };
+            if self.opening.is_some() {
+                return;
+            }
             let path = dir.config_dir().to_owned();
-            let opened = std::fs::create_dir_all(&path).and_then(|()| {
-                std::process::Command::new("explorer.exe")
-                    .arg(&path)
-                    .spawn()
-                    .map(drop)
-            });
-            self.open_error = opened
-                .err()
-                .map(|e| format!("Cannot open {}: {e}", path.display()));
+            let explorer = explorer_path(std::env::var_os("SystemRoot"));
+            let (tx, rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("cq-tray-open".to_owned())
+                .spawn(move || {
+                    let opened = std::fs::create_dir_all(&path).and_then(|()| {
+                        std::process::Command::new(&explorer)
+                            .arg(&path)
+                            .spawn()
+                            .map(drop)
+                    });
+                    let error = opened
+                        .err()
+                        .map(|e| format!("Cannot open {}: {e}", path.display()));
+                    let _ = tx.send(error);
+                    ctx.request_repaint();
+                });
+            match spawned {
+                Ok(_) => {
+                    self.open_error = None;
+                    self.opening = Some(rx);
+                }
+                Err(e) => self.open_error = Some(format!("Cannot open the config folder: {e}")),
+            }
+        }
+
+        /// The result of **Open config folder**, once its thread is done.
+        fn poll_opening(&mut self) {
+            let Some(rx) = &self.opening else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(error) => {
+                    self.open_error = error;
+                    self.opening = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.opening = None,
+            }
         }
 
         /// A button on an owned row.
@@ -547,6 +587,7 @@ mod tray {
         /// Runs also while the window is hidden, when the tray wakes egui.
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             let now = Instant::now();
+            self.poll_opening();
             while let Ok(ask) = self.asks.try_recv() {
                 match ask {
                     Ask::Open => {
@@ -772,7 +813,7 @@ mod tray {
                 self.run(commands, now);
             }
             if open_folder {
-                self.open_config_folder();
+                self.open_config_folder(&ui.ctx().clone());
             }
             match clicked {
                 Some(Clicked::Select(name)) => self.selected = Some(name),
@@ -797,6 +838,17 @@ mod tray {
         Ok(dir)
     }
 
+    /// Explorer by its full path, `%SystemRoot%\explorer.exe`, so no
+    /// `explorer.exe` in the working folder or on `PATH` runs instead.
+    /// `C:\Windows` when `SystemRoot` is unset, empty or not absolute.
+    fn explorer_path(system_root: Option<std::ffi::OsString>) -> std::path::PathBuf {
+        let root = system_root
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        root.join("explorer.exe")
+    }
+
     /// A plain filled circle, until the app has a real icon.
     fn icon() -> Result<Icon, tray_icon::BadIcon> {
         let r = ICON_SIZE as f32 / 2.0;
@@ -813,5 +865,23 @@ mod tray {
             }
         }
         Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::explorer_path;
+        use std::path::PathBuf;
+
+        #[test]
+        fn explorer_comes_from_system_root_or_c_windows() {
+            assert_eq!(
+                explorer_path(Some(r"D:\Win".into())),
+                PathBuf::from(r"D:\Win\explorer.exe")
+            );
+            let fallback = PathBuf::from(r"C:\Windows\explorer.exe");
+            assert_eq!(explorer_path(None), fallback);
+            assert_eq!(explorer_path(Some("".into())), fallback);
+            assert_eq!(explorer_path(Some(r"Windows".into())), fallback);
+        }
     }
 }

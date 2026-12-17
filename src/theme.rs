@@ -72,6 +72,24 @@ impl Color {
     }
 }
 
+/// The WCAG contrast ratio of two colours, from 1 (the same) to 21 (black on white). Text
+/// needs at least 4.5.
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    fn lum((r, g, b): Rgb) -> f64 {
+        let c = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
+    }
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 /// The 16 named terminal colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Named {
@@ -263,13 +281,13 @@ impl Palette {
     }
 
     /// The palette for a window with a light or dark background. Classic has no background
-    /// of its own, so on a light window it becomes `CLASSIC_LIGHT`; amber and neon keep their
+    /// of its own, so it becomes `CLASSIC_DARK` or `CLASSIC_LIGHT`; amber and neon keep their
     /// own dark background either way.
     pub fn resolve(self, dark: bool) -> Palette {
-        if !dark && self == CLASSIC {
-            CLASSIC_LIGHT
-        } else {
-            self
+        match (self == CLASSIC, dark) {
+            (true, true) => CLASSIC_DARK,
+            (true, false) => CLASSIC_LIGHT,
+            (false, _) => self,
         }
     }
 }
@@ -302,6 +320,25 @@ pub const CLASSIC: Palette = Palette {
     info: fg(Color::Named(Named::Cyan)),
     alt: fg(Color::Named(Named::Magenta)),
     codex: fg(Color::Named(Named::LightBlue)),
+    hot: fg(Color::Indexed(208)),
+    head: Paint::PLAIN.inverse(),
+};
+
+/// Classic on a dark window: cq-top's hues, lighter (mostly the light ANSI colours) so they
+/// read on a dark grey window, where the terminal's red and dark grey do not. Not in
+/// `PALETTES`, like `CLASSIC_LIGHT`.
+pub const CLASSIC_DARK: Palette = Palette {
+    name: "classic",
+    bg: Color::Default,
+    text: Paint::PLAIN,
+    dim: fg(rgb(150, 150, 150)),
+    accent: Paint::PLAIN.bold(),
+    ok: fg(Color::Named(Named::LightGreen)),
+    warn: fg(Color::Named(Named::LightYellow)),
+    bad: fg(rgb(255, 100, 110)),
+    info: fg(Color::Named(Named::LightCyan)),
+    alt: fg(rgb(214, 112, 214)),
+    codex: fg(rgb(110, 160, 255)),
     hot: fg(Color::Indexed(208)),
     head: Paint::PLAIN.inverse(),
 };
@@ -486,32 +523,34 @@ mod tests {
 
     #[test]
     fn classic_follows_a_light_window_and_the_others_keep_their_own() {
-        assert_eq!(CLASSIC.resolve(true), CLASSIC);
+        assert_eq!(CLASSIC.resolve(true), CLASSIC_DARK);
         assert_eq!(CLASSIC.resolve(false), CLASSIC_LIGHT);
+        assert_eq!(AMBER.resolve(true), AMBER);
         assert_eq!(AMBER.resolve(false), AMBER);
         assert_eq!(NEON.resolve(false), NEON);
         assert!(!PALETTES.contains(&CLASSIC_LIGHT));
+        assert!(!PALETTES.contains(&CLASSIC_DARK));
     }
 
     #[test]
-    fn classic_light_states_read_on_white() {
-        // WCAG relative luminance and contrast ratio.
-        fn lum((r, g, b): Rgb) -> f64 {
-            let c = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b)
-        }
-        let white = lum((255, 255, 255));
+    fn contrast_follows_wcag() {
+        assert!((contrast((0, 0, 0), (255, 255, 255)) - 21.0).abs() < 1e-9);
+        assert_eq!(contrast((9, 9, 9), (9, 9, 9)), 1.0);
+        assert_eq!(
+            contrast((0, 0, 0), (200, 0, 0)),
+            contrast((200, 0, 0), (0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn classic_states_read_on_white_and_on_near_black() {
         for kind in Kind::ALL {
-            let fg = CLASSIC_LIGHT.kind(kind).fg.rgb((0, 0, 0));
-            let ratio = (white + 0.05) / (lum(fg) + 0.05);
-            assert!(ratio >= 4.5, "{kind:?}: {ratio:.2}");
+            let light = CLASSIC_LIGHT.kind(kind).fg.rgb((0, 0, 0));
+            let ratio = contrast(light, (255, 255, 255));
+            assert!(ratio >= 4.5, "light {kind:?}: {ratio:.2}");
+            let dark = CLASSIC_DARK.kind(kind).fg.rgb((255, 255, 255));
+            let ratio = contrast(dark, (12, 12, 12));
+            assert!(ratio >= 4.5, "dark {kind:?}: {ratio:.2}");
         }
     }
 

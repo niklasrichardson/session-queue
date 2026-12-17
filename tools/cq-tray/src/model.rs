@@ -116,6 +116,10 @@ impl State {
     pub fn as_str(self) -> &'static str {
         match self {
             State::Owned(s) => match s {
+                // A stop the owner must act on has its own word, so the
+                // same word never shows in two colours.
+                policy::State::Stopped(policy::Reason::Error) => "stopped (error)",
+                policy::State::Stopped(policy::Reason::GaveUp) => "gave up",
                 policy::State::Stopped(_) => "stopped",
                 policy::State::Starting => "starting",
                 policy::State::Running { .. } => "running",
@@ -941,6 +945,15 @@ mod tests {
             ),
             (policy::State::HeldElsewhere, "held elsewhere"),
             (policy::State::Stopped(policy::Reason::Owner), "stopped"),
+            (
+                policy::State::Stopped(policy::Reason::NotStarted),
+                "stopped",
+            ),
+            (
+                policy::State::Stopped(policy::Reason::Error),
+                "stopped (error)",
+            ),
+            (policy::State::Stopped(policy::Reason::GaveUp), "gave up"),
         ];
         for (state, word) in states {
             // Stopped on disk, heartbeat long gone: would be stale if not
