@@ -98,6 +98,7 @@ mod tray {
     use cq_tray::list::{self, Filter};
     use cq_tray::model::{self, Files, Listing, Model};
     use cq_tray::owned::{Command, Owned};
+    use cq_tray::policy;
     use cq_tray::supervisor::{self, Event, Running, Supervisor};
     use eframe::egui;
     use tauri_winrt_notification::Toast;
@@ -108,6 +109,9 @@ mod tray {
 
     /// How often the window reads the queue root again.
     const REFRESH: Duration = Duration::from_secs(2);
+    /// How often the window repaints while the detail counts down to a
+    /// retry.
+    const COUNTDOWN: Duration = Duration::from_secs(1);
     /// The tray icon's size in pixels.
     const ICON_SIZE: u32 = 32;
     /// How long the session window waits, inside `WM_ENDSESSION`, for the
@@ -484,6 +488,10 @@ mod tray {
                 }
             }
             *lock(&self.scan_names) = self.owned.names();
+            // A removed entry's lines go with it, so a name added back
+            // never shows them as its run before.
+            let owned = &self.owned;
+            self.outputs.retain(|name, _| owned.contains(name));
         }
 
         /// Pass the session flag on, before any exit is handled, so the
@@ -636,7 +644,9 @@ mod tray {
                     // The lines are all in: the exit comes after the drain.
                     self.outputs.insert(event.name.clone(), running.lines());
                 }
-                let commands = self.owned.exited(&event.name, event.pid, event.exit, now);
+                let commands =
+                    self.owned
+                        .exited(&event.name, event.pid, event.exit, now, cq::timefmt::now());
                 self.run(commands, now);
             }
             // Without a starter nothing may start, so the policies never
@@ -669,6 +679,14 @@ mod tray {
                 self.rows =
                     Some(scan.map(|facts| self.model.update(&facts, &owned, cq::timefmt::now())));
                 self.rows_at = Some((now, cq::timefmt::local_hhmm(cq::timefmt::now())));
+                // A row that left the scan closes its detail, so the panel
+                // never opens again by itself when the name comes back.
+                if let Some(Ok(listing)) = &self.rows
+                    && let Some(name) = &self.selected
+                    && !listing.rows.iter().any(|r| &r.name == name)
+                {
+                    self.selected = None;
+                }
             }
             let commands = self.owned.tick(now);
             self.run(commands, now);
@@ -681,11 +699,20 @@ mod tray {
                 self.review.tick();
             }
             // Wake for the next due start, or the next refresh.
-            let wait = self
+            let mut wait = self
                 .owned
                 .next_due()
                 .filter(|at| *at > now)
                 .map_or(REFRESH, |at| (at - now).min(REFRESH));
+            // The detail's "next try in" counts down by the second.
+            if let Some(name) = &self.selected
+                && matches!(
+                    self.owned.state(name),
+                    Some(policy::State::Backoff { .. } | policy::State::Failing { .. })
+                )
+            {
+                wait = wait.min(COUNTDOWN);
+            }
             ctx.request_repaint_after(wait);
         }
 
@@ -711,6 +738,15 @@ mod tray {
                 }
                 ui.add_space(2.0);
             });
+            // The rows are old while the reader has stopped and no scan
+            // has come back since: the list and the detail dim them and
+            // say when they were read.
+            let old = match (self.reader.error_at(), &self.rows_at) {
+                (Some(stop), Some((read, _))) => *read < stop,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            let read_at = self.rows_at.as_ref().map(|(_, at)| at.as_str());
             // The detail of the selected row, while the Review panel is
             // closed and the row is in the last scan.
             let selected = match (&self.rows, &self.selected) {
@@ -729,6 +765,7 @@ mod tray {
                     confirming: self.confirm.is_some(),
                     output: detail::last_output(live, before),
                     log_folder: self.review.dir().is_some(),
+                    old: if old { read_at } else { None },
                 };
                 egui::Panel::right("detail")
                     .resizable(true)
@@ -807,14 +844,7 @@ mod tray {
                 start_all = view::toolbar(ui, &mut self.filter, can_start_all);
                 ui.add_space(4.0);
 
-                // The rows are old while the reader has stopped and no scan
-                // has come back since: dim them and say when they were read.
-                let old = match (self.reader.error_at(), &self.rows_at) {
-                    (Some(stop), Some((read, _))) => *read < stop,
-                    (Some(_), None) => true,
-                    (None, _) => false,
-                };
-                if old && let Some((_, at)) = &self.rows_at {
+                if old && let Some(at) = read_at {
                     ui.label(look.text(
                         format!("Last read {at}; these rows may be out of date."),
                         Role::Warn,

@@ -30,6 +30,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use jiff::Timestamp;
+
 use crate::check::Check;
 use crate::config::{Config, Mode, Watcher};
 use crate::model;
@@ -80,6 +82,9 @@ pub struct Seen {
     pub state: State,
     /// When the app handled the exit.
     pub at: Instant,
+    /// The same time on the wall clock, to match the exit log's line and
+    /// to show an exit that wrote none.
+    pub wall: Timestamp,
 }
 
 #[derive(Debug)]
@@ -148,6 +153,9 @@ pub struct Owned {
     quit_at: Option<Instant>,
     /// The names whose `sleep/<name>` the last scan saw.
     asleep: BTreeSet<String>,
+    /// The seen exits of removed entries, kept for when a name comes back,
+    /// so its old exit lines still show what the app did.
+    gone_seen: BTreeMap<String, VecDeque<Seen>>,
 }
 
 impl Owned {
@@ -229,15 +237,16 @@ impl Owned {
                     out.push(Command::Stop { name });
                 }
             } else {
-                self.entries.remove(&name);
+                self.remove(&name);
             }
         }
         for w in new {
             match self.entries.get_mut(&w.name) {
                 None => {
                     let autostart = accept && w.autostart;
-                    self.entries
-                        .insert(w.name.clone(), Entry::new(w.clone(), autostart));
+                    let mut e = Entry::new(w.clone(), autostart);
+                    e.seen = self.gone_seen.remove(&w.name).unwrap_or_default();
+                    self.entries.insert(w.name.clone(), e);
                 }
                 Some(e) => {
                     let back = e.removed;
@@ -310,14 +319,31 @@ impl Owned {
         e.start_error = Some(error);
         e.notice = step.notice.or(e.notice);
         if e.removed {
-            self.entries.remove(name);
+            self.remove(name);
         }
         self.pump(now, false)
     }
 
-    /// Process `pid` of `name` exited. An exit of another process (one
-    /// from before) is ignored.
-    pub fn exited(&mut self, name: &str, pid: u32, exit: Exit, now: Instant) -> Vec<Command> {
+    /// Drop the entry of `name`; keep its seen exits for a return.
+    fn remove(&mut self, name: &str) {
+        if let Some(e) = self.entries.remove(name)
+            && !e.seen.is_empty()
+        {
+            self.gone_seen.insert(name.to_owned(), e.seen);
+        }
+    }
+
+    /// Process `pid` of `name` exited at `now`, which is `wall` on the
+    /// wall clock. An exit of another process (one from before) is
+    /// ignored.
+    pub fn exited(
+        &mut self,
+        name: &str,
+        pid: u32,
+        exit: Exit,
+        now: Instant,
+        wall: Timestamp,
+    ) -> Vec<Command> {
         let Some(e) = self.entries.get_mut(name) else {
             return Vec::new();
         };
@@ -333,10 +359,11 @@ impl Owned {
             code,
             state: e.policy.state(),
             at: now,
+            wall,
         });
         e.seen.truncate(model::EXITS_KEPT);
         if e.removed {
-            self.entries.remove(name);
+            self.remove(name);
         }
         self.pump(now, false)
     }
@@ -700,6 +727,9 @@ mod tests {
     use crate::check::Change;
     use crate::config::Restart;
 
+    /// The wall clock of every exit in these tests.
+    const WALL: Timestamp = Timestamp::UNIX_EPOCH;
+
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
     }
@@ -818,7 +848,7 @@ mod tests {
         // The owner stopped a; c is not `autostart`.
         assert_eq!(stops(&o.stop("a", now)), ["a"]);
         assert!(o.autostart_ready().is_empty(), "a still stops");
-        assert!(o.exited("a", 10, code(0), now).is_empty());
+        assert!(o.exited("a", 10, code(0), now, WALL).is_empty());
         assert_eq!(o.autostart_ready(), ["a"]);
         let out = o.start_autostart(now);
         assert_eq!(starts(&out), names(&["a"]));
@@ -826,7 +856,7 @@ mod tests {
         // Not after Quit.
         start_all(&mut o, &out, 20, now);
         o.stop("b", now);
-        o.exited("b", 11, code(0), now);
+        o.exited("b", 11, code(0), now, WALL);
         o.quit(now);
         assert!(o.autostart_ready().is_empty());
         assert!(o.start_autostart(now).is_empty());
@@ -844,9 +874,9 @@ mod tests {
         let out = o.set_check(Some(Check::Accepted(c)), now);
         start_all(&mut o, &out, 10, now);
         // PIDs by name: asleep 10, backoff 11, held 12.
-        o.exited("asleep", 10, code(7), now);
-        o.exited("backoff", 11, code(9), now);
-        o.exited("held", 12, code(5), now);
+        o.exited("asleep", 10, code(7), now, WALL);
+        o.exited("backoff", 11, code(9), now, WALL);
+        o.exited("held", 12, code(5), now, WALL);
         assert!(matches!(o.state("asleep"), Some(State::Asleep { .. })));
         assert_eq!(o.state("held"), Some(State::HeldElsewhere));
         assert!(matches!(o.state("backoff"), Some(State::Backoff { .. })));
@@ -864,13 +894,13 @@ mod tests {
         );
         start_all(&mut o, &out, 20, now);
         let (mut at, mut pid) = (now, 20);
-        o.exited("failing", pid, code(9), at);
+        o.exited("failing", pid, code(9), at, WALL);
         while !matches!(o.state("failing"), Some(State::Failing { .. })) {
             at += secs(3600);
             assert_eq!(starts(&o.tick(at)), names(&["failing"]));
             pid += 1;
             o.started("failing", pid, at);
-            o.exited("failing", pid, code(9), at);
+            o.exited("failing", pid, code(9), at, WALL);
         }
         assert!(o.autostart_ready().is_empty());
         assert!(o.start_autostart(at).is_empty());
@@ -979,14 +1009,14 @@ mod tests {
         start_all(&mut o, &out, 20, now);
 
         // `a` exits from the stop and starts again, with the new entry.
-        let out = o.exited("a", 10, code(0), now + secs(1));
+        let out = o.exited("a", 10, code(0), now + secs(1), WALL);
         assert_eq!(starts(&out), names(&["a"]));
         let Command::Start { watcher, .. } = &out[0] else {
             panic!("{out:?}");
         };
         assert_eq!(*watcher, a2);
         // `d` goes at its exit, and is not started again.
-        let out = o.exited("d", 12, code(0), now + secs(1));
+        let out = o.exited("d", 12, code(0), now + secs(1), WALL);
         assert!(out.is_empty());
         assert!(!o.contains("d"));
         assert!(o.rows().iter().all(|r| r.name != "d"));
@@ -1006,7 +1036,7 @@ mod tests {
         new.cq = PathBuf::from("C:/new/cq.exe");
         let out = o.accept(Some(new), now);
         assert_eq!(stops(&out), ["a"]);
-        let out = o.exited("a", 10, code(0), now + secs(1));
+        let out = o.exited("a", 10, code(0), now + secs(1), WALL);
         let [Command::Start { cq, .. }] = out.as_slice() else {
             panic!("{out:?}");
         };
@@ -1023,7 +1053,7 @@ mod tests {
         let mut a2 = watcher("a", true);
         a2.id = "new".to_owned();
         assert!(o.accept(Some(config(vec![a2])), now).is_empty());
-        let out = o.exited("a", 10, code(0), now + secs(1));
+        let out = o.exited("a", 10, code(0), now + secs(1), WALL);
         assert!(out.is_empty());
         assert_eq!(o.state("a"), Some(State::Stopped(Reason::Owner)));
     }
@@ -1058,7 +1088,7 @@ mod tests {
         assert!(o.stop("a", now).is_empty());
         let out = o.started("a", 10, now);
         assert_eq!(stops(&out), ["a"]);
-        let out = o.exited("a", 10, code(0), now + secs(1));
+        let out = o.exited("a", 10, code(0), now + secs(1), WALL);
         assert!(out.is_empty());
         assert_eq!(o.state("a"), Some(State::Stopped(Reason::Owner)));
     }
@@ -1089,7 +1119,7 @@ mod tests {
         let c = config(vec![watcher("a", true)]);
         let out = o.set_check(Some(Check::Accepted(c.clone())), now);
         start_all(&mut o, &out, 10, now);
-        assert!(o.exited("a", 10, code(9), now + secs(1)).is_empty());
+        assert!(o.exited("a", 10, code(9), now + secs(1), WALL).is_empty());
         // The file now changes `a`: the due retry waits.
         let mut a2 = watcher("a", true);
         a2.id = "new".to_owned();
@@ -1108,7 +1138,7 @@ mod tests {
         let mut o = Owned::new();
         let out = o.set_check(Some(Check::Accepted(config(vec![watcher("a", true)]))), now);
         start_all(&mut o, &out, 10, now);
-        assert!(o.exited("a", 10, code(5), now + secs(1)).is_empty());
+        assert!(o.exited("a", 10, code(5), now + secs(1), WALL).is_empty());
         assert_eq!(o.state("a"), Some(State::HeldElsewhere));
         assert_eq!(o.notice("a"), Some(Notice::HeldElsewhere));
         assert!(o.buttons("a").take_over);
@@ -1123,7 +1153,7 @@ mod tests {
         );
         o.started("a", 11, now + secs(2));
         // The next automatic start does not take over.
-        assert!(o.exited("a", 11, code(9), now + secs(3)).is_empty());
+        assert!(o.exited("a", 11, code(9), now + secs(3), WALL).is_empty());
         let out = o.tick(now + secs(8));
         assert_eq!(starts(&out), names(&["a"]));
     }
@@ -1157,7 +1187,7 @@ mod tests {
         assert_eq!(stops(&o.restart_now("a", now)), ["a"]);
         assert_eq!(o.buttons("a"), Buttons::default());
         assert!(o.restart_now("a", now).is_empty());
-        let out = o.exited("a", 10, code(1), now + secs(1));
+        let out = o.exited("a", 10, code(1), now + secs(1), WALL);
         assert_eq!(starts(&out), names(&["a"]));
     }
 
@@ -1169,11 +1199,11 @@ mod tests {
         let out = o.set_check(Some(Check::Accepted(c)), now);
         start_all(&mut o, &out, 10, now);
         // `b` waits for a retry when the session ends.
-        assert!(o.exited("b", 11, code(9), now).is_empty());
+        assert!(o.exited("b", 11, code(9), now, WALL).is_empty());
         assert!(o.session(true, now).is_empty());
         assert_eq!(o.buttons("a"), Buttons::default());
         // Windows ends `a`: no failure, no restart, no notice.
-        assert!(o.exited("a", 10, code(1), now + secs(1)).is_empty());
+        assert!(o.exited("a", 10, code(1), now + secs(1), WALL).is_empty());
         assert_eq!(o.state("a"), Some(State::Stopped(Reason::SessionEnd)));
         assert_eq!(o.state("b"), Some(State::Stopped(Reason::SessionEnd)));
         assert!(o.tick(now + secs(60)).is_empty());
@@ -1196,7 +1226,7 @@ mod tests {
         let out = o.set_check(Some(Check::Accepted(c)), now);
         start_all(&mut o, &out, 10, now);
         // `c` waits for a retry: Quit cancels it.
-        assert!(o.exited("c", 12, code(9), now).is_empty());
+        assert!(o.exited("c", 12, code(9), now, WALL).is_empty());
         let out = o.quit(now);
         assert_eq!(stops(&out), ["a", "b"]);
         assert!(o.quit(now).is_empty());
@@ -1206,7 +1236,7 @@ mod tests {
         assert!(o.start("c", now + secs(30)).is_empty());
         // `a` ends cleanly; `b` still runs when the 70 s from the Quit are
         // over, whatever its own stop's timer says.
-        assert!(o.exited("a", 10, code(0), now + secs(40)).is_empty());
+        assert!(o.exited("a", 10, code(0), now + secs(40), WALL).is_empty());
         assert_eq!(o.state("a"), Some(State::Stopped(Reason::Owner)));
         assert!(o.tick(now + QUIT_AFTER - secs(1)).is_empty());
         let out = o.tick(now + QUIT_AFTER);
@@ -1214,7 +1244,7 @@ mod tests {
         assert!(o.tick(now + QUIT_AFTER + secs(1)).is_empty());
         assert!(!o.quit_done(now + QUIT_AFTER + secs(1)));
         assert!(
-            o.exited("b", 11, code(1), now + QUIT_AFTER + secs(1))
+            o.exited("b", 11, code(1), now + QUIT_AFTER + secs(1), WALL)
                 .is_empty()
         );
         assert!(o.quit_done(now + QUIT_AFTER + secs(1)));
@@ -1257,7 +1287,7 @@ mod tests {
         let mut o = Owned::new();
         let out = o.set_check(Some(Check::Accepted(config(vec![watcher("a", true)]))), now);
         start_all(&mut o, &out, 10, now);
-        assert!(o.exited("a", 99, code(9), now).is_empty());
+        assert!(o.exited("a", 99, code(9), now, WALL).is_empty());
         assert!(matches!(o.state("a"), Some(State::Running { .. })));
         assert!(o.seen("a").is_empty());
     }
@@ -1269,7 +1299,7 @@ mod tests {
         let c = config(vec![watcher("a", true)]);
         let out = o.set_check(Some(Check::Accepted(c.clone())), now);
         start_all(&mut o, &out, 10, now);
-        assert!(o.exited("a", 10, code(9), now + secs(1)).is_empty());
+        assert!(o.exited("a", 10, code(9), now + secs(1), WALL).is_empty());
         let first = Seen {
             pid: 10,
             code: Some(9),
@@ -1277,13 +1307,14 @@ mod tests {
                 at: now + secs(1) + policy::BACKOFF[0],
             },
             at: now + secs(1),
+            wall: WALL,
         };
         assert_eq!(o.seen("a"), [first]);
         // The retry starts it; the next exit is the second failure.
         let t = now + secs(6);
         let out = o.tick(t);
         start_all(&mut o, &out, 11, t);
-        o.exited("a", 11, code(64), t);
+        o.exited("a", 11, code(64), t, WALL);
         let seen = o.seen("a");
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].pid, 11);
@@ -1293,7 +1324,7 @@ mod tests {
         for i in 0..model::EXITS_KEPT as u32 + 3 {
             o.start("a", t);
             o.started("a", 100 + i, t);
-            o.exited("a", 100 + i, code(64), t);
+            o.exited("a", 100 + i, code(64), t, WALL);
         }
         assert_eq!(o.seen("a").len(), model::EXITS_KEPT);
         assert_eq!(o.seen("a")[0].pid, 100 + model::EXITS_KEPT as u32 + 2);
@@ -1303,12 +1334,35 @@ mod tests {
     }
 
     #[test]
+    fn a_name_removed_and_added_back_keeps_its_seen_exits() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![watcher("a", true)]);
+        let out = o.set_check(Some(Check::Accepted(c.clone())), now);
+        start_all(&mut o, &out, 10, now);
+        o.exited("a", 10, code(64), now, WALL);
+        assert_eq!(o.seen("a").len(), 1);
+        // Removed while stopped: the entry goes at once.
+        o.accept(Some(config(Vec::new())), now);
+        assert!(!o.contains("a"));
+        assert!(o.seen("a").is_empty());
+        // Added back, even changed: the old exit keeps its action.
+        let mut w = watcher("a", false);
+        w.id = "thread-new".to_owned();
+        o.accept(Some(config(vec![w])), now);
+        let seen = o.seen("a");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].pid, 10);
+        assert_eq!(seen[0].state, State::Stopped(Reason::Error));
+    }
+
+    #[test]
     fn exit_7_waits_for_a_scan_without_the_sleep_flag() {
         let now = Instant::now();
         let mut o = Owned::new();
         let out = o.set_check(Some(Check::Accepted(config(vec![watcher("a", true)]))), now);
         start_all(&mut o, &out, 10, now);
-        assert!(o.exited("a", 10, code(7), now).is_empty());
+        assert!(o.exited("a", 10, code(7), now, WALL).is_empty());
         let asleep: BTreeSet<String> = ["a".to_owned()].into();
         assert!(o.scanned(asleep, now + secs(2)).is_empty());
         // Ticks between scans never end the wait.
@@ -1337,7 +1391,7 @@ mod tests {
         assert_eq!(o.names(), ["a", "b"]);
         assert!(matches!(o.state("a"), Some(State::Running { .. })));
         // A failed watcher waits while the copy fails.
-        assert!(o.exited("b", 11, code(9), now + secs(1)).is_empty());
+        assert!(o.exited("b", 11, code(9), now + secs(1), WALL).is_empty());
         assert!(o.tick(now + secs(10)).is_empty());
         // It passes again: the retry goes ahead; `a` was never touched.
         let out = o.set_check(Some(Check::Accepted(c)), now + secs(12));
@@ -1395,9 +1449,9 @@ mod tests {
         let out = o.start("a", now);
         start_all(&mut o, &out, 20, now);
         // `a` stopped on an error; `b` waits for a retry.
-        assert!(o.exited("a", 20, code(64), now + secs(1)).is_empty());
+        assert!(o.exited("a", 20, code(64), now + secs(1), WALL).is_empty());
         assert_eq!(o.state("a"), Some(State::Stopped(Reason::Error)));
-        assert!(o.exited("b", 10, code(9), now + secs(1)).is_empty());
+        assert!(o.exited("b", 10, code(9), now + secs(1), WALL).is_empty());
         assert!(matches!(o.state("b"), Some(State::Backoff { .. })));
         let (mut a2, mut b2) = (watcher("a", false), watcher("b", true));
         a2.id = "new".to_owned();
@@ -1406,7 +1460,7 @@ mod tests {
         assert_eq!(starts(&out), names(&["a", "b"]));
         start_all(&mut o, &out, 30, now + secs(2));
         // The backoff starts again from the first step.
-        assert!(o.exited("b", 31, code(9), now + secs(3)).is_empty());
+        assert!(o.exited("b", 31, code(9), now + secs(3), WALL).is_empty());
         assert_eq!(o.next_due(), Some(now + secs(3) + secs(5)));
     }
 
@@ -1423,7 +1477,7 @@ mod tests {
         assert_eq!(stops(&o.accept(Some(config(vec![])), now)), ["a"]);
         assert!(o.accept(Some(c), now).is_empty());
         assert_eq!(o.buttons("a"), Buttons::default());
-        let out = o.exited("a", 10, code(0), now + secs(1));
+        let out = o.exited("a", 10, code(0), now + secs(1), WALL);
         assert_eq!(starts(&out), names(&["a"]));
         assert!(o.contains("a"));
     }
@@ -1440,7 +1494,7 @@ mod tests {
         // Stop is a no-op for the supervisor).
         assert_eq!(stops(&o.accept(Some(config(vec![])), now)), ["a"]);
         assert!(starts(&o.accept(Some(c.clone()), now)).is_empty());
-        assert!(o.exited("a", 10, code(0), now + secs(1)).is_empty());
+        assert!(o.exited("a", 10, code(0), now + secs(1), WALL).is_empty());
         assert_eq!(o.state("a"), Some(State::Stopped(Reason::Owner)));
         // Not stopped by the owner: removed, added back, removed and added
         // back again still starts at the exit.
@@ -1449,7 +1503,7 @@ mod tests {
         for config in [config(vec![]), c.clone(), config(vec![]), c] {
             o.accept(Some(config), now + secs(2));
         }
-        let out = o.exited("a", 20, code(0), now + secs(3));
+        let out = o.exited("a", 20, code(0), now + secs(3), WALL);
         assert_eq!(starts(&out), names(&["a"]));
     }
 
@@ -1567,9 +1621,9 @@ mod tests {
             fn exit(&mut self, now: Instant) -> Event {
                 let event = self.events.recv_timeout(WAIT).expect("an exit");
                 self.procs.remove(&event.name);
-                let commands = self
-                    .owned
-                    .exited(&event.name, event.pid, event.exit.clone(), now);
+                let commands =
+                    self.owned
+                        .exited(&event.name, event.pid, event.exit.clone(), now, WALL);
                 self.run(commands, now);
                 event
             }

@@ -34,6 +34,9 @@ pub struct Detail<'a> {
     pub output: (Vec<String>, bool),
     /// The app has a log folder to open.
     pub log_folder: bool,
+    /// When the rows were last read, if the reader has stopped since:
+    /// the panel is dimmed and says so.
+    pub old: Option<&'a str>,
 }
 
 /// Draw the panel's contents; the owner's act, if any.
@@ -54,6 +57,13 @@ pub fn panel(ui: &mut egui::Ui, look: &Look, d: &Detail, now: Instant) -> Option
         });
     });
     ui.separator();
+    if let Some(at) = d.old {
+        ui.label(look.text(
+            format!("Last read {at}; this may be out of date."),
+            Role::Warn,
+        ));
+        ui.multiply_opacity(0.5);
+    }
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -146,7 +156,7 @@ pub fn panel(ui: &mut egui::Ui, look: &Look, d: &Detail, now: Instant) -> Option
 
             ui.add_space(8.0);
             ui.label(RichText::new("Recent exits (watch-exits.log)").strong());
-            let rows = detail::exits(&row.exits, &d.owned.seen(&row.name));
+            let rows = detail::exits(&row.exits, &d.owned.seen(&row.name), cq::timefmt::now());
             if rows.is_empty() {
                 ui.label(look.text("No exits logged for this name.", Role::Dim));
                 return;

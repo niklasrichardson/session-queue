@@ -4,16 +4,16 @@
 //! "Recent exits" with the app's action. The window (`ui/detail.rs`) only
 //! draws what these say, so they are tested here on every platform.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use cq::exitlog::Line;
 use cq::status;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::config::{self, Watcher};
-use crate::model::{Owner, Row, State};
+use crate::model::{EXITS_KEPT, Owner, Row, State};
 use crate::owned::Seen;
 use crate::policy::{self, Reason};
 
@@ -133,24 +133,35 @@ pub fn fields(
     out
 }
 
-/// The command line the app runs for `watcher`, to read and copy: the
-/// `cq` path and the arguments, each quoted when it holds a space, a
-/// quote or nothing. Never run as a shell line; the app passes the
-/// arguments one by one.
+/// The command line the app runs for `watcher`, to read and copy, in
+/// PowerShell's quoting: the `cq` path and the arguments, each in single
+/// quotes (with `'` doubled) unless it holds only letters, digits and
+/// `-_./:\`. A quoted `cq` path gets the call operator `&`, so a paste
+/// into PowerShell runs as shown. The app itself never runs a shell line;
+/// it passes the arguments one by one.
 pub fn command_line(cq: &Path, watcher: &Watcher) -> String {
-    std::iter::once(cq.as_os_str().to_owned())
-        .chain(watcher.args())
-        .map(|a| quote(&a))
+    let program = quote(cq.as_os_str());
+    let program = if program.starts_with('\'') {
+        format!("& {program}")
+    } else {
+        program
+    };
+    std::iter::once(program)
+        .chain(watcher.args().iter().map(|a| quote(a)))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn quote(arg: &OsString) -> String {
+/// One argument in PowerShell's quoting.
+fn quote(arg: &OsStr) -> String {
     let a = arg.to_string_lossy();
-    if a.is_empty() || a.contains([' ', '\t', '"']) {
-        format!("\"{}\"", a.replace('"', "\\\""))
-    } else {
+    let plain = !a.is_empty()
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:\\".contains(c));
+    if plain {
         a.into_owned()
+    } else {
+        format!("'{}'", a.replace('\'', "''"))
     }
 }
 
@@ -216,6 +227,17 @@ pub fn app_action(seen: &Seen) -> String {
     }
 }
 
+/// How far apart an exit log line and an exit this run saw may be, by
+/// the wall clock, to be the same exit. `cq` writes its line just before
+/// it exits, and the app sees the exit within about a second; the match
+/// is by PID too, so a reused PID only matches if it exits this close.
+pub const SAME_EXIT: SignedDuration = SignedDuration::from_secs(60);
+
+/// How long an exit this run saw may wait for its log line before
+/// "Recent exits" shows it as one with no line. The scan reads the log
+/// every 2 s.
+pub const LOG_LAG: SignedDuration = SignedDuration::from_secs(5);
+
 /// One row of "Recent exits".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitRow {
@@ -231,33 +253,70 @@ pub struct ExitRow {
     pub action: String,
 }
 
-/// The rows of "Recent exits": one per line of the exit log (newest
-/// first, as the model keeps them). A line whose PID is that of an exit
-/// this run saw (`seen`, newest first) gets the app's action.
-pub fn exits(lines: &[Line], seen: &[Seen]) -> Vec<ExitRow> {
-    lines
+/// The rows of "Recent exits", newest first, at most `EXITS_KEPT`: one
+/// per line of the exit log, and one per exit this run saw (`seen`) that
+/// wrote no line (ended from outside, a panic, a job end), once `LOG_LAG`
+/// has passed at `now`. A line gets the app's action from the exit this
+/// run saw with its PID and within `SAME_EXIT` of its time.
+pub fn exits(lines: &[Line], seen: &[Seen], now: Timestamp) -> Vec<ExitRow> {
+    let mut matched = vec![false; seen.len()];
+    let mut rows: Vec<(Timestamp, ExitRow)> = lines
         .iter()
         .map(|line| {
-            let action = line
-                .pid
-                .and_then(|pid| seen.iter().find(|s| s.pid == pid))
-                .map(app_action)
-                .unwrap_or_default();
+            let found = line.pid.and_then(|pid| {
+                seen.iter().enumerate().find(|(i, s)| {
+                    !matched[*i]
+                        && s.pid == pid
+                        && line.at.duration_since(s.wall).abs() <= SAME_EXIT
+                })
+            });
+            let action = match found {
+                Some((i, s)) => {
+                    matched[i] = true;
+                    app_action(s)
+                }
+                None => String::new(),
+            };
             let exit = match (line.code, &line.signal) {
                 (Some(code), _) => code.to_string(),
                 (None, Some(signal)) => signal.clone(),
                 (None, None) => "none".to_owned(),
             };
-            ExitRow {
+            let row = ExitRow {
                 time: utc(line.at),
                 pid: line.pid.map_or("none".to_owned(), |p| p.to_string()),
                 exit,
-                failed: matches!(line.code, Some(c) if c != 0 && c != 7),
+                failed: failed(line.code),
                 reason: line.reason.clone(),
                 action,
-            }
+            };
+            (line.at, row)
         })
-        .collect()
+        .collect();
+    for (s, _) in seen
+        .iter()
+        .zip(&matched)
+        .filter(|(s, m)| !**m && now.duration_since(s.wall) >= LOG_LAG)
+    {
+        let row = ExitRow {
+            time: utc(s.wall),
+            pid: s.pid.to_string(),
+            exit: s.code.map_or("none".to_owned(), |c| c.to_string()),
+            failed: failed(s.code),
+            reason: "no log line".to_owned(),
+            action: app_action(s),
+        };
+        rows.push((s.wall, row));
+    }
+    // Stable: lines of one time keep the log's order.
+    rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    rows.truncate(EXITS_KEPT);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// A code other than 0 (a clean end) and 7 (asleep).
+fn failed(code: Option<i32>) -> bool {
+    matches!(code, Some(c) if c != 0 && c != 7)
 }
 
 fn utc(at: Timestamp) -> String {
@@ -441,17 +500,29 @@ mod tests {
     }
 
     #[test]
-    fn the_command_line_quotes_what_needs_it() {
+    fn the_command_line_is_quoted_for_powershell() {
         let mut w = watcher(config::Mode::Codex);
-        w.prompt = Some("Queue check as \"a\"".to_owned());
+        w.prompt = Some("Queue check as \"a\"; it's $HOME".to_owned());
+        w.bin = PathBuf::from("C:\\Program Files\\codex\\");
         let line = command_line(Path::new("C:/Tools/cq/cq.exe"), &w);
         assert_eq!(
             line,
             "C:/Tools/cq/cq.exe watch --as a --to-codex 019b2c4e \
-             --codex-bin \"C:/Program Files/codex/codex.exe\" \
-             --codex-prompt \"Queue check as \\\"a\\\"\" --codex-resume"
+             --codex-bin 'C:\\Program Files\\codex\\' \
+             --codex-prompt 'Queue check as \"a\"; it''s $HOME' --codex-resume"
         );
-        assert_eq!(quote(&OsString::new()), "\"\"");
+        // A quoted program needs the call operator.
+        let line = command_line(Path::new("C:/My Tools/cq.exe"), &w);
+        assert!(
+            line.starts_with("& 'C:/My Tools/cq.exe' watch --as a "),
+            "{line}"
+        );
+        assert_eq!(quote(OsStr::new("")), "''");
+        assert_eq!(quote(OsStr::new("a,b")), "'a,b'");
+        assert_eq!(
+            quote(OsStr::new("C:\\work\\x-1_2.txt")),
+            "C:\\work\\x-1_2.txt"
+        );
     }
 
     #[test]
@@ -503,6 +574,7 @@ mod tests {
             code: Some(9),
             state,
             at,
+            wall: Timestamp::UNIX_EPOCH,
         };
         let s = Duration::from_secs;
         let want = [
@@ -529,6 +601,20 @@ mod tests {
         }
     }
 
+    fn ts(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn seen(pid: u32, code: Option<i32>, state: P, wall: &str) -> Seen {
+        Seen {
+            pid,
+            code,
+            state,
+            at: Instant::now(),
+            wall: ts(wall),
+        }
+    }
+
     #[test]
     fn recent_exits_show_utc_and_the_app_action_for_this_run() {
         let at = Instant::now();
@@ -545,8 +631,10 @@ mod tests {
                 at: at + Duration::from_secs(600),
             },
             at,
+            wall: ts("2026-12-17T14:02:12Z"),
         }];
-        let rows = exits(&lines, &seen);
+        let rows = exits(&lines, &seen, ts("2026-12-17T14:03:00Z"));
+        assert_eq!(rows.len(), 4);
         assert_eq!(
             rows[0],
             ExitRow {
@@ -565,5 +653,91 @@ mod tests {
         assert_eq!(rows[2].pid, "none");
         assert_eq!(rows[2].exit, "SIGTERM");
         assert!(!rows[3].failed);
+    }
+
+    #[test]
+    fn an_exit_with_no_log_line_gets_its_own_row_in_time_order() {
+        let mut old = line(Some(10), Some(9), None);
+        old.at = ts("2026-12-17T13:00:00Z");
+        let mut new = line(Some(12), Some(0), None);
+        new.at = ts("2026-12-17T15:00:00Z");
+        let lines = [new, old];
+        // Killed from outside at 14:00: no line in the log.
+        let killed = seen(
+            11,
+            Some(1),
+            P::Backoff { at: Instant::now() },
+            "2026-12-17T14:00:00Z",
+        );
+        let rows = exits(&lines, &[killed], ts("2026-12-17T15:00:10Z"));
+        let pids: Vec<&str> = rows.iter().map(|r| r.pid.as_str()).collect();
+        assert_eq!(pids, ["12", "11", "10"]);
+        assert_eq!(rows[1].time, "2026-12-17 14:00:00");
+        assert_eq!(rows[1].exit, "1");
+        assert!(rows[1].failed);
+        assert_eq!(rows[1].reason, "no log line");
+        assert_eq!(rows[1].action, "restart now");
+        // A fresh exit waits `LOG_LAG` for its line before it shows alone.
+        let fresh = seen(13, None, P::HeldElsewhere, "2026-12-17T15:00:08Z");
+        let rows = exits(&lines, &[fresh], ts("2026-12-17T15:00:10Z"));
+        assert_eq!(rows.len(), 2);
+        let rows = exits(&lines, &[fresh], ts("2026-12-17T15:00:13Z"));
+        assert_eq!(rows[0].pid, "13");
+        assert_eq!(rows[0].exit, "none");
+        assert!(!rows[0].failed);
+    }
+
+    #[test]
+    fn recent_exits_keep_at_most_exits_kept_newest_first() {
+        let lines: Vec<Line> = (0..EXITS_KEPT as u32)
+            .map(|i| {
+                let mut l = line(Some(100 + i), Some(9), None);
+                l.at = ts("2026-12-17T10:00:00Z") + SignedDuration::from_secs(i64::from(i));
+                l
+            })
+            .rev()
+            .collect();
+        let seen = [seen(5, Some(9), P::HeldElsewhere, "2026-12-17T11:00:00Z")];
+        let rows = exits(&lines, &seen, ts("2026-12-17T12:00:00Z"));
+        assert_eq!(rows.len(), EXITS_KEPT);
+        assert_eq!(rows[0].pid, "5");
+        // The oldest line went.
+        assert_eq!(rows[EXITS_KEPT - 1].pid, "101");
+    }
+
+    #[test]
+    fn a_reused_pid_matches_only_the_line_near_its_exit() {
+        let mut old = line(Some(8812), Some(9), None);
+        old.at = ts("2026-12-16T09:00:00Z");
+        let mut new = line(Some(8812), Some(64), None);
+        new.at = ts("2026-12-17T14:02:11Z");
+        let s = seen(
+            8812,
+            Some(64),
+            P::Stopped(Reason::Error),
+            "2026-12-17T14:02:12Z",
+        );
+        let rows = exits(&[new, old], &[s], ts("2026-12-17T14:03:00Z"));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].action, "none (stopped on error)");
+        // The day-old line of the same PID is another process.
+        assert_eq!(rows[1].action, "");
+        // Too far from every line: its own row, and no line takes it.
+        let mut far = s;
+        far.wall = ts("2026-12-17T14:04:00Z");
+        let rows = exits(
+            &[new_line_at("2026-12-17T14:02:11Z")],
+            &[far],
+            ts("2026-12-17T14:05:00Z"),
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].reason, "no log line");
+        assert_eq!(rows[1].action, "");
+    }
+
+    fn new_line_at(at: &str) -> Line {
+        let mut l = line(Some(8812), Some(64), None);
+        l.at = ts(at);
+        l
     }
 }
