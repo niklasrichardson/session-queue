@@ -99,9 +99,12 @@ pub fn panel(ui: &mut egui::Ui, look: &Look, d: &Detail, now: Instant) -> Option
                             .desired_rows(2)
                             .desired_width(f32::INFINITY),
                     );
-                    if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(command);
-                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(command);
+                        }
+                        ui.label(look.text("Quoted for PowerShell 7.3 or later.", Role::Dim));
+                    });
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let on = list::row_buttons(d.owned.buttons(&row.name), d.confirming);
@@ -156,7 +159,12 @@ pub fn panel(ui: &mut egui::Ui, look: &Look, d: &Detail, now: Instant) -> Option
 
             ui.add_space(8.0);
             ui.label(RichText::new("Recent exits (watch-exits.log)").strong());
-            let rows = detail::exits(&row.exits, &d.owned.seen(&row.name), cq::timefmt::now());
+            let rows = detail::exits(
+                &row.exits,
+                &d.owned.seen(&row.name),
+                cq::timefmt::now(),
+                d.old.is_some(),
+            );
             if rows.is_empty() {
                 ui.label(look.text("No exits logged for this name.", Role::Dim));
                 return;

@@ -133,12 +133,15 @@ pub fn fields(
     out
 }
 
-/// The command line the app runs for `watcher`, to read and copy, in
-/// PowerShell's quoting: the `cq` path and the arguments, each in single
-/// quotes (with `'` doubled) unless it holds only letters, digits and
-/// `-_./:\`. A quoted `cq` path gets the call operator `&`, so a paste
-/// into PowerShell runs as shown. The app itself never runs a shell line;
-/// it passes the arguments one by one.
+/// The command line the app runs for `watcher`, to read and copy, in the
+/// quoting of PowerShell 7.3 or later: the `cq` path and the arguments,
+/// each in single quotes (with each kind of single quote doubled) unless
+/// it holds only letters, digits and `-_./:\`. A quoted `cq` path gets
+/// the call operator `&`, so a paste into PowerShell runs as shown.
+/// Windows PowerShell 5.1 passes some quoted arguments on to a program
+/// wrongly (one with `"`, or one that ends in `\` and has a space); this
+/// does not try to make up for it. The app itself never runs a shell
+/// line; it passes the arguments one by one.
 pub fn command_line(cq: &Path, watcher: &Watcher) -> String {
     let program = quote(cq.as_os_str());
     let program = if program.starts_with('\'') {
@@ -152,6 +155,10 @@ pub fn command_line(cq: &Path, watcher: &Watcher) -> String {
         .join(" ")
 }
 
+/// The characters PowerShell reads as a single quote: `'` and U+2018 to
+/// U+201B.
+const SINGLE_QUOTES: [char; 5] = ['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+
 /// One argument in PowerShell's quoting.
 fn quote(arg: &OsStr) -> String {
     let a = arg.to_string_lossy();
@@ -161,7 +168,15 @@ fn quote(arg: &OsStr) -> String {
     if plain {
         a.into_owned()
     } else {
-        format!("'{}'", a.replace('\'', "''"))
+        let mut out = String::from("'");
+        for c in a.chars() {
+            out.push(c);
+            if SINGLE_QUOTES.contains(&c) {
+                out.push(c);
+            }
+        }
+        out.push('\'');
+        out
     }
 }
 
@@ -233,10 +248,15 @@ pub fn app_action(seen: &Seen) -> String {
 /// is by PID too, so a reused PID only matches if it exits this close.
 pub const SAME_EXIT: SignedDuration = SignedDuration::from_secs(60);
 
+/// How often the app reads the queue root, the exit log with it.
+pub const SCAN: Duration = Duration::from_secs(2);
+
 /// How long an exit this run saw may wait for its log line before
-/// "Recent exits" shows it as one with no line. The scan reads the log
-/// every 2 s.
-pub const LOG_LAG: SignedDuration = SignedDuration::from_secs(5);
+/// "Recent exits" shows it as one with no line: the first backoff, after
+/// which the next start writes the line of an exit from outside, plus a
+/// scan and a margin of 3 s. 10 s.
+pub const LOG_LAG: SignedDuration =
+    SignedDuration::from_secs((policy::BACKOFF[0].as_secs() + SCAN.as_secs() + 3) as i64);
 
 /// One row of "Recent exits".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,19 +275,30 @@ pub struct ExitRow {
 
 /// The rows of "Recent exits", newest first, at most `EXITS_KEPT`: one
 /// per line of the exit log, and one per exit this run saw (`seen`) that
-/// wrote no line (ended from outside, a panic, a job end), once `LOG_LAG`
-/// has passed at `now`. A line gets the app's action from the exit this
-/// run saw with its PID and within `SAME_EXIT` of its time.
-pub fn exits(lines: &[Line], seen: &[Seen], now: Timestamp) -> Vec<ExitRow> {
+/// has no line (a panic, a job end, or ended from outside until the next
+/// start writes its line), once `LOG_LAG` has passed at `now`. `old`: the
+/// lines may be out of date (the reader stopped), so no exit shows as one
+/// with no line.
+///
+/// A line gets the app's action from the exit this run saw with its PID
+/// and within `SAME_EXIT` of its time. A line that `cq` wrote at the next
+/// start for a watcher that ended without one (`NO_LOG_REASON`) carries
+/// that start's time, which can be much later: it takes the newest such
+/// exit with its PID from before its time.
+pub fn exits(lines: &[Line], seen: &[Seen], now: Timestamp, old: bool) -> Vec<ExitRow> {
     let mut matched = vec![false; seen.len()];
     let mut rows: Vec<(Timestamp, ExitRow)> = lines
         .iter()
         .map(|line| {
+            let late = line.reason.starts_with(cq::exitlog::NO_LOG_REASON);
             let found = line.pid.and_then(|pid| {
                 seen.iter().enumerate().find(|(i, s)| {
-                    !matched[*i]
-                        && s.pid == pid
-                        && line.at.duration_since(s.wall).abs() <= SAME_EXIT
+                    let near = if late {
+                        s.wall <= line.at
+                    } else {
+                        line.at.duration_since(s.wall).abs() <= SAME_EXIT
+                    };
+                    !matched[*i] && s.pid == pid && near
                 })
             });
             let action = match found {
@@ -296,7 +327,7 @@ pub fn exits(lines: &[Line], seen: &[Seen], now: Timestamp) -> Vec<ExitRow> {
     for (s, _) in seen
         .iter()
         .zip(&matched)
-        .filter(|(s, m)| !**m && now.duration_since(s.wall) >= LOG_LAG)
+        .filter(|(s, m)| !old && !**m && now.duration_since(s.wall) >= LOG_LAG)
     {
         let row = ExitRow {
             time: utc(s.wall),
@@ -633,7 +664,7 @@ mod tests {
             at,
             wall: ts("2026-12-17T14:02:12Z"),
         }];
-        let rows = exits(&lines, &seen, ts("2026-12-17T14:03:00Z"));
+        let rows = exits(&lines, &seen, ts("2026-12-17T14:03:00Z"), false);
         assert_eq!(rows.len(), 4);
         assert_eq!(
             rows[0],
@@ -669,7 +700,7 @@ mod tests {
             P::Backoff { at: Instant::now() },
             "2026-12-17T14:00:00Z",
         );
-        let rows = exits(&lines, &[killed], ts("2026-12-17T15:00:10Z"));
+        let rows = exits(&lines, &[killed], ts("2026-12-17T15:00:10Z"), false);
         let pids: Vec<&str> = rows.iter().map(|r| r.pid.as_str()).collect();
         assert_eq!(pids, ["12", "11", "10"]);
         assert_eq!(rows[1].time, "2026-12-17 14:00:00");
@@ -679,9 +710,15 @@ mod tests {
         assert_eq!(rows[1].action, "restart now");
         // A fresh exit waits `LOG_LAG` for its line before it shows alone.
         let fresh = seen(13, None, P::HeldElsewhere, "2026-12-17T15:00:08Z");
-        let rows = exits(&lines, &[fresh], ts("2026-12-17T15:00:10Z"));
+        let rows = exits(&lines, &[fresh], ts("2026-12-17T15:00:17Z"), false);
         assert_eq!(rows.len(), 2);
-        let rows = exits(&lines, &[fresh], ts("2026-12-17T15:00:13Z"));
+        // Longer than the first backoff and a scan, so the next start's
+        // line for an exit from outside comes in first.
+        assert!(LOG_LAG > SignedDuration::try_from(policy::BACKOFF[0] + SCAN).unwrap());
+        // While the lines may be out of date, no exit shows alone.
+        let rows = exits(&lines, &[fresh], ts("2026-12-17T16:00:00Z"), true);
+        assert_eq!(rows.len(), 2);
+        let rows = exits(&lines, &[fresh], ts("2026-12-17T15:00:18Z"), false);
         assert_eq!(rows[0].pid, "13");
         assert_eq!(rows[0].exit, "none");
         assert!(!rows[0].failed);
@@ -698,7 +735,7 @@ mod tests {
             .rev()
             .collect();
         let seen = [seen(5, Some(9), P::HeldElsewhere, "2026-12-17T11:00:00Z")];
-        let rows = exits(&lines, &seen, ts("2026-12-17T12:00:00Z"));
+        let rows = exits(&lines, &seen, ts("2026-12-17T12:00:00Z"), false);
         assert_eq!(rows.len(), EXITS_KEPT);
         assert_eq!(rows[0].pid, "5");
         // The oldest line went.
@@ -717,7 +754,7 @@ mod tests {
             P::Stopped(Reason::Error),
             "2026-12-17T14:02:12Z",
         );
-        let rows = exits(&[new, old], &[s], ts("2026-12-17T14:03:00Z"));
+        let rows = exits(&[new, old], &[s], ts("2026-12-17T14:03:00Z"), false);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].action, "none (stopped on error)");
         // The day-old line of the same PID is another process.
@@ -729,10 +766,61 @@ mod tests {
             &[new_line_at("2026-12-17T14:02:11Z")],
             &[far],
             ts("2026-12-17T14:05:00Z"),
+            false,
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].reason, "no log line");
         assert_eq!(rows[1].action, "");
+    }
+
+    #[test]
+    fn a_line_written_at_the_next_start_takes_the_exit_from_outside() {
+        // Killed at 14:00, backoff 2 min: the next start at 14:02 writes
+        // the line with the old PID and its own time.
+        let mut late = line(Some(8812), None, None);
+        late.at = ts("2026-12-17T14:02:05Z");
+        late.reason = format!(
+            "{} (last heartbeat 2026-12-17T13:59:50Z); found by PID 9000",
+            cq::exitlog::NO_LOG_REASON
+        );
+        let mut older = line(Some(8812), Some(9), None);
+        older.at = ts("2026-12-16T09:00:00Z");
+        let killed = seen(
+            8812,
+            Some(1),
+            P::Backoff {
+                at: Instant::now() + Duration::from_secs(120),
+            },
+            "2026-12-17T14:00:00Z",
+        );
+        let rows = exits(
+            &[late.clone(), older.clone()],
+            &[killed],
+            ts("2026-12-17T14:03:00Z"),
+            false,
+        );
+        // One row for the kill, with the app's action; no "no log line".
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].pid, "8812");
+        assert!(rows[0].reason.starts_with(cq::exitlog::NO_LOG_REASON));
+        assert!(rows[0].action.starts_with("backoff"), "{:?}", rows[0]);
+        assert_eq!(rows[1].action, "");
+        // An exit after the line's time is not the one it reports.
+        let mut after = killed;
+        after.wall = ts("2026-12-17T14:02:30Z");
+        let rows = exits(&[late, older], &[after], ts("2026-12-17T14:03:00Z"), false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].reason, "no log line");
+        assert_eq!(rows[1].action, "");
+    }
+
+    #[test]
+    fn every_powershell_single_quote_is_doubled() {
+        assert_eq!(quote(OsStr::new("it\u{2019}s")), "'it\u{2019}\u{2019}s'");
+        assert_eq!(
+            quote(OsStr::new("\u{2018}a\u{201A}b\u{201B}'")),
+            "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'''"
+        );
     }
 
     fn new_line_at(at: &str) -> Line {

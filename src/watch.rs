@@ -736,7 +736,8 @@ impl Predecessor {
         } else {
             let beat = last_beat(root, name).map_or_else(|| "none".to_owned(), rfc3339);
             format!(
-                "previous watcher ended without logging (last heartbeat {beat}); found by PID {pid}"
+                "{} (last heartbeat {beat}); found by PID {pid}",
+                exitlog::NO_LOG_REASON
             )
         };
         Some(Self {

@@ -240,6 +240,11 @@ pub fn read_all(root: &Root) -> Vec<Line> {
     lines
 }
 
+/// The start of the reason a new watcher writes for one before it that
+/// ended without a line of its own. The line has the old PID and the time
+/// of the new start.
+pub const NO_LOG_REASON: &str = "previous watcher ended without logging";
+
 /// An exit reason folded to a short category: parenthesised parts, PIDs,
 /// retry counts and anything after `;` are removed.
 pub fn reason_kind(r: &str) -> String {
