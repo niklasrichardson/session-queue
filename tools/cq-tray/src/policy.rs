@@ -445,10 +445,10 @@ impl Policy {
         }
     }
 
-    /// The PC was suspended for `gap` (the app saw the clock jump). On
-    /// Windows `Instant` counts on while suspended, so the gap is a pause,
-    /// as a sleep is: it does not count toward `FAILING_FOR`. A sleep
-    /// already counts all its time, the suspend in it too.
+    /// The PC was suspended for `gap` (the app saw the clock jump): the
+    /// part of it that `Instant` counted (see `model::Suspends`). It is a
+    /// pause, as a sleep is: it does not count toward `FAILING_FOR`. A
+    /// sleep already counts all its time, the suspend in it too.
     pub fn suspended(&mut self, gap: Duration) {
         if matches!(self.state, State::Asleep { .. }) || self.asleep_at_end.is_some() {
             return;
@@ -1351,6 +1351,25 @@ mod tests {
         let step = retry_failed(&mut p, &mut c);
         assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
         let awake = fail_until_given_up(&mut p, &mut c, mins(5 * 60 + 10));
+        assert!(about_failing_for(awake), "{awake:?}");
+    }
+
+    #[test]
+    fn a_suspend_in_a_sleep_cut_short_by_a_shutdown_counts_once() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(mins(60));
+        p.session_ending();
+        // The PC is suspended for 5 hours before the shutdown is
+        // cancelled: the sleep's span counts it already.
+        c.advance(mins(5 * 60));
+        p.suspended(mins(5 * 60));
+        p.session_resumed(c.now());
+        let step = retry_failed(&mut p, &mut c);
+        assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
+        let awake = fail_until_given_up(&mut p, &mut c, mins(6 * 60));
         assert!(about_failing_for(awake), "{awake:?}");
     }
 

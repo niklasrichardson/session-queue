@@ -99,6 +99,8 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - **Stop requested** cancels a pending start (in backoff, or waiting for `sleep/<name>`), also when no process runs. An exit after it is `stopped`, with no restart.
 - **`may_start(entry, check, policy)`**: a pure function that says if an entry may start now. An entry may start only if it is in the parsed accepted copy, exactly; the copy's hash matches the file on disk, or the file on disk passes the config check and leaves the entry and the `cq` path unchanged, or the file on disk is gone or fails the config check (a half-saved edit: nothing unreviewed can run); no process of it runs; and the session is not ending. Only a parsed, changed or removed entry blocks its own start. It does not check backoff times: an automatic start also needs `Start` from the policy (S5 review, 16 Dec 2026).
 - From the S5 review: a `starting` state between `Start` and `started` or `start_failed`, so no second `Start` is handed out; **Stop** while starting stops the process once it starts; a failed spawn (`start_failed`) counts as a failure; a retry pending when `sleep/<name>` appears keeps its time; after exit 7 the watcher starts again only after a scan after the exit saw `sleep/<name>`, or 5 s after the exit; `restart` set to `never` cancels a pending retry; `session_resumed` undoes `session_ending` after a cancelled shutdown.
+- Time asleep and time the PC is suspended do not count toward the 4 h of failing (S12 review, 18 Dec 2026).
+- Known limit: a run across a suspend of 10 min or more counts as a long run and forgets the failures.
 - Files: `src/policy.rs` (new).
 - Tests: one per exit row, including 1, 101 and an unknown code; the 0 floor; backoff steps and reset; `restart: never` and `always`; stop during backoff and during asleep; `may_start` for a changed, removed and unchanged entry.
 - Done when: every row and input has a test.
@@ -168,7 +170,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Files: `src/ui/tray.rs` (new), `main.rs`.
 - From the S6 review (16 Dec 2026): the model updates only when the UI's `logic` runs. Check live that the 2 s repaint timer fires while the window is hidden. If not, drive the scan and the model update from the scan thread (or a repaint request from it); else every **Open** starts a 90 s resume grace, and no toast fires while the window is hidden. Applies to S12 too.
 - Tests: the count lines and the worst state are pure and get unit tests.
-- Live checks from the S11 review (18 Dec 2026), not worked around yet: whether a menu item that is turned off at run time looks grey (muda's `set_enabled(false)` uses `MF_DISABLED` without `MF_GRAYED`); whether `logic` runs while the tray menu is open.
+- Live checks from the S11 review (18 Dec 2026), not worked around yet: whether a menu item that is turned off at run time looks grey (muda's `set_enabled(false)` uses `MF_DISABLED` without `MF_GRAYED`); whether `logic` runs while the tray menu is open; whether logic runs during a modal loop (tray menu held open, window drag) longer than 32 s; if not, each one logs a false suspend.
 
 ### S12. Toasts with cq-tray's own ID
 

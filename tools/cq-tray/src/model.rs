@@ -546,10 +546,13 @@ impl Suspends {
 
     /// The suspend that ended before the call at `mono` and `wall`, if
     /// the wall clock jumped more than `CLOCK_JUMP` past the expected
-    /// time. The gap is what `Instant` counted, less the interval: on
-    /// Windows it counts on while suspended, so a policy's times moved on
-    /// by that much. A clock set forward moves only the wall clock, so it
-    /// gives a gap near 0.
+    /// time. The gap is the smaller of the two clocks' gaps, less the
+    /// interval. Rust does not promise whether `Instant` counts while the
+    /// PC is suspended, and the smaller gap is right either way: if it
+    /// counts, a policy's times moved on by that much; if not, they did
+    /// not move and the gap is near 0. A clock set forward moves only the
+    /// wall clock, so it too gives a gap near 0. A gap under `CLOCK_JUMP`
+    /// is no suspend: `None`.
     pub fn seen(&mut self, mono: Instant, wall: Timestamp) -> Option<Duration> {
         let last = self.last.replace((mono, wall));
         let (last_mono, last_wall) = last?;
@@ -559,7 +562,8 @@ impl Suspends {
         }
         let wall_gap = Duration::try_from(wall.duration_since(last_wall)).unwrap_or_default();
         let mono_gap = mono.saturating_duration_since(last_mono);
-        Some(wall_gap.min(mono_gap).saturating_sub(self.interval))
+        let gap = wall_gap.min(mono_gap).saturating_sub(self.interval);
+        (gap >= CLOCK_JUMP).then_some(gap)
     }
 }
 
@@ -1244,13 +1248,25 @@ mod tests {
     }
 
     #[test]
+    fn a_short_gap_on_one_clock_is_no_suspend() {
+        let mut s = Suspends::new(Duration::from_secs(2));
+        let mono = Instant::now();
+        s.seen(mono, t(0));
+        // The wall clock jumped an hour, but `Instant` moved only 31 s:
+        // under `CLOCK_JUMP` past the interval.
+        assert_eq!(s.seen(mono + Duration::from_secs(31), t(3_631)), None);
+        // At `CLOCK_JUMP` past the interval it is a suspend.
+        let gap = s.seen(mono + Duration::from_secs(31 + 32), t(7_200));
+        assert_eq!(gap, Some(CLOCK_JUMP));
+    }
+
+    #[test]
     fn a_clock_set_forward_gives_no_gap() {
         let mut s = Suspends::new(Duration::from_secs(2));
         let mono = Instant::now();
         s.seen(mono, t(0));
         // Only the wall clock moved: the jump is no time paused.
-        let gap = s.seen(mono + Duration::from_secs(2), t(3_600));
-        assert_eq!(gap, Some(Duration::ZERO));
+        assert_eq!(s.seen(mono + Duration::from_secs(2), t(3_600)), None);
         // Set back: no jump.
         assert_eq!(s.seen(mono + Duration::from_secs(4), t(0)), None);
     }
