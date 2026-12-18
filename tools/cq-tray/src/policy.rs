@@ -275,6 +275,14 @@ impl Policy {
         self.failures
     }
 
+    /// When the watcher became `failing`, until the failures are
+    /// forgotten (a run of `RESET_AFTER`, or the owner's start). It stays
+    /// set while the watcher starts, runs, sleeps or waits out a sign-out
+    /// in between, so it names one failing spell (the toasts, S12).
+    pub fn failing_since(&self) -> Option<Instant> {
+        self.failing_since
+    }
+
     /// Whether a process runs: the app started it and has not seen it
     /// exit.
     pub fn running(&self) -> bool {
@@ -1102,6 +1110,40 @@ mod tests {
         let fourth = run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert_eq!(fourth.notice, None, "one notice per failing spell");
         assert_eq!(p.state(), State::Failing { at: c.at(600) });
+    }
+
+    #[test]
+    fn failing_since_lasts_until_the_failures_are_forgotten() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        assert_eq!(p.failing_since(), None);
+        for _ in 0..2 {
+            fail_and_retry(&mut p, &mut c, secs(1));
+        }
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        let since = p.failing_since().expect("failing");
+        // Kept while it starts, runs and is stopped by a sign-out.
+        retry(&mut p, &mut c);
+        assert_eq!(p.failing_since(), Some(since));
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        p.session_ending();
+        assert_eq!(p.state(), State::Stopped(Reason::SessionEnd));
+        p.session_resumed(c.now());
+        assert_eq!(p.failing_since(), Some(since));
+        // A run of `RESET_AFTER` forgets it.
+        retry(&mut p, &mut c);
+        run_and_exit(&mut p, &mut c, RESET_AFTER, code(9));
+        assert_eq!(p.failing_since(), None);
+        // So does the owner's start.
+        let mut p = running(Restart::OnFailure, &c);
+        for _ in 0..2 {
+            fail_and_retry(&mut p, &mut c, secs(1));
+        }
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(p.failing_since().is_some());
+        p.stop(c.now());
+        assert_eq!(p.start(), START);
+        assert_eq!(p.failing_since(), None);
     }
 
     #[test]

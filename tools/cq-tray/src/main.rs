@@ -460,10 +460,10 @@ mod tray {
             let Some(Ok(listing)) = &self.rows else {
                 return;
             };
-            let toasts = self.notifier.update(listing);
-            if self.ending {
-                return;
-            }
+            let owned = &self.owned;
+            let toasts = self
+                .notifier
+                .update(listing, |n| owned.failing_since(n), self.ending);
             for t in toasts {
                 self.note(&format!("{}: toast, {}", t.name, t.title()));
                 let (tx, click_ctx, name) = (self.clicks_tx.clone(), ctx.clone(), t.name.clone());
@@ -482,8 +482,12 @@ mod tray {
         }
 
         /// Show the window, at the front, and read the root and the config
-        /// again.
+        /// again. Nothing while quitting: the window already shows Quit's
+        /// progress.
         fn open(&mut self, ctx: &egui::Context) {
+            if self.quitting {
+                return;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -753,10 +757,15 @@ mod tray {
                     Pick::Quit => self.quit(ctx, now),
                 }
             }
-            // A clicked toast opens the window on its row. The detail shows
-            // it once the row is in a scan and the Review panel is closed.
+            // A clicked toast opens the window on its row, in place of the
+            // Review panel (the change's banner stays). Ignored while
+            // quitting.
             while let Ok(name) = self.clicks.try_recv() {
+                if self.quitting {
+                    continue;
+                }
                 self.open(ctx);
+                self.review.close();
                 self.selected = Some(name);
             }
             // The close button hides the window; only Quit ends the app.

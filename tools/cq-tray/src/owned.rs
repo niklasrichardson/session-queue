@@ -659,6 +659,11 @@ impl Owned {
         self.entries.get(name).map(|e| e.policy.state())
     }
 
+    /// When `name` became `failing`, until its failures are forgotten.
+    pub fn failing_since(&self, name: &str) -> Option<Instant> {
+        self.entries.get(name)?.policy.failing_since()
+    }
+
     /// Why the last start of `name` failed, until a start works.
     pub fn start_error(&self, name: &str) -> Option<&str> {
         self.entries.get(name)?.start_error.as_deref()

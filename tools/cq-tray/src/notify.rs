@@ -5,12 +5,17 @@
 //!
 //! A row toasts when it enters an alert, at most once per state change:
 //! an owned watcher that is `failing`, stopped on an error, gave up, or
-//! `held elsewhere`; or a session's watcher that this run saw go from
-//! running to stale (`Row::went_stale`). `other` rows (a `codex` or `agy`
+//! `held elsewhere`; or a session's inbox watcher that this run saw go
+//! from running to stale (`Row::went_stale`). A failing spell toasts
+//! `failing` once, however often the app retries in it, and once more if
+//! it then stops (owner decision Q5 (a)). `other` rows (a `codex` or `agy`
 //! name not in the config) never toast, though the model marks them
 //! stale too. Nothing toasts in the resume grace after the PC wakes.
 
 use std::collections::BTreeMap;
+use std::time::Instant;
+
+use cq::members::Mode;
 
 use crate::model::{Listing, Owner, Row, State};
 use crate::policy::{self, Reason};
@@ -46,8 +51,14 @@ pub enum Alert {
     GaveUp,
     /// An owned watcher exited 5: another process holds the name.
     HeldElsewhere,
-    /// A session's watcher that this run saw running is now stale.
+    /// A session's inbox watcher that this run saw running is now stale.
     WentStale,
+}
+
+/// Whether a stale row may toast: a session's watcher in inbox mode, as
+/// the plan says (S12). Not `monitor` or `agy-session`, and never `other`.
+pub fn stale_toasts(row: &Row) -> bool {
+    row.owner == Owner::Session && row.mode == Mode::Inbox
 }
 
 /// The alert a row is in, if any.
@@ -63,7 +74,9 @@ pub fn alert(row: &Row) -> Option<Alert> {
         },
         // Only a row this run saw running: one already stale at the first
         // scan has no `went_stale`.
-        (Owner::Session, State::Stale) if row.went_stale.is_some() => Some(Alert::WentStale),
+        (_, State::Stale) if stale_toasts(row) && row.went_stale.is_some() => {
+            Some(Alert::WentStale)
+        }
         _ => None,
     }
 }
@@ -117,12 +130,21 @@ impl Toast {
     }
 }
 
-/// Remembers the alert each row was last toasted for, between scans.
+/// What has toasted for one row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Known {
+    /// The row's last alert that toasted (or counts as shown). Kept while
+    /// the row is in no alert inside a failing spell, so a retry that
+    /// fails again does not toast again.
+    alert: Option<Alert>,
+    /// The failing spell (`Policy::failing_since`) whose `failing` toasted.
+    failing: Option<Instant>,
+}
+
+/// Remembers what each row toasted for, between scans.
 #[derive(Debug, Default)]
 pub struct Notifier {
-    /// The rows in an alert that has toasted (or was held back while the
-    /// app could not toast), by name.
-    known: BTreeMap<String, Alert>,
+    known: BTreeMap<String, Known>,
 }
 
 impl Notifier {
@@ -131,36 +153,68 @@ impl Notifier {
     }
 
     /// The toasts for one scan's rows: one for each row that entered an
-    /// alert since the last scan.
+    /// alert since the last scan. `failing_since` gives an owned row's
+    /// failing spell (`Owned::failing_since`), `None` for other rows.
     ///
-    /// A row that leaves its alert, or the listing, is forgotten, so its
-    /// next alert toasts again. In the resume grace nothing toasts; a row
-    /// still in a new alert once the grace ends toasts then. The caller
-    /// drops the toasts it must not show (at sign-out, Q7 (a)): they count
-    /// as shown, so they never come later.
-    pub fn update(&mut self, listing: &Listing) -> Vec<Toast> {
+    /// Within a failing spell, `failing` toasts once: starting, running,
+    /// sleeping or a sign-out in between forget nothing. A stop that
+    /// follows (stopped on an error, gave up) toasts once more. Once the
+    /// policy forgets the failures, the row starts afresh. Outside a
+    /// spell, a row that leaves its alert, or the listing, is forgotten, so
+    /// its next alert toasts again.
+    ///
+    /// In the resume grace nothing toasts; a row still in a new alert once
+    /// the grace ends toasts then. With `mute` (the Windows session ends,
+    /// owner decision Q7 (a)) nothing toasts, and the alerts count as
+    /// shown, so they never come later.
+    pub fn update(
+        &mut self,
+        listing: &Listing,
+        failing_since: impl Fn(&str) -> Option<Instant>,
+        mute: bool,
+    ) -> Vec<Toast> {
         let mut known = BTreeMap::new();
         let mut toasts = Vec::new();
         for row in &listing.rows {
-            let Some(alert) = alert(row) else {
-                continue;
-            };
-            let before = self.known.get(&row.name).copied();
-            if before == Some(alert) {
-                known.insert(row.name.clone(), alert);
-            } else if listing.resume_grace {
-                // Held back: what was known stays known, so the new alert
-                // toasts after the grace, and a cleared one is forgotten.
-                if let Some(before) = before {
-                    known.insert(row.name.clone(), before);
+            let spell = failing_since(&row.name);
+            let mut k = self.known.get(&row.name).copied().unwrap_or_default();
+            // The spell whose `failing` toasted is over: start afresh.
+            if k.failing.is_some() && k.failing != spell {
+                k = Known::default();
+            }
+            match alert(row) {
+                None if spell.is_none() => k = Known::default(),
+                // In a failing spell between retries: keep what toasted.
+                None => {}
+                Some(a) => {
+                    let fresh = match (a, spell) {
+                        (Alert::Failing, Some(_)) => k.failing != spell,
+                        _ => k.alert != Some(a),
+                    };
+                    let shown = Known {
+                        alert: Some(a),
+                        failing: if a == Alert::Failing {
+                            spell
+                        } else {
+                            k.failing
+                        },
+                    };
+                    if !fresh || mute {
+                        k = shown;
+                    } else if !listing.resume_grace {
+                        k = shown;
+                        toasts.push(Toast {
+                            name: row.name.clone(),
+                            alert: a,
+                            folder: row.folder.clone(),
+                        });
+                    }
+                    // Else held back: `k` stays as it was, so the alert
+                    // toasts after the grace if the row is still in it.
                 }
-            } else {
-                known.insert(row.name.clone(), alert);
-                toasts.push(Toast {
-                    name: row.name.clone(),
-                    alert,
-                    folder: row.folder.clone(),
-                });
+            }
+            if k != Known::default() {
+                known.insert(row.name.clone(), k);
             }
         }
         self.known = known;
@@ -251,17 +305,9 @@ mod tests {
                 ),
                 None,
             ),
-            // Each session mode, once seen going stale.
+            // A session's inbox watcher, once seen going stale.
             (
                 session("s", Mode::Inbox, State::Stale, true),
-                Some(Alert::WentStale),
-            ),
-            (
-                session("s", Mode::Monitor, State::Stale, true),
-                Some(Alert::WentStale),
-            ),
-            (
-                session("s", Mode::AgySession, State::Stale, true),
                 Some(Alert::WentStale),
             ),
             // Stale at the first scan, or never seen running: no toast.
@@ -288,6 +334,13 @@ mod tests {
         for (r, want) in &alerts {
             assert_eq!(alert(r), *want, "{} {:?}", r.name, r.state);
         }
+        // Only inbox mode: not `monitor` or `agy-session` (plan, S12).
+        for mode in [Mode::Monitor, Mode::AgySession] {
+            let r = session("s", mode, State::Stale, true);
+            assert!(!stale_toasts(&r));
+            assert_eq!(alert(&r), None, "{mode:?}");
+        }
+        assert!(stale_toasts(&session("s", Mode::Inbox, State::Stale, true)));
         // `other` rows never toast, though the model marks them stale.
         for mode in [Mode::Codex, Mode::Agy] {
             let mut r = row("o", Owner::Other, mode, State::Stale);
@@ -296,42 +349,134 @@ mod tests {
         }
     }
 
+    /// An update with no failing spells and no mute.
+    fn plain(n: &mut Notifier, l: &Listing) -> Vec<Toast> {
+        n.update(l, |_| None, false)
+    }
+
+    /// One owned row `a` in `state`, in the failing spell `spell`.
+    fn step(n: &mut Notifier, state: P, spell: Option<Instant>) -> Vec<(String, Alert)> {
+        n.update(&listing(vec![owned("a", state)], false), |_| spell, false)
+            .into_iter()
+            .map(|t| (t.name, t.alert))
+            .collect()
+    }
+
+    fn one(alert: Alert) -> Vec<(String, Alert)> {
+        vec![("a".to_owned(), alert)]
+    }
+
     #[test]
     fn once_per_state_change() {
         let mut n = Notifier::new();
         let t0 = Instant::now();
         let t1 = t0 + std::time::Duration::from_secs(1800);
-        assert!(
-            n.update(&listing(vec![owned("a", P::Running { since: t0 })], false))
-                .is_empty()
+        let spell = Some(t0);
+        assert!(step(&mut n, P::Running { since: t0 }, None).is_empty());
+        assert_eq!(
+            step(&mut n, P::Failing { at: t0 }, spell),
+            one(Alert::Failing)
         );
-        let first = n.update(&listing(vec![owned("a", P::Failing { at: t0 })], false));
-        assert_eq!(names(&first), [("a", Alert::Failing)]);
         // Still failing, with a new retry time: no second toast.
-        assert!(
-            n.update(&listing(vec![owned("a", P::Failing { at: t1 })], false))
-                .is_empty()
-        );
+        assert!(step(&mut n, P::Failing { at: t1 }, spell).is_empty());
         // Failing, then gave up: a new state, one more toast (Q5 (a)).
-        let gave_up = n.update(&listing(
-            vec![owned("a", P::Stopped(Reason::GaveUp))],
-            false,
-        ));
-        assert_eq!(names(&gave_up), [("a", Alert::GaveUp)]);
-        assert!(
-            n.update(&listing(
-                vec![owned("a", P::Stopped(Reason::GaveUp))],
-                false
-            ))
-            .is_empty()
+        let gave_up = P::Stopped(Reason::GaveUp);
+        assert_eq!(step(&mut n, gave_up, spell), one(Alert::GaveUp));
+        assert!(step(&mut n, gave_up, spell).is_empty());
+        // The owner's start forgets the failures: a new spell toasts.
+        assert!(step(&mut n, P::Starting, None).is_empty());
+        assert!(step(&mut n, P::Running { since: t1 }, None).is_empty());
+        assert_eq!(
+            step(&mut n, P::Failing { at: t1 }, Some(t1)),
+            one(Alert::Failing)
         );
-        // It runs again, then fails again: a new state change.
+    }
+
+    #[test]
+    fn a_retry_in_a_failing_spell_does_not_toast_again() {
+        let mut n = Notifier::new();
+        let t0 = Instant::now();
+        let spell = Some(t0);
+        assert_eq!(
+            step(&mut n, P::Failing { at: t0 }, spell),
+            one(Alert::Failing)
+        );
+        // Each retry starts, runs, maybe stops, and fails again.
+        for _ in 0..10 {
+            assert!(step(&mut n, P::Starting, spell).is_empty());
+            assert!(step(&mut n, P::Running { since: t0 }, spell).is_empty());
+            assert!(step(&mut n, P::Stopping { since: t0 }, spell).is_empty());
+            assert!(step(&mut n, P::Failing { at: t0 }, spell).is_empty());
+        }
+        // Then it stops: exactly one more toast.
+        assert_eq!(
+            step(&mut n, P::Stopped(Reason::GaveUp), spell),
+            one(Alert::GaveUp)
+        );
+        assert!(step(&mut n, P::Stopped(Reason::GaveUp), spell).is_empty());
+    }
+
+    #[test]
+    fn failing_then_asleep_and_back_does_not_toast_again() {
+        let mut n = Notifier::new();
+        let t0 = Instant::now();
+        let spell = Some(t0);
+        assert_eq!(
+            step(&mut n, P::Failing { at: t0 }, spell),
+            one(Alert::Failing)
+        );
+        let asleep = P::Asleep {
+            resume_at: Some(t0),
+            since: t0,
+            seen: true,
+        };
+        assert!(step(&mut n, asleep, spell).is_empty());
+        assert!(step(&mut n, P::Failing { at: t0 }, spell).is_empty());
+        // A stop on an error after it: one more toast.
+        assert_eq!(
+            step(&mut n, P::Stopped(Reason::Error), spell),
+            one(Alert::StoppedOnError)
+        );
+    }
+
+    #[test]
+    fn a_cancelled_shutdown_does_not_toast_again() {
+        let mut n = Notifier::new();
+        let t0 = Instant::now();
+        let spell = Some(t0);
+        assert_eq!(
+            step(&mut n, P::Failing { at: t0 }, spell),
+            one(Alert::Failing)
+        );
+        assert!(step(&mut n, P::Stopped(Reason::SessionEnd), spell).is_empty());
+        assert!(step(&mut n, P::Failing { at: t0 }, spell).is_empty());
+        assert_eq!(
+            step(&mut n, P::Stopped(Reason::GaveUp), spell),
+            one(Alert::GaveUp)
+        );
+    }
+
+    #[test]
+    fn muted_toasts_are_dropped_and_count_as_shown() {
+        let mut n = Notifier::new();
+        let t0 = Instant::now();
+        let rows = vec![
+            owned("a", P::Failing { at: t0 }),
+            session("s", Mode::Inbox, State::Stale, true),
+        ];
+        let spells = |name: &str| (name == "a").then_some(t0);
         assert!(
-            n.update(&listing(vec![owned("a", P::Running { since: t1 })], false))
+            n.update(&listing(rows.clone(), false), spells, true)
                 .is_empty()
         );
-        let again = n.update(&listing(vec![owned("a", P::Failing { at: t1 })], false));
-        assert_eq!(names(&again), [("a", Alert::Failing)]);
+        // After the mute, the same alerts never come.
+        assert!(n.update(&listing(rows, false), spells, false).is_empty());
+        // A new state after the mute toasts as usual.
+        let gave_up = vec![owned("a", P::Stopped(Reason::GaveUp))];
+        assert_eq!(
+            names(&n.update(&listing(gave_up, false), spells, false)),
+            [("a", Alert::GaveUp)]
+        );
     }
 
     #[test]
@@ -343,7 +488,7 @@ mod tests {
             session("c", Mode::Inbox, State::Stale, true),
             session("d", Mode::Inbox, State::Stale, false),
         ];
-        let toasts = n.update(&listing(rows.clone(), false));
+        let toasts = plain(&mut n, &listing(rows.clone(), false));
         assert_eq!(
             names(&toasts),
             [
@@ -353,7 +498,7 @@ mod tests {
             ]
         );
         assert_eq!(toasts[2].folder.as_deref(), Some("D:/x/c"));
-        assert!(n.update(&listing(rows, false)).is_empty());
+        assert!(plain(&mut n, &listing(rows, false)).is_empty());
     }
 
     #[test]
@@ -361,8 +506,8 @@ mod tests {
         let mut n = Notifier::new();
         // Already stale at the first scan: shown stale, never toasts.
         let old = session("lead", Mode::Inbox, State::Stale, false);
-        assert!(n.update(&listing(vec![old.clone()], false)).is_empty());
-        assert!(n.update(&listing(vec![old], false)).is_empty());
+        assert!(plain(&mut n, &listing(vec![old.clone()], false)).is_empty());
+        assert!(plain(&mut n, &listing(vec![old], false)).is_empty());
         // It runs, then goes stale: one toast.
         let running = session(
             "lead",
@@ -370,17 +515,17 @@ mod tests {
             State::Status(status::State::Running),
             false,
         );
-        assert!(n.update(&listing(vec![running.clone()], false)).is_empty());
+        assert!(plain(&mut n, &listing(vec![running.clone()], false)).is_empty());
         let stale = session("lead", Mode::Inbox, State::Stale, true);
         assert_eq!(
-            names(&n.update(&listing(vec![stale.clone()], false))),
+            names(&plain(&mut n, &listing(vec![stale.clone()], false))),
             [("lead", Alert::WentStale)]
         );
-        assert!(n.update(&listing(vec![stale.clone()], false)).is_empty());
+        assert!(plain(&mut n, &listing(vec![stale.clone()], false)).is_empty());
         // Runs again and goes stale again: one more.
-        assert!(n.update(&listing(vec![running], false)).is_empty());
+        assert!(plain(&mut n, &listing(vec![running], false)).is_empty());
         assert_eq!(
-            names(&n.update(&listing(vec![stale], false))),
+            names(&plain(&mut n, &listing(vec![stale], false))),
             [("lead", Alert::WentStale)]
         );
     }
@@ -392,33 +537,33 @@ mod tests {
         // A new alert in the grace waits; it toasts once the grace ends,
         // if the row is still in it.
         let failing = vec![owned("a", P::Failing { at: now })];
-        assert!(n.update(&listing(failing.clone(), true)).is_empty());
-        assert!(n.update(&listing(failing.clone(), true)).is_empty());
+        assert!(plain(&mut n, &listing(failing.clone(), true)).is_empty());
+        assert!(plain(&mut n, &listing(failing.clone(), true)).is_empty());
         assert_eq!(
-            names(&n.update(&listing(failing.clone(), false))),
+            names(&plain(&mut n, &listing(failing.clone(), false))),
             [("a", Alert::Failing)]
         );
         // One that clears in the grace never toasts.
         let mut n = Notifier::new();
-        assert!(n.update(&listing(failing, true)).is_empty());
+        assert!(plain(&mut n, &listing(failing, true)).is_empty());
         let running = vec![owned("a", P::Running { since: now })];
-        assert!(n.update(&listing(running.clone(), true)).is_empty());
-        assert!(n.update(&listing(running, false)).is_empty());
+        assert!(plain(&mut n, &listing(running.clone(), true)).is_empty());
+        assert!(plain(&mut n, &listing(running, false)).is_empty());
     }
 
     #[test]
     fn a_known_alert_stays_known_through_the_grace() {
         let mut n = Notifier::new();
         let held = vec![owned("a", P::HeldElsewhere)];
-        assert_eq!(n.update(&listing(held.clone(), false)).len(), 1);
-        assert!(n.update(&listing(held.clone(), true)).is_empty());
-        assert!(n.update(&listing(held, false)).is_empty());
+        assert_eq!(plain(&mut n, &listing(held.clone(), false)).len(), 1);
+        assert!(plain(&mut n, &listing(held.clone(), true)).is_empty());
+        assert!(plain(&mut n, &listing(held, false)).is_empty());
         // A new alert in the grace keeps the old one known: it toasts
         // after the grace.
         let error = vec![owned("a", P::Stopped(Reason::Error))];
-        assert!(n.update(&listing(error.clone(), true)).is_empty());
+        assert!(plain(&mut n, &listing(error.clone(), true)).is_empty());
         assert_eq!(
-            names(&n.update(&listing(error, false))),
+            names(&plain(&mut n, &listing(error, false))),
             [("a", Alert::StoppedOnError)]
         );
     }
@@ -427,9 +572,9 @@ mod tests {
     fn a_row_that_leaves_the_listing_is_forgotten() {
         let mut n = Notifier::new();
         let held = vec![owned("a", P::HeldElsewhere)];
-        assert_eq!(n.update(&listing(held.clone(), false)).len(), 1);
-        assert!(n.update(&listing(Vec::new(), false)).is_empty());
-        assert_eq!(n.update(&listing(held, false)).len(), 1);
+        assert_eq!(plain(&mut n, &listing(held.clone(), false)).len(), 1);
+        assert!(plain(&mut n, &listing(Vec::new(), false)).is_empty());
+        assert_eq!(plain(&mut n, &listing(held, false)).len(), 1);
     }
 
     #[test]

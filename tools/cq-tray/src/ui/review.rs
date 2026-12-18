@@ -162,6 +162,12 @@ impl Review {
         self.open
     }
 
+    /// Close the Review panel. The change still waits: its banner, with
+    /// **Review**, stays.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
     /// The app folder, if it can be used.
     pub fn dir(&self) -> Option<&AppDir> {
         self.dir.as_ref().ok()
