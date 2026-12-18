@@ -1538,6 +1538,122 @@ mod tests {
         assert_eq!(rows[0].state, State::Stopped(Reason::NotStarted));
     }
 
+    /// Fail the running `names` (name and PID) with exit 9, and each
+    /// retry, until `done` holds for every one of them. They fail in
+    /// step, so each tick starts them all.
+    fn fail_until(
+        o: &mut Owned,
+        names: &[(&str, u32)],
+        now: Instant,
+        done: impl Fn(State) -> bool,
+    ) {
+        let mut at = now;
+        let mut pid = 100;
+        for (name, first) in names {
+            o.exited(name, *first, code(9), at, WALL);
+        }
+        for _ in 0..50 {
+            if names.iter().all(|(n, _)| o.state(n).is_some_and(&done)) {
+                return;
+            }
+            at += secs(3600);
+            for (name, _) in starts(&o.tick(at)) {
+                pid += 1;
+                o.started(&name, pid, at);
+                o.exited(&name, pid, code(9), at, WALL);
+            }
+        }
+        panic!(
+            "{:?}",
+            names.iter().map(|(n, _)| o.state(n)).collect::<Vec<_>>()
+        );
+    }
+
+    /// The tray's **Restart failing watchers** (`tray::failing`).
+    #[test]
+    fn tray_failing_lists_only_failing_entries() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![
+            watcher("failing", true),
+            watcher("error", true),
+            watcher("gave-up", true),
+            watcher("owner", true),
+            watcher("held", true),
+            watcher("gone", true),
+        ]);
+        let out = o.set_check(Some(Check::Accepted(c)), now);
+        // PIDs by name: error 10, failing 11, gave-up 12, gone 13, held
+        // 14, owner 15.
+        start_all(&mut o, &out, 10, now);
+        o.exited("error", 10, code(64), now, WALL);
+        assert_eq!(o.state("error"), Some(State::Stopped(Reason::Error)));
+        fail_until(&mut o, &[("gave-up", 12)], now, |s| {
+            s == State::Stopped(Reason::GaveUp)
+        });
+        fail_until(&mut o, &[("failing", 11), ("gone", 13)], now, |s| {
+            matches!(s, State::Failing { .. })
+        });
+        o.exited("held", 14, code(5), now, WALL);
+        assert_eq!(o.state("held"), Some(State::HeldElsewhere));
+        o.stop("owner", now);
+        o.exited("owner", 15, code(0), now, WALL);
+        assert_eq!(o.state("owner"), Some(State::Stopped(Reason::Owner)));
+        assert_eq!(
+            crate::tray::failing(&o),
+            ["error", "failing", "gave-up", "gone"]
+        );
+        // A removed entry is left out.
+        let c = config(vec![
+            watcher("failing", true),
+            watcher("error", true),
+            watcher("gave-up", true),
+            watcher("owner", true),
+            watcher("held", true),
+        ]);
+        o.accept(Some(c), now);
+        assert_eq!(crate::tray::failing(&o), ["error", "failing", "gave-up"]);
+    }
+
+    /// The tray's **Stop all owned watchers** (`tray::stoppable`).
+    #[test]
+    fn tray_stoppable_lists_entries_that_run_or_wait() {
+        let now = Instant::now();
+        let mut o = Owned::new();
+        let c = config(vec![
+            watcher("asleep", true),
+            watcher("backoff", true),
+            watcher("running", true),
+            watcher("starting", true),
+            watcher("stopped", true),
+            watcher("stopping", true),
+        ]);
+        let out = o.set_check(Some(Check::Accepted(c)), now);
+        // Every entry but `starting` is reported as started; PIDs by
+        // name: asleep 10, backoff 11, running 12, stopped 13, stopping 14.
+        for (pid, name) in ["asleep", "backoff", "running", "stopped", "stopping"]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(starts(&out).iter().any(|(n, _)| n == name));
+            o.started(name, 10 + pid as u32, now);
+        }
+        assert_eq!(o.state("starting"), Some(State::Starting));
+        o.exited("asleep", 10, code(7), now, WALL);
+        assert!(matches!(o.state("asleep"), Some(State::Asleep { .. })));
+        o.exited("backoff", 11, code(9), now, WALL);
+        assert!(matches!(o.state("backoff"), Some(State::Backoff { .. })));
+        o.stop("stopped", now);
+        o.exited("stopped", 13, code(0), now, WALL);
+        assert_eq!(o.state("stopped"), Some(State::Stopped(Reason::Owner)));
+        o.stop("stopping", now);
+        assert!(matches!(o.state("stopping"), Some(State::Stopping { .. })));
+        assert_eq!(
+            crate::tray::stoppable(&o),
+            ["asleep", "backoff", "running", "starting"]
+        );
+    }
+
     /// The decisions carried out by a real supervisor, as `main.rs` does.
     /// A batch file stands in for `cq`: it prints its arguments as a `cq`
     /// line and runs on or exits, so no test runs `cq watch`.

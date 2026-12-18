@@ -168,6 +168,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Files: `src/ui/tray.rs` (new), `main.rs`.
 - From the S6 review (16 Dec 2026): the model updates only when the UI's `logic` runs. Check live that the 2 s repaint timer fires while the window is hidden. If not, drive the scan and the model update from the scan thread (or a repaint request from it); else every **Open** starts a 90 s resume grace, and no toast fires while the window is hidden. Applies to S12 too.
 - Tests: the count lines and the worst state are pure and get unit tests.
+- Live checks from the S11 review (18 Dec 2026), not worked around yet: whether a menu item that is turned off at run time looks grey (muda's `set_enabled(false)` uses `MF_DISABLED` without `MF_GRAYED`); whether `logic` runs while the tray menu is open.
 
 ### S12. Toasts with cq-tray's own ID
 
@@ -184,6 +185,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Start at logon can only be turned on while the config is accepted.
 - Files: `src/settings.rs`, `src/ui/settings.rs` (new).
 - Tests: reading and writing `settings.json`. The Run value needs a live check.
+- From the S11 review: choose the icon colours by the taskbar (system) theme, not the window's light or dark mode.
 
 ### S14a (only if Q3 is yes). Import
 

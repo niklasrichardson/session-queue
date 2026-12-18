@@ -462,7 +462,7 @@ mod tray {
         /// tray changes only what changed.
         fn show_tray(&mut self, ctx: &egui::Context) {
             let owned = &self.owned;
-            let summary = tray_rules::summary(self.rows.as_ref(), |n| owned.state(n));
+            let summary = tray_rules::summary(self.rows.as_ref(), |n| owned.state(n), self.old());
             // Classic until S13 adds the theme setting, light or dark as
             // the window.
             let dark = ctx.global_style().visuals.dark_mode;
@@ -480,6 +480,16 @@ mod tray {
                     self.note(e);
                 }
                 self.tray_error = error;
+            }
+        }
+
+        /// Whether the rows are old: the reader has stopped and no scan has
+        /// come back since. The list, the detail and the tray say so.
+        fn old(&self) -> bool {
+            match (self.reader.error_at(), &self.rows_at) {
+                (Some(stop), Some((read, _))) => *read < stop,
+                (Some(_), None) => true,
+                (None, _) => false,
             }
         }
 
@@ -795,11 +805,7 @@ mod tray {
             // The rows are old while the reader has stopped and no scan
             // has come back since: the list and the detail dim them and
             // say when they were read.
-            let old = match (self.reader.error_at(), &self.rows_at) {
-                (Some(stop), Some((read, _))) => *read < stop,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
+            let old = self.old();
             let read_at = self.rows_at.as_ref().map(|(_, at)| at.as_str());
             // The detail of the selected row, while the Review panel is
             // closed and the row is in the last scan.

@@ -184,9 +184,11 @@ impl Tray {
                 result = result.and(Err(e));
             }
         }
-        for (i, line) in lines.iter().enumerate() {
+        // Each at the end of the lines in so far, so a failed insert
+        // never pushes the next line among the actions.
+        for line in lines {
             let item = MenuItem::new(line, false, None);
-            match self.menu.insert(&item, COUNTS_AT + i) {
+            match self.menu.insert(&item, COUNTS_AT + self.counts.len()) {
                 Ok(()) => self.counts.push(item),
                 Err(e) => result = result.and(Err(e)),
             }

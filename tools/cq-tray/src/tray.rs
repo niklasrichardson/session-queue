@@ -5,8 +5,9 @@
 //!
 //! The level comes from each state's role, as in the list (owner decision
 //! Q2 (a), cq-top's meanings): `bad` over `warn` over `ok`, and PAUSE is
-//! `bad`. Each level also has its own shape, so the icon never rests on
-//! colour alone: amber's `ok` and `warn` have the same colour.
+//! `bad`. `ok`, `warn` and `bad` also each have their own shape, so they
+//! never rest on colour alone: amber's `ok` and `warn` have the same
+//! colour. Quiet has the shape of `ok` and differs by colour only.
 
 use cq::theme::{Palette, Role};
 
@@ -75,8 +76,9 @@ pub fn colour(palette: &Palette, level: Level, dark: bool) -> cq::theme::Rgb {
     palette.paint(level.role()).solid(default)
 }
 
-/// The icon as `size` by `size` RGBA pixels: a shape per level, in
-/// `colour`, on a clear background.
+/// The icon as `size` by `size` RGBA pixels, in `colour`, on a clear
+/// background: a filled disc for `Ok` and `Quiet`, a ring for `Warn`, and
+/// a disc with a bar through it for `Bad`.
 pub fn pixels(level: Level, colour: cq::theme::Rgb, size: u32) -> Vec<u8> {
     let r = size as f32 / 2.0;
     let outer = r - 1.0;
@@ -128,8 +130,26 @@ struct Count<'a> {
 }
 
 /// The summary of the last scan. `rows` is `None` before the first scan
-/// ends. `owned` gives an owned row's state now, as in the list.
+/// ends. `owned` gives an owned row's state now, as in the list. `old`
+/// says the status reader has stopped and no scan has come back since:
+/// the rows may be out of date, so the icon is `bad` and the first line
+/// says why, above the old counts.
 pub fn summary(
+    rows: Option<&Result<Listing, String>>,
+    owned: impl Fn(&str) -> Option<policy::State>,
+    old: bool,
+) -> Summary {
+    let mut s = scanned(rows, owned);
+    if old {
+        s.level = Level::Bad;
+        s.lines.insert(0, "The status reader stopped".to_owned());
+        s.tooltip = "cq: the status reader stopped".to_owned();
+    }
+    s
+}
+
+/// The summary of the rows as they were read.
+fn scanned(
     rows: Option<&Result<Listing, String>>,
     owned: impl Fn(&str) -> Option<policy::State>,
 ) -> Summary {
@@ -338,7 +358,7 @@ mod tests {
             n if n.starts_with('w') => Some(P::Running { since: now }),
             _ => None,
         };
-        let s = summary(Some(&listing(rows, false)), owned);
+        let s = summary(Some(&listing(rows, false)), owned, false);
         assert_eq!(s.level, Level::Bad);
         assert_eq!(
             s.lines,
@@ -367,7 +387,7 @@ mod tests {
             "g" => Some(P::Starting),
             _ => Some(P::Backoff { at: now }),
         };
-        let s = summary(Some(&listing(rows, true)), owned);
+        let s = summary(Some(&listing(rows, true)), owned, false);
         assert_eq!(s.level, Level::Bad);
         assert_eq!(
             s.lines,
@@ -387,17 +407,30 @@ mod tests {
 
     #[test]
     fn before_a_scan_on_an_error_and_with_no_rows() {
-        let s = summary(None, none);
+        let s = summary(None, none, false);
         assert_eq!(s.level, Level::Quiet);
         assert_eq!(s.lines, ["Reading the queue root…"]);
         assert_eq!(s.tooltip, "cq: reading the queue root");
-        let s = summary(Some(&Err("gone".to_owned())), none);
+        let s = summary(Some(&Err("gone".to_owned())), none, false);
         assert_eq!(s.level, Level::Bad);
         assert_eq!(s.tooltip, "cq: cannot read the queue root");
-        let s = summary(Some(&listing(Vec::new(), false)), none);
+        let s = summary(Some(&listing(Vec::new(), false)), none, false);
         assert_eq!(s.level, Level::Quiet);
         assert_eq!(s.lines, ["No watchers yet"]);
         assert_eq!(s.tooltip, "cq: no watchers");
+    }
+
+    #[test]
+    fn a_stopped_reader_makes_old_rows_bad() {
+        let rows = vec![row("a", Owner::Other, Mode::Codex, RUNNING)];
+        let s = summary(Some(&listing(rows, false)), none, true);
+        assert_eq!(s.level, Level::Bad);
+        assert_eq!(s.lines, ["The status reader stopped", "1 running"]);
+        assert_eq!(s.tooltip, "cq: the status reader stopped");
+        // Also before any scan has come back.
+        let s = summary(None, none, true);
+        assert_eq!(s.level, Level::Bad);
+        assert_eq!(s.lines[0], "The status reader stopped");
     }
 
     #[test]
@@ -423,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn each_level_has_its_own_shape_so_amber_ok_and_warn_differ() {
+    fn ok_warn_and_bad_have_their_own_shapes_so_amber_ok_and_warn_differ() {
         let size = 32;
         let at = |px: &[u8], x: u32, y: u32| {
             let i = ((y * size + x) * 4) as usize;
@@ -446,6 +479,10 @@ mod tests {
         assert_eq!(at(&warn, 16, 2)[3], 255);
         assert_eq!(at(&bad, 16, 16)[3], 0);
         assert_eq!(at(&bad, 16, 4)[3], 255);
+        // Quiet has the shape of `ok`; only the colour differs.
+        let quiet = pixels(Level::Quiet, (1, 2, 3), size);
+        let ok_shape = pixels(Level::Ok, (1, 2, 3), size);
+        assert_eq!(quiet, ok_shape);
         // Classic on a light window: the role's own hues.
         assert_eq!(colour(&CLASSIC_LIGHT, Level::Bad, false), (197, 15, 31));
         assert_eq!(colour(&CLASSIC_LIGHT, Level::Quiet, false), (96, 96, 96));
