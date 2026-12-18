@@ -1,7 +1,9 @@
 //! Rendering. Every colour, border and glyph comes from a `Theme`, so a theme can differ in
-//! approach (palette, borders, bar glyphs, how state is shown), not only in colour.
+//! approach (palette, borders, bar glyphs, how state is shown), not only in colour. The colours
+//! come from `cq::theme`, which cq-tray shares; borders and glyphs are cq-top's own.
 
 use super::*;
+use cq::theme::{self, Kind, Paint, Palette, Role};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -35,92 +37,139 @@ pub struct Theme {
     gauge_empty: &'static str,
 }
 
-const AMBER: Color = Color::Rgb(255, 176, 0);
-const AMBER_DIM: Color = Color::Rgb(160, 104, 0);
-const AMBER_PALE: Color = Color::Rgb(255, 222, 150);
-const AMBER_BG: Color = Color::Rgb(18, 11, 0);
-const NEON_BG: Color = Color::Rgb(13, 17, 33);
+/// A colour from `cq::theme`; `None` keeps the terminal's own.
+const fn color(c: theme::Color) -> Option<Color> {
+    use theme::Named as N;
+    Some(match c {
+        theme::Color::Default => return None,
+        theme::Color::Indexed(i) => Color::Indexed(i),
+        theme::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        theme::Color::Named(n) => match n {
+            N::Black => Color::Black,
+            N::Red => Color::Red,
+            N::Green => Color::Green,
+            N::Yellow => Color::Yellow,
+            N::Blue => Color::Blue,
+            N::Magenta => Color::Magenta,
+            N::Cyan => Color::Cyan,
+            N::Gray => Color::Gray,
+            N::DarkGray => Color::DarkGray,
+            N::LightRed => Color::LightRed,
+            N::LightGreen => Color::LightGreen,
+            N::LightYellow => Color::LightYellow,
+            N::LightBlue => Color::LightBlue,
+            N::LightMagenta => Color::LightMagenta,
+            N::LightCyan => Color::LightCyan,
+            N::White => Color::White,
+        },
+    })
+}
 
+/// A role's `Paint` as a ratatui `Style`.
+const fn style(p: Paint) -> Style {
+    let mut s = Style::new();
+    if let Some(c) = color(p.fg) {
+        s = s.fg(c);
+    }
+    if let Some(c) = color(p.bg) {
+        s = s.bg(c);
+    }
+    if p.bold {
+        s = s.add_modifier(Modifier::BOLD);
+    }
+    if p.underline {
+        s = s.add_modifier(Modifier::UNDERLINED);
+    }
+    if p.italic {
+        s = s.add_modifier(Modifier::ITALIC);
+    }
+    if p.inverse {
+        s = s.add_modifier(Modifier::REVERSED);
+    }
+    s
+}
+
+/// A theme: the colours of a `cq::theme` palette, plus the borders and glyphs of cq-top.
+const fn theme(
+    p: &Palette,
+    border: BorderType,
+    bars: symbols::bar::Set<'static>,
+    gauge_filled: &'static str,
+    gauge_empty: &'static str,
+) -> Theme {
+    Theme {
+        name: p.name,
+        border,
+        bg: color(p.bg),
+        text: style(p.text),
+        dim: style(p.dim),
+        accent: style(p.accent),
+        ok: style(p.ok),
+        warn: style(p.warn),
+        bad: style(p.bad),
+        info: style(p.info),
+        alt: style(p.alt),
+        codex: style(p.codex),
+        hot: style(p.hot),
+        head: style(p.head),
+        bars,
+        gauge_filled,
+        gauge_empty,
+    }
+}
+
+/// In the order of `theme::PALETTES`, which the tests check.
 pub static THEMES: [Theme; 3] = [
     // Classic: terminal background, one colour per meaning, plain single borders.
-    Theme {
-        name: "classic",
-        border: BorderType::Plain,
-        bg: None,
-        text: Style::new(),
-        dim: Style::new().fg(Color::DarkGray),
-        accent: Style::new().add_modifier(Modifier::BOLD),
-        ok: Style::new().fg(Color::Green),
-        warn: Style::new().fg(Color::Yellow),
-        bad: Style::new().fg(Color::Red),
-        info: Style::new().fg(Color::Cyan),
-        alt: Style::new().fg(Color::Magenta),
-        codex: Style::new().fg(Color::LightBlue),
-        hot: Style::new().fg(Color::Indexed(208)),
-        head: Style::new().add_modifier(Modifier::REVERSED),
-        bars: symbols::bar::NINE_LEVELS,
-        gauge_filled: "─",
-        gauge_empty: "─",
-    },
+    theme(
+        &theme::CLASSIC,
+        BorderType::Plain,
+        symbols::bar::NINE_LEVELS,
+        "─",
+        "─",
+    ),
     // Amber: a single-phosphor terminal. One hue only, so meaning comes from weight,
     // underline and inverse video; double borders; coarse three-level bars.
-    Theme {
-        name: "amber",
-        border: BorderType::Double,
-        bg: Some(AMBER_BG),
-        text: Style::new().fg(AMBER),
-        dim: Style::new().fg(AMBER_DIM),
-        accent: Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
-        ok: Style::new().fg(AMBER),
-        warn: Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
-        bad: Style::new()
-            .fg(AMBER_BG)
-            .bg(AMBER)
-            .add_modifier(Modifier::BOLD),
-        info: Style::new().fg(AMBER).add_modifier(Modifier::UNDERLINED),
-        alt: Style::new().fg(AMBER_DIM).add_modifier(Modifier::ITALIC),
-        codex: Style::new().fg(AMBER_PALE),
-        hot: Style::new()
-            .fg(Color::Rgb(255, 128, 0))
-            .add_modifier(Modifier::BOLD),
-        head: Style::new()
-            .fg(AMBER_BG)
-            .bg(AMBER)
-            .add_modifier(Modifier::BOLD),
-        bars: symbols::bar::THREE_LEVELS,
-        gauge_filled: "█",
-        gauge_empty: "░",
-    },
+    theme(
+        &theme::AMBER,
+        BorderType::Double,
+        symbols::bar::THREE_LEVELS,
+        "█",
+        "░",
+    ),
     // Neon: truecolor on deep navy, rounded borders, fine eighth-block bars, glowing accents.
-    Theme {
-        name: "neon",
-        border: BorderType::Rounded,
-        bg: Some(NEON_BG),
-        text: Style::new().fg(Color::Rgb(200, 210, 255)),
-        dim: Style::new().fg(Color::Rgb(86, 98, 140)),
-        accent: Style::new()
-            .fg(Color::Rgb(255, 64, 200))
-            .add_modifier(Modifier::BOLD),
-        ok: Style::new().fg(Color::Rgb(57, 255, 160)),
-        warn: Style::new().fg(Color::Rgb(255, 222, 64)),
-        bad: Style::new()
-            .fg(Color::Rgb(255, 72, 96))
-            .add_modifier(Modifier::BOLD),
-        info: Style::new().fg(Color::Rgb(0, 224, 255)),
-        alt: Style::new().fg(Color::Rgb(184, 124, 255)),
-        codex: Style::new().fg(Color::Rgb(255, 150, 60)),
-        hot: Style::new().fg(Color::Rgb(255, 128, 0)),
-        head: Style::new()
-            .fg(NEON_BG)
-            .bg(Color::Rgb(255, 64, 200))
-            .add_modifier(Modifier::BOLD),
-        bars: symbols::bar::NINE_LEVELS,
-        gauge_filled: "━",
-        gauge_empty: "╌",
-    },
+    theme(
+        &theme::NEON,
+        BorderType::Rounded,
+        symbols::bar::NINE_LEVELS,
+        "━",
+        "╌",
+    ),
 ];
 
 impl Theme {
+    /// The style of a role.
+    pub fn role(&self, r: Role) -> Style {
+        match r {
+            Role::Text => self.text,
+            Role::Dim => self.dim,
+            Role::Accent => self.accent,
+            Role::Ok => self.ok,
+            Role::Warn => self.warn,
+            Role::Bad => self.bad,
+            Role::Info => self.info,
+            Role::Alt => self.alt,
+            Role::Codex => self.codex,
+            Role::Hot => self.hot,
+            Role::Head => self.head,
+        }
+    }
+
+    /// The style of a state, from the table both tools share (`cq::theme::Kind::role`).
+    fn kind(&self, k: Kind) -> Style {
+        self.role(k.role())
+    }
+
     fn block(&self, title: impl Into<String>) -> Block<'static> {
         Block::bordered()
             .border_type(self.border)
@@ -179,14 +228,14 @@ fn header(
     t: &Theme,
 ) {
     let (state, style) = if s.paused {
-        ("PAUSED", t.bad)
+        ("PAUSED", t.kind(Kind::Paused))
     } else {
-        ("running", t.ok)
+        ("running", t.kind(Kind::Running))
     };
     // Overdue tasks are counted while PAUSE exists too: the count only reads.
     let overdue = match s.overdue() {
         0 => Span::styled("0 overdue", t.dim),
-        n => Span::styled(format!("{OVERDUE_MARK} {n} overdue"), t.warn),
+        n => Span::styled(format!("{OVERDUE_MARK} {n} overdue"), t.kind(Kind::Overdue)),
     };
     let mut spans = vec![
         Span::styled(format!(" {} ", version_line()), t.head),
@@ -412,15 +461,16 @@ fn draw_workers(f: &mut Frame, area: Rect, s: &Snapshot, rows: &[Worker], t: &Th
     ];
     let keep = fit_columns(&cols, table.width);
     let dash = || Cell::from("-").style(t.dim);
+    let late = t.kind(Kind::Overdue);
     let lines: Vec<Row> = rows
         .iter()
         .map(|r| {
             let w = r.watcher;
             let (state, state_style) = match w {
-                Some(w) if w.asleep => ("asleep", t.info),
+                Some(w) if w.asleep => ("asleep", t.kind(Kind::Asleep)),
                 Some(w) => match w.beat_age {
-                    Some(a) if a <= STALE_AFTER => ("live", t.ok),
-                    Some(_) => ("STALE", t.bad),
+                    Some(a) if a <= STALE_AFTER => ("live", t.kind(Kind::Running)),
+                    Some(_) => ("STALE", t.kind(Kind::Stale)),
                     None => ("off", t.dim),
                 },
                 // Replied in the last hour, but has no watcher.
@@ -429,7 +479,7 @@ fn draw_workers(f: &mut Frame, area: Rect, s: &Snapshot, rows: &[Worker], t: &Th
             let load = w.map(|w| {
                 let style = match w.busy() {
                     Busy::Asleep | Busy::Idle => t.dim,
-                    Busy::Stale => t.bad,
+                    Busy::Stale => t.kind(Kind::Stale),
                     Busy::Backlog => t.warn,
                     Busy::Working => t.info,
                 };
@@ -440,7 +490,7 @@ fn draw_workers(f: &mut Frame, area: Rect, s: &Snapshot, rows: &[Worker], t: &Th
             Row::new(kept(
                 [
                     // A worker with overdue tasks is named in the warning style.
-                    Cell::from(r.name.clone()).style(if overdue > 0 { t.warn } else { t.accent }),
+                    Cell::from(r.name.clone()).style(if overdue > 0 { late } else { t.accent }),
                     Cell::from(state).style(state_style),
                     match w.and_then(|w| s.mode(w)) {
                         Some(Mode::Monitor) => Cell::from("mon"),
@@ -452,7 +502,7 @@ fn draw_workers(f: &mut Frame, area: Rect, s: &Snapshot, rows: &[Worker], t: &Th
                     match (w, overdue) {
                         (None, 0) => dash(),
                         (_, 0) => Cell::from("0").style(t.dim),
-                        (_, n) => Cell::from(format!("{OVERDUE_MARK} {n}")).style(t.warn),
+                        (_, n) => Cell::from(format!("{OVERDUE_MARK} {n}")).style(late),
                     },
                     load.map_or_else(dash, Cell::from),
                     r.median.map_or_else(dash, |m| Cell::from(age(m))),
@@ -576,9 +626,9 @@ fn draw_overview(f: &mut Frame, root: &Path, s: &Snapshot, bodies: bool, t: &The
     let keep = fit_columns_strict(&cols, watchers.width.saturating_sub(2));
     let rows = s.watchers.iter().map(|w| {
         let (txt, style) = match w.beat_age {
-            _ if w.asleep => ("asleep".into(), t.info),
-            Some(a) if a <= STALE_AFTER => (format!("live {}", age(a)), t.ok),
-            Some(a) => (format!("STALE {}", age(a)), t.bad),
+            _ if w.asleep => ("asleep".into(), t.kind(Kind::Asleep)),
+            Some(a) if a <= STALE_AFTER => (format!("live {}", age(a)), t.kind(Kind::Running)),
+            Some(a) => (format!("STALE {}", age(a)), t.kind(Kind::Stale)),
             None => ("none".into(), t.dim),
         };
         let mode = match s.mode(w) {
@@ -657,7 +707,10 @@ fn msg_table(
         };
         // An overdue task: a mark before its age, and the row in the warning style.
         let (when, row_style) = if m.overdue {
-            (format!("{OVERDUE_MARK} {}", age(now - m.ts)), t.warn)
+            (
+                format!("{OVERDUE_MARK} {}", age(now - m.ts)),
+                t.kind(Kind::Overdue),
+            )
         } else {
             (age(now - m.ts), Style::new())
         };
@@ -1070,9 +1123,9 @@ fn draw_sessions(f: &mut Frame, root: &Path, s: &Snapshot, bodies: bool, t: &The
             };
             let w = session_watcher(s, row);
             let (beat, beat_style) = match w.map(|w| w.beat_age) {
-                _ if w.is_some_and(|w| w.asleep) => ("asleep".into(), t.info),
-                Some(Some(a)) if a <= STALE_AFTER => (age(a), t.ok),
-                Some(Some(_)) => ("STALE".into(), t.bad),
+                _ if w.is_some_and(|w| w.asleep) => ("asleep".into(), t.kind(Kind::Asleep)),
+                Some(Some(a)) if a <= STALE_AFTER => (age(a), t.kind(Kind::Running)),
+                Some(Some(_)) => ("STALE".into(), t.kind(Kind::Stale)),
                 Some(None) => ("off".into(), t.dim),
                 // No watcher runs in this folder.
                 None => ("-".into(), t.dim),

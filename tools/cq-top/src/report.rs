@@ -228,13 +228,15 @@ fn scan(root: &cq::Root, now: i64) -> Data {
             other.insert(name, bytes);
         }
     }
-    let log = root.watch_exits();
-    let mut exits: Vec<ExitLine> = [cq::exitlog::old_path(&log), log]
-        .iter()
-        .filter_map(|p| fs::read_to_string(p).ok())
-        .flat_map(|t| t.lines().filter_map(parse_exit).collect::<Vec<_>>())
+    let exits: Vec<ExitLine> = cq::exitlog::read_all(root)
+        .into_iter()
+        .map(|l| ExitLine {
+            t: l.at.as_second(),
+            name: l.name.unwrap_or_else(|| "unknown".into()),
+            mode: l.mode.unwrap_or_else(|| "unknown".into()),
+            reason: exit_reason(&l.reason),
+        })
         .collect();
-    exits.sort_by_key(|e| e.t);
     let mut beats = BTreeMap::new();
     for f in files(&r.join("heartbeat")) {
         if !f.name.contains('.')
@@ -276,71 +278,10 @@ fn scan(root: &cq::Root, now: i64) -> Data {
     }
 }
 
-/// One line of `watch-exits.log` (see `cq::exitlog`).
-fn parse_exit(line: &str) -> Option<ExitLine> {
-    let (ts, rest) = line.split_once(' ')?;
-    let t = parse_ts(ts)?;
-    let (fields, reason) = rest.split_once("reason=\"")?;
-    let field = |k: &str| {
-        fields
-            .split_whitespace()
-            .find_map(|w| w.strip_prefix(k))
-            .unwrap_or("unknown")
-            .to_string()
-    };
-    Some(ExitLine {
-        t,
-        name: field("name="),
-        mode: field("mode="),
-        reason: exit_reason(reason.strip_suffix('"').unwrap_or(reason)),
-    })
-}
-
-/// A watcher exit reason folded to a short category: parenthesised parts, PIDs, retry
-/// counts and anything after `;` are removed.
+/// A watcher exit reason folded to a short category (see `cq::exitlog::reason_kind`), cut
+/// to `EXIT_REASON_MAX` characters.
 fn exit_reason(r: &str) -> String {
-    let mut plain = String::new();
-    let mut depth = 0;
-    for c in r.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            c if depth == 0 => plain.push(c),
-            _ => {}
-        }
-    }
-    let first = plain.split(';').next().unwrap_or("");
-    let words: Vec<&str> = first.split_whitespace().collect();
-    let number = |w: Option<&&str>| {
-        w.is_some_and(|w| {
-            let w = w.trim_end_matches(['.', ',']);
-            !w.is_empty() && w.chars().all(|c| c.is_ascii_digit())
-        })
-    };
-    let mut out: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        match words[i] {
-            "from" | "by" if words.get(i + 1) == Some(&"PID") && number(words.get(i + 2)) => {
-                i += 3;
-            }
-            "after"
-                if number(words.get(i + 1))
-                    && words.get(i + 2).map(|w| w.trim_end_matches('.')) == Some("tries") =>
-            {
-                out.extend(["after", "retries"]);
-                i += 3;
-            }
-            "console" if words.get(i + 1) == Some(&"event") => i += 2,
-            w => {
-                out.push(w);
-                i += 1;
-            }
-        }
-    }
-    let folded = out.join(" ");
-    folded
-        .trim_end_matches('.')
+    cq::exitlog::reason_kind(r)
         .chars()
         .take(EXIT_REASON_MAX)
         .collect()
@@ -2663,33 +2604,12 @@ mod tests {
     }
 
     #[test]
-    fn exit_reasons_are_folded() {
-        assert_eq!(
-            exit_reason("--max-seconds 60 reached"),
-            "--max-seconds 60 reached"
-        );
-        assert_eq!(
-            exit_reason("stopped by a signal (SIGTERM)"),
-            "stopped by a signal"
-        );
-        assert_eq!(
-            exit_reason("console event CTRL_CLOSE_EVENT"),
-            "CTRL_CLOSE_EVENT"
-        );
-        assert_eq!(
-            exit_reason("stopped by --takeover from PID 4600"),
-            "stopped by --takeover"
-        );
-        assert_eq!(
-            exit_reason(
-                "previous watcher ended without logging (last heartbeat 2026-11-04T09:51:50Z); found by PID 4700"
-            ),
-            "previous watcher ended without logging"
-        );
+    fn exit_reasons_are_folded_and_cut() {
         assert_eq!(
             exit_reason("gave up after 3 tries."),
             "gave up after retries"
         );
+        assert_eq!(exit_reason(&"x".repeat(100)).len(), EXIT_REASON_MAX);
     }
 
     #[test]

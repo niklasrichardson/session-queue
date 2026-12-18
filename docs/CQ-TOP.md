@@ -261,7 +261,9 @@ Nothing else in `cq-top` depends on the mode. Liveness is the heartbeat age in b
 | `amber` | One amber colour on near-black, double borders, coarse bars. Bold, underline and inverse text carry the meaning. |
 | `neon` | Truecolor on dark navy, rounded borders, fine bars. |
 
-A theme is one entry in `THEMES` in `tools/cq-top/src/draw.rs`.
+A theme has two parts. Its colours are one palette in `PALETTES` in `src/theme.rs`, in the `cq` library, which cq-tray uses too. Its borders and bar glyphs are one entry in `THEMES` in `tools/cq-top/src/draw.rs`. The two lists have the same order.
+
+One table in `src/theme.rs` (`Kind::role`) gives the colour of each state, for both tools. In `cq-top`, `running` and `live` use the OK colour, `asleep` the info colour, `STALE` and `PAUSED` the bad colour, and an overdue task the warning colour.
 
 ## Limits
 

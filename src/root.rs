@@ -88,9 +88,11 @@ impl Root {
             .map(|path| Self { path })
     }
 
-    /// A root at `path`, for unit tests.
-    #[cfg(test)]
-    pub(crate) fn at(path: PathBuf) -> Self {
+    /// A root at `path`, as given. It reads no environment and checks
+    /// nothing, so a caller that chooses its own path (a test on a
+    /// temporary root, cq-tray) never falls back to `CQ_ROOT` or the
+    /// default root.
+    pub fn at(path: PathBuf) -> Self {
         Self { path }
     }
 
