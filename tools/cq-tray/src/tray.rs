@@ -76,6 +76,23 @@ pub fn colour(palette: &Palette, level: Level, dark: bool) -> cq::theme::Rgb {
     palette.paint(level.role()).solid(default)
 }
 
+/// Whether the taskbar is dark, from `SystemUsesLightTheme` under
+/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`:
+/// 0 is dark, any other value light. With no value (Windows before 10
+/// 1903) the taskbar is dark. The taskbar follows this "Windows mode", not
+/// the apps' light or dark mode, which the window follows.
+pub fn taskbar_dark(system_uses_light_theme: Option<u32>) -> bool {
+    system_uses_light_theme.is_none_or(|v| v == 0)
+}
+
+/// The icon's colour for `level` in the theme `palette`, on a taskbar that
+/// is dark or not. Classic resolves by the taskbar, not by the window: a
+/// light window may sit over a dark taskbar. Amber and neon keep their
+/// own colours.
+pub fn icon_colour(palette: Palette, level: Level, taskbar_dark: bool) -> cq::theme::Rgb {
+    colour(&palette.resolve(taskbar_dark), level, taskbar_dark)
+}
+
 /// The icon as `size` by `size` RGBA pixels, in `colour`, on a clear
 /// background: a filled disc for `Ok` and `Quiet`, a ring for `Warn`, and
 /// a disc with a bar through it for `Bad`.
@@ -486,5 +503,42 @@ mod tests {
         // Classic on a light window: the role's own hues.
         assert_eq!(colour(&CLASSIC_LIGHT, Level::Bad, false), (197, 15, 31));
         assert_eq!(colour(&CLASSIC_LIGHT, Level::Quiet, false), (96, 96, 96));
+    }
+
+    #[test]
+    fn the_taskbar_is_dark_unless_windows_mode_is_light() {
+        assert!(taskbar_dark(Some(0)));
+        assert!(!taskbar_dark(Some(1)));
+        assert!(!taskbar_dark(Some(7)));
+        // No value: Windows before 10 1903, whose taskbar is dark.
+        assert!(taskbar_dark(None));
+    }
+
+    #[test]
+    fn icon_colours_follow_the_taskbar_not_the_window() {
+        use cq::theme::{CLASSIC, CLASSIC_DARK, NEON};
+        // Classic takes the taskbar's palette, whatever the window shows.
+        for level in [Level::Quiet, Level::Ok, Level::Warn, Level::Bad] {
+            assert_eq!(
+                icon_colour(CLASSIC, level, true),
+                colour(&CLASSIC_DARK, level, true)
+            );
+            assert_eq!(
+                icon_colour(CLASSIC, level, false),
+                colour(&CLASSIC_LIGHT, level, false)
+            );
+        }
+        assert_eq!(icon_colour(CLASSIC, Level::Bad, false), (197, 15, 31));
+        assert_eq!(icon_colour(CLASSIC, Level::Bad, true), (255, 100, 110));
+        // Amber and neon keep their own colours on either taskbar.
+        for palette in [AMBER, NEON] {
+            for level in [Level::Quiet, Level::Ok, Level::Warn, Level::Bad] {
+                assert_eq!(
+                    icon_colour(palette, level, true),
+                    icon_colour(palette, level, false)
+                );
+            }
+        }
+        assert_eq!(icon_colour(AMBER, Level::Ok, false), (255, 176, 0));
     }
 }

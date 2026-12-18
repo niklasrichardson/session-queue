@@ -1,6 +1,6 @@
 //! The config line, the config error and "config changed" banners, and
 //! the minimal Review panel with **Accept** and **Revert**. The logic is in
-//! `cq_tray::check`; this only shows it. S13 adds the panel to Settings.
+//! `cq_tray::check`; this only shows it. Settings opens the panel too.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -173,6 +173,17 @@ impl Review {
         self.dir.as_ref().ok()
     }
 
+    /// A change waits for **Accept** or **Revert**, so **Review** has
+    /// something to show.
+    pub fn change_waits(&self) -> bool {
+        matches!(self.check, Some(Ok(Check::Changed(_))))
+    }
+
+    /// The config is accepted, and no change waits.
+    pub fn is_accepted(&self) -> bool {
+        matches!(self.check, Some(Ok(Check::Accepted(_))))
+    }
+
     /// The app folder has no `watchers.json` and no accepted copy.
     pub fn no_config(&self) -> bool {
         matches!(self.check, Some(Ok(Check::NoConfig)))
@@ -241,7 +252,8 @@ impl Review {
         }
     }
 
-    fn open_review(&mut self) {
+    /// Open the Review panel, as its banner's **Review** does.
+    pub fn open_review(&mut self) {
         // The file may have changed since the last check: the panel says
         // so when the new check comes back.
         self.open = true;

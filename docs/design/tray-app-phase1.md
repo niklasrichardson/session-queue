@@ -188,6 +188,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Files: `src/settings.rs`, `src/ui/settings.rs` (new).
 - Tests: reading and writing `settings.json`. The Run value needs a live check.
 - From the S11 review: choose the icon colours by the taskbar (system) theme, not the window's light or dark mode.
+- As built (18 Dec 2026): Start at logon also stays off while `CQ_TRAY_DIR` is set, because at logon the app would use another app folder. `stale_after_s` defaults to 90 (the S6 value; the wireframe shows 180) and takes 90 to 86400. Unknown fields in `settings.json` are kept, not refused: the file names no program. Amber's and neon's `dim` are cq-top's colours, at 3:1 or more on their own background (amber 4.2:1), not 4.5:1.
 
 ### S14a (only if Q3 is yes). Import
 

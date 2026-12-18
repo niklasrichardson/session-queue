@@ -3,7 +3,7 @@
 //! cell words, colour roles, empty states) are in `cq_tray::list`; this
 //! only draws them. The detail panel is in `detail.rs`.
 
-use cq::theme::{self, Ink, Palette, Rgb, Role};
+use cq::theme::{Ink, Palette, Rgb, Role};
 use cq_tray::list::{self, Empty, Filter, Shown};
 use cq_tray::model::Owner;
 use cq_tray::owned::{Buttons, Owned};
@@ -25,9 +25,9 @@ pub enum Clicked {
     Press(String, Press),
 }
 
-/// The theme's roles as the window's colours. Classic until S13 adds the
-/// theme setting; classic follows the window's light or dark look (owner
-/// decision Q1 (a)).
+/// The theme's roles as the window's colours. Classic follows the
+/// window's light or dark look (owner decision Q1 (a)); amber and neon
+/// keep their own dark background (`ui::settings::visuals`).
 pub struct Look {
     palette: Palette,
     /// The window's own text and background colours, which a theme's
@@ -37,9 +37,10 @@ pub struct Look {
 }
 
 impl Look {
-    pub fn new(visuals: &egui::Visuals) -> Look {
+    /// `palette` is the theme's, before `Palette::resolve`.
+    pub fn new(visuals: &egui::Visuals, palette: Palette) -> Look {
         Look {
-            palette: theme::CLASSIC.resolve(visuals.dark_mode),
+            palette: palette.resolve(visuals.dark_mode),
             fg: rgb(visuals.text_color()),
             bg: rgb(visuals.panel_fill),
         }
@@ -69,20 +70,22 @@ impl Look {
     }
 }
 
-fn rgb(c: Color32) -> Rgb {
+pub fn rgb(c: Color32) -> Rgb {
     (c.r(), c.g(), c.b())
 }
 
-fn color((r, g, b): Rgb) -> Color32 {
+pub fn color((r, g, b): Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// "cq watchers", the root path and the versions; under it, the config
-/// line.
-pub fn header(ui: &mut egui::Ui, look: &Look, root: &str, config: &str) {
+/// "cq watchers", the root path, the versions and **Settings**; under it,
+/// the config line. True if **Settings** was clicked.
+pub fn header(ui: &mut egui::Ui, look: &Look, root: &str, config: &str) -> bool {
+    let mut settings = false;
     ui.horizontal(|ui| {
         ui.heading("cq watchers");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            settings = ui.button("Settings").clicked();
             ui.label(look.text(
                 format!(
                     "cq-tray {} · cq {}",
@@ -97,6 +100,7 @@ pub fn header(ui: &mut egui::Ui, look: &Look, root: &str, config: &str) {
     if !config.is_empty() {
         ui.label(look.text(config, Role::Dim));
     }
+    settings
 }
 
 /// A banner: one line in the role's colour, in a frame, with an optional
@@ -288,13 +292,30 @@ pub fn legend(ui: &mut egui::Ui, look: &Look) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cq::theme;
 
     /// Every state colour, and the dim hints, read at 4.5:1 or more on
-    /// egui's own panel colour, in its dark and its light look.
+    /// the window's panel colour: egui's own in its dark and its light
+    /// look for classic, and the theme's own for amber and neon. Their
+    /// `dim` is cq-top's own colour, kept so a state looks the same in
+    /// both tools: 3:1 or more (amber's is 4.2:1), as for large text.
     #[test]
     fn state_colours_read_on_the_window_panel() {
-        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
-            let look = Look::new(&visuals);
+        use cq_tray::settings::Theme;
+        let looks = [
+            (egui::Visuals::dark(), Theme::Classic),
+            (egui::Visuals::light(), Theme::Classic),
+            (
+                super::super::settings::visuals(Theme::Amber).unwrap(),
+                Theme::Amber,
+            ),
+            (
+                super::super::settings::visuals(Theme::Neon).unwrap(),
+                Theme::Neon,
+            ),
+        ];
+        for (visuals, theme) in looks {
+            let look = Look::new(&visuals, theme.palette());
             let panel = rgb(visuals.panel_fill);
             let roles = theme::Kind::ALL
                 .map(theme::Kind::role)
@@ -305,9 +326,14 @@ mod tests {
                 let ink = look.ink(role);
                 let back = ink.bg.unwrap_or(panel);
                 let ratio = theme::contrast(ink.fg, back);
+                let least = if role == Role::Dim && theme != Theme::Classic {
+                    3.0
+                } else {
+                    4.5
+                };
                 assert!(
-                    ratio >= 4.5,
-                    "{role:?} on {panel:?} (dark: {}): {ratio:.2}",
+                    ratio >= least,
+                    "{theme:?} {role:?} on {panel:?} (dark: {}): {ratio:.2}",
                     visuals.dark_mode
                 );
             }

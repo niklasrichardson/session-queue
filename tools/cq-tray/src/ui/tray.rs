@@ -23,6 +23,7 @@ pub enum Pick {
     RestartFailing,
     StartAll,
     StopAll,
+    Settings,
     Quit,
 }
 
@@ -32,6 +33,7 @@ pub struct Ids {
     restart_failing: MenuId,
     start_all: MenuId,
     stop_all: MenuId,
+    settings: MenuId,
     quit: MenuId,
 }
 
@@ -42,6 +44,7 @@ impl Ids {
             (&self.restart_failing, Pick::RestartFailing),
             (&self.start_all, Pick::StartAll),
             (&self.stop_all, Pick::StopAll),
+            (&self.settings, Pick::Settings),
             (&self.quit, Pick::Quit),
         ]
         .into_iter()
@@ -85,8 +88,7 @@ impl Tray {
         let restart_failing = MenuItem::new("Restart failing watchers", false, None);
         let start_all = MenuItem::new("Start all auto-start", false, None);
         let stop_all = MenuItem::new("Stop all owned watchers", false, None);
-        // S13 turns it on.
-        let settings = MenuItem::new("Settings", false, None);
+        let settings = MenuItem::new("Settings", true, None);
         let quit = MenuItem::new("Quit (stops owned watchers)", true, None);
         let menu = Menu::with_items(&[
             &heading,
@@ -114,6 +116,7 @@ impl Tray {
             restart_failing: restart_failing.id().clone(),
             start_all: start_all.id().clone(),
             stop_all: stop_all.id().clone(),
+            settings: settings.id().clone(),
             quit: quit.id().clone(),
         };
         Ok((

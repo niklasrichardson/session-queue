@@ -3,13 +3,17 @@
 //! (a header, banners, a toolbar, the watcher table and a legend;
 //! `ui/list.rs` draws it, `cq_tray::list` holds its rules), the detail
 //! panel of the selected row (`ui/detail.rs`, `cq_tray::detail`), toasts
-//! with the app's own sender ID (`toast.rs`, `cq_tray::notify`), and the
-//! state of the watchers config with its change check and Review panel.
+//! with the app's own sender ID (`toast.rs`, `cq_tray::notify`), the
+//! state of the watchers config with its change check and Review panel,
+//! and the Settings panel (`ui/settings.rs`, `cq_tray::settings`).
 //! It starts, stops and restarts the watchers of the accepted config
 //! (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this file
 //! only carries the decisions out. It reads the queue root through
 //! the `cq` library and writes nothing there. It writes in the app folder
-//! when the owner accepts or reverts a config change, and its log.
+//! when the owner accepts or reverts a config change or changes a setting,
+//! and its log. Under `HKEY_CURRENT_USER` it writes the toasts' sender ID
+//! at each start, and the Run value when the owner turns **Start at
+//! Windows logon** on or off (`registry.rs`).
 //!
 //! One app runs per app folder (a named mutex); a second start shows the
 //! first one's window and exits. `cq-tray --send-break PID` is the stop
@@ -19,6 +23,8 @@
 // No console window in a release build.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod registry;
 #[cfg(windows)]
 mod scan;
 #[cfg(windows)]
@@ -88,12 +94,14 @@ mod tray {
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
+    use crate::registry;
     use crate::scan::{self, Reader, ScanFn};
     use crate::session;
     use crate::toast;
     use crate::ui::detail::{self as detail_view, Act, Detail};
     use crate::ui::list::{self as view, Clicked, Look, Press};
     use crate::ui::review::Review;
+    use crate::ui::settings::{self as settings_view, SettingsPanel};
     use crate::ui::tray::{Enabled, Pick, Tray};
     use cq::Root;
     use cq::platform::Instance;
@@ -106,6 +114,7 @@ mod tray {
     use cq_tray::notify::{self, Notifier};
     use cq_tray::owned::{Command, Owned};
     use cq_tray::policy;
+    use cq_tray::settings::Settings;
     use cq_tray::supervisor::{self, Event, Running, Supervisor};
     use cq_tray::tray as tray_rules;
     use eframe::egui;
@@ -169,7 +178,7 @@ mod tray {
         /// The owned watchers have stopped: the close is not turned into a
         /// hide.
         closing: bool,
-        /// The result of the last test toast.
+        /// The result of the last test notification.
         toast: Option<String>,
         /// Which rows have toasted.
         notifier: Notifier,
@@ -183,6 +192,13 @@ mod tray {
         /// thread at start, when the window opens, on **Review**, and when
         /// a file changes (checked with each refresh).
         review: Review,
+        /// The Settings panel, and the settings in use.
+        settings: SettingsPanel,
+        /// The settings that the window, the model and the toasts last
+        /// took; `None` before the first `logic`.
+        applied: Option<Settings>,
+        /// Whether the taskbar is dark, and when that was read.
+        taskbar: Option<(Instant, bool)>,
         /// The owned watchers' policies; decides every start and stop.
         owned: Owned,
         starter: Option<Starter>,
@@ -356,6 +372,13 @@ mod tray {
                 errors.push(e);
             }
 
+            let settings = SettingsPanel::new(dir.as_ref().ok());
+            if let Some(e) = settings.file_error() {
+                let e = format!("Settings: the defaults are in use ({e}).");
+                if let Some(s) = &starter {
+                    s.sup.note(&e);
+                }
+            }
             let wake_ctx = ctx.clone();
             let review = Review::new(dir, Arc::new(move || wake_ctx.request_repaint()));
             let scan_names = Arc::new(Mutex::new(Vec::new()));
@@ -407,7 +430,7 @@ mod tray {
                 scan_names,
                 model: Model::new(model::Options {
                     interval: REFRESH,
-                    stale_after: model::STALE_AFTER,
+                    stale_after: settings.settings().stale_after(),
                 }),
                 suspends: model::Suspends::new(REFRESH),
                 rows: None,
@@ -421,6 +444,9 @@ mod tray {
                 clicks_tx,
                 toast_error: None,
                 review,
+                settings,
+                applied: None,
+                taskbar: None,
                 owned: Owned::new(),
                 starter,
                 procs: HashMap::new(),
@@ -445,16 +471,59 @@ mod tray {
             self.reader.ask();
         }
 
-        #[expect(dead_code, reason = "S13's Settings will have the Test toast")]
+        /// **Send test notification**, from Settings.
         fn show_toast(&mut self) {
             let shown = Toast::new(notify::APP_ID)
-                .title("cq tray")
-                .text1("Test toast from the cq tray spike.")
+                .title("cq")
+                .text1("Test notification from cq-tray.")
                 .show();
             self.toast = Some(match shown {
-                Ok(()) => "Toast shown.".to_owned(),
+                Ok(()) => "Sent.".to_owned(),
                 Err(e) => format!("Toast failed: {e}"),
             });
+        }
+
+        /// Pass changed settings on: the window's theme, and the model's
+        /// stale time. The toasts and the tray read them when they run.
+        fn apply_settings(&mut self, ctx: &egui::Context) {
+            let now = self.settings.settings();
+            if self.applied == Some(now) {
+                return;
+            }
+            if self.applied.map(|a| a.theme) != Some(now.theme) {
+                settings_view::apply(ctx, now.theme);
+            }
+            self.model.set_stale_after(now.stale_after());
+            if self.applied.is_some() {
+                self.note(&format!(
+                    "Settings: theme {}, toasts for owned watchers {}, for stale inbox watchers {}, stale after {} s",
+                    now.theme.name(),
+                    on_off(now.toast_owned),
+                    on_off(now.toast_stale),
+                    now.stale_after_s
+                ));
+            }
+            self.applied = Some(now);
+        }
+
+        /// Whether the taskbar is dark, read again at most every
+        /// `REFRESH`, so the icon follows a change of the Windows mode.
+        fn taskbar_dark(&mut self, now: Instant) -> bool {
+            match self.taskbar {
+                Some((at, dark)) if now.duration_since(at) < REFRESH => dark,
+                _ => {
+                    let dark = tray_rules::taskbar_dark(registry::system_uses_light_theme());
+                    self.taskbar = Some((now, dark));
+                    dark
+                }
+            }
+        }
+
+        /// Open the Settings panel in the window.
+        fn open_settings(&mut self, ctx: &egui::Context) {
+            self.open(ctx);
+            self.review.close();
+            self.settings.open();
         }
 
         /// Show the toasts of the rows that entered an alert since the
@@ -468,7 +537,16 @@ mod tray {
             let toasts = self
                 .notifier
                 .update(listing, |n| owned.failing_since(n), self.ending);
+            let settings = self.settings.settings();
             for t in toasts {
+                if !settings.toasts(t.alert) {
+                    self.note(&format!(
+                        "{}: {}; this toast is off in Settings",
+                        t.name,
+                        t.title()
+                    ));
+                    continue;
+                }
                 self.note(&format!("{}: toast, {}", t.name, t.title()));
                 let (tx, click_ctx, name) = (self.clicks_tx.clone(), ctx.clone(), t.name.clone());
                 let shown = toast::show(&t, move || {
@@ -533,14 +611,13 @@ mod tray {
         /// Show the rows' summary in the tray, and turn its items on or
         /// off. Runs in `logic`, so also while the window is hidden; the
         /// tray changes only what changed.
-        fn show_tray(&mut self, ctx: &egui::Context) {
+        fn show_tray(&mut self, now: Instant) {
+            // By the taskbar's light or dark look, not the window's.
+            let dark = self.taskbar_dark(now);
             let owned = &self.owned;
             let summary = tray_rules::summary(self.rows.as_ref(), |n| owned.state(n), self.old());
-            // Classic until S13 adds the theme setting, light or dark as
-            // the window.
-            let dark = ctx.global_style().visuals.dark_mode;
-            let palette = cq::theme::CLASSIC.resolve(dark);
-            let colour = tray_rules::colour(&palette, summary.level, dark);
+            let palette = self.settings.settings().theme.palette();
+            let colour = tray_rules::icon_colour(palette, summary.level, dark);
             let enabled = Enabled {
                 restart_failing: !tray_rules::failing(owned).is_empty(),
                 start_all: !owned.autostart_ready().is_empty(),
@@ -747,6 +824,7 @@ mod tray {
         /// Runs also while the window is hidden, when the tray wakes egui.
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             let now = Instant::now();
+            self.apply_settings(ctx);
             // First, so an exit right after a resume is not counted
             // against a failing spell with the suspend in it.
             if let Some(gap) = self.suspends.seen(now, cq::timefmt::now()) {
@@ -763,6 +841,7 @@ mod tray {
                     Pick::RestartFailing => self.restart_failing(now),
                     Pick::StartAll => self.start_all(now),
                     Pick::StopAll => self.stop_all(now),
+                    Pick::Settings => self.open_settings(ctx),
                     Pick::Quit => self.quit(ctx, now),
                 }
             }
@@ -775,6 +854,7 @@ mod tray {
                 }
                 self.open(ctx);
                 self.review.close();
+                self.settings.close();
                 self.selected = Some(name);
             }
             // The close button hides the window; only Quit ends the app.
@@ -849,7 +929,7 @@ mod tray {
                 self.refresh();
                 self.review.tick();
             }
-            self.show_tray(ctx);
+            self.show_tray(now);
             // Wake for the next due start, or the next refresh.
             let mut wait = self
                 .owned
@@ -870,24 +950,24 @@ mod tray {
 
         fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
             let now = Instant::now();
-            let look = Look::new(ui.visuals());
+            let look = Look::new(ui.visuals(), self.settings.settings().theme.palette());
             let mut clicked: Option<Clicked> = None;
             let mut confirmed: Option<bool> = None;
             let mut start_all = false;
             let mut open_folder = false;
             let mut act: Option<Act> = None;
+            let mut open_settings = false;
+            let mut settings_act = None;
 
             egui::Panel::top("header").show(ui, |ui| {
                 ui.add_space(4.0);
-                view::header(ui, &look, &self.root_path, &self.review.config_line());
+                open_settings =
+                    view::header(ui, &look, &self.root_path, &self.review.config_line());
                 ui.add_space(4.0);
             });
             egui::Panel::bottom("legend").show(ui, |ui| {
                 ui.add_space(4.0);
                 view::legend(ui, &look);
-                if let Some(t) = &self.toast {
-                    ui.label(look.text(t, Role::Dim));
-                }
                 ui.add_space(2.0);
             });
             // The rows are old while the reader has stopped and no scan
@@ -895,10 +975,11 @@ mod tray {
             // say when they were read.
             let old = self.old();
             let read_at = self.rows_at.as_ref().map(|(_, at)| at.as_str());
-            // The detail of the selected row, while the Review panel is
-            // closed and the row is in the last scan.
+            // The detail of the selected row, while the Review and
+            // Settings panels are closed and the row is in the last scan.
+            let panel = self.review.is_open() || self.settings.is_open();
             let selected = match (&self.rows, &self.selected) {
-                (Some(Ok(listing)), Some(name)) if !self.review.is_open() => {
+                (Some(Ok(listing)), Some(name)) if !panel => {
                     listing.rows.iter().find(|r| &r.name == name)
                 }
                 _ => None,
@@ -970,9 +1051,20 @@ mod tray {
                 if let Some(e) = &self.tray_error {
                     view::banner(ui, &look, Role::Bad, e, None);
                 }
+                if let Some(e) = self.settings.file_error() {
+                    let text = format!("Settings: the defaults are in use. {}", list::first_line(e));
+                    view::banner(ui, &look, Role::Bad, &text, None);
+                }
                 if self.review.is_open() {
                     ui.separator();
                     self.review.panel(ui, &look);
+                    return;
+                }
+                if self.settings.is_open() {
+                    ui.separator();
+                    settings_act =
+                        self.settings
+                            .panel(ui, &look, &self.review, self.toast.as_deref());
                     return;
                 }
                 if let Some(name) = &self.confirm {
@@ -1042,6 +1134,16 @@ mod tray {
             if open_folder {
                 self.open_config_folder(&ui.ctx().clone());
             }
+            if open_settings {
+                self.review.close();
+                self.settings.open();
+            }
+            match settings_act {
+                Some(settings_view::Act::TestToast) => self.show_toast(),
+                Some(settings_view::Act::Review) => self.review.open_review(),
+                Some(settings_view::Act::OpenFolder) => self.open_config_folder(&ui.ctx().clone()),
+                None => {}
+            }
             match clicked {
                 Some(Clicked::Select(name)) => self.selected = Some(name),
                 Some(Clicked::Press(name, press)) => self.press(&name, press, now),
@@ -1058,6 +1160,10 @@ mod tray {
                 None => {}
             }
         }
+    }
+
+    fn on_off(on: bool) -> &'static str {
+        if on { "on" } else { "off" }
     }
 
     /// A lock that a panicked thread left poisoned still holds good data.

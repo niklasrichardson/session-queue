@@ -3,4 +3,5 @@
 pub mod detail;
 pub mod list;
 pub mod review;
+pub mod settings;
 pub mod tray;

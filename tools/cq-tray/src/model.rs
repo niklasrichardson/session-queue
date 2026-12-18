@@ -428,6 +428,12 @@ impl Model {
         }
     }
 
+    /// Change `stale_after` (the Settings panel's stale seconds). The next
+    /// update uses it; what the model saw is kept.
+    pub fn set_stale_after(&mut self, stale_after: Duration) {
+        self.options.stale_after = stale_after;
+    }
+
     /// The rows for one read of the root, at the wall-clock time `now`.
     /// `owned` lists the accepted config's entries; each gives a row, read
     /// or not. A name in `facts` without a member record and not in
@@ -1091,6 +1097,12 @@ mod tests {
         assert_eq!(
             only(&m.update(&lead(Stopped, 0), &[], t(181))).state,
             State::Stale
+        );
+        // Changed while the app runs: the next scan uses it.
+        m.set_stale_after(Duration::from_secs(300));
+        assert_eq!(
+            only(&m.update(&lead(Stopped, 0), &[], t(183))).state,
+            State::Status(Stopped)
         );
     }
 
