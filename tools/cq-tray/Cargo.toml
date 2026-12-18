@@ -24,8 +24,9 @@ sha2 = "0.10.9"
 eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
 tauri-winrt-notification = "0.8.1"
 tray-icon = "0.25.1"
-# A hidden window that hears the end of the Windows session (WM_ENDSESSION).
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+# A hidden window that hears the end of the Windows session (WM_ENDSESSION),
+# and the registry key of the toasts' AppUserModelID.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

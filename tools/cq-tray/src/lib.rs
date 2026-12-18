@@ -2,8 +2,9 @@
 //! code, so they build and test on every platform. `supervisor` starts
 //! processes on Windows only; its command, line filter and log build
 //! everywhere. `list` and `detail` hold the main window's rules, and
-//! `tray` the tray icon's and menu's; the window and tray that show them,
-//! and the app itself (`main.rs`), are Windows only for now.
+//! `tray` the tray icon's and menu's, and `notify` the toasts'; the window,
+//! tray and toasts that show them, and the app itself (`main.rs`), are
+//! Windows only for now.
 
 pub mod appdir;
 pub mod check;
@@ -11,6 +12,7 @@ pub mod config;
 pub mod detail;
 pub mod list;
 pub mod model;
+pub mod notify;
 pub mod owned;
 pub mod policy;
 pub mod supervisor;

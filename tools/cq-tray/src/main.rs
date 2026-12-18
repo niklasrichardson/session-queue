@@ -2,7 +2,8 @@
 //! (`ui/tray.rs` shows it, `cq_tray::tray` holds its rules), a main window
 //! (a header, banners, a toolbar, the watcher table and a legend;
 //! `ui/list.rs` draws it, `cq_tray::list` holds its rules), the detail
-//! panel of the selected row (`ui/detail.rs`, `cq_tray::detail`), and the
+//! panel of the selected row (`ui/detail.rs`, `cq_tray::detail`), toasts
+//! with the app's own sender ID (`toast.rs`, `cq_tray::notify`), and the
 //! state of the watchers config with its change check and Review panel.
 //! It starts, stops and restarts the watchers of the accepted config
 //! (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this file
@@ -22,6 +23,8 @@
 mod scan;
 #[cfg(windows)]
 mod session;
+#[cfg(windows)]
+mod toast;
 #[cfg(windows)]
 mod ui;
 
@@ -81,12 +84,13 @@ fn main() {
 mod tray {
     use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
     use crate::scan::{self, Reader, ScanFn};
     use crate::session;
+    use crate::toast;
     use crate::ui::detail::{self as detail_view, Act, Detail};
     use crate::ui::list::{self as view, Clicked, Look, Press};
     use crate::ui::review::Review;
@@ -99,6 +103,7 @@ mod tray {
     use cq_tray::detail;
     use cq_tray::list::{self, Filter};
     use cq_tray::model::{self, Files, Listing, Model};
+    use cq_tray::notify::{self, Notifier};
     use cq_tray::owned::{Command, Owned};
     use cq_tray::policy;
     use cq_tray::supervisor::{self, Event, Running, Supervisor};
@@ -163,6 +168,14 @@ mod tray {
         closing: bool,
         /// The result of the last test toast.
         toast: Option<String>,
+        /// Which rows have toasted.
+        notifier: Notifier,
+        /// The names of the rows whose toast was clicked; the toast's
+        /// handler runs on a Windows thread and sends them here.
+        clicks: Receiver<String>,
+        clicks_tx: Sender<String>,
+        /// The last toast error, so the log gets each error once.
+        toast_error: Option<String>,
         /// The watchers config and its change check, read on its own
         /// thread at start, when the window opens, on **Review**, and when
         /// a file changes (checked with each refresh).
@@ -327,6 +340,19 @@ mod tray {
                 errors.push(e);
             }
 
+            // The toasts' sender: Windows drops a toast whose ID is not
+            // registered.
+            if let Err(e) = toast::register() {
+                let e = format!(
+                    "Cannot register the toast sender {} ({e}); no toast shows.",
+                    notify::APP_ID
+                );
+                if let Some(s) = &starter {
+                    s.sup.note(&e);
+                }
+                errors.push(e);
+            }
+
             let wake_ctx = ctx.clone();
             let review = Review::new(dir, Arc::new(move || wake_ctx.request_repaint()));
             let scan_names = Arc::new(Mutex::new(Vec::new()));
@@ -369,6 +395,7 @@ mod tray {
                     }
                 })?;
 
+            let (clicks_tx, clicks) = mpsc::channel();
             Ok(Self {
                 tray,
                 tray_error: None,
@@ -385,6 +412,10 @@ mod tray {
                 quitting: false,
                 closing: false,
                 toast: None,
+                notifier: Notifier::new(),
+                clicks,
+                clicks_tx,
+                toast_error: None,
                 review,
                 owned: Owned::new(),
                 starter,
@@ -412,7 +443,7 @@ mod tray {
 
         #[expect(dead_code, reason = "S13's Settings will have the Test toast")]
         fn show_toast(&mut self) {
-            let shown = Toast::new(Toast::POWERSHELL_APP_ID)
+            let shown = Toast::new(notify::APP_ID)
                 .title("cq tray")
                 .text1("Test toast from the cq tray spike.")
                 .show();
@@ -420,6 +451,44 @@ mod tray {
                 Ok(()) => "Toast shown.".to_owned(),
                 Err(e) => format!("Toast failed: {e}"),
             });
+        }
+
+        /// Show the toasts of the rows that entered an alert since the
+        /// last scan. None while the Windows session ends (owner decision
+        /// Q7 (a)): they count as shown, so they never come later.
+        fn notify(&mut self, ctx: &egui::Context) {
+            let Some(Ok(listing)) = &self.rows else {
+                return;
+            };
+            let toasts = self.notifier.update(listing);
+            if self.ending {
+                return;
+            }
+            for t in toasts {
+                self.note(&format!("{}: toast, {}", t.name, t.title()));
+                let (tx, click_ctx, name) = (self.clicks_tx.clone(), ctx.clone(), t.name.clone());
+                let shown = toast::show(&t, move || {
+                    let _ = tx.send(name.clone());
+                    click_ctx.request_repaint();
+                });
+                let error = shown.err().map(|e| format!("Toast failed: {e}"));
+                if error != self.toast_error {
+                    if let Some(e) = &error {
+                        self.note(e);
+                    }
+                    self.toast_error = error;
+                }
+            }
+        }
+
+        /// Show the window, at the front, and read the root and the config
+        /// again.
+        fn open(&mut self, ctx: &egui::Context) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.read_at = None;
+            self.review.recheck();
         }
 
         /// Write a line about the app to the log, if there is one.
@@ -677,18 +746,18 @@ mod tray {
             self.poll_opening();
             while let Ok(ask) = self.asks.try_recv() {
                 match ask {
-                    Pick::Open => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                        self.read_at = None;
-                        self.review.recheck();
-                    }
+                    Pick::Open => self.open(ctx),
                     Pick::RestartFailing => self.restart_failing(now),
                     Pick::StartAll => self.start_all(now),
                     Pick::StopAll => self.stop_all(now),
                     Pick::Quit => self.quit(ctx, now),
                 }
+            }
+            // A clicked toast opens the window on its row. The detail shows
+            // it once the row is in a scan and the Review panel is closed.
+            while let Ok(name) = self.clicks.try_recv() {
+                self.open(ctx);
+                self.selected = Some(name);
             }
             // The close button hides the window; only Quit ends the app.
             if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
@@ -750,6 +819,7 @@ mod tray {
                 {
                     self.selected = None;
                 }
+                self.notify(ctx);
             }
             let commands = self.owned.tick(now);
             self.run(commands, now);
