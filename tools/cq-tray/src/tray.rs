@@ -1,0 +1,453 @@
+//! The tray icon and its menu, as pure rules: the icon's level (the worst
+//! state of any row), its colour and its pixels, the menu's heading and
+//! count lines, and the tooltip. The tray (`ui/tray.rs`) only shows what
+//! these say, so they are tested here on every platform.
+//!
+//! The level comes from each state's role, as in the list (owner decision
+//! Q2 (a), cq-top's meanings): `bad` over `warn` over `ok`, and PAUSE is
+//! `bad`. Each level also has its own shape, so the icon never rests on
+//! colour alone: amber's `ok` and `warn` have the same colour.
+
+use cq::theme::{Palette, Role};
+
+use crate::list;
+use crate::model::{Listing, Owner, Row, State};
+use crate::owned::Owned;
+use crate::policy;
+
+/// The longest tooltip, in characters. Windows keeps 127.
+pub const TOOLTIP_MAX: usize = 127;
+/// The most names a count line shows; the rest are counted.
+pub const NAMES_SHOWN: usize = 3;
+
+/// How the icon looks: the worst state of any row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// No rows, every row stopped, or no scan yet: nothing runs and
+    /// nothing is wrong. A grey disc.
+    Quiet,
+    /// Every row runs or sleeps. A filled disc.
+    Ok,
+    /// A row starts, stops, or waits to restart. A ring.
+    Warn,
+    /// A row fails, is stale or held elsewhere, PAUSE is on, or the root
+    /// cannot be read. A disc with a bar through it.
+    Bad,
+}
+
+impl Level {
+    /// The level of a role: `info` (asleep) counts as `ok`, and `dim`
+    /// (stopped) as quiet.
+    pub fn of(role: Role) -> Level {
+        match role {
+            Role::Bad => Level::Bad,
+            Role::Warn => Level::Warn,
+            Role::Ok | Role::Info => Level::Ok,
+            _ => Level::Quiet,
+        }
+    }
+
+    /// The role whose colour the icon takes.
+    pub fn role(self) -> Role {
+        match self {
+            Level::Quiet => Role::Dim,
+            Level::Ok => Role::Ok,
+            Level::Warn => Role::Warn,
+            Level::Bad => Role::Bad,
+        }
+    }
+}
+
+/// The worst level of `states`; `Bad` when PAUSE is on.
+pub fn worst(states: impl IntoIterator<Item = State>, paused: bool) -> Level {
+    let rows = states
+        .into_iter()
+        .map(|s| Level::of(list::role(s)))
+        .max()
+        .unwrap_or(Level::Quiet);
+    if paused { Level::Bad } else { rows }
+}
+
+/// The icon's colour for `level` in `palette`: the role's solid colour.
+/// `dark` says whether the window is dark, for `Color::Default`.
+pub fn colour(palette: &Palette, level: Level, dark: bool) -> cq::theme::Rgb {
+    let default = if dark { (242, 242, 242) } else { (12, 12, 12) };
+    palette.paint(level.role()).solid(default)
+}
+
+/// The icon as `size` by `size` RGBA pixels: a shape per level, in
+/// `colour`, on a clear background.
+pub fn pixels(level: Level, colour: cq::theme::Rgb, size: u32) -> Vec<u8> {
+    let r = size as f32 / 2.0;
+    let outer = r - 1.0;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
+            let d2 = dx * dx + dy * dy;
+            let disc = d2 <= outer * outer;
+            let inside = match level {
+                Level::Quiet | Level::Ok => disc,
+                Level::Warn => disc && d2 >= (outer * 0.5) * (outer * 0.5),
+                Level::Bad => disc && !(dy.abs() <= outer * 0.18 && dx.abs() <= outer * 0.6),
+            };
+            let (cr, cg, cb) = colour;
+            rgba.extend_from_slice(&if inside {
+                [cr, cg, cb, 0xff]
+            } else {
+                [0, 0, 0, 0]
+            });
+        }
+    }
+    rgba
+}
+
+/// The menu's heading: the app's name and both versions.
+pub fn heading() -> String {
+    format!(
+        "cq watchers · cq-tray {} · cq {}",
+        env!("CARGO_PKG_VERSION"),
+        cq::record::VERSION
+    )
+}
+
+/// What the tray shows after a scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub level: Level,
+    /// The menu's count lines, shown as disabled items.
+    pub lines: Vec<String>,
+    pub tooltip: String,
+}
+
+/// One state word and the rows in it.
+struct Count<'a> {
+    word: &'static str,
+    role: Role,
+    rows: Vec<&'a Row>,
+}
+
+/// The summary of the last scan. `rows` is `None` before the first scan
+/// ends. `owned` gives an owned row's state now, as in the list.
+pub fn summary(
+    rows: Option<&Result<Listing, String>>,
+    owned: impl Fn(&str) -> Option<policy::State>,
+) -> Summary {
+    let listing = match rows {
+        None => {
+            return Summary {
+                level: Level::Quiet,
+                lines: vec!["Reading the queue root…".to_owned()],
+                tooltip: "cq: reading the queue root".to_owned(),
+            };
+        }
+        Some(Err(_)) => {
+            return Summary {
+                level: Level::Bad,
+                lines: vec!["Cannot read the queue root".to_owned()],
+                tooltip: "cq: cannot read the queue root".to_owned(),
+            };
+        }
+        Some(Ok(listing)) => listing,
+    };
+    let shown = list::shown(&listing.rows, list::Filter::All, owned);
+    let level = worst(shown.iter().map(|s| s.state), listing.paused);
+
+    let mut counts: Vec<Count> = Vec::new();
+    for s in &shown {
+        let word = s.state.as_str();
+        match counts.iter_mut().find(|c| c.word == word) {
+            Some(c) => c.rows.push(s.row),
+            None => counts.push(Count {
+                word,
+                role: list::role(s.state),
+                rows: vec![s.row],
+            }),
+        }
+    }
+    counts.sort_by_key(|c| (rank(c.role), c.word));
+
+    let mut lines = Vec::new();
+    let mut heads = Vec::new();
+    if listing.paused {
+        lines.push("PAUSE is on".to_owned());
+        heads.push("PAUSE on".to_owned());
+    }
+    for c in &counts {
+        let head = format!("{} {}", c.rows.len(), c.word);
+        // Only rows that need the owner are named.
+        lines.push(if matches!(c.role, Role::Bad | Role::Warn) {
+            format!("{head}: {}", names(&c.rows))
+        } else {
+            head.clone()
+        });
+        heads.push(head);
+    }
+    if shown.is_empty() {
+        lines.push("No watchers yet".to_owned());
+        heads.push("no watchers".to_owned());
+    }
+    Summary {
+        level,
+        lines,
+        tooltip: tooltip(&heads),
+    }
+}
+
+/// The order of the count lines: as wireframe 1, running first, then
+/// what needs the owner, worst first, then the quiet rows.
+fn rank(role: Role) -> u8 {
+    match role {
+        Role::Ok => 0,
+        Role::Info => 1,
+        Role::Bad => 2,
+        Role::Warn => 3,
+        _ => 4,
+    }
+}
+
+/// The names of a count line, at most `NAMES_SHOWN`. A row the app does
+/// not own shows its mode, as "lead (inbox)": the app cannot start it.
+fn names(rows: &[&Row]) -> String {
+    let mut out: Vec<String> = rows
+        .iter()
+        .take(NAMES_SHOWN)
+        .map(|r| match r.owner {
+            Owner::App => r.name.clone(),
+            Owner::Session | Owner::Other => format!("{} ({})", r.name, r.mode.as_str()),
+        })
+        .collect();
+    if rows.len() > NAMES_SHOWN {
+        out.push(format!("{} more", rows.len() - NAMES_SHOWN));
+    }
+    out.join(", ")
+}
+
+/// "cq: 6 running, 1 failing", cut to `TOOLTIP_MAX` characters.
+fn tooltip(heads: &[String]) -> String {
+    let text = format!("cq: {}", heads.join(", "));
+    if text.chars().count() <= TOOLTIP_MAX {
+        return text;
+    }
+    let mut cut: String = text.chars().take(TOOLTIP_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Whether **Restart failing watchers** restarts an owned row in this
+/// state: the states the list shows as failing (`failing`, `stopped
+/// (error)`, `gave up`). `held elsewhere` is left to **Take over**.
+pub fn is_failing(state: policy::State) -> bool {
+    list::kind(State::Owned(state)) == Some(cq::theme::Kind::Failing)
+}
+
+/// The owned names that **Restart failing watchers** restarts: failing,
+/// with **Restart now** on. The item is on if this is not empty.
+pub fn failing(owned: &Owned) -> Vec<String> {
+    owned
+        .names()
+        .into_iter()
+        .filter(|n| owned.state(n).is_some_and(is_failing) && owned.buttons(n).restart)
+        .collect()
+}
+
+/// The owned names that **Stop all owned watchers** stops: those with
+/// **Stop** on. The item is on if this is not empty.
+pub fn stoppable(owned: &Owned) -> Vec<String> {
+    owned
+        .names()
+        .into_iter()
+        .filter(|n| owned.buttons(n).stop)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Kind as RowKind;
+    use cq::members::Mode;
+    use cq::status;
+    use cq::theme::{AMBER, CLASSIC_LIGHT};
+    use policy::{Reason, State as P};
+    use std::time::Instant;
+
+    fn row(name: &str, owner: Owner, mode: Mode, state: State) -> Row {
+        Row {
+            name: name.to_owned(),
+            owner,
+            kind: RowKind::of(mode),
+            mode,
+            state,
+            went_stale: None,
+            line: String::new(),
+            heartbeat_age: None,
+            pid: None,
+            version: None,
+            outdated: false,
+            folder: None,
+            exits: Vec::new(),
+        }
+    }
+
+    fn listing(rows: Vec<Row>, paused: bool) -> Result<Listing, String> {
+        Ok(Listing {
+            rows,
+            unreadable: 0,
+            resume_grace: false,
+            paused,
+        })
+    }
+
+    const RUNNING: State = State::Status(status::State::Running);
+    const STOPPED: State = State::Status(status::State::Stopped);
+    const ASLEEP: State = State::Status(status::State::Asleep);
+
+    fn none(_: &str) -> Option<policy::State> {
+        None
+    }
+
+    #[test]
+    fn worst_is_bad_over_warn_over_ok_and_pause_is_bad() {
+        let now = Instant::now();
+        assert_eq!(worst([], false), Level::Quiet);
+        assert_eq!(worst([STOPPED], false), Level::Quiet);
+        assert_eq!(worst([STOPPED, ASLEEP], false), Level::Ok);
+        assert_eq!(worst([RUNNING, ASLEEP], false), Level::Ok);
+        let backoff = State::Owned(P::Backoff { at: now });
+        assert_eq!(worst([RUNNING, backoff], false), Level::Warn);
+        assert_eq!(worst([backoff, State::Stale, RUNNING], false), Level::Bad);
+        let error = State::Owned(P::Stopped(Reason::Error));
+        assert_eq!(worst([RUNNING, error], false), Level::Bad);
+        // PAUSE is `bad` (Q2 (a), as cq-top), also with no rows.
+        assert_eq!(worst([RUNNING], true), Level::Bad);
+        assert_eq!(worst([], true), Level::Bad);
+        assert_eq!(Level::Bad.role(), cq::theme::Kind::Paused.role());
+    }
+
+    #[test]
+    fn counts_and_tooltip_follow_wireframe_1() {
+        let now = Instant::now();
+        let mut rows: Vec<Row> = (1..=6)
+            .map(|i| row(&format!("w{i}"), Owner::App, Mode::Codex, RUNNING))
+            .collect();
+        rows.push(row("worker-a-codex", Owner::App, Mode::Codex, RUNNING));
+        rows.push(row("lead", Owner::Session, Mode::Inbox, State::Stale));
+        // The owned row's state now comes from the policy.
+        let owned = |name: &str| match name {
+            "worker-a-codex" => Some(P::Failing { at: now }),
+            n if n.starts_with('w') => Some(P::Running { since: now }),
+            _ => None,
+        };
+        let s = summary(Some(&listing(rows, false)), owned);
+        assert_eq!(s.level, Level::Bad);
+        assert_eq!(
+            s.lines,
+            [
+                "6 running",
+                "1 failing: worker-a-codex",
+                "1 stale: lead (inbox)"
+            ]
+        );
+        assert_eq!(s.tooltip, "cq: 6 running, 1 failing, 1 stale");
+    }
+
+    #[test]
+    fn counts_order_and_cut_names() {
+        let now = Instant::now();
+        let rows = vec![
+            row("a", Owner::Other, Mode::Codex, STOPPED),
+            row("b", Owner::Session, Mode::Monitor, ASLEEP),
+            row("c", Owner::App, Mode::Codex, RUNNING),
+            row("d", Owner::App, Mode::Codex, RUNNING),
+            row("e", Owner::App, Mode::Codex, RUNNING),
+            row("f", Owner::App, Mode::Codex, RUNNING),
+            row("g", Owner::App, Mode::Codex, RUNNING),
+        ];
+        let owned = |name: &str| match name {
+            "g" => Some(P::Starting),
+            _ => Some(P::Backoff { at: now }),
+        };
+        let s = summary(Some(&listing(rows, true)), owned);
+        assert_eq!(s.level, Level::Bad);
+        assert_eq!(
+            s.lines,
+            [
+                "PAUSE is on",
+                "1 asleep",
+                "4 backoff: c, d, e, 1 more",
+                "1 starting: g",
+                "1 stopped",
+            ]
+        );
+        assert_eq!(
+            s.tooltip,
+            "cq: PAUSE on, 1 asleep, 4 backoff, 1 starting, 1 stopped"
+        );
+    }
+
+    #[test]
+    fn before_a_scan_on_an_error_and_with_no_rows() {
+        let s = summary(None, none);
+        assert_eq!(s.level, Level::Quiet);
+        assert_eq!(s.lines, ["Reading the queue root…"]);
+        assert_eq!(s.tooltip, "cq: reading the queue root");
+        let s = summary(Some(&Err("gone".to_owned())), none);
+        assert_eq!(s.level, Level::Bad);
+        assert_eq!(s.tooltip, "cq: cannot read the queue root");
+        let s = summary(Some(&listing(Vec::new(), false)), none);
+        assert_eq!(s.level, Level::Quiet);
+        assert_eq!(s.lines, ["No watchers yet"]);
+        assert_eq!(s.tooltip, "cq: no watchers");
+    }
+
+    #[test]
+    fn a_long_tooltip_is_cut() {
+        let heads: Vec<String> = (0..40).map(|i| format!("{i} word")).collect();
+        let t = tooltip(&heads);
+        assert_eq!(t.chars().count(), TOOLTIP_MAX);
+        assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn failing_is_the_list_s_failing() {
+        let now = Instant::now();
+        assert!(is_failing(P::Failing { at: now }));
+        assert!(is_failing(P::Stopped(Reason::Error)));
+        assert!(is_failing(P::Stopped(Reason::GaveUp)));
+        assert!(!is_failing(P::Stopped(Reason::Owner)));
+        assert!(!is_failing(P::HeldElsewhere));
+        assert!(!is_failing(P::Backoff { at: now }));
+        // With no entries, both bulk items are off.
+        assert!(failing(&Owned::new()).is_empty());
+        assert!(stoppable(&Owned::new()).is_empty());
+    }
+
+    #[test]
+    fn each_level_has_its_own_shape_so_amber_ok_and_warn_differ() {
+        let size = 32;
+        let at = |px: &[u8], x: u32, y: u32| {
+            let i = ((y * size + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        let ok = pixels(Level::Ok, colour(&AMBER, Level::Ok, true), size);
+        let warn = pixels(Level::Warn, colour(&AMBER, Level::Warn, true), size);
+        let bad = pixels(Level::Bad, colour(&AMBER, Level::Bad, true), size);
+        assert_eq!(ok.len(), (size * size * 4) as usize);
+        // Same colour in amber, different shapes.
+        assert_eq!(
+            colour(&AMBER, Level::Ok, true),
+            colour(&AMBER, Level::Warn, true)
+        );
+        assert_ne!(ok, warn);
+        // Corners are clear; the centre is filled only for `ok`.
+        assert_eq!(at(&ok, 0, 0)[3], 0);
+        assert_eq!(at(&ok, 16, 16), [255, 176, 0, 255]);
+        assert_eq!(at(&warn, 16, 16)[3], 0);
+        assert_eq!(at(&warn, 16, 2)[3], 255);
+        assert_eq!(at(&bad, 16, 16)[3], 0);
+        assert_eq!(at(&bad, 16, 4)[3], 255);
+        // Classic on a light window: the role's own hues.
+        assert_eq!(colour(&CLASSIC_LIGHT, Level::Bad, false), (197, 15, 31));
+        assert_eq!(colour(&CLASSIC_LIGHT, Level::Quiet, false), (96, 96, 96));
+    }
+}

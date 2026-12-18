@@ -1,11 +1,12 @@
-//! cq-tray (issue #63), being built in phase 1: a tray icon with a menu, a
-//! main window (a header, banners, a toolbar, the watcher table and a
-//! legend; `ui/list.rs` draws it, `cq_tray::list` holds its rules), the
-//! detail panel of the selected row (`ui/detail.rs`, `cq_tray::detail`), the
-//! state of the watchers config with its change check and Review panel,
-//! and one test toast. It starts, stops and restarts the watchers of the accepted
-//! config (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this
-//! file only carries the decisions out. It reads the queue root through
+//! cq-tray (issue #63), being built in phase 1: a tray icon with a menu
+//! (`ui/tray.rs` shows it, `cq_tray::tray` holds its rules), a main window
+//! (a header, banners, a toolbar, the watcher table and a legend;
+//! `ui/list.rs` draws it, `cq_tray::list` holds its rules), the detail
+//! panel of the selected row (`ui/detail.rs`, `cq_tray::detail`), and the
+//! state of the watchers config with its change check and Review panel.
+//! It starts, stops and restarts the watchers of the accepted config
+//! (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this file
+//! only carries the decisions out. It reads the queue root through
 //! the `cq` library and writes nothing there. It writes in the app folder
 //! when the owner accepts or reverts a config change, and its log.
 //!
@@ -89,6 +90,7 @@ mod tray {
     use crate::ui::detail::{self as detail_view, Act, Detail};
     use crate::ui::list::{self as view, Clicked, Look, Press};
     use crate::ui::review::Review;
+    use crate::ui::tray::{Enabled, Pick, Tray};
     use cq::Root;
     use cq::platform::Instance;
     use cq::status;
@@ -100,32 +102,20 @@ mod tray {
     use cq_tray::owned::{Command, Owned};
     use cq_tray::policy;
     use cq_tray::supervisor::{self, Event, Running, Supervisor};
+    use cq_tray::tray as tray_rules;
     use eframe::egui;
     use tauri_winrt_notification::Toast;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
-    use tray_icon::{
-        Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    };
+    use tray_icon::menu::MenuEvent;
+    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
     /// How often the window reads the queue root again.
     const REFRESH: Duration = Duration::from_secs(2);
     /// How often the window repaints while the detail counts down to a
     /// retry.
     const COUNTDOWN: Duration = Duration::from_secs(1);
-    /// The tray icon's size in pixels.
-    const ICON_SIZE: u32 = 32;
     /// How long the session window waits, inside `WM_ENDSESSION`, for the
     /// app to stop its restarts. Windows may end the app soon after.
     const SESSION_WAIT: Duration = Duration::from_secs(2);
-
-    /// What the tray asks the window to do. The tray's handlers run on the
-    /// event loop's thread but outside egui, so they send these and wake
-    /// egui, which acts on them in `App::logic`.
-    enum Ask {
-        Open,
-        Toast,
-        Quit,
-    }
 
     /// The end of the Windows session, from the session window's thread.
     #[derive(Default)]
@@ -145,9 +135,15 @@ mod tray {
     }
 
     struct App {
-        /// Dropping it removes the icon.
-        _tray: TrayIcon,
-        asks: Receiver<Ask>,
+        /// The tray icon and its menu.
+        tray: Tray,
+        /// Why the tray could not show the last summary, if it could not.
+        tray_error: Option<String>,
+        /// What the tray and a second start ask the window to do. Their
+        /// handlers run on the event loop's thread but outside egui, so
+        /// they send these and wake egui, which acts on them in
+        /// `App::logic`.
+        asks: Receiver<Pick>,
         /// Reads the root on its own thread.
         reader: Reader,
         /// The names the scan reads besides `members/`: the owned ones.
@@ -223,35 +219,16 @@ mod tray {
             ctx: &egui::Context,
             instance: Result<Option<Instance>, String>,
         ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-            let open = MenuItem::new("Open", true, None);
-            let toast = MenuItem::new("Test toast", true, None);
-            let quit = MenuItem::new("Quit (stops owned watchers)", true, None);
-            let menu = Menu::with_items(&[&open, &toast, &quit])?;
-            let tray = TrayIconBuilder::new()
-                .with_menu(Box::new(menu))
-                // Left click opens the window; only right click shows the menu.
-                .with_menu_on_left_click(false)
-                .with_tooltip("cq")
-                .with_icon(icon()?)
-                .build()?;
+            let (tray, ids) = Tray::new()?;
 
             let (tx, asks) = mpsc::channel();
-            let (open_id, toast_id, quit_id) =
-                (open.id().clone(), toast.id().clone(), quit.id().clone());
             let menu_ctx = ctx.clone();
             let menu_tx = tx.clone();
             MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-                let ask = if e.id == open_id {
-                    Ask::Open
-                } else if e.id == toast_id {
-                    Ask::Toast
-                } else if e.id == quit_id {
-                    Ask::Quit
-                } else {
-                    return;
-                };
-                let _ = menu_tx.send(ask);
-                menu_ctx.request_repaint();
+                if let Some(pick) = ids.pick(&e.id) {
+                    let _ = menu_tx.send(pick);
+                    menu_ctx.request_repaint();
+                }
             }));
             let mut errors = Vec::new();
             // A second start asks this app to show its window.
@@ -266,7 +243,7 @@ mod tray {
                 let (open_tx, open_ctx) = (tx.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     while instance.wait_open(None) {
-                        let _ = open_tx.send(Ask::Open);
+                        let _ = open_tx.send(Pick::Open);
                         open_ctx.request_repaint();
                     }
                 });
@@ -279,7 +256,7 @@ mod tray {
                     ..
                 } = e
                 {
-                    let _ = tx.send(Ask::Open);
+                    let _ = tx.send(Pick::Open);
                     icon_ctx.request_repaint();
                 }
             }));
@@ -373,9 +350,28 @@ mod tray {
                 Arc::new(move || wake_ctx.request_repaint()),
                 Instant::now(),
             )?;
+            // The tray must follow the scans while the window is hidden,
+            // and only `logic` asks for a scan and updates the model and
+            // the tray. eframe 0.36 runs `logic` for a hidden window when
+            // a repaint is due (`check_redraw_requests` in its `run.rs`),
+            // but the app's own 2 s `request_repaint_after` is the only
+            // thing that makes one due. This thread asks for a repaint
+            // every 2 s as well, through eframe's event loop proxy, so a
+            // lost timer cannot leave the tray, the restarts or the model's
+            // clock behind. It ends with the process.
+            let pace_ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("cq-tray-pace".to_owned())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(REFRESH);
+                        pace_ctx.request_repaint();
+                    }
+                })?;
 
             Ok(Self {
-                _tray: tray,
+                tray,
+                tray_error: None,
                 asks,
                 reader,
                 scan_names,
@@ -414,6 +410,7 @@ mod tray {
             self.reader.ask();
         }
 
+        #[expect(dead_code, reason = "S13's Settings will have the Test toast")]
         fn show_toast(&mut self) {
             let shown = Toast::new(Toast::POWERSHELL_APP_ID)
                 .title("cq tray")
@@ -429,6 +426,60 @@ mod tray {
         fn note(&self, text: &str) {
             if let Some(s) = &self.starter {
                 s.sup.note(text);
+            }
+        }
+
+        /// **Start all auto-start**, from the toolbar or the tray. Starts
+        /// also the entries the owner stopped (owner decision).
+        fn start_all(&mut self, now: Instant) {
+            self.note("Start all auto-start");
+            let commands = self.owned.start_autostart(now);
+            self.run(commands, now);
+        }
+
+        /// The tray's **Restart failing watchers**: **Restart now** on
+        /// each failing owned watcher.
+        fn restart_failing(&mut self, now: Instant) {
+            self.note("Restart failing watchers");
+            for name in tray_rules::failing(&self.owned) {
+                let commands = self.owned.restart_now(&name, now);
+                self.run(commands, now);
+            }
+        }
+
+        /// The tray's **Stop all owned watchers**: **Stop** on each owned
+        /// watcher that runs or waits to start.
+        fn stop_all(&mut self, now: Instant) {
+            self.note("Stop all owned watchers");
+            for name in tray_rules::stoppable(&self.owned) {
+                let commands = self.owned.stop(&name, now);
+                self.run(commands, now);
+            }
+        }
+
+        /// Show the rows' summary in the tray, and turn its items on or
+        /// off. Runs in `logic`, so also while the window is hidden; the
+        /// tray changes only what changed.
+        fn show_tray(&mut self, ctx: &egui::Context) {
+            let owned = &self.owned;
+            let summary = tray_rules::summary(self.rows.as_ref(), |n| owned.state(n));
+            // Classic until S13 adds the theme setting, light or dark as
+            // the window.
+            let dark = ctx.global_style().visuals.dark_mode;
+            let palette = cq::theme::CLASSIC.resolve(dark);
+            let colour = tray_rules::colour(&palette, summary.level, dark);
+            let enabled = Enabled {
+                restart_failing: !tray_rules::failing(owned).is_empty(),
+                start_all: !owned.autostart_ready().is_empty(),
+                stop_all: !tray_rules::stoppable(owned).is_empty(),
+                quit: !self.quitting,
+            };
+            let error = self.tray.show(&summary, colour, enabled).err();
+            if error != self.tray_error {
+                if let Some(e) = &error {
+                    self.note(e);
+                }
+                self.tray_error = error;
             }
         }
 
@@ -616,15 +667,17 @@ mod tray {
             self.poll_opening();
             while let Ok(ask) = self.asks.try_recv() {
                 match ask {
-                    Ask::Open => {
+                    Pick::Open => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                         self.read_at = None;
                         self.review.recheck();
                     }
-                    Ask::Toast => self.show_toast(),
-                    Ask::Quit => self.quit(ctx, now),
+                    Pick::RestartFailing => self.restart_failing(now),
+                    Pick::StartAll => self.start_all(now),
+                    Pick::StopAll => self.stop_all(now),
+                    Pick::Quit => self.quit(ctx, now),
                 }
             }
             // The close button hides the window; only Quit ends the app.
@@ -698,6 +751,7 @@ mod tray {
                 self.refresh();
                 self.review.tick();
             }
+            self.show_tray(ctx);
             // Wake for the next due start, or the next refresh.
             let mut wait = self
                 .owned
@@ -819,6 +873,9 @@ mod tray {
                 if let Some(e) = &self.open_error {
                     view::banner(ui, &look, Role::Bad, e, None);
                 }
+                if let Some(e) = &self.tray_error {
+                    view::banner(ui, &look, Role::Bad, e, None);
+                }
                 if self.review.is_open() {
                     ui.separator();
                     self.review.panel(ui, &look);
@@ -886,9 +943,7 @@ mod tray {
                 self.run(commands, now);
             }
             if start_all {
-                self.note("Start all auto-start");
-                let commands = self.owned.start_autostart(now);
-                self.run(commands, now);
+                self.start_all(now);
             }
             if open_folder {
                 self.open_config_folder(&ui.ctx().clone());
@@ -935,24 +990,6 @@ mod tray {
             .filter(|p| p.is_absolute())
             .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
         root.join("explorer.exe")
-    }
-
-    /// A plain filled circle, until the app has a real icon.
-    fn icon() -> Result<Icon, tray_icon::BadIcon> {
-        let r = ICON_SIZE as f32 / 2.0;
-        let mut rgba = Vec::with_capacity((ICON_SIZE * ICON_SIZE * 4) as usize);
-        for y in 0..ICON_SIZE {
-            for x in 0..ICON_SIZE {
-                let (dx, dy) = (x as f32 + 0.5 - r, y as f32 + 0.5 - r);
-                let inside = dx * dx + dy * dy <= (r - 1.0) * (r - 1.0);
-                rgba.extend_from_slice(if inside {
-                    &[0x2e, 0x7d, 0xd1, 0xff]
-                } else {
-                    &[0, 0, 0, 0]
-                });
-            }
-        }
-        Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE)
     }
 
     #[cfg(test)]

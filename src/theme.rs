@@ -191,6 +191,17 @@ impl Paint {
             italic: self.italic,
         }
     }
+
+    /// The paint as one solid colour, for a mark with no text, such as the tray icon: the
+    /// background when it is set (amber's `bad` is a filled tag), else the colour. `inverse`
+    /// fills with the colour. `default` stands for `Color::Default`. Flags are lost, so two
+    /// roles can give the same colour: amber's `ok` and `warn` differ only by bold.
+    pub const fn solid(self, default: Rgb) -> Rgb {
+        match (self.inverse, self.bg) {
+            (false, Color::Default) | (true, _) => self.fg.rgb(default),
+            (false, bg) => bg.rgb(default),
+        }
+    }
 }
 
 /// A `Paint` as a window draws it.
@@ -519,6 +530,20 @@ mod tests {
         );
         let info = AMBER.info.ink(fg, bg);
         assert!(info.underline && info.bg.is_none());
+    }
+
+    #[test]
+    fn solid_takes_the_background_when_set_else_the_colour() {
+        let default = (1, 2, 3);
+        // Amber's `bad` is near-black on amber: the fill is amber.
+        assert_eq!(AMBER.bad.solid(default), (255, 176, 0));
+        assert_eq!(NEON.bad.solid(default), (255, 72, 96));
+        assert_eq!(CLASSIC_LIGHT.ok.solid(default), (16, 124, 16));
+        assert_eq!(CLASSIC.text.solid(default), default);
+        // Classic `head` is inverse on Default/Default: filled with the colour.
+        assert_eq!(CLASSIC.head.solid(default), default);
+        // Amber's `ok` and `warn` differ only by bold, so the icon needs a shape too.
+        assert_eq!(AMBER.ok.solid(default), AMBER.warn.solid(default));
     }
 
     #[test]
