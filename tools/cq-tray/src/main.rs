@@ -482,12 +482,8 @@ mod tray {
         }
 
         /// Show the window, at the front, and read the root and the config
-        /// again. Nothing while quitting: the window already shows Quit's
-        /// progress.
+        /// again. Also while quitting: the window shows Quit's progress.
         fn open(&mut self, ctx: &egui::Context) {
-            if self.quitting {
-                return;
-            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);

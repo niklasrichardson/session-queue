@@ -613,6 +613,132 @@ mod tests {
         );
     }
 
+    /// A real policy on a fake clock, seen by the notifier after each
+    /// step.
+    struct Run {
+        p: policy::Policy,
+        now: Instant,
+        n: Notifier,
+        toasts: Vec<Alert>,
+    }
+
+    impl Run {
+        fn new() -> Run {
+            let now = Instant::now();
+            let mut p = policy::Policy::new(crate::config::Restart::OnFailure);
+            p.start();
+            p.started(now);
+            Run {
+                p,
+                now,
+                n: Notifier::new(),
+                toasts: Vec::new(),
+            }
+        }
+
+        fn see(&mut self) {
+            let p = &self.p;
+            let l = listing(vec![owned("a", p.state())], false);
+            let got = self.n.update(&l, |_| p.failing_since(), false);
+            self.toasts.extend(got.into_iter().map(|t| t.alert));
+        }
+
+        fn advance(&mut self, d: std::time::Duration) {
+            self.now += d;
+        }
+
+        /// Run for `run`, exit 9, and see it.
+        fn fail(&mut self, run: std::time::Duration) {
+            self.advance(run);
+            self.p.exited(
+                policy::Exit {
+                    code: Some(9),
+                    line: None,
+                },
+                self.now,
+            );
+            self.see();
+        }
+
+        /// Wait for the pending retry, start it, and see it.
+        fn retry(&mut self) {
+            let (P::Backoff { at } | P::Failing { at }) = self.p.state() else {
+                panic!("no retry pending: {:?}", self.p.state());
+            };
+            self.now = self.now.max(at);
+            assert!(matches!(
+                self.p.tick(self.now, false),
+                policy::Action::Start { .. }
+            ));
+            self.p.started(self.now);
+            self.see();
+        }
+    }
+
+    #[test]
+    fn a_new_spell_after_a_cancelled_shutdown_toasts_once_more() {
+        let secs = std::time::Duration::from_secs;
+        let mut r = Run::new();
+        for _ in 0..2 {
+            r.fail(secs(1));
+            r.retry();
+        }
+        r.fail(secs(1));
+        assert_eq!(r.toasts, [Alert::Failing]);
+        // It recovers and runs for 3 days; a shutdown is cancelled.
+        r.retry();
+        r.p.session_ending();
+        r.advance(secs(3 * 24 * 3600));
+        r.p.exited(
+            policy::Exit {
+                code: Some(1),
+                line: None,
+            },
+            r.now,
+        );
+        r.see();
+        r.p.session_resumed(r.now);
+        r.see();
+        assert_eq!(r.toasts, [Alert::Failing], "no toast for the shutdown");
+        // A new spell: one new `failing` toast, and no give-up.
+        r.retry();
+        for _ in 0..2 {
+            r.fail(secs(1));
+            r.retry();
+        }
+        r.fail(secs(1));
+        assert_eq!(r.toasts, [Alert::Failing, Alert::Failing]);
+        r.retry();
+        r.fail(secs(1));
+        assert_eq!(r.toasts, [Alert::Failing, Alert::Failing]);
+    }
+
+    #[test]
+    fn a_long_sleep_in_a_failing_spell_toasts_nothing_new() {
+        let secs = std::time::Duration::from_secs;
+        let mut r = Run::new();
+        for _ in 0..2 {
+            r.fail(secs(1));
+            r.retry();
+        }
+        r.fail(secs(1));
+        // Asleep for 5 hours, then one more failure: still the same
+        // spell, so no toast, and it does not give up.
+        r.advance(secs(1));
+        r.p.tick(r.now, true);
+        r.see();
+        r.advance(secs(5 * 3600));
+        assert!(matches!(
+            r.p.tick(r.now, false),
+            policy::Action::Start { .. }
+        ));
+        r.p.started(r.now);
+        r.see();
+        r.fail(secs(1));
+        assert!(matches!(r.p.state(), P::Failing { .. }));
+        assert_eq!(r.toasts, [Alert::Failing]);
+    }
+
     #[test]
     fn the_app_id_and_its_key() {
         assert_eq!(APP_ID, "cq.Tray");

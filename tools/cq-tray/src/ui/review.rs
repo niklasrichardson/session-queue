@@ -395,6 +395,42 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn close_keeps_the_waiting_change() {
+        let change = Change {
+            hash: Some("abc".to_owned()),
+            first_run: false,
+            accepted: None,
+            current: None,
+            error: None,
+            lines: Vec::new(),
+        };
+        let mut review = Review {
+            dir: Err("no app folder in this test".to_owned()),
+            check: Some(Ok(Check::Changed(change.clone()))),
+            open: false,
+            outcome: None,
+            asks: None,
+            checks: None,
+            asked: 0,
+            want: 0,
+            accepted: None,
+        };
+        review.open_review();
+        assert!(review.is_open());
+        review.outcome = Some(Err("The file changed again.".to_owned()));
+        review.close();
+        assert!(!review.is_open());
+        // The change still waits, so its banner (with **Review**) shows.
+        assert_eq!(review.check(), Some(&Check::Changed(change)));
+        assert_eq!(
+            review.outcome,
+            Some(Err("The file changed again.".to_owned()))
+        );
+        review.open_review();
+        assert!(review.is_open(), "Review opens it again");
+    }
+
+    #[test]
     fn a_failed_check_is_tried_again_at_the_next_ask() {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");

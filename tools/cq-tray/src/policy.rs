@@ -232,6 +232,9 @@ pub struct Policy {
     failures: u32,
     /// When the watcher became `failing`.
     failing_since: Option<Instant>,
+    /// Time spent asleep since then. It does not count toward
+    /// `FAILING_FOR`: a long sleep must not make the next failure give up.
+    asleep_for: Duration,
     /// The last exit was a quick 0.
     quick_zero: bool,
     /// **Restart now** was pressed while it ran: start again after the
@@ -253,6 +256,7 @@ impl Policy {
             started: None,
             failures: 0,
             failing_since: None,
+            asleep_for: Duration::ZERO,
             quick_zero: false,
             restart_after_stop: false,
             stop_on_start: false,
@@ -276,7 +280,8 @@ impl Policy {
     }
 
     /// When the watcher became `failing`, until the failures are
-    /// forgotten (a run of `RESET_AFTER`, or the owner's start). It stays
+    /// forgotten (a run of `RESET_AFTER`, however it ended, or the owner's
+    /// start). It stays
     /// set while the watcher starts, runs, sleeps or waits out a sign-out
     /// in between, so it names one failing spell (the toasts, S12).
     pub fn failing_since(&self) -> Option<Instant> {
@@ -436,6 +441,11 @@ impl Policy {
             .map_or(Duration::ZERO, |start| now.saturating_duration_since(start));
         let class = classify(&exit);
         self.last_exit = Some(exit);
+        // A long run forgets the failures, however it ended: also by the
+        // owner's **Stop** or the end of the session.
+        if ran >= RESET_AFTER {
+            self.forget_failures();
+        }
         let stopping = matches!(self.state, State::Stopping { .. });
         // The owner's **Stop** wins over the end of the session: a
         // cancelled shutdown must not start it again.
@@ -454,9 +464,6 @@ impl Policy {
                 },
             )
         } else {
-            if ran >= RESET_AFTER {
-                self.forget_failures();
-            }
             if class != Class::Clean || ran >= QUICK_ZERO {
                 self.quick_zero = false;
             }
@@ -525,7 +532,7 @@ impl Policy {
                 notice = Some(Notice::Failing);
                 now
             });
-            if at > since + FAILING_FOR {
+            if at > since + FAILING_FOR + self.asleep_for {
                 return (
                     State::Stopped(Reason::GaveUp),
                     Step {
@@ -556,6 +563,7 @@ impl Policy {
     fn forget_failures(&mut self) {
         self.failures = 0;
         self.failing_since = None;
+        self.asleep_for = Duration::ZERO;
         self.quick_zero = false;
     }
 
@@ -599,6 +607,11 @@ impl Policy {
                 }
                 if !seen && now < since + WAKE_FLOOR {
                     return Action::WaitForWake;
+                }
+                // The failures are kept over a sleep, but its time is not
+                // spent failing.
+                if self.failing_since.is_some() {
+                    self.asleep_for += now.saturating_duration_since(since);
                 }
                 match resume_at {
                     Some(at) => {
@@ -1110,6 +1123,76 @@ mod tests {
         let fourth = run_and_exit(&mut p, &mut c, secs(1), code(9));
         assert_eq!(fourth.notice, None, "one notice per failing spell");
         assert_eq!(p.state(), State::Failing { at: c.at(600) });
+    }
+
+    /// Fail 3 times in a row: `failing`, with a retry pending.
+    fn make_failing(p: &mut Policy, c: &mut Clock) {
+        for _ in 0..2 {
+            fail_and_retry(p, c, secs(1));
+        }
+        run_and_exit(p, c, secs(1), code(9));
+        assert!(matches!(p.state(), State::Failing { .. }));
+    }
+
+    #[test]
+    fn a_long_run_ended_by_the_session_forgets_the_failures() {
+        // Scenario A: failing, then a 3-day run, then a cancelled shutdown.
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        retry(&mut p, &mut c);
+        p.session_ending();
+        run_and_exit(&mut p, &mut c, mins(3 * 24 * 60), code(CTRL_C_EXIT));
+        assert_eq!(p.state(), State::Stopped(Reason::SessionEnd));
+        assert_eq!(p.failing_since(), None);
+        p.session_resumed(c.now());
+        assert!(matches!(p.state(), State::Backoff { .. }), "not failing");
+        // A quick failure after it is the first of a new count.
+        retry(&mut p, &mut c);
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(matches!(step.action, Action::StartAt(_)), "no give-up");
+        assert_eq!(p.failures(), 1);
+    }
+
+    #[test]
+    fn a_long_run_stopped_by_the_owner_forgets_the_failures() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        retry(&mut p, &mut c);
+        p.stop(c.now());
+        run_and_exit(&mut p, &mut c, RESET_AFTER, code(CTRL_C_EXIT));
+        assert_eq!(p.state(), State::Stopped(Reason::Owner));
+        assert_eq!(p.failing_since(), None);
+        assert_eq!(p.failures(), 0);
+    }
+
+    #[test]
+    fn time_asleep_does_not_count_toward_giving_up() {
+        // Scenario B: failing, asleep for 5 hours, then one more failure.
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        let since = p.failing_since();
+        c.advance(secs(1));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(mins(5 * 60));
+        assert_eq!(p.tick(c.now(), false), START);
+        assert_eq!(p.failures(), 3, "the failures are kept over a sleep");
+        assert!(!p.started(c.now()));
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
+        assert_eq!(step.notice, None, "the same failing spell");
+        assert_eq!(p.failing_since(), since);
+        // It still gives up after 4 hours of failing awake.
+        let mut retries = 0;
+        while let State::Failing { .. } = p.state() {
+            retry(&mut p, &mut c);
+            run_and_exit(&mut p, &mut c, secs(1), code(9));
+            retries += 1;
+        }
+        assert_eq!(p.state(), State::Stopped(Reason::GaveUp));
+        assert!(retries >= 7, "retried for about 4 hours: {retries}");
     }
 
     #[test]
