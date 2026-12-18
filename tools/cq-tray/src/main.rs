@@ -538,15 +538,15 @@ mod tray {
                 .notifier
                 .update(listing, |n| owned.failing_since(n), self.ending);
             let settings = self.settings.settings();
+            let (toasts, off) = notify::split(toasts, |a| settings.toasts(a));
+            for t in off {
+                self.note(&format!(
+                    "{}: {}; this toast is off in Settings",
+                    t.name,
+                    t.title()
+                ));
+            }
             for t in toasts {
-                if !settings.toasts(t.alert) {
-                    self.note(&format!(
-                        "{}: {}; this toast is off in Settings",
-                        t.name,
-                        t.title()
-                    ));
-                    continue;
-                }
                 self.note(&format!("{}: toast, {}", t.name, t.title()));
                 let (tx, click_ctx, name) = (self.clicks_tx.clone(), ctx.clone(), t.name.clone());
                 let shown = toast::show(&t, move || {
@@ -837,7 +837,10 @@ mod tray {
             self.poll_opening();
             while let Ok(ask) = self.asks.try_recv() {
                 match ask {
-                    Pick::Open => self.open(ctx),
+                    Pick::Open => {
+                        self.open(ctx);
+                        self.settings.close();
+                    }
                     Pick::RestartFailing => self.restart_failing(now),
                     Pick::StartAll => self.start_all(now),
                     Pick::StopAll => self.stop_all(now),

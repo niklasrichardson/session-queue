@@ -222,6 +222,13 @@ impl Notifier {
     }
 }
 
+/// Split `toasts` by the owner's switches (`Settings::toasts`): the ones
+/// to show, and the ones a switch turned off. The notifier counts both as
+/// shown, so turning a switch on later brings no old toast.
+pub fn split(toasts: Vec<Toast>, allows: impl Fn(Alert) -> bool) -> (Vec<Toast>, Vec<Toast>) {
+    toasts.into_iter().partition(|t| allows(t.alert))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,6 +744,53 @@ mod tests {
         r.fail(secs(1));
         assert!(matches!(r.p.state(), P::Failing { .. }));
         assert_eq!(r.toasts, [Alert::Failing]);
+    }
+
+    #[test]
+    fn a_switch_turned_on_later_brings_no_old_toast() {
+        use crate::settings::Settings;
+        let mut n = Notifier::new();
+        let rows = vec![
+            owned("a", P::HeldElsewhere),
+            session("s", Mode::Inbox, State::Stale, true),
+        ];
+        let off = Settings {
+            toast_stale: false,
+            ..Settings::default()
+        };
+        let (shown, off_toasts) = split(plain(&mut n, &listing(rows.clone(), false)), |a| {
+            off.toasts(a)
+        });
+        assert_eq!(names(&shown), [("a", Alert::HeldElsewhere)]);
+        assert_eq!(names(&off_toasts), [("s", Alert::WentStale)]);
+        // Turned on: the same alerts give nothing late.
+        let on = Settings::default();
+        let (shown, off_toasts) = split(plain(&mut n, &listing(rows, false)), |a| on.toasts(a));
+        assert!(shown.is_empty() && off_toasts.is_empty());
+        // A new stale spell after that toasts as usual.
+        let running = session(
+            "s",
+            Mode::Inbox,
+            State::Status(status::State::Running),
+            false,
+        );
+        assert!(plain(&mut n, &listing(vec![running], false)).is_empty());
+        let stale = session("s", Mode::Inbox, State::Stale, true);
+        let (shown, _) = split(plain(&mut n, &listing(vec![stale], false)), |a| {
+            on.toasts(a)
+        });
+        assert_eq!(names(&shown), [("s", Alert::WentStale)]);
+        // Every switch off: nothing shows.
+        let none = Settings {
+            toast_owned: false,
+            toast_stale: false,
+            ..on
+        };
+        let mut n = Notifier::new();
+        let rows = vec![owned("b", P::Stopped(Reason::Error))];
+        let (shown, off_toasts) = split(plain(&mut n, &listing(rows, false)), |a| none.toasts(a));
+        assert!(shown.is_empty());
+        assert_eq!(off_toasts.len(), 1);
     }
 
     #[test]

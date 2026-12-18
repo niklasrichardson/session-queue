@@ -17,8 +17,8 @@ use std::io;
 use cq_tray::settings;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
-    RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_EXPAND_SZ, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 
 /// The key of the Windows light or dark mode.
@@ -28,8 +28,12 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// The Run value as Windows has it now, `None` if there is none.
-pub fn run_value() -> io::Result<Option<String>> {
+/// A Run value as a `REG_SZ` or, not expanded, a `REG_EXPAND_SZ`.
+const RUN_TYPES: u32 = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+
+/// The Run value as Windows has it now, `None` if there is none. A
+/// `REG_EXPAND_SZ` is read as it is, not expanded.
+pub fn run_value() -> io::Result<Option<settings::RunValue>> {
     let (key, name) = (wide(settings::RUN_KEY), wide(settings::RUN_VALUE));
     let mut bytes: u32 = 0;
     // SAFETY: plain Win32 call with valid, owned strings; no data buffer,
@@ -39,7 +43,7 @@ pub fn run_value() -> io::Result<Option<String>> {
             HKEY_CURRENT_USER,
             key.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_SZ,
+            RUN_TYPES,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut bytes,
@@ -53,6 +57,7 @@ pub fn run_value() -> io::Result<Option<String>> {
     }
     let mut data = vec![0u16; (bytes as usize).div_ceil(2) + 1];
     let mut bytes = (data.len() * 2) as u32;
+    let mut kind: u32 = 0;
     // SAFETY: `data` holds `bytes` bytes; RegGetValueW ends the string
     // with a 0 within them.
     let got = unsafe {
@@ -60,8 +65,8 @@ pub fn run_value() -> io::Result<Option<String>> {
             HKEY_CURRENT_USER,
             key.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_SZ,
-            std::ptr::null_mut(),
+            RUN_TYPES,
+            &mut kind,
             data.as_mut_ptr().cast(),
             &mut bytes,
         )
@@ -73,7 +78,10 @@ pub fn run_value() -> io::Result<Option<String>> {
         return Err(io::Error::from_raw_os_error(got as i32));
     }
     let end = data.iter().position(|&c| c == 0).unwrap_or(data.len());
-    Ok(Some(String::from_utf16_lossy(&data[..end])))
+    Ok(Some(settings::RunValue {
+        text: String::from_utf16_lossy(&data[..end]),
+        expand: kind == REG_EXPAND_SZ,
+    }))
 }
 
 /// Turn **Start at Windows logon** on (write the Run value with this

@@ -85,12 +85,44 @@ pub fn taskbar_dark(system_uses_light_theme: Option<u32>) -> bool {
     system_uses_light_theme.is_none_or(|v| v == 0)
 }
 
+/// The taskbar's colour in the light and the dark Windows mode, about as
+/// Windows 11 paints it, for the icon's contrast.
+pub const LIGHT_TASKBAR: cq::theme::Rgb = (243, 243, 243);
+pub const DARK_TASKBAR: cq::theme::Rgb = (32, 32, 32);
+/// The least contrast of the icon on the taskbar, as for a graphic.
+pub const ICON_CONTRAST: f64 = 3.0;
+
 /// The icon's colour for `level` in the theme `palette`, on a taskbar that
-/// is dark or not. Classic resolves by the taskbar, not by the window: a
-/// light window may sit over a dark taskbar. Amber and neon keep their
-/// own colours.
+/// is dark or not. It follows the taskbar, not the window: a light window
+/// may sit over a dark taskbar. On a dark taskbar each theme keeps its
+/// own hues (classic its dark ones). On a light taskbar every theme takes
+/// classic's light hues: amber's and neon's bright colours almost vanish
+/// on it (about 1.2:1 to 1.7:1), and darkening them would make amber's
+/// quiet and ok the same colour. Either way, a colour below
+/// `ICON_CONTRAST` on the taskbar is moved away from it until it reaches it.
 pub fn icon_colour(palette: Palette, level: Level, taskbar_dark: bool) -> cq::theme::Rgb {
-    colour(&palette.resolve(taskbar_dark), level, taskbar_dark)
+    let (palette, back) = if taskbar_dark {
+        (palette.resolve(true), DARK_TASKBAR)
+    } else {
+        (cq::theme::CLASSIC_LIGHT, LIGHT_TASKBAR)
+    };
+    readable(colour(&palette, level, taskbar_dark), back)
+}
+
+/// `c`, moved step by step to white on a dark `back` or to black on a
+/// light one, until it has `ICON_CONTRAST` on `back`.
+fn readable(c: cq::theme::Rgb, back: cq::theme::Rgb) -> cq::theme::Rgb {
+    let to: f32 = if back.0 > 127 { 0.0 } else { 255.0 };
+    let mut out = c;
+    for step in 1..=20 {
+        if cq::theme::contrast(out, back) >= ICON_CONTRAST {
+            break;
+        }
+        let t = step as f32 / 20.0;
+        let m = |v: u8| (v as f32 + (to - v as f32) * t).round() as u8;
+        out = (m(c.0), m(c.1), m(c.2));
+    }
+    out
 }
 
 /// The icon as `size` by `size` RGBA pixels, in `colour`, on a clear
@@ -530,15 +562,43 @@ mod tests {
         }
         assert_eq!(icon_colour(CLASSIC, Level::Bad, false), (197, 15, 31));
         assert_eq!(icon_colour(CLASSIC, Level::Bad, true), (255, 100, 110));
-        // Amber and neon keep their own colours on either taskbar.
+        // On a dark taskbar, amber and neon keep their own hues; on a
+        // light one, they take classic's light hues.
+        assert_eq!(icon_colour(AMBER, Level::Ok, true), (255, 176, 0));
+        assert_eq!(icon_colour(NEON, Level::Ok, true), (57, 255, 160));
         for palette in [AMBER, NEON] {
             for level in [Level::Quiet, Level::Ok, Level::Warn, Level::Bad] {
                 assert_eq!(
-                    icon_colour(palette, level, true),
-                    icon_colour(palette, level, false)
+                    icon_colour(palette, level, false),
+                    icon_colour(CLASSIC, level, false)
                 );
             }
         }
-        assert_eq!(icon_colour(AMBER, Level::Ok, false), (255, 176, 0));
+    }
+
+    #[test]
+    fn every_icon_reads_on_both_taskbars() {
+        use cq::theme::{CLASSIC, NEON};
+        let levels = [Level::Quiet, Level::Ok, Level::Warn, Level::Bad];
+        for palette in [CLASSIC, AMBER, NEON] {
+            for (dark, back) in [(true, DARK_TASKBAR), (false, LIGHT_TASKBAR)] {
+                for level in levels {
+                    let c = icon_colour(palette, level, dark);
+                    let ratio = cq::theme::contrast(c, back);
+                    assert!(
+                        ratio >= ICON_CONTRAST,
+                        "{} {level:?} dark {dark}: {c:?} {ratio:.2}",
+                        palette.name
+                    );
+                }
+                // Quiet and ok share a shape, so their colours differ.
+                assert_ne!(
+                    icon_colour(palette, Level::Quiet, dark),
+                    icon_colour(palette, Level::Ok, dark),
+                    "{} dark {dark}",
+                    palette.name
+                );
+            }
+        }
     }
 }

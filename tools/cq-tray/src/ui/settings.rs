@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use cq::theme::Role;
 use cq_tray::appdir::{self, AppDir};
-use cq_tray::settings::{self, Logon, STALE_MAX_S, STALE_MIN_S, Settings, Stored, Theme};
+use cq_tray::settings::{self, RunValue, STALE_MAX_S, STALE_MIN_S, Settings, Stored, Theme};
 use eframe::egui;
 
 use super::list::{Look, color};
@@ -35,7 +35,7 @@ pub struct SettingsPanel {
     path: Option<PathBuf>,
     stored: Stored,
     /// The Run value as last read back: `Ok(None)` when there is none.
-    run_value: Result<Option<String>, String>,
+    run_value: Result<Option<RunValue>, String>,
     /// `CQ_TRAY_DIR` is set.
     tray_dir: bool,
     /// What the last change did, if it failed.
@@ -72,7 +72,8 @@ impl SettingsPanel {
     }
 
     /// Why `settings.json` cannot be used, if it cannot. The window shows
-    /// it as a banner; the defaults are in use meanwhile.
+    /// it as a banner; meanwhile the last good settings stay in use (the
+    /// defaults, if the file was never good).
     pub fn file_error(&self) -> Option<&str> {
         self.stored.error.as_deref()
     }
@@ -88,7 +89,7 @@ impl SettingsPanel {
         self.error = None;
         self.stale_draft = None;
         if let Some(p) = &self.path {
-            self.stored = Stored::load(p);
+            self.stored.reload(p);
         }
         self.read_run_value();
     }
@@ -236,49 +237,27 @@ impl SettingsPanel {
     /// cannot be turned on, if it cannot.
     fn logon(&mut self, ui: &mut egui::Ui, look: &Look, accepted: bool) {
         let exe = std::env::current_exe().ok();
-        let state = match (&self.run_value, &exe) {
-            (Ok(v), Some(exe)) => Ok(settings::logon(v.as_deref(), exe)),
-            (Ok(v), None) => Ok(match v {
-                None => Logon::Off,
-                Some(v) => Logon::Elsewhere(v.clone()),
-            }),
-            (Err(e), _) => Err(e.clone()),
-        };
-        let on = matches!(state, Ok(Logon::On | Logon::Elsewhere(_)));
-        let blocked = if on {
-            None
-        } else {
-            settings::cannot_turn_on(accepted, self.tray_dir)
-        };
-        let mut wanted = on;
-        let enabled = state.is_ok() && blocked.is_none();
+        let switch = settings::logon_switch(
+            self.run_value
+                .as_ref()
+                .map(Option::as_ref)
+                .map_err(String::as_str),
+            exe.as_deref(),
+            accepted,
+            self.tray_dir,
+            std::env::var_os(cq::root::ENV_ROOT).is_some_and(|v| !v.is_empty()),
+        );
+        let mut wanted = switch.on;
         let r = ui.add_enabled(
-            enabled,
+            switch.enabled,
             egui::Checkbox::new(&mut wanted, "Start at Windows logon"),
         );
-        if r.changed() && wanted != on {
+        if r.changed() && wanted != switch.on {
             self.error = registry::set_start_at_logon(wanted).err();
             self.read_run_value();
         }
-        match &state {
-            Ok(Logon::On) => {
-                if let Ok(Some(v)) = &self.run_value {
-                    ui.label(look.text(format!("At logon, Windows runs {v}."), Role::Dim));
-                }
-            }
-            Ok(Logon::Elsewhere(v)) => {
-                ui.label(look.text(
-                    format!("At logon, Windows runs {v}, not this copy. Turn it off and on to use this copy."),
-                    Role::Warn,
-                ));
-            }
-            Ok(Logon::Off) => {}
-            Err(e) => {
-                ui.label(look.text(e, Role::Bad));
-            }
-        }
-        if let Some(why) = blocked {
-            ui.label(look.text(why, Role::Dim));
+        for (role, text) in switch.notes {
+            ui.label(look.text(text, role));
         }
     }
 }

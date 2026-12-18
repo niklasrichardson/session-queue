@@ -493,6 +493,11 @@ impl Model {
                         None => self.ran.contains(name).then_some(now),
                     };
                     stale.insert(name.to_owned(), went);
+                    // It still ran: if the stale time is raised, then
+                    // lowered, it goes stale again, not "stale at first scan".
+                    if self.ran.contains(name) {
+                        ran.insert(name.to_owned());
+                    }
                     (State::Stale, went)
                 } else {
                     let running = f.status.state == status::State::Running;
@@ -1104,6 +1109,32 @@ mod tests {
             only(&m.update(&lead(Stopped, 0), &[], t(183))).state,
             State::Status(Stopped)
         );
+    }
+
+    #[test]
+    fn raising_then_lowering_the_stale_time_keeps_that_it_ran() {
+        let mut m = model();
+        m.update(&lead(Running, 0), &[], t(0));
+        let mut now = 0;
+        let mut went = None;
+        while went.is_none() && now < 1000 {
+            now += 2;
+            went = m.update(&lead(Stopped, 0), &[], t(now)).rows[0].went_stale;
+        }
+        assert!(went.is_some());
+        // Raised: no longer stale.
+        m.set_stale_after(Duration::from_secs(3600));
+        now += 2;
+        assert_eq!(
+            only(&m.update(&lead(Stopped, 0), &[], t(now))).state,
+            State::Status(Stopped)
+        );
+        // Lowered again: stale, and it went stale now, as a row that ran.
+        m.set_stale_after(Duration::from_secs(90));
+        now += 2;
+        let row = m.update(&lead(Stopped, 0), &[], t(now)).rows.remove(0);
+        assert_eq!(row.state, State::Stale);
+        assert_eq!(row.went_stale, Some(t(now)));
     }
 
     #[test]

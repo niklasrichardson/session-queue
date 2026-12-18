@@ -24,7 +24,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use cq::theme::{self, Palette};
+use cq::theme::{self, Palette, Role};
 use serde_json::{Map, Value};
 
 use crate::config::{one_line, shown_path};
@@ -117,7 +117,8 @@ impl Settings {
 }
 
 /// Check the text of `settings.json`. Returns the settings and the fields
-/// this version does not know. A field set to `null` counts as left out.
+/// this version does not know. A known field set to `null` counts as left
+/// out; an unknown one is kept, `null` and all.
 pub fn parse(text: &str) -> Result<(Settings, Map<String, Value>), String> {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let value: Value = serde_json::from_str(text)
@@ -128,7 +129,11 @@ pub fn parse(text: &str) -> Result<(Settings, Map<String, Value>), String> {
     let mut s = Settings::default();
     let mut unknown = Map::new();
     for (key, v) in top {
-        if v.is_null() {
+        let known = matches!(
+            key.as_str(),
+            "theme" | "toast_owned" | "toast_stale" | "stale_after_s"
+        );
+        if known && v.is_null() {
             continue;
         }
         match key.as_str() {
@@ -216,6 +221,20 @@ impl Stored {
         }
     }
 
+    /// Read `path` again, as when Settings opens. A file that now fails
+    /// keeps the settings in use, the last good ones (the defaults only if
+    /// there never were any), and sets the error, so a bad hand edit
+    /// changes nothing while the app runs.
+    pub fn reload(&mut self, path: &Path) {
+        let new = Stored::load(path);
+        if new.error.is_some() {
+            self.error = new.error;
+            self.read = new.read;
+        } else {
+            *self = new;
+        }
+    }
+
     fn from_bytes(path: &Path, bytes: Vec<u8>) -> Stored {
         let parsed = std::str::from_utf8(&bytes)
             .map_err(|_| "not UTF-8 text".to_owned())
@@ -238,8 +257,8 @@ impl Stored {
 
     /// Write `settings` to `path`, through a temporary file and a rename,
     /// and use them. Refused while the file has an error, or if it changed
-    /// since it was read: then the file is read again (its settings are
-    /// used), and the error says to make the change again.
+    /// since it was read: then the file is read again (`reload`), and the
+    /// error says to make the change again.
     pub fn save(&mut self, path: &Path, settings: Settings) -> Result<(), String> {
         if let Some(e) = &self.error {
             return Err(format!(
@@ -252,10 +271,7 @@ impl Stored {
             Err(e) => return Err(format!("Not saved: {}", io_error(path, &e))),
         };
         if now != self.read {
-            *self = match now {
-                Some(bytes) => Stored::from_bytes(path, bytes),
-                None => Stored::defaults(None),
-            };
+            self.reload(path);
             return Err(format!(
                 "Not saved: {} changed since the app read it. It is read again; make the change again.",
                 shown_path(path)
@@ -298,21 +314,97 @@ pub fn run_command(exe: &Path) -> Option<String> {
     (exe.is_absolute() && !text.contains('"')).then(|| format!("\"{text}\""))
 }
 
-/// What the Run value `value` means for the program at `exe`. The names
-/// are compared without case, as Windows does.
-pub fn logon(value: Option<&str>, exe: &Path) -> Logon {
+/// The Run value as read from the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunValue {
+    pub text: String,
+    /// It is a `REG_EXPAND_SZ`, which the app never writes.
+    pub expand: bool,
+}
+
+/// What the Run value `value` means for the program at `exe` (`None` if
+/// the app cannot find its own path). The names are compared without
+/// case, as Windows does.
+pub fn logon(value: Option<&RunValue>, exe: Option<&Path>) -> Logon {
     match value {
         None => Logon::Off,
         Some(v) => {
-            let ours =
-                run_command(exe).is_some_and(|c| c.to_lowercase() == v.trim().to_lowercase());
+            let ours = !v.expand
+                && exe
+                    .and_then(run_command)
+                    .is_some_and(|c| c.to_lowercase() == v.text.trim().to_lowercase());
             if ours {
                 Logon::On
             } else {
-                Logon::Elsewhere(v.to_owned())
+                Logon::Elsewhere(v.text.clone())
             }
         }
     }
+}
+
+/// The **Start at Windows logon** switch as the panel shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Switch {
+    /// Ticked: a Run value is there, or could not be read.
+    pub on: bool,
+    pub enabled: bool,
+    /// Lines under the switch, each in its role's colour.
+    pub notes: Vec<(Role, String)>,
+}
+
+/// The switch for the Run value as `read` back (`Err`: it could not be
+/// read). It can always be turned off, also after a failed read, so the
+/// owner can always delete the value; it can be turned on only as
+/// `cannot_turn_on` allows. `cq_root`: `CQ_ROOT` is set in the app's
+/// environment, which a start at logon may not have.
+pub fn logon_switch(
+    read: Result<Option<&RunValue>, &str>,
+    exe: Option<&Path>,
+    accepted: bool,
+    tray_dir: bool,
+    cq_root: bool,
+) -> Switch {
+    let mut notes = Vec::new();
+    let (on, enabled) = match read {
+        Err(e) => {
+            notes.push((Role::Bad, e.to_owned()));
+            notes.push((
+                Role::Dim,
+                "Untick to delete the Run value, if there is one.".to_owned(),
+            ));
+            (true, true)
+        }
+        Ok(value) => match logon(value, exe) {
+            Logon::On => {
+                let text = value.map(|v| v.text.as_str()).unwrap_or_default();
+                notes.push((Role::Dim, format!("At logon, Windows runs {text}.")));
+                (true, true)
+            }
+            Logon::Elsewhere(v) => {
+                notes.push((
+                    Role::Warn,
+                    format!(
+                        "At logon, Windows runs {v}, not this copy. Untick, then tick, to use this copy."
+                    ),
+                ));
+                (true, true)
+            }
+            Logon::Off => match cannot_turn_on(accepted, tray_dir) {
+                Some(why) => {
+                    notes.push((Role::Dim, why.to_owned()));
+                    (false, false)
+                }
+                None => (false, true),
+            },
+        },
+    };
+    if cq_root {
+        notes.push((
+            Role::Dim,
+            "At logon the app uses CQ_ROOT only if it is set for your Windows user.".to_owned(),
+        ));
+    }
+    Switch { on, enabled, notes }
 }
 
 /// Why **Start at Windows logon** cannot be turned on now, if it cannot.
@@ -606,16 +698,131 @@ mod tests {
         };
         assert_eq!(run_command(&quoted), None);
         // Read back.
-        assert_eq!(logon(None, &exe), Logon::Off);
-        assert_eq!(logon(Some(&want), &exe), Logon::On);
-        assert_eq!(logon(Some(&want.to_uppercase()), &exe), Logon::On);
+        let bare = exe.display().to_string();
+        let exe = Some(exe.as_path());
+        assert_eq!(logon(None, exe), Logon::Off);
+        assert_eq!(logon(Some(&sz(&want)), exe), Logon::On);
+        assert_eq!(logon(Some(&sz(&want.to_uppercase())), exe), Logon::On);
         let other = "\"D:\\old\\cq-tray.exe\"";
-        assert_eq!(logon(Some(other), &exe), Logon::Elsewhere(other.to_owned()));
-        // Unquoted is not ours: the app always writes it quoted.
         assert_eq!(
-            logon(Some(&exe.display().to_string()), &exe),
-            Logon::Elsewhere(exe.display().to_string())
+            logon(Some(&sz(other)), exe),
+            Logon::Elsewhere(other.to_owned())
         );
+        // Unquoted is not ours: the app always writes it quoted.
+        assert_eq!(logon(Some(&sz(&bare)), exe), Logon::Elsewhere(bare));
+        // A REG_EXPAND_SZ is never the app's, even with the same text.
+        let expand = RunValue {
+            text: want.clone(),
+            expand: true,
+        };
+        assert_eq!(logon(Some(&expand), exe), Logon::Elsewhere(want.clone()));
+        // Without its own path, the app cannot call a value its own.
+        assert_eq!(logon(Some(&sz(&want)), None), Logon::Elsewhere(want));
+    }
+
+    fn sz(text: &str) -> RunValue {
+        RunValue {
+            text: text.to_owned(),
+            expand: false,
+        }
+    }
+
+    #[test]
+    fn the_logon_switch() {
+        let exe = if cfg!(windows) {
+            PathBuf::from(r"C:\cq\cq-tray.exe")
+        } else {
+            PathBuf::from("/cq/cq-tray")
+        };
+        let ours = sz(&run_command(&exe).unwrap());
+        let other = sz("\"D:/old/cq-tray.exe\"");
+        let exe = Some(exe.as_path());
+        let sw = |read, accepted, tray_dir| logon_switch(read, exe, accepted, tray_dir, false);
+        // Off: on only with an accepted config and no CQ_TRAY_DIR.
+        let off = sw(Ok(None), true, false);
+        assert_eq!((off.on, off.enabled), (false, true));
+        assert!(off.notes.is_empty());
+        for (accepted, tray_dir) in [(false, false), (true, true), (false, true)] {
+            let s = sw(Ok(None), accepted, tray_dir);
+            assert_eq!((s.on, s.enabled), (false, false));
+            assert_eq!(s.notes.len(), 1);
+            assert_eq!(s.notes[0].0, Role::Dim);
+        }
+        // On, ours or another copy's: always enabled, so it can go off.
+        for (accepted, tray_dir) in [(true, false), (false, true)] {
+            let s = sw(Ok(Some(&ours)), accepted, tray_dir);
+            assert_eq!((s.on, s.enabled), (true, true));
+            assert_eq!(
+                s.notes,
+                [(Role::Dim, format!("At logon, Windows runs {}.", ours.text))]
+            );
+            let s = sw(Ok(Some(&other)), accepted, tray_dir);
+            assert_eq!((s.on, s.enabled), (true, true));
+            assert_eq!(s.notes[0].0, Role::Warn);
+            assert!(s.notes[0].1.contains("not this copy"), "{:?}", s.notes);
+        }
+        // A failed read: ticked and enabled, so unticking deletes it.
+        let s = sw(Err("Cannot read the Run value: denied"), false, true);
+        assert_eq!((s.on, s.enabled), (true, true));
+        assert_eq!(
+            s.notes[0],
+            (Role::Bad, "Cannot read the Run value: denied".to_owned())
+        );
+        // CQ_ROOT: a note, never a block.
+        let s = logon_switch(Ok(None), exe, true, false, true);
+        assert_eq!((s.on, s.enabled), (false, true));
+        assert_eq!(
+            s.notes,
+            [(
+                Role::Dim,
+                "At logon the app uses CQ_ROOT only if it is set for your Windows user.".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_unknown_null_field_is_kept() {
+        let (_t, path) = file();
+        fs::write(&path, r#"{"theme": null, "later": null}"#).unwrap();
+        let mut s = Stored::load(&path);
+        assert_eq!(s.error, None);
+        s.save(&path, Settings::default()).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v.get("later"), Some(&Value::Null));
+        assert_eq!(v["theme"], json!("classic"));
+    }
+
+    #[test]
+    fn a_bad_edit_while_the_app_runs_keeps_the_last_good_settings() {
+        let (_t, path) = file();
+        let good = r#"{"theme": "neon", "toast_stale": false}"#;
+        fs::write(&path, good).unwrap();
+        let mut s = Stored::load(&path);
+        let want = s.settings;
+        assert!(!want.toast_stale);
+        // A bad hand edit: the last good settings stay, with the error.
+        fs::write(&path, r#"{"toast_stale": "no"}"#).unwrap();
+        s.reload(&path);
+        assert_eq!(s.settings, want);
+        assert!(s.error.as_deref().unwrap().contains("toast_stale"));
+        assert!(s.save(&path, Settings::default()).is_err());
+        // The same through a save that finds the file changed.
+        let mut s = Stored::load(&path);
+        fs::write(&path, good).unwrap();
+        s.reload(&path);
+        assert_eq!((s.settings, s.error.clone()), (want, None));
+        fs::write(&path, "{").unwrap();
+        assert!(s.save(&path, Settings::default()).is_err());
+        assert_eq!(s.settings, want);
+        assert!(s.error.is_some());
+        // Fixed: read again, and in use.
+        fs::write(&path, r#"{"theme": "amber"}"#).unwrap();
+        s.reload(&path);
+        assert_eq!(s.error, None);
+        assert_eq!(s.settings.theme, Theme::Amber);
+        // Never good (at start): the defaults.
+        fs::write(&path, "{").unwrap();
+        assert_eq!(Stored::load(&path).settings, Settings::default());
     }
 
     #[test]
