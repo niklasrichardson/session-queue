@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use cq::Root;
 use cq::exitlog::{self, Line};
@@ -525,6 +525,44 @@ impl Model {
     }
 }
 
+/// Finds PC suspends for the restart policy: the same clock jump that
+/// starts the resume grace, measured on both clocks. The app calls it each
+/// time `logic` runs, at least every `REFRESH` (the pace thread).
+#[derive(Debug)]
+pub struct Suspends {
+    /// The longest expected gap between two calls.
+    interval: Duration,
+    /// The monotonic and wall-clock times of the last call.
+    last: Option<(Instant, Timestamp)>,
+}
+
+impl Suspends {
+    pub fn new(interval: Duration) -> Suspends {
+        Suspends {
+            interval,
+            last: None,
+        }
+    }
+
+    /// The suspend that ended before the call at `mono` and `wall`, if
+    /// the wall clock jumped more than `CLOCK_JUMP` past the expected
+    /// time. The gap is what `Instant` counted, less the interval: on
+    /// Windows it counts on while suspended, so a policy's times moved on
+    /// by that much. A clock set forward moves only the wall clock, so it
+    /// gives a gap near 0.
+    pub fn seen(&mut self, mono: Instant, wall: Timestamp) -> Option<Duration> {
+        let last = self.last.replace((mono, wall));
+        let (last_mono, last_wall) = last?;
+        let jumped = wall.duration_since(last_wall) > signed(self.interval + CLOCK_JUMP);
+        if !jumped {
+            return None;
+        }
+        let wall_gap = Duration::try_from(wall.duration_since(last_wall)).unwrap_or_default();
+        let mono_gap = mono.saturating_duration_since(last_mono);
+        Some(wall_gap.min(mono_gap).saturating_sub(self.interval))
+    }
+}
+
 fn signed(d: Duration) -> SignedDuration {
     SignedDuration::try_from(d).unwrap_or(SignedDuration::MAX)
 }
@@ -532,7 +570,6 @@ fn signed(d: Duration) -> SignedDuration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     // --- Reading the root ---
 
@@ -1187,5 +1224,34 @@ mod tests {
         // 2 s + 30 s: not more than 30 s past the expected time.
         assert!(!m.update(&lead(Running, 0), &[], t(32)).resume_grace);
         assert!(m.update(&lead(Running, 0), &[], t(65)).resume_grace);
+    }
+
+    // --- Suspends ---
+
+    #[test]
+    fn a_suspend_gives_its_gap() {
+        let mut s = Suspends::new(Duration::from_secs(2));
+        let mono = Instant::now();
+        let at = |n: u64| mono + Duration::from_secs(n);
+        assert_eq!(s.seen(at(0), t(0)), None, "the first call has no last");
+        assert_eq!(s.seen(at(2), t(2)), None);
+        // 29 s late is under the jump.
+        assert_eq!(s.seen(at(33), t(33)), None);
+        // 5 hours suspended: both clocks moved on.
+        let gap = s.seen(at(33 + 18_000), t(33 + 18_000));
+        assert_eq!(gap, Some(Duration::from_secs(18_000 - 2)));
+        assert_eq!(s.seen(at(33 + 18_002), t(33 + 18_002)), None);
+    }
+
+    #[test]
+    fn a_clock_set_forward_gives_no_gap() {
+        let mut s = Suspends::new(Duration::from_secs(2));
+        let mono = Instant::now();
+        s.seen(mono, t(0));
+        // Only the wall clock moved: the jump is no time paused.
+        let gap = s.seen(mono + Duration::from_secs(2), t(3_600));
+        assert_eq!(gap, Some(Duration::ZERO));
+        // Set back: no jump.
+        assert_eq!(s.seen(mono + Duration::from_secs(4), t(0)), None);
     }
 }

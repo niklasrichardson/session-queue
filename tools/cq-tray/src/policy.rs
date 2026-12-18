@@ -232,9 +232,13 @@ pub struct Policy {
     failures: u32,
     /// When the watcher became `failing`.
     failing_since: Option<Instant>,
-    /// Time spent asleep since then. It does not count toward
-    /// `FAILING_FOR`: a long sleep must not make the next failure give up.
-    asleep_for: Duration,
+    /// Time paused since then: asleep, or the PC suspended. It does not
+    /// count toward `FAILING_FOR`: a long pause must not make the next
+    /// failure give up.
+    paused_for: Duration,
+    /// When the sleep began that the end of the session cut short, so a
+    /// cancelled shutdown still counts it as paused.
+    asleep_at_end: Option<Instant>,
     /// The last exit was a quick 0.
     quick_zero: bool,
     /// **Restart now** was pressed while it ran: start again after the
@@ -256,7 +260,8 @@ impl Policy {
             started: None,
             failures: 0,
             failing_since: None,
-            asleep_for: Duration::ZERO,
+            paused_for: Duration::ZERO,
+            asleep_at_end: None,
             quick_zero: false,
             restart_after_stop: false,
             stop_on_start: false,
@@ -416,6 +421,9 @@ impl Policy {
     /// again until `session_resumed`. The watchers' exits are not failures.
     pub fn session_ending(&mut self) {
         self.ending = true;
+        if let State::Asleep { since, .. } = self.state {
+            self.asleep_at_end = Some(since);
+        }
         if matches!(
             self.state,
             State::Backoff { .. } | State::Failing { .. } | State::Asleep { .. }
@@ -429,8 +437,30 @@ impl Policy {
     /// failures kept and none added.
     pub fn session_resumed(&mut self, now: Instant) {
         self.ending = false;
+        if let Some(since) = self.asleep_at_end.take() {
+            self.pause(now.saturating_duration_since(since));
+        }
         if self.state == State::Stopped(Reason::SessionEnd) {
             self.state = self.pending(now);
+        }
+    }
+
+    /// The PC was suspended for `gap` (the app saw the clock jump). On
+    /// Windows `Instant` counts on while suspended, so the gap is a pause,
+    /// as a sleep is: it does not count toward `FAILING_FOR`. A sleep
+    /// already counts all its time, the suspend in it too.
+    pub fn suspended(&mut self, gap: Duration) {
+        if matches!(self.state, State::Asleep { .. }) || self.asleep_at_end.is_some() {
+            return;
+        }
+        self.pause(gap);
+    }
+
+    /// Add `gap` to the time paused in a failing spell. Outside a spell
+    /// there is nothing to pause.
+    fn pause(&mut self, gap: Duration) {
+        if self.failing_since.is_some() {
+            self.paused_for += gap;
         }
     }
 
@@ -532,7 +562,7 @@ impl Policy {
                 notice = Some(Notice::Failing);
                 now
             });
-            if at > since + FAILING_FOR + self.asleep_for {
+            if at > since + FAILING_FOR + self.paused_for {
                 return (
                     State::Stopped(Reason::GaveUp),
                     Step {
@@ -563,7 +593,7 @@ impl Policy {
     fn forget_failures(&mut self) {
         self.failures = 0;
         self.failing_since = None;
-        self.asleep_for = Duration::ZERO;
+        self.paused_for = Duration::ZERO;
         self.quick_zero = false;
     }
 
@@ -610,9 +640,7 @@ impl Policy {
                 }
                 // The failures are kept over a sleep, but its time is not
                 // spent failing.
-                if self.failing_since.is_some() {
-                    self.asleep_for += now.saturating_duration_since(since);
-                }
+                self.pause(now.saturating_duration_since(since));
                 match resume_at {
                     Some(at) => {
                         self.state = self.pending(at);
@@ -1193,6 +1221,174 @@ mod tests {
         }
         assert_eq!(p.state(), State::Stopped(Reason::GaveUp));
         assert!(retries >= 7, "retried for about 4 hours: {retries}");
+        let since = since.unwrap();
+        assert!(c.now() <= since + FAILING_FOR + mins(5 * 60));
+    }
+
+    /// The longest wait between two retries. A failure gives up when the
+    /// next retry would come after `FAILING_FOR`, so up to this much
+    /// before it.
+    const LAST_WAIT: Duration = BACKOFF[BACKOFF.len() - 1];
+
+    /// Sleep for `d` while a retry is pending, then wake and start.
+    fn sleep(p: &mut Policy, c: &mut Clock, d: Duration) {
+        assert!(matches!(
+            p.state(),
+            State::Backoff { .. } | State::Failing { .. }
+        ));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(d);
+        assert_eq!(p.tick(c.now(), false), START);
+        assert!(!p.started(c.now()));
+    }
+
+    /// Retry and fail until the policy gives up. Returns the time spent
+    /// failing awake: from `failing_since`, less `slept`.
+    fn fail_until_given_up(p: &mut Policy, c: &mut Clock, slept: Duration) -> Duration {
+        let since = p.failing_since().unwrap();
+        while let State::Failing { .. } = p.state() {
+            retry(p, c);
+            run_and_exit(p, c, secs(1), code(9));
+        }
+        assert_eq!(p.state(), State::Stopped(Reason::GaveUp));
+        c.now() - since - slept
+    }
+
+    /// The time awake that a give-up takes: about `FAILING_FOR`.
+    fn about_failing_for(awake: Duration) -> bool {
+        awake > FAILING_FOR - LAST_WAIT && awake <= FAILING_FOR
+    }
+
+    #[test]
+    fn a_new_spell_does_not_keep_the_last_spells_sleep() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        sleep(&mut p, &mut c, mins(5 * 60));
+        // A 10-minute run forgets the failures and the sleep.
+        run_and_exit(&mut p, &mut c, RESET_AFTER, code(9));
+        assert_eq!(p.failing_since(), None);
+        retry(&mut p, &mut c);
+        make_failing(&mut p, &mut c);
+        let awake = fail_until_given_up(&mut p, &mut c, Duration::ZERO);
+        assert!(about_failing_for(awake), "{awake:?}");
+    }
+
+    #[test]
+    fn several_sleeps_in_a_spell_all_count() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        // Fail awake for about 1.5 hours, so only both sleeps together
+        // keep the next failure from giving up.
+        while c.now() < p.failing_since().unwrap() + mins(90) {
+            retry(&mut p, &mut c);
+            run_and_exit(&mut p, &mut c, secs(1), code(9));
+        }
+        sleep(&mut p, &mut c, mins(3 * 60));
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        sleep(&mut p, &mut c, mins(3 * 60));
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
+        let awake = fail_until_given_up(&mut p, &mut c, mins(6 * 60));
+        assert!(about_failing_for(awake), "{awake:?}");
+    }
+
+    #[test]
+    fn a_sleep_before_the_spell_does_not_count() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        fail_and_retry(&mut p, &mut c, secs(1));
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert_eq!(p.failures(), 2);
+        assert_eq!(p.failing_since(), None);
+        sleep(&mut p, &mut c, mins(5 * 60));
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(matches!(p.state(), State::Failing { .. }));
+        let awake = fail_until_given_up(&mut p, &mut c, Duration::ZERO);
+        assert!(about_failing_for(awake), "not 9 hours: {awake:?}");
+    }
+
+    #[test]
+    fn a_sleep_from_exit_7_in_a_spell_does_not_count() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        retry(&mut p, &mut c);
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(7));
+        assert_eq!(step.action, Action::WaitForWake);
+        assert!(matches!(
+            p.state(),
+            State::Asleep {
+                resume_at: None,
+                ..
+            }
+        ));
+        c.advance(secs(1));
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(mins(5 * 60));
+        assert_eq!(p.tick(c.now(), false), START);
+        assert!(!p.started(c.now()));
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
+        let awake = fail_until_given_up(&mut p, &mut c, mins(5 * 60) + secs(1));
+        assert!(about_failing_for(awake), "{awake:?}");
+    }
+
+    #[test]
+    fn a_sleep_cut_short_by_a_cancelled_shutdown_still_counts() {
+        // Failing, asleep 5 hours, a cancelled shutdown, and a wake 10
+        // minutes later: the retry fails and does not give up.
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(mins(5 * 60));
+        p.session_ending();
+        assert_eq!(p.state(), State::Stopped(Reason::SessionEnd));
+        c.advance(mins(10));
+        p.session_resumed(c.now());
+        let step = retry_failed(&mut p, &mut c);
+        assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
+        let awake = fail_until_given_up(&mut p, &mut c, mins(5 * 60 + 10));
+        assert!(about_failing_for(awake), "{awake:?}");
+    }
+
+    #[test]
+    fn a_suspend_in_a_spell_does_not_count() {
+        let mut c = Clock::new();
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        // The PC is suspended for 5 hours while the retry waits.
+        c.advance(mins(5 * 60));
+        p.suspended(mins(5 * 60));
+        retry(&mut p, &mut c);
+        let step = run_and_exit(&mut p, &mut c, secs(1), code(9));
+        assert!(matches!(p.state(), State::Failing { .. }), "{step:?}");
+        let awake = fail_until_given_up(&mut p, &mut c, mins(5 * 60));
+        assert!(about_failing_for(awake), "{awake:?}");
+    }
+
+    #[test]
+    fn a_suspend_counts_only_in_a_spell_and_not_twice() {
+        let mut c = Clock::new();
+        // Outside a spell it is nothing.
+        let mut p = running(Restart::OnFailure, &c);
+        p.suspended(mins(5 * 60));
+        make_failing(&mut p, &mut c);
+        let awake = fail_until_given_up(&mut p, &mut c, Duration::ZERO);
+        assert!(about_failing_for(awake), "{awake:?}");
+        // In a sleep, the sleep counts it already.
+        let mut p = running(Restart::OnFailure, &c);
+        make_failing(&mut p, &mut c);
+        assert_eq!(p.tick(c.now(), true), Action::WaitForWake);
+        c.advance(mins(5 * 60));
+        p.suspended(mins(5 * 60));
+        assert_eq!(p.tick(c.now(), false), START);
+        assert!(!p.started(c.now()));
+        run_and_exit(&mut p, &mut c, secs(1), code(9));
+        let awake = fail_until_given_up(&mut p, &mut c, mins(5 * 60));
+        assert!(about_failing_for(awake), "{awake:?}");
     }
 
     #[test]

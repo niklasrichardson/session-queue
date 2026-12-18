@@ -568,6 +568,14 @@ impl Owned {
         self.pump(now, false)
     }
 
+    /// The PC was suspended for `gap`: no policy counts it as time spent
+    /// failing.
+    pub fn suspended(&mut self, gap: Duration) {
+        for e in self.entries.values_mut() {
+            e.policy.suspended(gap);
+        }
+    }
+
     /// **Quit**: stop every owned watcher now, in parallel; pending starts
     /// are cancelled. `tick` ends those still running at `QUIT_AFTER`.
     pub fn quit(&mut self, now: Instant) -> Vec<Command> {

@@ -155,6 +155,9 @@ mod tray {
         scan_names: Arc<Mutex<Vec<String>>>,
         /// Turns each scan into rows.
         model: Model,
+        /// Finds PC suspends between two runs of `logic`, so a failing
+        /// spell does not count them.
+        suspends: model::Suspends,
         /// The rows of the last scan; `None` until the first one ends.
         rows: Option<Result<Listing, String>>,
         /// When the last scan came back, and that time as `HH:MM <zone>`.
@@ -406,6 +409,7 @@ mod tray {
                     interval: REFRESH,
                     stale_after: model::STALE_AFTER,
                 }),
+                suspends: model::Suspends::new(REFRESH),
                 rows: None,
                 rows_at: None,
                 read_at: None,
@@ -743,6 +747,15 @@ mod tray {
         /// Runs also while the window is hidden, when the tray wakes egui.
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
             let now = Instant::now();
+            // First, so an exit right after a resume is not counted
+            // against a failing spell with the suspend in it.
+            if let Some(gap) = self.suspends.seen(now, cq::timefmt::now()) {
+                self.note(&format!(
+                    "the PC was suspended for about {} s; failing watchers do not count it",
+                    gap.as_secs()
+                ));
+                self.owned.suspended(gap);
+            }
             self.poll_opening();
             while let Ok(ask) = self.asks.try_recv() {
                 match ask {
