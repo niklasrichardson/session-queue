@@ -17,10 +17,10 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 ## cq-top git checks on Windows, 21 December 2026
 
-cq-top 0.7.0: the git thread for the last change column runs `git` for a folder only on a sign of change, instead of every 60 seconds (see [Background work](CQ-TOP.md#background-work)). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (575 tests with cq-top, 0 failed, 1 ignored).
+cq-top 0.7.0: the git thread for the last change column runs `git` for a folder only on a sign of change, instead of every 60 seconds (see [Background work](CQ-TOP.md#background-work)). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (576 tests with cq-top, 0 failed, 1 ignored).
 
-- Unit tests in `tools/cq-top/src/sessions.rs`: `git_due` (never within 60 s; then due on new session activity, a changed stamp, or 30 minutes; the stamp is read only as a last resort); `git_candidates` (folders not asked about for 2 minutes are dropped; oldest check first); a row reports its activity and when it asked.
-- With real git in a temporary repo and linked worktree: cq-top's own check does not change the stamp; an edit and a new file deep in the tree do not change it (known gap, covered by session activity and the 30-minute check); a new file at the top, a commit and a branch switch do; a commit in another worktree does not.
+- Unit tests in `tools/cq-top/src/sessions.rs`: `git_due` (never within 60 s; then due on session activity once the back-off has passed, on a changed stamp at any time, or after 15 minutes; the stamp is read only as a last resort); `next_backoff` (1, 2, 4, 5, 5 minutes while checks find no change; back to 1 minute on a change); `git_candidates` (folders not asked about for 2 minutes are dropped; oldest check first); a row reports its activity and when it asked.
+- With real git in a temporary repo and linked worktree: cq-top's own check does not change the stamp; an edit and a new file deep in the tree do not change it (known gap, covered by session activity and the 15-minute check); a new file at the top, a commit and a branch switch do; a commit in another worktree does not.
 - Live, 5 minutes, the 0.6.0 build and the new build side by side, read-only, with an empty temporary queue root and the real session list (10 folders; `git status` ran in 8). Each `git` call was counted with a logging `git.exe` placed first on `PATH`. One session (the one testing) was active; the others were idle.
 
 | | 0.6.0 | 0.7.0 |
@@ -32,7 +32,7 @@ cq-top 0.7.0: the git thread for the last change column runs `git` for a folder 
 
 - The active session's folder was still checked about once a minute, so its own edits showed within about a minute. During a 290-second pause in that session (no transcript writes), the new build did not check it.
 - The `fsutil behavior` values in [Disk and CPU use](CQ-TOP.md#disk-and-cpu-use) were read from `fsutil behavior set disablelastaccess /?` on Windows 11 Pro build 26300. `fsutil behavior query disablelastaccess` printed `1 (User Managed, Last Access Time Updates DISABLED)`. The `set` command was not run.
-- Not measured: ProcMon file events. A disk investigation earlier that day counted 23,000 to 29,000 file events per `git status` in the `photo-tools-design` worktrees. Not checked live: a commit and a branch switch in a listed folder (covered by the real-git unit test), and an edit by hand in an idle folder, which shows within 30 minutes by design.
+- Not measured: ProcMon file events. A disk investigation earlier that day counted 23,000 to 29,000 file events per `git status` in the `photo-tools-design` worktrees. Not checked live: a commit and a branch switch in a listed folder (covered by the real-git unit test), and an edit by hand in an idle folder, which shows within 15 minutes by design. The live run above used the first version of the change (30-minute fallback, no back-off). It was not run again after the 15-minute fallback and back-off were added: within 5 minutes, idle folders behave the same, and an active folder can get fewer checks.
 
 ## Version display on Windows, 14 December 2026
 

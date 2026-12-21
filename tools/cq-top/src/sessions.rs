@@ -38,7 +38,10 @@ const GIT_EVERY: Duration = Duration::from_secs(60);
 /// A folder with no sign of change is still checked this often. This catches what leaves
 /// no trace in the session or in the folder's git files, such as an edit by hand deep in
 /// the tree.
-const GIT_IDLE_EVERY: Duration = Duration::from_secs(30 * 60);
+const GIT_IDLE_EVERY: Duration = Duration::from_secs(15 * 60);
+/// While a folder's session works but checks find no change, the time between checks
+/// doubles from `GIT_EVERY` up to this.
+const GIT_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 /// The folder's git files are looked at (a few file times) at most this often per folder.
 const GIT_PROBE_EVERY: Duration = Duration::from_secs(5);
 /// A folder that no row has asked about for this long is no longer checked.
@@ -694,6 +697,9 @@ struct GitEntry {
     stamp_at_check: Option<Stamp>,
     /// When the stamp was last read.
     probed: Option<Instant>,
+    /// The least time between checks prompted by session activity: see `next_backoff`.
+    /// Zero (never checked) counts as `GIT_EVERY`.
+    backoff: Duration,
 }
 
 type GitCache = Arc<Mutex<HashMap<PathBuf, GitEntry>>>;
@@ -709,10 +715,10 @@ enum Git {
     Background(GitCache),
 }
 
-/// Why a folder is due for a `git` check, if it is. Never within `GIT_EVERY` of the last
-/// check. After that: when it was never checked, when its session has written since the
-/// last check, when `GIT_IDLE_EVERY` has passed, or when `stamp` (read only if the other
-/// reasons do not apply) differs from the stamp at the last check.
+/// Whether a folder is due for a `git` check. Never within `GIT_EVERY` of the last check.
+/// After that: when it was never checked, when `GIT_IDLE_EVERY` has passed, when its
+/// session has written since the last check and `backoff` has passed, or when `stamp`
+/// (read only if the other reasons do not apply) differs from the stamp at the last check.
 fn git_due(e: &GitEntry, now: Instant, stamp: impl FnOnce() -> Stamp) -> bool {
     let Some(checked) = e.checked else {
         return true;
@@ -722,8 +728,19 @@ fn git_due(e: &GitEntry, now: Instant, stamp: impl FnOnce() -> Stamp) -> bool {
         return false;
     }
     since >= GIT_IDLE_EVERY
-        || e.active > e.active_at_check
+        || (e.active > e.active_at_check && since >= e.backoff)
         || e.stamp_at_check.as_ref() != Some(&stamp())
+}
+
+/// The back-off after a check: back to `GIT_EVERY` when the check found a change (a new
+/// result or a changed stamp), else double, up to `GIT_BACKOFF_MAX`: 1, 2, 4, 5, 5
+/// minutes.
+fn next_backoff(prev: Duration, changed: bool) -> Duration {
+    if changed {
+        GIT_EVERY
+    } else {
+        (prev.max(GIT_EVERY) * 2).min(GIT_BACKOFF_MAX)
+    }
 }
 
 /// Forgets folders no row has asked about for `GIT_FORGET`, and lists the others that are
@@ -794,6 +811,8 @@ fn git_worker(cache: GitCache) {
                 .unwrap_or_else(|e| e.into_inner())
                 .get_mut(&folder)
             {
+                let changed = e.result != result || e.stamp_at_check.as_ref() != Some(&before);
+                entry.backoff = next_backoff(e.backoff, changed);
                 entry.checked = Some(Instant::now());
                 entry.result = result;
                 entry.active_at_check = e.active;
@@ -2862,9 +2881,32 @@ mod tests {
         // No sign of change: not due, and the stamp is read only as a last resort.
         assert!(!git_due(&e, at(600), same));
         assert!(git_due(&busy, at(60), || panic!("stamp read")));
+        // While backing off, session activity waits for the back-off; a stamp change does
+        // not.
+        let backing_off = GitEntry {
+            backoff: Duration::from_secs(240),
+            ..busy.clone()
+        };
+        assert!(!git_due(&backing_off, at(239), same));
+        assert!(git_due(&backing_off, at(240), same));
+        assert!(git_due(&backing_off, at(60), changed));
         // Still checked every `GIT_IDLE_EVERY`.
         assert!(!git_due(&e, at(GIT_IDLE_EVERY.as_secs() - 1), same));
         assert!(git_due(&e, at(GIT_IDLE_EVERY.as_secs()), same));
+    }
+
+    #[test]
+    fn git_backoff_doubles_to_five_minutes_and_resets_on_a_change() {
+        let mins = |d: Duration| d.as_secs() / 60;
+        let mut b = Duration::ZERO;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            b = next_backoff(b, false);
+            seen.push(mins(b));
+        }
+        assert_eq!(seen, [2, 4, 5, 5, 5]);
+        assert_eq!(next_backoff(b, true), GIT_EVERY);
+        assert_eq!(next_backoff(Duration::ZERO, true), GIT_EVERY);
     }
 
     #[test]
