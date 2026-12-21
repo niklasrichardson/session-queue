@@ -189,6 +189,7 @@ The rule is `own_owner` and `owners` in `tools/cq-top/src/sessions.rs`. The Code
   - A sign of change is one of these: the folder was never checked; the session wrote to its transcript (or its Codex or Antigravity thread changed) since the last check; or one of the folder's cheap markers changed. The markers are the modification time and size of the folder itself and of the worktree's own `HEAD`, `index` and `logs/HEAD` in its git folder. They are read at most every 5 seconds. A commit, a checkout, a reset, `git add`, and a new or deleted file directly in the folder change them.
   - An edit deep in the tree changes no marker. A session's own edits still show within about a minute, because the session writes its transcript too. An edit by hand or by another program, in a folder whose session is idle, shows at the next check: at most 30 minutes later, because every folder is checked at least that often.
   - A folder that no row has listed for 2 minutes is no longer checked.
+  - What this costs, and a Windows setting that makes each walk also write to the disk: [Disk and CPU use](#disk-and-cpu-use).
   - `git` runs with `GIT_OPTIONAL_LOCKS=0`, so `git status` does not write the index. It does not use `core.fsmonitor` or `core.untrackedCache`: both need `git status` to write the index to help the next run, and `fsmonitor` would leave a background process running in each worktree.
 - If a background thread stops because of a fault (a panic), `cq-top` does not go on with old session data. It leaves the full-screen view, prints the panic message and which thread stopped, and exits with code 70.
 
@@ -266,6 +267,40 @@ Nothing else in `cq-top` depends on the mode. Liveness is the heartbeat age in b
 | `neon` | Truecolor on dark navy, rounded borders, fine bars. |
 
 A theme is one entry in `THEMES` in `tools/cq-top/src/draw.rs`.
+
+## Disk and CPU use
+
+`cq-top` reads; it never writes to the folders it looks at. Most of its disk and CPU use comes from the last change column on the Sessions screen.
+
+- **What a git check reads.** A check runs `git log`, `git rev-parse` and `git status` in the folder. `git status` looks at every file in the worktree. In a large worktree that is tens of thousands of file reads, for example 23,000 to 29,000 file events per run in one measured repo.
+- **How often.** From cq-top 0.7.0, a folder is checked only when there is a sign of change: its session wrote, or one of its cheap markers changed (see [Background work](#background-work)). That is at most once a minute while its session works, and at least every 30 minutes otherwise. Between checks, `cq-top` reads only a few file times per folder, at most every 5 seconds. Before 0.7.0 every listed folder was checked every minute, idle or not.
+
+### NTFS last-access updates (Windows)
+
+With NTFS last-access updates on, Windows records when each file was last read. Then every tree walk, by `git status` or any other program, also writes file records to the disk. On one PC with hard disks (a RAID array), cq-top 0.6.0 caused about 1.3 MB/s of such writes, roughly 100 GB a day, with a few large worktrees listed. cq-top 0.7.0 walks much less often, but the setting still affects every program that reads many files.
+
+To check the setting, run in any shell:
+
+```powershell
+fsutil behavior query disablelastaccess
+```
+
+| Value | Meaning |
+| --- | --- |
+| 0 | User managed, updates on |
+| 1 | User managed, updates off |
+| 2 | System managed, updates on |
+| 3 | System managed, updates off |
+
+"System managed" means Windows turns the updates on or off by its own policy. When group policy controls the setting, the system managed values cannot be set and are not shown.
+
+To turn the updates off, run in an administrator shell:
+
+```powershell
+fsutil behavior set disablelastaccess 1
+```
+
+It takes effect at once, with no restart. To turn them back on, use `0` (or `2` to let Windows decide). Programs that rely on last-access times, such as some backup, archiving or storage-tiering tools, then see old times. `cq-top` never changes this setting; it is the user's choice. The values above are from the `fsutil` help text on Windows 11 Pro (build 26300).
 
 ## Limits
 

@@ -31,6 +31,7 @@ cq-top 0.7.0: the git thread for the last change column runs `git` for a folder 
 | `git status` runs, the active session's folder | 5 | 6 |
 
 - The active session's folder was still checked about once a minute, so its own edits showed within about a minute. During a 290-second pause in that session (no transcript writes), the new build did not check it.
+- The `fsutil behavior` values in [Disk and CPU use](CQ-TOP.md#disk-and-cpu-use) were read from `fsutil behavior set disablelastaccess /?` on Windows 11 Pro build 26300. `fsutil behavior query disablelastaccess` printed `1 (User Managed, Last Access Time Updates DISABLED)`. The `set` command was not run.
 - Not measured: ProcMon file events. A disk investigation earlier that day counted 23,000 to 29,000 file events per `git status` in the `photo-tools-design` worktrees. Not checked live: a commit and a branch switch in a listed folder (covered by the real-git unit test), and an edit by hand in an idle folder, which shows within 30 minutes by design.
 
 ## Version display on Windows, 14 December 2026
