@@ -32,7 +32,15 @@ cq-top 0.7.0: the git thread for the last change column runs `git` for a folder 
 
 - The active session's folder was still checked about once a minute, so its own edits showed within about a minute. During a 290-second pause in that session (no transcript writes), the new build did not check it.
 - The `fsutil behavior` values in [Disk and CPU use](CQ-TOP.md#disk-and-cpu-use) were read from `fsutil behavior set disablelastaccess /?` on Windows 11 Pro build 26300. `fsutil behavior query disablelastaccess` printed `1 (User Managed, Last Access Time Updates DISABLED)`. The `set` command was not run.
-- Not measured: ProcMon file events. A disk investigation earlier that day counted 23,000 to 29,000 file events per `git status` in the `photo-tools-design` worktrees. Not checked live: a commit and a branch switch in a listed folder (covered by the real-git unit test), and an edit by hand in an idle folder, which shows within 15 minutes by design. The live run above used the first version of the change (30-minute fallback, no back-off). It was not run again after the 15-minute fallback and back-off were added: within 5 minutes, idle folders behave the same, and an active folder can get fewer checks.
+- Live test by the owner with ProcMon, on the final build (commit `afec810`, 15-minute fallback and back-off), against the real queue root, 12 sessions listed, most idle. Filter: Process Name is `git.exe` and Path begins with the `photo-tools-design` worktrees folder (2 idle sessions listed there).
+  - 0.6.0 for 5 minutes: 540,770 events. 0.7.0 for 5 minutes, from 1 minute after start: 0 events. Pass (target: at least 90% fewer). The capture was checked afterwards: one `git status` by hand in one of those worktrees gave 27,879 events.
+  - A second 0.6.0 run, which by mistake took the place of the first 0.7.0 run, gave 285,590 events. The baseline varies a lot, probably with other programs' `git` runs in the same folders.
+  - Later, the same capture had 57,162 events in total, about 29,000 more than the check by hand. This fits one 15-minute check of those worktrees, but the cause was not confirmed.
+- Delay checks, live with 0.7.0:
+  - A commit on a new branch (a session that was recent, not idle) showed in last change within about 1 minute. Pass.
+  - A new untracked file two folders deep, made by a working session, showed within about 1.5 minutes. Pass (target: 5 minutes).
+  - An edit by hand in the same recent folder as the commit check showed within about 2 minutes. The branch switch back from the commit check may have changed a marker first, so this does not test the 15-minute idle case.
+- Not checked live: an edit by hand in an idle folder, which should show within 15 minutes by design.
 
 ## Version display on Windows, 14 December 2026
 
