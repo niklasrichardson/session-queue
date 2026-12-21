@@ -15,6 +15,24 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## cq-top git checks on Windows, 21 December 2026
+
+cq-top 0.7.0: the git thread for the last change column runs `git` for a folder only on a sign of change, instead of every 60 seconds (see [Background work](CQ-TOP.md#background-work)). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (575 tests with cq-top, 0 failed, 1 ignored).
+
+- Unit tests in `tools/cq-top/src/sessions.rs`: `git_due` (never within 60 s; then due on new session activity, a changed stamp, or 30 minutes; the stamp is read only as a last resort); `git_candidates` (folders not asked about for 2 minutes are dropped; oldest check first); a row reports its activity and when it asked.
+- With real git in a temporary repo and linked worktree: cq-top's own check does not change the stamp; an edit and a new file deep in the tree do not change it (known gap, covered by session activity and the 30-minute check); a new file at the top, a commit and a branch switch do; a commit in another worktree does not.
+- Live, 5 minutes, the 0.6.0 build and the new build side by side, read-only, with an empty temporary queue root and the real session list (10 folders; `git status` ran in 8). Each `git` call was counted with a logging `git.exe` placed first on `PATH`. One session (the one testing) was active; the others were idle.
+
+| | 0.6.0 | 0.7.0 |
+| --- | --- | --- |
+| `git` starts | 140 | 43 |
+| `git status` runs, 7 idle git folders | 35 (5 each) | 7 (1 each, at start) |
+| `git status` runs, idle folders after the first minute | 28 | 0 |
+| `git status` runs, the active session's folder | 5 | 6 |
+
+- The active session's folder was still checked about once a minute, so its own edits showed within about a minute. During a 290-second pause in that session (no transcript writes), the new build did not check it.
+- Not measured: ProcMon file events. A disk investigation earlier that day counted 23,000 to 29,000 file events per `git status` in the `photo-tools-design` worktrees. Not checked live: a commit and a branch switch in a listed folder (covered by the real-git unit test), and an edit by hand in an idle folder, which shows within 30 minutes by design.
+
 ## Version display on Windows, 14 December 2026
 
 cq-top 0.6.0: issue [#143](https://github.com/niklasrichardson/session-queue/issues/143). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (571 tests with cq-top, 0 failed, 1 ignored).
