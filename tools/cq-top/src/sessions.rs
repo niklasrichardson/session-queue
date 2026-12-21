@@ -16,7 +16,7 @@ use std::{
     process::{Command, Stdio},
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::Deserialize;
@@ -35,6 +35,17 @@ pub const SUB_RECENT_SECS: i64 = 10 * 60;
 const SHOW_SECS: i64 = 24 * 3600;
 /// `git` runs at most this often per folder.
 const GIT_EVERY: Duration = Duration::from_secs(60);
+/// A folder with no sign of change is still checked this often. This catches what leaves
+/// no trace in the session or in the folder's git files, such as an edit by hand deep in
+/// the tree.
+const GIT_IDLE_EVERY: Duration = Duration::from_secs(15 * 60);
+/// While a folder's session works but checks find no change, the time between checks
+/// doubles from `GIT_EVERY` up to this.
+const GIT_BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
+/// The folder's git files are looked at (a few file times) at most this often per folder.
+const GIT_PROBE_EVERY: Duration = Duration::from_secs(5);
+/// A folder that no row has asked about for this long is no longer checked.
+const GIT_FORGET: Duration = Duration::from_secs(120);
 /// The background scan runs this often.
 const SCAN_EVERY: Duration = Duration::from_secs(3);
 /// How much of a transcript's end is read for the latest model and context, first and at most.
@@ -636,10 +647,59 @@ pub fn last_change(folder: &Path) -> Option<(Change, i64)> {
     }
 }
 
-#[derive(Default)]
+/// Cheap signs that a folder changed, without walking its tree: the modification time and
+/// size of the folder itself and of its worktree's `HEAD`, `index` and `logs/HEAD`. A
+/// commit, a checkout, a reset, `git add` and a new or deleted file directly in the folder
+/// change one of them. An edit deep in the tree does not.
+#[derive(Clone, Debug, PartialEq)]
+struct Stamp(Vec<Option<(SystemTime, u64)>>);
+
+/// The worktree's own git folder for `folder`: the nearest `.git` above it, a folder, or a
+/// file that names the folder (`gitdir: PATH`) as in a linked worktree.
+fn git_dir(folder: &Path) -> Option<PathBuf> {
+    folder.ancestors().find_map(|dir| {
+        let dot = dir.join(".git");
+        let meta = fs::metadata(&dot).ok()?;
+        if meta.is_dir() {
+            return Some(dot);
+        }
+        let text = fs::read_to_string(&dot).ok()?;
+        let named = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+        Some(dir.join(named))
+    })
+}
+
+fn stamp(folder: &Path) -> Stamp {
+    let of = |p: &Path| {
+        fs::metadata(p)
+            .ok()
+            .map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()))
+    };
+    let mut parts = vec![of(folder)];
+    if let Some(dir) = git_dir(folder) {
+        for name in ["HEAD", "index", "logs/HEAD"] {
+            parts.push(of(&dir.join(name)));
+        }
+    }
+    Stamp(parts)
+}
+
+#[derive(Clone, Default)]
 struct GitEntry {
     checked: Option<Instant>,
     result: Option<(Change, i64)>,
+    /// When a row last asked for this folder.
+    asked: Option<Instant>,
+    /// The newest session activity in the folder (`Row::active`) that a row has reported.
+    active: i64,
+    /// `active` and the stamp, as they were just before the last check.
+    active_at_check: i64,
+    stamp_at_check: Option<Stamp>,
+    /// When the stamp was last read.
+    probed: Option<Instant>,
+    /// The least time between checks prompted by session activity: see `next_backoff`.
+    /// Zero (never checked) counts as `GIT_EVERY`.
+    backoff: Duration,
 }
 
 type GitCache = Arc<Mutex<HashMap<PathBuf, GitEntry>>>;
@@ -651,29 +711,119 @@ enum Git {
     Off,
     /// Inline, once per folder (a one-shot export).
     Inline(HashMap<PathBuf, Option<(Change, i64)>>),
-    /// From a background thread that runs `git` at most every 60 s per folder.
+    /// From a background thread: see `git_due`.
     Background(GitCache),
 }
 
-/// Runs `git` for the folders the scanner asks about, oldest check first.
+/// Whether a folder is due for a `git` check. Never within `GIT_EVERY` of the last check.
+/// After that: when it was never checked, when `GIT_IDLE_EVERY` has passed, when its
+/// session has written since the last check and `backoff` has passed, or when `stamp`
+/// (read only if the other reasons do not apply) differs from the stamp at the last check.
+fn git_due(e: &GitEntry, now: Instant, stamp: impl FnOnce() -> Stamp) -> bool {
+    let Some(checked) = e.checked else {
+        return true;
+    };
+    let since = now.saturating_duration_since(checked);
+    if since < GIT_EVERY {
+        return false;
+    }
+    since >= GIT_IDLE_EVERY
+        || (e.active > e.active_at_check && since >= e.backoff)
+        || e.stamp_at_check.as_ref() != Some(&stamp())
+}
+
+/// The back-off after a check: back to `GIT_EVERY` when the check found a change (a new
+/// result or a changed stamp), else double, up to `GIT_BACKOFF_MAX`: 1, 2, 4, 5, 5
+/// minutes.
+fn next_backoff(prev: Duration, changed: bool) -> Duration {
+    if changed {
+        GIT_EVERY
+    } else {
+        (prev.max(GIT_EVERY) * 2).min(GIT_BACKOFF_MAX)
+    }
+}
+
+/// Forgets folders no row has asked about for `GIT_FORGET`, and lists the others that are
+/// past `GIT_EVERY`, oldest check first (never checked before all).
+fn git_candidates(c: &mut HashMap<PathBuf, GitEntry>, now: Instant) -> Vec<PathBuf> {
+    c.retain(|_, e| {
+        e.asked
+            .is_some_and(|t| now.saturating_duration_since(t) < GIT_FORGET)
+    });
+    let mut v: Vec<_> = c
+        .iter()
+        .filter(|(_, e)| {
+            e.checked
+                .is_none_or(|t| now.saturating_duration_since(t) >= GIT_EVERY)
+        })
+        .map(|(p, e)| (e.checked, p.clone()))
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Runs `git` for the folders the scanner asks about, oldest check first, when `git_due`
+/// says so. Before 0.7.0 it walked the whole tree (`git status`) for every folder every
+/// minute, which read tens of thousands of files a minute for idle sessions.
 fn git_worker(cache: GitCache) {
     loop {
-        let due = {
-            let c = cache.lock().unwrap_or_else(|e| e.into_inner());
-            c.iter()
-                .filter(|(_, e)| e.checked.is_none_or(|t| t.elapsed() >= GIT_EVERY))
-                .min_by_key(|(_, e)| e.checked)
-                .map(|(p, _)| p.clone())
-        };
-        let Some(folder) = due else {
+        let now = Instant::now();
+        let candidates = git_candidates(&mut cache.lock().unwrap_or_else(|e| e.into_inner()), now);
+        let mut ran = false;
+        for folder in candidates {
+            let Some(e) = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&folder)
+                .cloned()
+            else {
+                continue;
+            };
+            // The stamp is read outside the lock, and at most every `GIT_PROBE_EVERY`;
+            // between reads it counts as unchanged.
+            let may_probe = e
+                .probed
+                .is_none_or(|t| now.saturating_duration_since(t) >= GIT_PROBE_EVERY);
+            let mut read = None;
+            let due = git_due(&e, now, || {
+                if may_probe {
+                    read.insert(stamp(&folder)).clone()
+                } else {
+                    e.stamp_at_check.clone().unwrap_or(Stamp(Vec::new()))
+                }
+            });
+            if read.is_some()
+                && let Some(entry) = cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&folder)
+            {
+                entry.probed = Some(now);
+            }
+            if !due {
+                continue;
+            }
+            // Read before `git` runs, so a change made during the run shows next time.
+            let before = read.unwrap_or_else(|| stamp(&folder));
+            let result = last_change(&folder);
+            if let Some(entry) = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&folder)
+            {
+                let changed = e.result != result || e.stamp_at_check.as_ref() != Some(&before);
+                entry.backoff = next_backoff(e.backoff, changed);
+                entry.checked = Some(Instant::now());
+                entry.result = result;
+                entry.active_at_check = e.active;
+                entry.stamp_at_check = Some(before);
+            }
+            ran = true;
+            break;
+        }
+        if !ran {
             thread::sleep(Duration::from_secs(1));
-            continue;
-        };
-        let result = last_change(&folder);
-        let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let e = c.entry(folder).or_default();
-        e.checked = Some(Instant::now());
-        e.result = result;
+        }
     }
 }
 
@@ -1483,7 +1633,7 @@ impl Scanner {
             .as_deref()
             .map(folder_label)
             .unwrap_or_else(|| encoded.to_string());
-        let last_change = path.and_then(|p| self.last_change(p));
+        let last_change = path.and_then(|p| self.last_change(p, active));
         Row {
             agent: Agent::Claude,
             name: display_name(watcher.as_deref(), title.as_deref(), &label),
@@ -1669,20 +1819,25 @@ impl Scanner {
             state: state(now, active, cpu),
             cpu,
             mem: proc.map(|p| p.2),
-            last_change: folder.and_then(|f| self.last_change(f)),
+            last_change: folder.and_then(|f| self.last_change(f, active)),
             active,
             ..Row::default()
         }
     }
 
-    fn last_change(&mut self, folder: PathBuf) -> Option<(Change, i64)> {
+    /// `active` is the row's newest session activity: a newer value makes the git thread
+    /// check the folder again.
+    fn last_change(&mut self, folder: PathBuf, active: i64) -> Option<(Change, i64)> {
         match &mut self.git {
             #[cfg(test)]
             Git::Off => None,
             Git::Inline(done) => *done.entry(folder).or_insert_with_key(|f| last_change(f)),
             Git::Background(cache) => {
                 let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
-                c.entry(folder).or_default().result
+                let e = c.entry(folder).or_default();
+                e.asked = Some(Instant::now());
+                e.active = e.active.max(active);
+                e.result
             }
         }
     }
@@ -2697,6 +2852,158 @@ mod tests {
         touch(&main.join("a.txt"), 1_700_000_900);
         assert_eq!(last_change(&main), Some((Change::Edit, 1_700_000_900)));
         assert_eq!(last_change(&wt), Some((Change::Commit, 1_700_000_500)));
+    }
+
+    #[test]
+    fn git_check_is_due_only_on_a_sign_of_change() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let same = || Stamp(vec![None]);
+        let changed = || Stamp(vec![Some((UNIX_EPOCH, 1))]);
+        // Never checked: due.
+        assert!(git_due(&GitEntry::default(), t0, same));
+        let e = GitEntry {
+            checked: Some(t0),
+            active: 100,
+            active_at_check: 100,
+            stamp_at_check: Some(same()),
+            ..GitEntry::default()
+        };
+        // Within `GIT_EVERY`: never, whatever changed.
+        let busy = GitEntry {
+            active: 200,
+            ..e.clone()
+        };
+        assert!(!git_due(&busy, at(59), changed));
+        // After it: the session wrote, or the stamp changed.
+        assert!(git_due(&busy, at(60), same));
+        assert!(git_due(&e, at(60), changed));
+        // No sign of change: not due, and the stamp is read only as a last resort.
+        assert!(!git_due(&e, at(600), same));
+        assert!(git_due(&busy, at(60), || panic!("stamp read")));
+        // While backing off, session activity waits for the back-off; a stamp change does
+        // not.
+        let backing_off = GitEntry {
+            backoff: Duration::from_secs(240),
+            ..busy.clone()
+        };
+        assert!(!git_due(&backing_off, at(239), same));
+        assert!(git_due(&backing_off, at(240), same));
+        assert!(git_due(&backing_off, at(60), changed));
+        // Still checked every `GIT_IDLE_EVERY`.
+        assert!(!git_due(&e, at(GIT_IDLE_EVERY.as_secs() - 1), same));
+        assert!(git_due(&e, at(GIT_IDLE_EVERY.as_secs()), same));
+    }
+
+    #[test]
+    fn git_backoff_doubles_to_five_minutes_and_resets_on_a_change() {
+        let mins = |d: Duration| d.as_secs() / 60;
+        let mut b = Duration::ZERO;
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            b = next_backoff(b, false);
+            seen.push(mins(b));
+        }
+        assert_eq!(seen, [2, 4, 5, 5, 5]);
+        assert_eq!(next_backoff(b, true), GIT_EVERY);
+        assert_eq!(next_backoff(Duration::ZERO, true), GIT_EVERY);
+    }
+
+    #[test]
+    fn git_candidates_forget_unasked_folders_and_put_the_oldest_first() {
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let entry = |asked: u64, checked: Option<u64>| GitEntry {
+            asked: Some(at(asked)),
+            checked: checked.map(at),
+            ..GitEntry::default()
+        };
+        let mut c = HashMap::from([
+            (PathBuf::from("recent"), entry(200, Some(150))),
+            (PathBuf::from("old"), entry(200, Some(10))),
+            (PathBuf::from("older"), entry(200, Some(5))),
+            (PathBuf::from("new"), entry(200, None)),
+            (
+                PathBuf::from("gone"),
+                entry(200 - GIT_FORGET.as_secs(), None),
+            ),
+        ]);
+        let got = git_candidates(&mut c, at(200));
+        let names: Vec<_> = got.iter().map(|p| p.to_string_lossy()).collect();
+        assert_eq!(names, ["new", "older", "old"]);
+        assert!(!c.contains_key(Path::new("gone")));
+        assert!(c.contains_key(Path::new("recent")));
+    }
+
+    #[test]
+    fn background_rows_report_when_they_asked_and_their_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = GitCache::default();
+        let mut sc = test_scanner(dir.path());
+        sc.git = Git::Background(cache.clone());
+        let f = PathBuf::from("x");
+        assert_eq!(sc.last_change(f.clone(), 50), None);
+        sc.last_change(f.clone(), 40);
+        let c = cache.lock().unwrap();
+        assert_eq!(c[&f].active, 50);
+        assert!(c[&f].asked.is_some());
+    }
+
+    #[test]
+    fn git_stamp_sees_commits_checkouts_and_new_top_level_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, wt) = (dir.path().join("main"), dir.path().join("wt"));
+        fs::create_dir_all(main.join("deep/er")).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if !git(&main, &["init", "-q", "-b", "main"]) {
+            eprintln!("no git: skipped");
+            return;
+        }
+        fs::write(main.join("deep/er/a.txt"), "a").unwrap();
+        assert!(git(&main, &["add", "."]));
+        assert!(git(&main, &["commit", "-q", "-m", "a"]));
+        let wt_arg = wt.to_string_lossy().into_owned();
+        assert!(git(&main, &["worktree", "add", "-q", "-b", "b", &wt_arg]));
+        // File times can be coarse: wait before each change.
+        let pause = || thread::sleep(Duration::from_millis(1100));
+
+        let s0 = stamp(&main);
+        assert_eq!(s0.0.len(), 4, "folder, HEAD, index, logs/HEAD");
+        // cq-top's own check changes nothing it looks at.
+        last_change(&main);
+        assert_eq!(stamp(&main), s0);
+        // An edit deep in the tree is not seen (the session's activity or
+        // `GIT_IDLE_EVERY` covers it).
+        pause();
+        fs::write(main.join("deep/er/a.txt"), "edited").unwrap();
+        fs::write(main.join("deep/er/new.txt"), "n").unwrap();
+        assert_eq!(stamp(&main), s0);
+        // A new file at the top is.
+        fs::write(main.join("top.txt"), "t").unwrap();
+        let s1 = stamp(&main);
+        assert_ne!(s1, s0);
+        // A commit is, and a commit in another worktree is not seen here.
+        let w0 = stamp(&wt);
+        assert_eq!(w0.0.len(), 4, "linked worktree has its own git files");
+        pause();
+        assert!(git(&main, &["commit", "-q", "-am", "b"]));
+        let s2 = stamp(&main);
+        assert_ne!(s2, s1);
+        assert_eq!(stamp(&wt), w0);
+        // A branch switch is.
+        pause();
+        assert!(git(&main, &["switch", "-q", "-c", "c"]));
+        assert_ne!(stamp(&main), s2);
+        // A folder below the top uses the same git files.
+        assert_eq!(stamp(&main.join("deep")).0[1..], stamp(&main).0[1..]);
     }
 
     #[test]
