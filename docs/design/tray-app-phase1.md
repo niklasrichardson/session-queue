@@ -177,7 +177,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 - Register the AppUserModelID `cq.Tray` with the display name "cq" under `HKCU\Software\Classes\AppUserModelId`. If Windows ignores it for an unpackaged app, use a Start menu shortcut that carries the ID (issue #63 item 3).
 - Toasts, each at most once per state change, and not in the 90 s resume grace: owned `failing`, `needs review`, `held elsewhere`; a supervised inbox watcher that this run saw go from running to stale for `stale_after_s` (S6). A click opens the window on that row.
 - Files: `src/notify.rs` (new).
-- From the S6 review (16 Dec 2026): `went_stale` is also set on `other` rows (`codex`, `agy`); toast only for supervised session inbox rows, as above. Open questions for the owner at the S12 live check: (a) a name that was asleep, is woken and never restarts turns stale with no toast; (b) a name missing from one scan (an unreadable record) loses what the model saw, so it can miss a toast, never give a false one.
+- From the S6 review (16 Dec 2026): `went_stale` is also set on `other` rows (`codex`, `agy`); toast only for supervised session inbox rows, as above. Open questions for the owner at the S12 live check: (a) a name that was asleep, is woken and never restarts turns stale with no toast; (b) a name missing from one scan (an unreadable record) loses what the model saw, so it can miss a toast, never give a false one; (c) from the S14 review (22 Dec 2026): stale toasts for session rows in inbox mode only, as built, or for all session rows.
 - Tests: "once per state change" and "only after running" are pure. The sender name needs a live check.
 
 ### S13. Settings

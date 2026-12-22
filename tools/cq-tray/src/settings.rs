@@ -84,7 +84,8 @@ pub struct Settings {
     pub toast_owned: bool,
     /// Toast when a session's inbox watcher goes stale.
     pub toast_stale: bool,
-    /// A stopped session watcher's heartbeat older than this is stale.
+    /// A stopped watcher the app does not own is stale when its heartbeat
+    /// is older than this.
     pub stale_after_s: u64,
 }
 
@@ -188,6 +189,9 @@ pub struct Stored {
     pub settings: Settings,
     /// Why the file could not be used. While set, `save` never writes.
     pub error: Option<String>,
+    /// Whether `settings` came from the file, read or saved, rather than
+    /// being the defaults.
+    from_file: bool,
     /// The fields this version does not know, kept for `save`.
     unknown: Map<String, Value>,
     /// The file's bytes as read; `None` if it was missing. `save` writes
@@ -216,6 +220,7 @@ impl Stored {
         Stored {
             settings: Settings::default(),
             error,
+            from_file: false,
             unknown: Map::new(),
             read: None,
         }
@@ -243,12 +248,14 @@ impl Stored {
             Ok((settings, unknown)) => Stored {
                 settings,
                 error: None,
+                from_file: true,
                 unknown,
                 read: Some(bytes),
             },
             Err(e) => Stored {
                 settings: Settings::default(),
                 error: Some(format!("{}: {e}", shown_path(path))),
+                from_file: false,
                 unknown: Map::new(),
                 read: Some(bytes),
             },
@@ -285,8 +292,19 @@ impl Stored {
         .and_then(|()| cq::fsutil::write_durable(path, text.as_bytes()));
         written.map_err(|e| format!("Not saved: {}", io_error(path, &e)))?;
         self.settings = settings;
+        self.from_file = true;
         self.read = Some(text.into_bytes());
         Ok(())
+    }
+
+    /// Which settings are in use, for the text shown with `error`: the
+    /// last good ones, or the defaults if the file was never good.
+    pub fn in_use(&self) -> &'static str {
+        if self.from_file {
+            "the last good settings are in use"
+        } else {
+            "the defaults are in use"
+        }
     }
 }
 
@@ -805,6 +823,7 @@ mod tests {
         s.reload(&path);
         assert_eq!(s.settings, want);
         assert!(s.error.as_deref().unwrap().contains("toast_stale"));
+        assert_eq!(s.in_use(), "the last good settings are in use");
         assert!(s.save(&path, Settings::default()).is_err());
         // The same through a save that finds the file changed.
         let mut s = Stored::load(&path);
@@ -822,7 +841,12 @@ mod tests {
         assert_eq!(s.settings.theme, Theme::Amber);
         // Never good (at start): the defaults.
         fs::write(&path, "{").unwrap();
-        assert_eq!(Stored::load(&path).settings, Settings::default());
+        let mut s = Stored::load(&path);
+        assert_eq!(s.settings, Settings::default());
+        assert_eq!(s.in_use(), "the defaults are in use");
+        // Still never good after another bad read.
+        s.reload(&path);
+        assert_eq!(s.in_use(), "the defaults are in use");
     }
 
     #[test]

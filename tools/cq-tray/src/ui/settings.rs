@@ -80,6 +80,11 @@ impl SettingsPanel {
         self.stored.error.as_deref()
     }
 
+    /// Which settings are in use while `file_error` is set.
+    pub fn in_use(&self) -> &'static str {
+        self.stored.in_use()
+    }
+
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -135,7 +140,8 @@ impl SettingsPanel {
             });
         });
         if let Some(e) = &self.stored.error {
-            ui.label(look.text(format!("The defaults are in use: {e}"), Role::Bad));
+            let text = format!("{e}. Until it is fixed, {}.", self.stored.in_use());
+            ui.label(look.text(text, Role::Bad));
         }
         if let Some(e) = &self.error {
             ui.label(look.text(e, Role::Bad));
@@ -165,7 +171,7 @@ impl SettingsPanel {
             );
             ui.checkbox(&mut next.toast_stale, "Inbox watcher stale");
             ui.horizontal(|ui| {
-                ui.label("A session watcher is stale when stopped with no heartbeat for over");
+                ui.label("A watcher the app does not own is stale when stopped with no heartbeat for over");
                 let mut stale = self.stale_draft.unwrap_or(next.stale_after_s);
                 let r = ui.add(
                     egui::DragValue::new(&mut stale)

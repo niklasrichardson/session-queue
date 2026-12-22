@@ -26,7 +26,7 @@ What it does and does not do:
 - `watchers.before-import-YYYYMMDDTHHMMSSZ.json`: a config that **Import** replaced.
 - `cq-tray.log`: lines from the watchers that start with `cq`, as `TIME NAME PID TEXT`, and what the app did: starts, exits, Quit, **Accept**, **Take over**, failed starts, toasts, changed settings and the end of the Windows session. At 1 MB it moves to `cq-tray.log.old`. It never holds message text.
 
-Each write goes to a temporary file in the same folder, then a rename, so no reader sees half a file.
+Each JSON file is written to a temporary file in the same folder, then renamed, so no reader sees half a file. `cq-tray.log` is appended to.
 
 **`CQ_TRAY_DIR`.** Set it to an absolute path to use one folder for all these files. Use it for tests and live checks, so the real app folder stays untouched. An empty value counts as unset. The app folder must be outside the queue root: the app refuses to start watchers from a folder inside it.
 
@@ -103,7 +103,7 @@ While a change waits:
 What **Accept** does to running watchers:
 
 - It restarts the changed entries that run, with the new entry.
-- It starts new `autostart` entries, and changed entries that never ran.
+- It starts new `autostart` entries, and changed `autostart` entries that never ran.
 - It stops removed entries.
 - A changed entry that stopped on an error, gave up, or waits for a retry starts at once, with its failures forgotten.
 - An entry that you stopped, or that another watcher holds, stays stopped.
@@ -132,7 +132,7 @@ The close button hides the window. The app keeps running in the tray until **Qui
 
 - **Header:** "cq watchers", the queue root, the cq-tray version and the `cq` version (the `cq` library it is built with), **Settings**, and one line about the config.
 - **Banners,** top to bottom: Quit's progress; PAUSE, while the queue root has a `PAUSE` file; a config error; a config change that waits (**Review**); the import report; then the app's errors (the single-instance guard, the status reader, unreadable member records, the toast sender, a folder that does not open, the tray icon, a bad `settings.json`).
-- **Toolbar:** a filter (all, needs attention, owned, sessions) and **Start all auto-start**. "Needs attention" shows the rows whose state is red or amber.
+- **Toolbar:** a filter (all, needs attention, owned, sessions) and **Start all auto-start**. "Needs attention" shows the rows whose state is red or yellow.
 - **Table:** Name, Kind, Owner, State, Heartbeat, Mode, Last exit, Actions. The app's rows come first, then the sessions', then the others', each by name. The order never follows the state, so a row does not move under the pointer. A click on a name opens the [detail panel](#detail-panel). The State cell shows its word in its colour, so the meaning never rests on colour alone; its hover shows the last `cq` line or start error.
 - **Legend:** each state's word in its colour.
 - **Empty and error states:** "Reading the queue root…"; "No watchers config yet." with **Open config folder** and **Import**; "No watchers yet." with a link to [Watchers](WATCHERS.md); "Queue root PATH not found. Run `cq init` or set `CQ_ROOT`."; "No watchers match this filter."
@@ -158,9 +158,9 @@ Each state has one word and one colour. The colours follow cq-top's meanings (ow
 | State | Colour | Meaning |
 | --- | --- | --- |
 | `running` | green | The watcher runs. |
-| `starting` | amber | The app is starting it. |
-| `stopping` | amber | The app is stopping it. |
-| `backoff` | amber | It exited; the app starts it again later. |
+| `starting` | yellow | The app is starting it. |
+| `stopping` | yellow | The app is stopping it. |
+| `backoff` | yellow | It exited; the app starts it again later. |
 | `asleep` | cyan | The name is asleep (`cq sleep`). |
 | `stopped` | grey | Not running, and nothing is wrong: you stopped it, it has not started, `restart` is `never`, or the Windows session ended. For a status-only row: not running, and not yet stale. |
 | `stale` | red | A status-only watcher stopped, with an old heartbeat. |
@@ -170,7 +170,7 @@ Each state has one word and one colour. The colours follow cq-top's meanings (ow
 | `held elsewhere` | red | An owned watcher exited 5: another process holds the name. |
 | PAUSE | red | The queue root has a `PAUSE` file. A banner, not a row state. |
 
-**Theme.** Classic follows the Windows light or dark mode, with cq-top's hues: darker ones on a light window, lighter ones on a dark one. Each state colour is at least 4.5:1 on the window's panel colour. Amber and neon always use their own dark background. In amber, red (`bad`) shows as a filled tag.
+**Theme.** Classic follows the Windows light or dark mode, with cq-top's hues: darker ones on a light window, lighter ones on a dark one. Each state colour is at least 4.5:1 on the window's panel colour, except `stopped` (`dim`): at least 3:1 in amber and neon (4.2:1 in amber). Amber and neon always use their own dark background. In amber, red (`bad`) shows as a filled tag.
 
 ### Buttons
 
@@ -178,18 +178,18 @@ Owned rows have four buttons, in the table and in the detail panel:
 
 - **Start:** start the watcher, without `--takeover`. Off while the change check blocks the entry.
 - **Stop:** stop the watcher, or cancel a pending start (a backoff, `failing`, or a wait for `sleep/<name>`). It works also while the config check fails.
-- **Restart now:** stop the watcher and start it again, or start a waiting one at once with its failures forgotten. Off for a running entry while a waiting change blocks it.
+- **Restart now:** stop the watcher and start it again, or start a waiting one at once with its failures forgotten. It also starts a `held elsewhere` entry, as **Start** does. Off for a running entry while a waiting change blocks it.
 - **Take over:** asks "Stop the other watcher for NAME?" first, then starts with `--takeover` for that one start. No automatic start ever takes over.
 
 A button is off while its action runs.
 
-**Start all auto-start** (toolbar and tray menu) presses **Start** on each stopped `autostart` entry whose **Start** is on, also one that you stopped. It does not start an entry that waits for a retry, is asleep, or is held elsewhere.
+**Start all auto-start** (toolbar and tray menu) presses **Start** on each stopped `autostart` entry whose **Start** is on, also one that you stopped, one in `stopped (error)` and one that `gave up`. It does not start an entry that waits for a retry (`backoff`, `failing`), is asleep, or is held elsewhere.
 
 ## Detail panel
 
 A click on a row opens its detail on the right of the window. **Close** closes it.
 
-- **Fields:** Kind (with `--to-codex` or `--to-agy` for an owned row, else the member record's mode), Owner, State (for `backoff` and `failing`: "next try in 9 min 40 s"), PID, Heartbeat, cq version ("(outdated)" when the watcher runs an older `cq` than the one installed), and the working folder. An owned row also shows its Thread and Resume (Codex) or its Conversation (Antigravity CLI). A status-only row's working folder comes from its member record.
+- **Fields:** Kind (with `--to-codex` or `--to-agy` for an owned row, else the member record's mode), Owner, State (for `backoff` and `failing`: "next try in 9 min 40 s"), PID, Heartbeat, cq version ("(outdated)" when the watcher's `cq` version differs from the `cq` library that cq-tray was built with; so after you upgrade `cq.exe` without rebuilding cq-tray, every watcher shows "(outdated)"), and the working folder. An owned row also shows its Thread and Resume (Codex) or its Conversation (Antigravity CLI). A status-only row's working folder comes from its member record.
 - **Command (read-only):** for an owned row, the command line that the app runs, with **Copy**. It is quoted for PowerShell 7.3 or later. The app itself never runs a shell line.
 - **Buttons:** the owned row's [buttons](#buttons), and **Open log folder**.
 - **A session row** says "Run /cq-start in the session in FOLDER. The app cannot start inbox watchers." when it is stopped or stale, with **Copy folder**. An `other` row says that the app does not start or stop it.
@@ -232,13 +232,13 @@ This is what the app does when an owned watcher exits.
 
 ## Tray icon and menu
 
-**Icon.** The icon shows the worst state of any row. Each level has its own shape, so it never rests on colour alone.
+**Icon.** The icon shows the worst state of any row. Ok, Warn and Bad each have their own shape, so they never rest on colour alone. Quiet is Ok's disc in grey.
 
 | Level | Shape | When |
 | --- | --- | --- |
 | Quiet | grey disc | No rows, every row stopped, or no scan yet |
 | Ok | filled disc, green | Every row that is not stopped runs or sleeps |
-| Warn | ring, amber | A row starts, stops or waits in backoff |
+| Warn | ring, yellow | A row starts, stops or waits in backoff |
 | Bad | disc with a bar, red | A row is red in the [table](#states-and-colours), PAUSE is on, the queue root cannot be read, or the status reader stopped |
 
 The icon colour follows the taskbar's light or dark mode (the Windows mode), not the window's. On a dark taskbar each theme keeps its own colours. On a light taskbar every theme uses classic's light colours. Each icon colour has at least 3:1 contrast on both taskbars.
@@ -248,11 +248,11 @@ The icon colour follows the taskbar's light or dark mode (the Windows mode), not
 **Menu** (right click):
 
 - A heading: "cq watchers · cq-tray VERSION · cq VERSION".
-- Count lines, greyed out: "PAUSE is on", then one line per state, for example "6 running" or "1 failing: worker-a-codex". Red and amber lines name up to 3 rows, then "N more". A row that the app does not own shows its mode, as in "lead (inbox)". The order: running, asleep, red states, amber states, then the rest.
+- Count lines, greyed out: "PAUSE is on", then one line per state, for example "6 running" or "1 failing: worker-a-codex". Red and yellow lines name up to 3 rows, then "N more". A row that the app does not own shows its mode, as in "lead (inbox)". The order: running, asleep, red states, yellow states, then the rest.
 - **Open watcher list.**
 - **Restart failing watchers:** **Restart now** on each owned watcher that is `failing`, `stopped (error)` or `gave up`. Not `held elsewhere`: use **Take over** for that.
 - **Start all auto-start:** as the [toolbar button](#buttons).
-- **Stop all owned watchers:** **Stop** on each owned watcher that runs or waits to start.
+- **Stop all owned watchers:** **Stop** on each owned watcher whose **Stop** is on: one that runs or waits to start, and also one that is asleep or held elsewhere.
 - **Settings:** opens the window on Settings.
 - **Quit (stops owned watchers).**
 

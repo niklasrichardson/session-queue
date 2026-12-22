@@ -375,7 +375,7 @@ mod tray {
 
             let settings = SettingsPanel::new(dir.as_ref().ok());
             if let Some(e) = settings.file_error() {
-                let e = format!("Settings: the defaults are in use ({e}).");
+                let e = format!("Settings: {} ({e}).", settings.in_use());
                 if let Some(s) = &starter {
                     s.sup.note(&e);
                 }
@@ -1062,7 +1062,11 @@ mod tray {
                     view::banner(ui, &look, Role::Bad, e, None);
                 }
                 if let Some(e) = self.settings.file_error() {
-                    let text = format!("Settings: the defaults are in use. {}", list::first_line(e));
+                    let text = format!(
+                        "Settings: {}. {}",
+                        self.settings.in_use(),
+                        list::first_line(e)
+                    );
                     view::banner(ui, &look, Role::Bad, &text, None);
                 }
                 if self.review.is_open() {
