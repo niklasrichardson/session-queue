@@ -35,7 +35,7 @@ The queue root is `CQ_ROOT`, or the per-user default listed in [Setup](SETUP.md#
 | `b` | Show or hide message bodies. They are hidden at start. |
 | `q`, `Esc`, `Ctrl-C` | Quit. |
 
-The header line starts with the program and its version, for example `cq-top 0.6.0`. It comes first, so a narrow terminal cuts the end of the line, not the version. `cq-top --version` (or `-V`) prints the same text and exits with code 0. `cq-top --help` lists the options.
+The header line starts with the program and its version, for example `cq-top 0.7.0`. It comes first, so a narrow terminal cuts the end of the line, not the version. `cq-top --version` (or `-V`) prints the same text and exits with code 0. `cq-top --help` lists the options.
 
 `cq-top` remembers the last screen and theme in a one-line file, such as `overview classic`. The file names the screen, not its number, so a file saved before the screens were reordered still opens the same screen. The file is `cq-top/state` in `%APPDATA%` on Windows, and in `$XDG_CONFIG_HOME` or `~/.config` on other systems. Without a saved choice, `cq-top` starts on Overview with the classic theme. If no config folder is known, nothing is saved.
 
@@ -94,7 +94,7 @@ One row per Claude Code session, Codex thread and Antigravity (Gemini) conversat
 | sub | Subagent transcripts written in the last 10 minutes. `-` for Codex and the Antigravity CLI. |
 | cq, wait, claim | The cq watcher's heartbeat age (`off` without a heartbeat, `STALE` after 90 seconds, `asleep` when its name is asleep, `-` when no watcher runs in the folder), and its queued and claimed messages. |
 | mode | The cq watcher's [mode](#watcher-mode): `inbox`, `codex`, `agy`, `agy-s` for Antigravity session mode, or `mon` for monitor. `-` when it is not known. |
-| last change | The newest of the last commit on the folder's own `HEAD` and the newest file that `git status` lists in that worktree. Sessions in different worktrees of one repo show their own work. |
+| last change | The newest of the last commit on the folder's own `HEAD` and the newest file that `git status` lists in that worktree. Sessions in different worktrees of one repo show their own work. It is checked only when there is a sign of change (see [Background work](#background-work)), so an agent's edit can show up to 5 minutes late after a long run of turns without edits, and an edit by hand in an idle session's folder up to 15 minutes late. |
 | age | Time since the transcript, or a subagent transcript, was last written. |
 
 A narrow terminal drops the least important columns first: mem, sub, claim, mode, last change, est.cost and tokens.
@@ -185,7 +185,15 @@ The rule is `own_owner` and `owners` in `tools/cq-top/src/sessions.rs`. The Code
 ### Background work
 
 - A background thread scans every 3 seconds. A key press never waits for a scan. The first scan reads today's transcripts and takes a few seconds. After that, a scan took 90 to 410 ms on the test computer (12 sessions, 32 cores). Reading the process list takes about 80 ms of that.
-- Another background thread runs `git` at most once every 60 seconds for each folder, with `GIT_OPTIONAL_LOCKS=0` so that `git status` does not write the index.
+- Another background thread fills the last change column. It runs `git` for a folder only when there is a sign of change, and never more than once every 60 seconds per folder. `git status` reads every file in the worktree, so an idle session should not cost a run every minute (before cq-top 0.7.0 it did: tens of thousands of file reads a minute with a few large worktrees listed).
+  - A sign of change is one of these: the folder was never checked; one of the folder's cheap markers changed; or the session was active since the last check and its back-off has passed. The markers are the modification time and size of the folder itself and of the worktree's own `HEAD`, `index` and `logs/HEAD` in its git folder. Reading them walks nothing. They are read at most every 5 seconds. A commit, a checkout, a reset, `git add`, and a new or deleted file directly in the folder change them.
+  - Active means a write to the session's transcript or one of its subagent transcripts (the source of the age column). For a Codex or Antigravity row it means a change to its thread or conversation, the same source as that row's age.
+  - The back-off: while the session is active but checks find no change, the time between checks grows 1, 2, 4, then 5 minutes, and stays at 5. A check that finds a change (a new last change, or a changed marker) sets it back to 1 minute.
+  - Every folder is also checked at least every 15 minutes, active or not.
+  - An edit deep in the tree changes no marker. An agent's edit shows within 1 minute while edits keep coming, and within 5 minutes after a long run of turns without edits. An edit by hand or by another program that writes no transcript, in a folder whose session is idle, shows within 15 minutes.
+  - A folder that no row has listed for 2 minutes is no longer checked.
+  - What this costs, and a Windows setting that makes each walk also write to the disk: [Disk and CPU use](#disk-and-cpu-use).
+  - `git` runs with `GIT_OPTIONAL_LOCKS=0`, so `git status` does not write the index. It does not use `core.fsmonitor` or `core.untrackedCache`: both need `git status` to write the index to help the next run, and `fsmonitor` would leave a background process running in each worktree.
 - If a background thread stops because of a fault (a panic), `cq-top` does not go on with old session data. It leaves the full-screen view, prints the panic message and which thread stopped, and exits with code 70.
 
 ### Privacy
@@ -264,6 +272,53 @@ Nothing else in `cq-top` depends on the mode. Liveness is the heartbeat age in b
 A theme has two parts. Its colours are one palette in `PALETTES` in `src/theme.rs`, in the `cq` library, which cq-tray uses too. Its borders and bar glyphs are one entry in `THEMES` in `tools/cq-top/src/draw.rs`. The two lists have the same order.
 
 One table in `src/theme.rs` (`Kind::role`) gives the colour of each state, for both tools. In `cq-top`, `running` and `live` use the OK colour, `asleep` the info colour, `STALE` and `PAUSED` the bad colour, and an overdue task the warning colour.
+
+## Disk and CPU use
+
+`cq-top` reads; it never writes to the folders it looks at. Most of its disk and CPU use comes from the last change column on the Sessions screen.
+
+- **What a git check reads.** A check runs `git log`, `git rev-parse` and `git status` in the folder. `git status` looks at every file in the worktree. In a large worktree that is tens of thousands of file reads, for example 23,000 to 29,000 file events per run in one measured repo.
+- **How often.** From cq-top 0.7.0, a folder is checked only when there is a sign of change: its session wrote, or one of its cheap markers changed (see [Background work](#background-work)). That is at most once a minute while its session works and checks keep finding changes, backing off to once every 5 minutes while they find none, and every 15 minutes when the session is idle. Between checks, `cq-top` reads only a few file times per folder, at most every 5 seconds. Before 0.7.0 every listed folder was checked every minute, idle or not.
+
+### NTFS last-access updates (Windows)
+
+With NTFS last-access updates on, Windows records when each file was last read. Then every tree walk, by `git status` or any other program, also writes file records to the disk. On one PC with hard disks (a RAID array), cq-top 0.6.0 caused about 1.3 MB/s of such writes, roughly 100 GB a day, with a few large worktrees listed. cq-top 0.7.0 walks much less often, but the setting still affects every program that reads many files.
+
+To check the setting, run in any shell:
+
+```powershell
+fsutil behavior query disablelastaccess
+```
+
+| Value | Meaning |
+| --- | --- |
+| 0 | User managed, updates on |
+| 1 | User managed, updates off |
+| 2 | System managed, updates on |
+| 3 | System managed, updates off |
+
+"System managed" means Windows turns the updates on or off by its own policy. When group policy controls the setting, the system managed values cannot be set and are not shown.
+
+To turn the updates off, run in an administrator shell:
+
+```powershell
+fsutil behavior set disablelastaccess 1
+```
+
+It takes effect at once, with no restart. To turn them back on, use `0` (or `2` to let Windows decide). Programs that rely on last-access times, such as some backup, archiving or storage-tiering tools, then see old times. `cq-top` never changes this setting; it is the user's choice. The values above are from the `fsutil` help text on Windows 11 Pro (build 26300).
+
+### Optional: faster `git status` in your own repos
+
+You can make every `git status` in a repo cheaper, cq-top's checks and your own, by turning on git's file-system monitor and untracked cache in that repo's config:
+
+```powershell
+git config core.fsmonitor true
+git config core.untrackedCache true
+```
+
+`core.fsmonitor=true` uses git's built-in monitor (Windows and macOS, Git 2.37 or later). It starts one background `git fsmonitor--daemon` process per worktree, which keeps running.
+
+`cq-top` never sets these, in your config or with `-c` on its own calls. With `-c` they would not help: `cq-top` runs `git status` with `GIT_OPTIONAL_LOCKS=0`, so git never writes the index, and the index is where git keeps the monitor's token and the untracked cache for the next run. They help only when some other `git` command (yours, or your editor's) writes the index. This is reasoning from how git works; it was not measured.
 
 ## Limits
 

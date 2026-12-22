@@ -15,6 +15,33 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## cq-top git checks on Windows, 21 December 2026
+
+cq-top 0.7.0: the git thread for the last change column runs `git` for a folder only on a sign of change, instead of every 60 seconds (see [Background work](CQ-TOP.md#background-work)). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (576 tests with cq-top, 0 failed, 1 ignored).
+
+- Unit tests in `tools/cq-top/src/sessions.rs`: `git_due` (never within 60 s; then due on session activity once the back-off has passed, on a changed stamp at any time, or after 15 minutes; the stamp is read only as a last resort); `next_backoff` (1, 2, 4, 5, 5 minutes while checks find no change; back to 1 minute on a change); `git_candidates` (folders not asked about for 2 minutes are dropped; oldest check first); a row reports its activity and when it asked.
+- With real git in a temporary repo and linked worktree: cq-top's own check does not change the stamp; an edit and a new file deep in the tree do not change it (known gap, covered by session activity and the 15-minute check); a new file at the top, a commit and a branch switch do; a commit in another worktree does not.
+- Live, 5 minutes, the 0.6.0 build and the new build side by side, read-only, with an empty temporary queue root and the real session list (10 folders; `git status` ran in 8). Each `git` call was counted with a logging `git.exe` placed first on `PATH`. One session (the one testing) was active; the others were idle.
+
+| | 0.6.0 | 0.7.0 |
+| --- | --- | --- |
+| `git` starts | 140 | 43 |
+| `git status` runs, 7 idle git folders | 35 (5 each) | 7 (1 each, at start) |
+| `git status` runs, idle folders after the first minute | 28 | 0 |
+| `git status` runs, the active session's folder | 5 | 6 |
+
+- The active session's folder was still checked about once a minute, so its own edits showed within about a minute. During a 290-second pause in that session (no transcript writes), the new build did not check it.
+- The `fsutil behavior` values in [Disk and CPU use](CQ-TOP.md#disk-and-cpu-use) were read from `fsutil behavior set disablelastaccess /?` on Windows 11 Pro build 26300. `fsutil behavior query disablelastaccess` printed `1 (User Managed, Last Access Time Updates DISABLED)`. The `set` command was not run.
+- Live test by the owner with ProcMon, on the final build (commit `afec810`, 15-minute fallback and back-off), against the real queue root, 12 sessions listed, most idle. Filter: Process Name is `git.exe` and Path begins with the `photo-tools-design` worktrees folder (2 idle sessions listed there).
+  - 0.6.0 for 5 minutes: 540,770 events. 0.7.0 for 5 minutes, from 1 minute after start: 0 events. Pass (target: at least 90% fewer). The capture was checked afterwards: one `git status` by hand in one of those worktrees gave 27,879 events.
+  - A second 0.6.0 run, which by mistake took the place of the first 0.7.0 run, gave 285,590 events. The baseline varies a lot, probably with other programs' `git` runs in the same folders.
+  - Later, the same capture had 57,162 events in total, about 29,000 more than the check by hand. This fits one 15-minute check of those worktrees, but the cause was not confirmed.
+- Delay checks, live with 0.7.0:
+  - A commit on a new branch (a session that was recent, not idle) showed in last change within about 1 minute. Pass.
+  - A new untracked file two folders deep, made by a working session, showed within about 1.5 minutes. Pass (target: 5 minutes).
+  - An edit by hand in the same recent folder as the commit check showed within about 2 minutes. The branch switch back from the commit check may have changed a marker first, so this does not test the 15-minute idle case.
+- Not checked live: an edit by hand in an idle folder, which should show within 15 minutes by design.
+
 ## Tray app main window on Windows, 17 December 2026
 
 Tray app phase 1, slice S9 (issue [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). The main window: `tools/cq-tray/src/list.rs` (its rules, pure), `ui/list.rs` (drawing), `main.rs`, and the colour resolution in `cq::theme`. Checked on Windows 11 with the four repo checks, plus `cargo clippy` and `cargo test` for `-p cq-tray`. No test opens the window.
