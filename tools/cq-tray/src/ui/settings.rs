@@ -1,7 +1,7 @@
 //! The Settings panel (wireframe 5), from the window's **Settings** and the
 //! tray menu: **Start at Windows logon**, the toast switches and the stale
 //! seconds, the theme, **Send test notification**, and the config file
-//! with **Review** and **Open folder**. The rules are in
+//! with **Review**, **Open folder** and **Import**. The rules are in
 //! `cq_tray::settings`; the Run value is written in `registry.rs`.
 //!
 //! Each change is saved to `settings.json` at once; the app picks it up
@@ -27,6 +27,8 @@ pub enum Act {
     Review,
     /// **Open folder**: the config folder in Explorer.
     OpenFolder,
+    /// **Import** the script's `watchers.json` from the queue root.
+    Import,
 }
 
 pub struct SettingsPanel {
@@ -223,6 +225,21 @@ impl SettingsPanel {
                     .clicked()
                 {
                     act = Some(Act::OpenFolder);
+                }
+                let hover = match review.import_from() {
+                    Some(p) => format!(
+                        "Read start-watchers.ps1's config, {}, once, and write it as watchers.json here. If watchers.json is there, you are asked first and the old file is kept. Nothing starts until you accept it.",
+                        p.display()
+                    ),
+                    None => String::new(),
+                };
+                if ui
+                    .add_enabled(review.can_import(), egui::Button::new("Import"))
+                    .on_hover_text(hover)
+                    .on_disabled_hover_text("Import needs the queue root and the app folder.")
+                    .clicked()
+                {
+                    act = Some(Act::Import);
                 }
             });
             if let Some(p) = &self.path {

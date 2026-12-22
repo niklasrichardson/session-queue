@@ -3,6 +3,8 @@
 //! cell words, colour roles, empty states) are in `cq_tray::list`; this
 //! only draws them. The detail panel is in `detail.rs`.
 
+use std::path::Path;
+
 use cq::theme::{Ink, Palette, Rgb, Role};
 use cq_tray::list::{self, Empty, Filter, Shown};
 use cq_tray::model::Owner;
@@ -146,21 +148,58 @@ pub fn toolbar(ui: &mut egui::Ui, filter: &mut Filter, start_all: bool) -> bool 
     clicked
 }
 
-/// The list area's state in place of the table. True if **Open config
-/// folder** was clicked.
-pub fn empty(ui: &mut egui::Ui, look: &Look, empty: &Empty) -> bool {
-    let mut open = false;
+/// A button of the "no config" state.
+pub enum NoConfigAct {
+    /// **Open config folder**.
+    OpenFolder,
+    /// **Import** the script's `watchers.json` from the queue root.
+    Import,
+}
+
+/// "No watchers config yet", with **Open config folder** and **Import**.
+/// `import_from` is the script's config, if there is a queue root and an
+/// app folder.
+pub fn no_config(ui: &mut egui::Ui, import_from: Option<&Path>) -> Option<NoConfigAct> {
+    let mut act = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(Empty::NoConfig.text());
+        if ui.button("Open config folder").clicked() {
+            act = Some(NoConfigAct::OpenFolder);
+        }
+        let hover = match import_from {
+            Some(p) => format!(
+                "Read start-watchers.ps1's config, {}, once, and write it as this app's watchers.json. Nothing starts until you accept it.",
+                p.display()
+            ),
+            None => String::new(),
+        };
+        if ui
+            .add_enabled(import_from.is_some(), egui::Button::new("Import"))
+            .on_hover_text(hover)
+            .on_disabled_hover_text("Import needs the queue root and the app folder.")
+            .clicked()
+        {
+            act = Some(NoConfigAct::Import);
+        }
+    });
+    act
+}
+
+/// The list area's state in place of the table, with the "no config"
+/// state's buttons. See `no_config`.
+pub fn empty(
+    ui: &mut egui::Ui,
+    look: &Look,
+    empty: &Empty,
+    import_from: Option<&Path>,
+) -> Option<NoConfigAct> {
+    let mut act = None;
     ui.add_space(8.0);
     match empty {
         Empty::Error(e) => {
             ui.label(look.text(e, Role::Bad));
         }
-        Empty::NoConfig => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(empty.text());
-                open = ui.button("Open config folder").clicked();
-            });
-        }
+        Empty::NoConfig => act = no_config(ui, import_from),
         Empty::NoRows => {
             ui.horizontal_wrapped(|ui| {
                 ui.label(empty.text());
@@ -171,7 +210,7 @@ pub fn empty(ui: &mut egui::Ui, look: &Look, empty: &Empty) -> bool {
             ui.label(look.text(empty.text(), Role::Dim));
         }
     }
-    open
+    act
 }
 
 /// The table: Name, Kind, Owner, State, Heartbeat, Mode, Last exit,

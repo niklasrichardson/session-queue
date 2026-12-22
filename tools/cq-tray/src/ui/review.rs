@@ -1,7 +1,10 @@
 //! The config line, the config error and "config changed" banners, and
 //! the minimal Review panel with **Accept** and **Revert**. The logic is in
 //! `cq_tray::check`; this only shows it. Settings opens the panel too.
+//! **Import** (from Settings and the "no config" state) is here as well:
+//! it writes `watchers.json`, which this check then shows.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 
@@ -9,6 +12,7 @@ use cq::theme::Role;
 use cq_tray::appdir::AppDir;
 use cq_tray::check::{self, Change, Check, LineKind, Stamp};
 use cq_tray::config::Config;
+use cq_tray::import::{self, Outcome};
 use cq_tray::list;
 use eframe::egui;
 
@@ -46,13 +50,20 @@ pub struct Review {
     /// The config that the last **Accept** made the accepted copy, until
     /// the app takes it.
     accepted: Option<Option<Config>>,
+    /// `start-watchers.ps1`'s config in the queue root, for **Import**;
+    /// `None` without a queue root.
+    import_from: Option<PathBuf>,
+    /// **Import** found a `watchers.json` and waits for the owner to
+    /// confirm that it may replace it.
+    import_confirm: bool,
 }
 
 impl Review {
     /// Start the loader thread for `dir`, and ask for the first check. The
     /// config is read on that thread, so a slow or missing drive never
     /// blocks the window. `wake` wakes the window when a check is ready.
-    pub fn new(dir: Result<AppDir, String>, wake: WakeFn) -> Self {
+    /// `import_from` is the script's config that **Import** reads.
+    pub fn new(dir: Result<AppDir, String>, import_from: Option<PathBuf>, wake: WakeFn) -> Self {
         let mut review = Self {
             dir,
             check: None,
@@ -63,6 +74,8 @@ impl Review {
             asked: 0,
             want: 0,
             accepted: None,
+            import_from,
+            import_confirm: false,
         };
         match &review.dir {
             Ok(dir) => match Loader::spawn(dir.clone(), wake) {
@@ -252,6 +265,68 @@ impl Review {
         }
     }
 
+    /// **Import** can run: there is an app folder and a queue root.
+    pub fn can_import(&self) -> bool {
+        self.dir.is_ok() && self.import_from.is_some()
+    }
+
+    /// The script's config that **Import** reads.
+    pub fn import_from(&self) -> Option<&Path> {
+        self.import_from.as_deref()
+    }
+
+    /// **Import**: write the script's config as `watchers.json`. If that
+    /// file is there, ask first, unless `replace` (the owner confirmed).
+    /// Small files, read and written on the window's thread: the owner
+    /// pressed a button and waits for the result.
+    pub fn import(&mut self, replace: bool) {
+        let (Ok(dir), Some(from)) = (&self.dir, &self.import_from) else {
+            return;
+        };
+        self.import_confirm = false;
+        let stamp = cq::timefmt::id_stamp(cq::timefmt::now());
+        self.outcome = Some(match import::import(from, dir, replace, &stamp) {
+            Ok(Outcome::Exists) => {
+                self.import_confirm = true;
+                return;
+            }
+            Ok(Outcome::Written { imported, kept }) => {
+                Ok(imported_text(from, &imported, kept.as_deref()))
+            }
+            Err(e) => Err(format!("Import failed: {e}")),
+        });
+        self.recheck();
+    }
+
+    /// The question while **Import** waits for a confirm, with **Replace**
+    /// and **Cancel**.
+    pub fn import_question(&mut self, ui: &mut egui::Ui, look: &Look) {
+        if !self.import_confirm {
+            return;
+        }
+        let mut answer = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(look.text(
+                    "Replace the current watchers.json with the imported one? \
+                     The current file is kept as watchers.before-import-TIME.json.",
+                    Role::Warn,
+                ));
+                if ui.button("Replace").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        match answer {
+            Some(true) => self.import(true),
+            Some(false) => self.import_confirm = false,
+            None => {}
+        }
+    }
+
     /// Open the Review panel, as its banner's **Review** does.
     pub fn open_review(&mut self) {
         // The file may have changed since the last check: the panel says
@@ -345,6 +420,30 @@ impl Review {
     }
 }
 
+/// What **Import** did, for the window: what it wrote, what the owner
+/// must fill in, and its notes.
+fn imported_text(from: &Path, imported: &import::Imported, kept: Option<&Path>) -> String {
+    let mut text = match imported.watchers {
+        1 => format!("Imported 1 watcher from {}.", from.display()),
+        n => format!("Imported {n} watchers from {}.", from.display()),
+    };
+    if let Some(kept) = kept {
+        text.push_str(&format!(" The old watchers.json is in {}.", kept.display()));
+    }
+    if imported.to_fill.is_empty() {
+        text.push_str(" Review it, then accept it: nothing starts before that.");
+    } else {
+        text.push_str(&format!(
+            " Fill in these empty fields in watchers.json: {}. Until then the config check fails, so it cannot be accepted and nothing starts.",
+            imported.to_fill.join(", ")
+        ));
+    }
+    for note in &imported.notes {
+        text.push_str(&format!("\nNote: {note}"));
+    }
+    text
+}
+
 /// A button the owner pressed in the panel.
 enum Action {
     /// Accept the change as it was shown.
@@ -426,6 +525,8 @@ mod tests {
             asked: 0,
             want: 0,
             accepted: None,
+            import_from: None,
+            import_confirm: false,
         };
         review.open_review();
         assert!(review.is_open());
@@ -440,6 +541,77 @@ mod tests {
         );
         review.open_review();
         assert!(review.is_open(), "Review opens it again");
+    }
+
+    /// A Review on a temporary app folder, with no loader thread.
+    fn review_at(app: AppDir, import_from: PathBuf) -> Review {
+        Review {
+            dir: Ok(app),
+            check: None,
+            open: false,
+            outcome: None,
+            asks: None,
+            checks: None,
+            asked: 0,
+            want: 0,
+            accepted: None,
+            import_from: Some(import_from),
+            import_confirm: false,
+        }
+    }
+
+    #[test]
+    fn import_asks_before_it_replaces_watchers_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppDir::at(dir.path().join("app"));
+        let from = dir.path().join("watchers.json");
+        fs::write(&from, r#"{"cq": "cq", "watchers": []}"#).unwrap();
+        let mut review = review_at(app.clone(), from);
+        assert!(review.can_import());
+
+        review.import(false);
+        assert!(!review.import_confirm);
+        let Some(Ok(text)) = &review.outcome else {
+            panic!("{:?}", review.outcome);
+        };
+        assert!(text.starts_with("Imported 0 watchers from "), "{text}");
+        assert!(
+            text.contains("Fill in these empty fields in watchers.json: cq."),
+            "{text}"
+        );
+        assert!(text.contains("\nNote: cq: left empty;"), "{text}");
+        let first = fs::read(app.watchers()).unwrap();
+
+        // A second Import finds the file and asks; nothing is written.
+        fs::write(app.watchers(), "edited").unwrap();
+        review.import(false);
+        assert!(review.import_confirm);
+        assert_eq!(fs::read(app.watchers()).unwrap(), b"edited");
+
+        // The owner confirms: the edited file is kept.
+        review.import(true);
+        assert!(!review.import_confirm);
+        assert_eq!(fs::read(app.watchers()).unwrap(), first);
+        let Some(Ok(text)) = &review.outcome else {
+            panic!("{:?}", review.outcome);
+        };
+        assert!(text.contains("The old watchers.json is in "), "{text}");
+    }
+
+    #[test]
+    fn a_failed_import_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppDir::at(dir.path().join("app"));
+        let mut review = review_at(app.clone(), dir.path().join("missing.json"));
+        review.import(false);
+        let Some(Err(e)) = &review.outcome else {
+            panic!("{:?}", review.outcome);
+        };
+        assert!(
+            e.starts_with("Import failed: no watchers.json to import: "),
+            "{e}"
+        );
+        assert!(!app.watchers().exists());
     }
 
     #[test]

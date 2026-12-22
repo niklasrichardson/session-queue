@@ -1,7 +1,8 @@
 //! The app folder: where cq-tray keeps its files.
 //!
 //! `%APPDATA%\cq-tray` holds `watchers.json`, `accepted.json`,
-//! `watchers.rejected-*.json` and `settings.json`; `%LOCALAPPDATA%\cq-tray`
+//! `watchers.rejected-*.json`, `watchers.before-import-*.json` and
+//! `settings.json`; `%LOCALAPPDATA%\cq-tray`
 //! holds the log. `CQ_TRAY_DIR` replaces both with one folder, for tests
 //! and live checks on a test root.
 //! It is never inside the queue root: the config names programs to run, and
@@ -88,6 +89,13 @@ impl AppDir {
     /// edit is never lost: `watchers.rejected-STAMP.json`, one per revert.
     pub fn rejected(&self, stamp: &str) -> PathBuf {
         self.config.join(format!("watchers.rejected-{stamp}.json"))
+    }
+
+    /// Where **Import** keeps the `watchers.json` that it replaced, if the
+    /// owner confirmed: `watchers.before-import-STAMP.json`.
+    pub fn before_import(&self, stamp: &str) -> PathBuf {
+        self.config
+            .join(format!("watchers.before-import-{stamp}.json"))
     }
 
     /// The app's own settings.

@@ -99,7 +99,7 @@ mod tray {
     use crate::session;
     use crate::toast;
     use crate::ui::detail::{self as detail_view, Act, Detail};
-    use crate::ui::list::{self as view, Clicked, Look, Press};
+    use crate::ui::list::{self as view, Clicked, Look, NoConfigAct, Press};
     use crate::ui::review::Review;
     use crate::ui::settings::{self as settings_view, SettingsPanel};
     use crate::ui::tray::{Enabled, Pick, Tray};
@@ -109,6 +109,7 @@ mod tray {
     use cq::theme::Role;
     use cq_tray::appdir::AppDir;
     use cq_tray::detail;
+    use cq_tray::import;
     use cq_tray::list::{self, Filter};
     use cq_tray::model::{self, Files, Listing, Model};
     use cq_tray::notify::{self, Notifier};
@@ -380,7 +381,12 @@ mod tray {
                 }
             }
             let wake_ctx = ctx.clone();
-            let review = Review::new(dir, Arc::new(move || wake_ctx.request_repaint()));
+            let import_from = root.as_ref().ok().map(|r| import::source(r.path()));
+            let review = Review::new(
+                dir,
+                import_from,
+                Arc::new(move || wake_ctx.request_repaint()),
+            );
             let scan_names = Arc::new(Mutex::new(Vec::new()));
             let scan: ScanFn = match root {
                 Ok(root) => {
@@ -957,7 +963,7 @@ mod tray {
             let mut clicked: Option<Clicked> = None;
             let mut confirmed: Option<bool> = None;
             let mut start_all = false;
-            let mut open_folder = false;
+            let mut no_config: Option<NoConfigAct> = None;
             let mut act: Option<Act> = None;
             let mut open_settings = false;
             let mut settings_act = None;
@@ -1031,6 +1037,7 @@ mod tray {
                 }
                 self.review.error_banner(ui, &look);
                 self.review.change_banner(ui, &look);
+                self.review.import_question(ui, &look);
                 for e in &self.errors {
                     view::banner(ui, &look, Role::Bad, list::first_line(e), None);
                 }
@@ -1104,14 +1111,16 @@ mod tray {
                     Some(Ok(listing)) => list::shown(&listing.rows, self.filter, |n| owned.state(n)),
                     _ => Vec::new(),
                 };
+                let import_from = self
+                    .review
+                    .can_import()
+                    .then(|| self.review.import_from())
+                    .flatten();
                 match list::empty(self.rows.as_ref(), self.review.no_config(), shown.len()) {
-                    Some(empty) => open_folder = view::empty(ui, &look, &empty),
+                    Some(empty) => no_config = view::empty(ui, &look, &empty, import_from),
                     None => {
                         if self.review.no_config() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(list::Empty::NoConfig.text());
-                                open_folder = ui.button("Open config folder").clicked();
-                            });
+                            no_config = view::no_config(ui, import_from);
                         }
                         clicked = view::table(
                             ui,
@@ -1134,8 +1143,10 @@ mod tray {
             if start_all {
                 self.start_all(now);
             }
-            if open_folder {
-                self.open_config_folder(&ui.ctx().clone());
+            match no_config {
+                Some(NoConfigAct::OpenFolder) => self.open_config_folder(&ui.ctx().clone()),
+                Some(NoConfigAct::Import) => self.review.import(false),
+                None => {}
             }
             if open_settings {
                 self.review.close();
@@ -1145,6 +1156,7 @@ mod tray {
                 Some(settings_view::Act::TestToast) => self.show_toast(),
                 Some(settings_view::Act::Review) => self.review.open_review(),
                 Some(settings_view::Act::OpenFolder) => self.open_config_folder(&ui.ctx().clone()),
+                Some(settings_view::Act::Import) => self.review.import(false),
                 None => {}
             }
             match clicked {

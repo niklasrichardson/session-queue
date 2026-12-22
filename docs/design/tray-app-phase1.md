@@ -193,6 +193,13 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 ### S14a (only if Q3 is yes). Import
 
 - **Import** reads the script's `watchers.json` from the queue root once. It maps `enabled` to `autostart`, skips broker entries with a note, and leaves a missing, relative or `PATH` `cq` or `bin` empty for the owner to fill in. The result goes through the change check. Tests on temporary folders.
+- As built (22 Dec 2026): `src/import.rs` (pure) and the **Import** button in Settings (beside **Review** and **Open folder**) and in the "no config" state; the wireframes do not place it. Choices the plan leaves open:
+  - It reads only `watchers.json` in the app's queue root, not `-Config` or `CQ_WATCHERS`.
+  - An empty path is written as `""`, so the owner sees where to fill it in. The window lists the fields to fill in and says the config check fails, so nothing can be accepted, until they are. An absolute path is kept as it is, even if it does not exist; the config check then reports it.
+  - An `agy` entry gets `"cwd": ""` to fill in, because version 2 requires `cwd` for `agy` (Q6) and the script has none. `enabled` is written as `autostart` in every entry, also when it was left out (true). `restart` and `codex_resume` are left out (their defaults).
+  - Unknown fields, and broker fields without `"broker": true`, are dropped with a note. A disabled broker entry is skipped too. `name`, `mode`, `id` and `prompt` are copied as they are; the config check then checks them, including a name used twice (the script allows that for a disabled entry).
+  - Errors that stop the import, each one line: a missing file, bad JSON, not an object, `watchers` missing or not a list, an entry that is not an object, `enabled` that is not true or false, and a file with `version` (already version 2).
+  - An existing `watchers.json` is replaced only after **Replace** in a confirm; the old file is kept as `watchers.before-import-YYYYMMDDTHHMMSSZ.json` (UTC; `-2` and so on for a second import in one second). Import reads and writes on the window's thread, like **Accept** and **Revert**.
 
 ### S14. Docs and version
 
