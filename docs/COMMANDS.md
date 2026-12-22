@@ -411,7 +411,7 @@ CQ_ROOT/
   locks.log.old              the previous log, once it passed 1 MiB
 ```
 
-`cq` and `cq-top` read only the files and folders listed above. They ignore any other file or folder in the root, so your own files, such as `SESSION-RULES.md` and `watchers.json`, can live there.
+`cq`, `cq-top` and [cq-tray](TRAY.md) read only the files and folders listed above. They ignore any other file or folder in the root, so your own files, such as `SESSION-RULES.md` and `watchers.json`, can live there. cq-tray's **Import** reads `watchers.json` once, when you press it. cq-tray writes nothing in the root.
 
 The control files (`coordinators`, `idle-alerts`, `sleep/`, `PAUSE` and `config.toml`) are cooperative. `cq` does not authenticate who writes them: any process with write access to the root can edit them, so trust them as much as a message. Sessions without a sandbox run as the same OS user and can all edit them. An OS or agent sandbox, such as Antigravity broker and session mode, still applies. See the [safety model](OVERVIEW.md#safety-model).
 

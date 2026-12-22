@@ -16,8 +16,20 @@ This is a personal project, so replies are best effort. The reply comes in the p
 
 ## Scope
 
-In scope: the `cq` and `cq-top` binaries, how they read and write the queue folder, message validation, and the watcher's inbox and Codex wake paths.
+In scope: the `cq`, `cq-top` and `cq-tray` binaries, how they read and write the queue folder, message validation, and the watcher's inbox and Codex wake paths.
 
 Out of scope: what an agent does with a message it receives. `cq` treats every message as data, and each session's own rules and permissions decide what it may do. See the [safety model](docs/OVERVIEW.md#safety-model). To limit what an unattended Claude Code session can run, use the [recommended permission rules](docs/agents/CLAUDE-SNIPPETS.md#6-permissions): they deny `cq dispatch` and the options that name an executable to run (`--codex-bin` and `--agy-bin`). They are a guard rail, not a boundary.
 
 Not a boundary: the control files in the queue root (`coordinators`, `idle-alerts`, `sleep/`, `PAUSE` and `config.toml`). `cq` does not authenticate who writes them. Any process with write access to the root can edit them, so they have the same trust level as a message. Sessions without a sandbox run as the same OS user, so each of them can edit these files. An OS or agent sandbox still applies: for example, Antigravity broker and session mode keep their turns from writing the root or `config.toml`. A process with write access that edits these files is not a vulnerability in `cq`.
+
+## cq-tray
+
+[cq-tray](docs/TRAY.md) starts programs. Its config, `watchers.json`, names the `cq`, `codex` and `agy` executables that it runs, also at every logon if **Start at Windows logon** is on. Anyone who can write that file can run code as you.
+
+- The config lives in `%APPDATA%\cq-tray`, not in the queue root, because the queue root is not a boundary. The app refuses an app folder inside the queue root.
+- Paths must be absolute and on a local drive. The app always passes `--codex-bin` or `--agy-bin`, so `cq` never looks one up on `PATH`. Nothing runs through a shell, and the app never takes a prompt, path or ID from a queue message.
+- **The change check is a guard rail, not a boundary.** The app starts watchers only from the copy that you last accepted, `accepted.json`, and shows a changed path before you accept it. Any process of your user can write both files, so the check catches mistakes and careless agents, not a determined local process. Keep agent workspaces and sandbox write grants away from the app folder.
+- **Import** reads `watchers.json` from the queue root, so it trusts none of its paths: a relative or `PATH` path is left empty for you to fill in, and the result waits for **Accept**.
+- The app writes only under `HKEY_CURRENT_USER`: the Run value `cq-tray` and the toast key `Software\Classes\AppUserModelId\cq.Tray`. It needs no admin rights. [How to remove them](docs/TRAY.md#remove-what-cq-tray-writes).
+
+A process of your own user that edits the app folder is not a vulnerability in cq-tray.

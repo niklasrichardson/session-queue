@@ -207,6 +207,7 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 
 - `tools/cq-tray/README.md`; a new `docs/TRAY.md` (config, states, the exit table, `CQ_TRAY_DIR`, and how to remove the Run value and the `AppUserModelId` key); links from `docs/WATCHERS.md` and `docs/SETUP.md`; `SECURITY.md` (the config runs programs); `docs/DESIGN.md`; `docs/TESTING.md`; the status line in `tray-app.md`. If Q2 is (a): the grey PAUSE icon in `tray-app.md` ("PAUSE" bullet) and the wireframe legend.
 - cq-tray version 0.1.0. A tag and release wait for the owner's OK.
+- As built (22 Dec 2026): `docs/TRAY.md` describes the app as built, and `tools/cq-tray/README.md` is now short (build, run, `CQ_TRAY_DIR`). The version shows in the window's header and the tray menu's heading. TESTING.md has entries for S10 to S13; none of them is checked live yet.
 
 ## 3. Risks
 

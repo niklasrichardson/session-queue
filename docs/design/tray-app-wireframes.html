@@ -6,7 +6,7 @@
 <title>cq tray app wireframes</title>
 <meta name="claude:search" content="Low-fidelity wireframes for a desktop tray app that starts, watches and restarts cq queue watchers. Shows the tray menu, the watcher list window, a watcher detail with recent exits, an add and edit form, settings and desktop notifications. Grey boxes with labels, like a UX sketch sheet.">
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#15171b);--ink:light-dark(#15171b,#e8e9ec);--mute:light-dark(#5c6170,#a2a7b3);--line:light-dark(#9aa0ac,#5a606c);--box:light-dark(#f2f3f5,#1f2228);--fill:light-dark(#e3e5e9,#2b2f36);--ok:light-dark(#1d7a3a,#5fcf83);--warn:light-dark(#a35a00,#f0a54a);--bad:light-dark(#b3261e,#ff7b72);--note:light-dark(#0b4f8a,#8fc3ff)}
+:root{color-scheme:light dark;--bg:light-dark(#fff,#15171b);--ink:light-dark(#15171b,#e8e9ec);--mute:light-dark(#5c6170,#a2a7b3);--line:light-dark(#9aa0ac,#5a606c);--box:light-dark(#f2f3f5,#1f2228);--fill:light-dark(#e3e5e9,#2b2f36);--ok:light-dark(#1d7a3a,#5fcf83);--warn:light-dark(#a35a00,#f0a54a);--bad:light-dark(#b3261e,#ff7b72);--info:light-dark(#0b6e79,#5fd0dc);--note:light-dark(#0b4f8a,#8fc3ff)}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,"Segoe UI",sans-serif;overflow-x:clip}
@@ -27,7 +27,7 @@ nav a{color:var(--note)}
 .btn{display:inline-block;border:1.5px solid var(--line);border-radius:4px;padding:3px 10px;font-size:13px;background:var(--box);white-space:nowrap}
 .btn.p{border-color:var(--ink);font-weight:600}
 .tag{display:inline-block;border-radius:10px;padding:0 8px;font-size:12px;border:1.5px solid currentColor;white-space:nowrap}
-.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.mute{color:var(--mute)}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.info{color:var(--info)}.mute{color:var(--mute)}
 code,.mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}
 table{border-collapse:collapse;width:100%;font-size:13.5px}
 th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--fill);vertical-align:top}
@@ -70,7 +70,7 @@ label{display:block;font-size:13px;color:var(--mute);margin:10px 0 3px}
 <hr>
 <div><span>6 running</span><span class="tag ok">ok</span></div>
 <div><span>1 failing: worker-a-codex</span><span class="tag bad">!</span></div>
-<div><span>1 stale: lead (inbox)</span><span class="tag warn">?</span></div>
+<div><span>1 stale: lead (inbox)</span><span class="tag bad">!</span></div>
 <hr>
 <div>Open watcher list</div>
 <div>Restart failing watchers</div>
@@ -82,9 +82,9 @@ label{display:block;font-size:13px;color:var(--mute);margin:10px 0 3px}
 </div>
 <div>
 <div class="tray"><span class="dot" style="background:var(--ok)"></span> green: all running or asleep</div>
-<div class="tray"><span class="dot" style="background:var(--warn)"></span> amber: stale, backoff or not taken</div>
-<div class="tray"><span class="dot" style="background:var(--bad)"></span> red: failing, needs review, held elsewhere</div>
-<div class="tray"><span class="dot" style="background:var(--fill)"></span> grey: PAUSE exists in the queue root</div>
+<div class="tray"><span class="dot" style="background:var(--warn)"></span> amber: starting, stopping or backoff</div>
+<div class="tray"><span class="dot" style="background:var(--bad)"></span> red: failing, stale, needs review, held elsewhere, or PAUSE exists in the queue root</div>
+<div class="tray"><span class="dot" style="background:var(--fill)"></span> grey: nothing runs (no watchers, or all stopped)</div>
 </div>
 </div>
 <p class="note">Quit stops owned watchers only if open question 3 is answered "stop". Supervised inbox watchers are never touched.</p>
@@ -95,7 +95,7 @@ label{display:block;font-size:13px;color:var(--mute);margin:10px 0 3px}
 <div class="frame">
 <div class="win">
 <div class="bar"><span>cq watchers</span><span>root: %LOCALAPPDATA%\cq</span></div>
-<div class="banner"><span><b>PAUSE</b> is off.</span><span class="mute">Shown as a grey banner when the queue root has a PAUSE file.</span></div>
+<div class="banner"><span><b>PAUSE</b> is off.</span><span class="mute">Shown as a red banner when the queue root has a PAUSE file.</span></div>
 <div class="pad">
 <div class="row" style="justify-content:space-between;margin-bottom:8px"><span class="btn p">+ Add watcher</span><span class="row" style="gap:6px"><span class="btn">Filter: all</span><span class="btn">Restart outdated</span></span></div>
 <div class="scroll">
@@ -104,10 +104,10 @@ label{display:block;font-size:13px;color:var(--mute);margin:10px 0 3px}
 <tbody id="rows"></tbody>
 </table>
 </div>
-<div class="legend"><span class="tag ok">running</span><span class="tag mute">asleep</span><span class="tag warn">backoff</span><span class="tag warn">stale</span><span class="tag bad">failing</span><span class="tag bad">needs review</span><span class="tag bad">held elsewhere</span></div>
+<div class="legend"><span class="tag ok">running</span><span class="tag info">asleep</span><span class="tag warn">backoff</span><span class="tag mute">stopped</span><span class="tag bad">stale</span><span class="tag bad">failing</span><span class="tag bad">needs review</span><span class="tag bad">held elsewhere</span></div>
 </div>
 </div>
-<p class="note">Heartbeat is the age of <code>heartbeat/NAME</code>. Stale means over 90 s and the process is gone, as <code>cq status</code> rules. Click a row for the detail.</p>
+<p class="note">Heartbeat is the age of <code>heartbeat/NAME</code>. Stale means over 90 s and the process is gone, as <code>cq status</code> rules. Click a row for the detail. The colours follow cq-top: stale and PAUSE red, asleep cyan (phase 1 decision Q2 (a), 16 Dec 2026).</p>
 </div>
 
 <h2 id="detail">3. Watcher detail</h2>
@@ -227,9 +227,9 @@ const R=[
 ["worker-a-codex","Codex","app","failing","bad","6 min","codex","9, 14:02","Restart · Stop · Detail"],
 ["worker-b-agy","Antigravity CLI","app","running","ok","12 s","agy","none","Restart · Stop"],
 ["worker-c-agy","Antigravity broker","app","needs review","bad","40 min","agy","11, 13:20","Detail"],
-["worker-e-codex","Codex","app","asleep","mute","n/a","codex","7, 08:00","Starts again after cq wake"],
+["worker-e-codex","Codex","app","asleep","info","n/a","codex","7, 08:00","Starts again after cq wake"],
 ["review-codex","Codex","app","held elsewhere","bad","8 s","codex","5, 10:03","Take over"],
-["lead","Claude Code","session","stale","warn","4 min","inbox","none logged","Run /cq-start in that session"],
+["lead","Claude Code","session","stale","bad","4 min","inbox","none logged","Run /cq-start in that session"],
 ["worker-d","Claude Code","session","running","ok","21 s","inbox","none","none (status only)"],
 ["gemini-app","Antigravity session","session","running","ok","9 s","agy-session","none","none (status only)"]
 ];

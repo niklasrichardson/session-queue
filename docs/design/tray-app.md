@@ -1,6 +1,6 @@
 # Tray app for cq watchers (design draft)
 
-Status: draft for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 11 Dec 2026, against cq 1.18.2. Phase 0 is built (see "Phase 0 spike result"); later phases are not. Wireframes: [`tray-app-wireframes.html`](tray-app-wireframes.html).
+Status: draft for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 11 Dec 2026, against cq 1.18.2. Phase 0 is built (see "Phase 0 spike result"). Phase 1 is built on `feat/tray-app` as cq-tray 0.1.0 (22 Dec 2026), not released; most of it is not yet checked live. How it works as built: [`TRAY.md`](../TRAY.md); the plan: [`tray-app-phase1.md`](tray-app-phase1.md). Phases 2 and 3 are not built. Wireframes: [`tray-app-wireframes.html`](tray-app-wireframes.html).
 
 ## Problem
 
@@ -84,7 +84,7 @@ Extend the existing `watchers.json` format from [WATCHERS.md](../WATCHERS.md), i
 
 - **Backoff.** 5 s, 30 s, 2 min, 10 min, then every 30 min. Reset after 10 min of running. After 3 failures in a row, state `failing` and one notification.
 - **cq sleep.** Exit 7 is not a failure. The app watches `sleep/<name>` and starts the watcher again after `cq wake`.
-- **PAUSE.** Watchers keep running and announce nothing. The app changes nothing, shows a PAUSE banner and a grey tray icon.
+- **PAUSE.** Watchers keep running and announce nothing. The app changes nothing, and shows a red PAUSE banner and the red `bad` tray icon, as cq-top shows `PAUSED` in red (phase 1 decision Q2 (a), 16 Dec 2026; this replaces the grey icon of the first draft).
 - **PC sleep.** After a resume, heartbeats are old for up to 30 s. The app waits 90 s after the resume event before it calls anything stale.
 - **Upgrade.** When `cq status` reports `outdated`, the app offers "Restart outdated". It never replaces `cq.exe`.
 
