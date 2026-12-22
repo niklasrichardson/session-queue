@@ -17,6 +17,7 @@
 //! existing `watchers.json` is replaced only when the owner confirms, and
 //! then kept as `watchers.before-import-YYYYMMDDTHHMMSSZ.json`.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -144,6 +145,11 @@ fn decode(bytes: &[u8]) -> Result<String, String> {
     match bytes {
         [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
         [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        // A NUL is valid UTF-8 but never in a JSON file: this is UTF-16
+        // without a byte order mark.
+        _ if bytes.iter().take(16).any(|&b| b == 0) => {
+            Err("it looks like UTF-16 without a byte order mark; save the file as UTF-8".to_owned())
+        }
         _ => String::from_utf8(bytes.to_vec())
             .map_err(|_| "not UTF-8 text; save the file as UTF-8".to_owned()),
     }
@@ -154,13 +160,14 @@ pub fn convert(text: &str) -> Result<Imported, String> {
     // A leading byte order mark, as Windows PowerShell 5.1 writes.
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let value: Value = serde_json::from_str(text).map_err(|e| {
+        let mut msg = format!("not valid JSON ({})", one_line(&e.to_string()));
         // PowerShell 7's ConvertFrom-Json accepts comments; serde_json
-        // does not, and its message would not say so.
+        // does not, and its message would not say so. Only a hint: a
+        // broken string can make a `//` look outside one.
         if has_comment(text) {
-            "it has a comment (// or /* */), which start-watchers.ps1 accepts but plain JSON does not; remove the comments and import again".to_owned()
-        } else {
-            format!("not valid JSON ({})", one_line(&e.to_string()))
+            msg.push_str("; if it has comments (// or /* */), remove them: start-watchers.ps1 accepts them, plain JSON does not");
         }
+        msg
     })?;
     let Value::Object(top) = value else {
         return Err("the config must be a JSON object".to_owned());
@@ -305,17 +312,17 @@ fn folded(
     what: &str,
 ) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
-    let mut seen: Vec<(String, &str)> = Vec::new();
+    let mut seen: HashMap<String, &str> = HashMap::new();
     for (key, value) in obj {
         let lower = key.to_lowercase();
-        if let Some((_, first)) = seen.iter().find(|(l, _)| *l == lower) {
+        if let Some(first) = seen.get(&lower) {
             return Err(format!(
                 "{what}: the fields {} and {} differ only in case",
                 quoted(first),
                 quoted(key)
             ));
         }
-        seen.push((lower.clone(), key));
+        seen.insert(lower.clone(), key);
         let name = if known.contains(&lower.as_str()) {
             lower
         } else {
@@ -878,6 +885,17 @@ mod tests {
             let v: Value = serde_json::from_str(&imported.text).unwrap();
             assert_eq!(v["watchers"][0]["id"], json!("T£"));
         }
+        // UTF-16 without a byte order mark: NULs in the first bytes.
+        let mut bytes = Vec::new();
+        for u in text.encode_utf16() {
+            bytes.extend(u.to_le_bytes());
+        }
+        fs::write(f.source(), &bytes).unwrap();
+        let err = read(&f.source()).unwrap_err();
+        assert!(
+            err.ends_with("it looks like UTF-16 without a byte order mark; save the file as UTF-8"),
+            "{err}"
+        );
         // An odd byte count, and bytes that are not UTF-8, say what to do.
         fs::write(f.source(), [0xFF, 0xFE, b'{']).unwrap();
         let err = read(&f.source()).unwrap_err();
@@ -891,20 +909,30 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_is_a_clear_error() {
+    fn a_comment_is_a_hint_after_the_json_error() {
+        let hint = "; if it has comments (// or /* */), remove them";
         for text in [
             "{\n  // the watchers\n  \"watchers\": []\n}",
             "{ /* x */ \"watchers\": [] }",
         ] {
             let err = convert(text).unwrap_err();
-            assert!(err.starts_with("it has a comment (// or /* */)"), "{err}");
+            assert!(err.starts_with("not valid JSON ("), "{err}");
+            assert!(err.contains(hint), "{err}");
             assert!(!err.contains('\n'));
         }
-        // `//` inside a string is not a comment; the file is still bad JSON.
+        // `//` inside a string is not a comment.
         let err = convert(r#"{"cq": "D://x", "watchers": [}"#).unwrap_err();
-        assert!(err.starts_with("not valid JSON"), "{err}");
-        // A string with `//` in valid JSON imports.
+        assert!(
+            err.starts_with("not valid JSON") && !err.contains(hint),
+            "{err}"
+        );
         convert(r#"{"cq": "a//b \" // c", "watchers": []}"#).unwrap();
+        // A broken string makes a `//` look outside one: the JSON error
+        // stays first, so the hint cannot hide it.
+        let text = "{\"watchers\": [{\"bin\": \"C:\\tools\\\", \"prompt\": \"see http://x\"}]}";
+        let err = convert(text).unwrap_err();
+        assert!(err.starts_with("not valid JSON ("), "{err}");
+        assert!(err.contains("escape") || err.contains("line 1"), "{err}");
     }
 
     #[test]
