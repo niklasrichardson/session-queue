@@ -56,6 +56,11 @@ pub struct Review {
     /// **Import** found a `watchers.json` and waits for the owner to
     /// confirm that it may replace it.
     import_confirm: bool,
+    /// What the last **Import** did, or why it failed: the fields to fill
+    /// in, the kept file and the notes. Kept apart from `outcome`, so
+    /// **Review** and a new check do not clear it; it goes at **Accept**,
+    /// **Revert** or the next import.
+    import_report: Option<Result<String, String>>,
 }
 
 impl Review {
@@ -76,6 +81,7 @@ impl Review {
             accepted: None,
             import_from,
             import_confirm: false,
+            import_report: None,
         };
         match &review.dir {
             Ok(dir) => match Loader::spawn(dir.clone(), wake) {
@@ -263,6 +269,23 @@ impl Review {
             }
             None => {}
         }
+        // The Review panel shows the import report itself.
+        if !self.open {
+            self.import_report(ui, look);
+        }
+    }
+
+    /// What the last **Import** did, if there is a report.
+    fn import_report(&self, ui: &mut egui::Ui, look: &Look) {
+        match &self.import_report {
+            Some(Ok(text)) => {
+                ui.label(text);
+            }
+            Some(Err(e)) => {
+                ui.label(look.text(e, Role::Bad));
+            }
+            None => {}
+        }
     }
 
     /// **Import** can run: there is an app folder and a queue root.
@@ -285,12 +308,17 @@ impl Review {
         };
         self.import_confirm = false;
         let stamp = cq::timefmt::id_stamp(cq::timefmt::now());
-        self.outcome = Some(match import::import(from, dir, replace, &stamp) {
+        self.import_report = Some(match import::import(from, dir, replace, &stamp) {
             Ok(Outcome::Exists) => {
                 self.import_confirm = true;
                 return;
             }
             Ok(Outcome::Written { imported, kept }) => {
+                // A new file: an open panel would show the old change, and
+                // the next check would call it "changed again". Close it;
+                // the banner's **Review** shows the imported file.
+                self.open = false;
+                self.outcome = None;
                 Ok(imported_text(from, &imported, kept.as_deref()))
             }
             Err(e) => Err(format!("Import failed: {e}")),
@@ -333,6 +361,9 @@ impl Review {
         // so when the new check comes back.
         self.open = true;
         self.outcome = None;
+        // A pending **Import** confirm would replace the file under the
+        // panel: drop it. The import report stays.
+        self.import_confirm = false;
         self.recheck();
     }
 
@@ -348,6 +379,7 @@ impl Review {
         if let Some(e) = &change.error {
             ui.label(look.text(format!("This file cannot be accepted: {e}"), Role::Bad));
         }
+        self.import_report(ui, look);
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - 40.0)
             .show(ui, |ui| {
@@ -399,6 +431,7 @@ impl Review {
                         }));
                         self.open = false;
                         self.accepted = Some(config);
+                        self.import_report = None;
                         Ok("Accepted.".to_owned())
                     }
                     Err(e) => Err(e),
@@ -412,12 +445,28 @@ impl Review {
                     Some(path) => format!("Reverted. The edited file is in {}.", path.display()),
                     None => "Reverted.".to_owned(),
                 }));
+                if matches!(self.outcome, Some(Ok(_))) {
+                    self.import_report = None;
+                }
                 self.recheck();
             }
             Some(Action::Close) => self.open = false,
             None => {}
         }
     }
+}
+
+/// The most fields to fill in, and notes, that the import report lists.
+const REPORT_MAX: usize = 8;
+
+/// The first `REPORT_MAX` of `items`, joined by `sep`, with "and N more"
+/// after them.
+fn capped(items: &[String], sep: &str) -> String {
+    let mut text = items[..items.len().min(REPORT_MAX)].join(sep);
+    if items.len() > REPORT_MAX {
+        text.push_str(&format!("{sep}and {} more", items.len() - REPORT_MAX));
+    }
+    text
 }
 
 /// What **Import** did, for the window: what it wrote, what the owner
@@ -435,11 +484,11 @@ fn imported_text(from: &Path, imported: &import::Imported, kept: Option<&Path>) 
     } else {
         text.push_str(&format!(
             " Fill in these empty fields in watchers.json: {}. Until then the config check fails, so it cannot be accepted and nothing starts.",
-            imported.to_fill.join(", ")
+            capped(&imported.to_fill, ", ")
         ));
     }
-    for note in &imported.notes {
-        text.push_str(&format!("\nNote: {note}"));
+    if !imported.notes.is_empty() {
+        text.push_str(&format!("\nNote: {}", capped(&imported.notes, "\nNote: ")));
     }
     text
 }
@@ -527,6 +576,7 @@ mod tests {
             accepted: None,
             import_from: None,
             import_confirm: false,
+            import_report: None,
         };
         review.open_review();
         assert!(review.is_open());
@@ -557,6 +607,7 @@ mod tests {
             accepted: None,
             import_from: Some(import_from),
             import_confirm: false,
+            import_report: None,
         }
     }
 
@@ -571,8 +622,8 @@ mod tests {
 
         review.import(false);
         assert!(!review.import_confirm);
-        let Some(Ok(text)) = &review.outcome else {
-            panic!("{:?}", review.outcome);
+        let Some(Ok(text)) = &review.import_report else {
+            panic!("{:?}", review.import_report);
         };
         assert!(text.starts_with("Imported 0 watchers from "), "{text}");
         assert!(
@@ -592,8 +643,8 @@ mod tests {
         review.import(true);
         assert!(!review.import_confirm);
         assert_eq!(fs::read(app.watchers()).unwrap(), first);
-        let Some(Ok(text)) = &review.outcome else {
-            panic!("{:?}", review.outcome);
+        let Some(Ok(text)) = &review.import_report else {
+            panic!("{:?}", review.import_report);
         };
         assert!(text.contains("The old watchers.json is in "), "{text}");
     }
@@ -604,14 +655,93 @@ mod tests {
         let app = AppDir::at(dir.path().join("app"));
         let mut review = review_at(app.clone(), dir.path().join("missing.json"));
         review.import(false);
-        let Some(Err(e)) = &review.outcome else {
-            panic!("{:?}", review.outcome);
+        let Some(Err(e)) = &review.import_report else {
+            panic!("{:?}", review.import_report);
         };
         assert!(
             e.starts_with("Import failed: no watchers.json to import: "),
             "{e}"
         );
         assert!(!app.watchers().exists());
+    }
+
+    fn change(hash: &str) -> Check {
+        Check::Changed(Change {
+            hash: Some(hash.to_owned()),
+            first_run: true,
+            accepted: None,
+            current: None,
+            error: None,
+            lines: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn review_keeps_the_import_report_and_drops_a_pending_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppDir::at(dir.path().join("app"));
+        let from = dir.path().join("watchers.json");
+        fs::write(&from, r#"{"cq": "cq", "watchers": []}"#).unwrap();
+        let mut review = review_at(app.clone(), from);
+        review.import(false);
+        let report = review.import_report.clone();
+        assert!(matches!(report, Some(Ok(_))));
+        review.check = Some(Ok(change("abc")));
+        review.open_review();
+        assert!(review.is_open());
+        assert_eq!(review.import_report, report, "Review keeps the report");
+
+        // An Import while the panel is open asks; Review drops the ask.
+        review.import(false);
+        assert!(review.import_confirm);
+        review.open_review();
+        assert!(!review.import_confirm);
+        assert_eq!(review.import_report, report);
+    }
+
+    #[test]
+    fn replace_with_the_panel_open_closes_it_and_a_new_check_keeps_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppDir::at(dir.path().join("app"));
+        let from = dir.path().join("watchers.json");
+        fs::write(&from, r#"{"cq": "cq", "watchers": []}"#).unwrap();
+        fs::create_dir_all(app.config_dir()).unwrap();
+        fs::write(app.watchers(), "edited").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut review = review_at(app.clone(), from);
+        review.checks = Some(rx);
+        review.check = Some(Ok(change("abc")));
+        review.open_review();
+        review.import(false);
+        assert!(review.import_confirm);
+        // The owner presses Replace (the confirm is drawn above the panel).
+        review.import(true);
+        assert!(!review.is_open(), "the panel closes on a new file");
+        // The check of the new file comes back with another hash.
+        tx.send((review.asked, Ok(change("def")))).unwrap();
+        assert!(review.poll());
+        assert_eq!(review.outcome, None, "no \"changed again\" message");
+        let Some(Ok(text)) = &review.import_report else {
+            panic!("{:?}", review.import_report);
+        };
+        assert!(text.contains("The old watchers.json is in "), "{text}");
+    }
+
+    #[test]
+    fn the_import_report_caps_its_lists() {
+        let imported = import::Imported {
+            text: String::new(),
+            watchers: 12,
+            to_fill: (1..=12).map(|i| format!("f{i}")).collect(),
+            notes: (1..=10).map(|i| format!("n{i}")).collect(),
+        };
+        let text = imported_text(Path::new("w.json"), &imported, None);
+        assert!(
+            text.contains(": f1, f2, f3, f4, f5, f6, f7, f8, and 4 more."),
+            "{text}"
+        );
+        assert!(text.ends_with("\nNote: n8\nNote: and 2 more"), "{text}");
+        assert!(!text.contains("n9"), "{text}");
     }
 
     #[test]

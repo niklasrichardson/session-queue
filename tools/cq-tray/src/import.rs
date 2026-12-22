@@ -6,7 +6,10 @@
 //! relative or a bare name on `PATH` stays empty for the owner to fill in.
 //! `enabled` becomes `autostart`. Broker entries come in phase 2, so they
 //! are skipped with a note, as are fields that version 2 does not know.
-//! An `agy` entry gets an empty `cwd`, which version 2 requires.
+//! An `agy` entry gets an empty `cwd`, which version 2 requires. Field
+//! names are matched without case, as PowerShell does. The file may be
+//! UTF-8 (with or without a byte order mark) or UTF-16 with one, as
+//! Windows PowerShell 5.1's `Out-File` writes; it may be 1 MB at most.
 //!
 //! The result is only written; it starts nothing. It goes through the
 //! change check like any edit, so nothing runs until the owner accepts it,
@@ -15,7 +18,7 @@
 //! then kept as `watchers.before-import-YYYYMMDDTHHMMSSZ.json`.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -28,6 +31,18 @@ const BROKER_FIELDS: &[&str] = &["allow_from", "exchange", "sandbox_sid"];
 
 /// Fields copied as they are: the config check then checks them.
 const COPIED: &[&str] = &["name", "mode", "id", "prompt"];
+
+/// The script's other fields of a watcher entry.
+const ENTRY_OTHER: &[&str] = &["bin", "enabled", "broker"];
+
+/// The top-level fields that the import reads.
+const TOP_FIELDS: &[&str] = &["cq", "watchers", "version"];
+
+/// The largest source file the import reads. A real one is a few KB.
+pub const MAX_BYTES: u64 = 1024 * 1024;
+
+/// The longest value quoted in a note, in characters.
+const QUOTE_MAX: usize = 60;
 
 /// The script's config in the queue root `root`. `start-watchers.ps1` also
 /// takes `-Config` and `CQ_WATCHERS`; the import reads only this file.
@@ -91,8 +106,10 @@ pub fn import(source: &Path, dir: &AppDir, replace: bool, stamp: &str) -> Result
 /// Read and turn the script's config at `source`. A missing file is an
 /// error here: the owner asked to import it.
 pub fn read(source: &Path) -> Result<Imported, String> {
-    let text = match fs::read_to_string(source) {
-        Ok(text) => text,
+    let mut bytes = Vec::new();
+    let read = fs::File::open(source).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes));
+    match read {
+        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(format!(
                 "no watchers.json to import: {} not found",
@@ -100,19 +117,55 @@ pub fn read(source: &Path) -> Result<Imported, String> {
             ));
         }
         Err(e) => return Err(io_error(source, &e)),
+    }
+    let shown = shown_path(source);
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!(
+            "{shown}: the file is over 1 MB; a watchers config is a few KB"
+        ));
+    }
+    let text = decode(&bytes).map_err(|e| format!("{shown}: {e}"))?;
+    convert(&text).map_err(|e| format!("{shown}: {e}"))
+}
+
+/// The file's text: UTF-16 with a byte order mark, as Windows PowerShell
+/// 5.1's `Out-File` writes, or else UTF-8.
+fn decode(bytes: &[u8]) -> Result<String, String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        if !rest.len().is_multiple_of(2) {
+            return Err(
+                "not valid UTF-16 (an odd number of bytes); save the file as UTF-8".to_owned(),
+            );
+        }
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| unit(*c)).collect();
+        String::from_utf16(&units)
+            .map_err(|_| "not valid UTF-16; save the file as UTF-8".to_owned())
     };
-    convert(&text).map_err(|e| format!("{}: {e}", shown_path(source)))
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => String::from_utf8(bytes.to_vec())
+            .map_err(|_| "not UTF-8 text; save the file as UTF-8".to_owned()),
+    }
 }
 
 /// Turn the script's config text into version 2. See the module notes.
 pub fn convert(text: &str) -> Result<Imported, String> {
     // A leading byte order mark, as Windows PowerShell 5.1 writes.
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let value: Value = serde_json::from_str(text)
-        .map_err(|e| format!("not valid JSON ({})", one_line(&e.to_string())))?;
+    let value: Value = serde_json::from_str(text).map_err(|e| {
+        // PowerShell 7's ConvertFrom-Json accepts comments; serde_json
+        // does not, and its message would not say so.
+        if has_comment(text) {
+            "it has a comment (// or /* */), which start-watchers.ps1 accepts but plain JSON does not; remove the comments and import again".to_owned()
+        } else {
+            format!("not valid JSON ({})", one_line(&e.to_string()))
+        }
+    })?;
     let Value::Object(top) = value else {
         return Err("the config must be a JSON object".to_owned());
     };
+    let top = folded(&top, TOP_FIELDS, "the config")?;
     if top.contains_key("version") {
         return Err(
             "this is not start-watchers.ps1's config: it has a \"version\"; copy it instead"
@@ -123,7 +176,7 @@ pub fn convert(text: &str) -> Result<Imported, String> {
     let mut to_fill = Vec::new();
     for key in top.keys() {
         if key != "cq" && key != "watchers" {
-            notes.push(format!("unknown field \"{}\" not imported", one_line(key)));
+            notes.push(format!("unknown field {} not imported", quoted(key)));
         }
     }
     let cq = path(&top, "cq", "cq", &mut to_fill, &mut notes);
@@ -158,13 +211,23 @@ fn watcher(
             "watcher #{n}: each entry in \"watchers\" must be an object"
         ));
     };
+    let obj = &folded(
+        obj,
+        &[COPIED, ENTRY_OTHER, BROKER_FIELDS].concat(),
+        &format!("watcher #{n}"),
+    )?;
     let label = match obj.get("name").and_then(Value::as_str) {
         Some(name) if cq::names::is_valid_name(name) => format!("watcher '{name}'"),
         _ => format!("watcher #{n}"),
     };
-    if obj.get("broker") == Some(&Value::Bool(true)) {
-        notes.push(format!("{label}: skipped; broker watchers come in phase 2"));
-        return Ok(None);
+    match obj.get("broker") {
+        Some(Value::Bool(true)) => {
+            notes.push(format!("{label}: skipped; broker watchers come in phase 2"));
+            return Ok(None);
+        }
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        // The script stops here too.
+        Some(_) => return Err(format!("{label}: \"broker\" must be true or false")),
     }
     let autostart = match obj.get("enabled") {
         None | Some(Value::Null) => true,
@@ -173,7 +236,7 @@ fn watcher(
     };
     for key in obj.keys() {
         let key = key.as_str();
-        if COPIED.contains(&key) || matches!(key, "bin" | "enabled" | "broker") {
+        if COPIED.contains(&key) || ENTRY_OTHER.contains(&key) {
             continue;
         }
         if BROKER_FIELDS.contains(&key) {
@@ -182,8 +245,8 @@ fn watcher(
             ));
         } else {
             notes.push(format!(
-                "{label}: unknown field \"{}\" not imported",
-                one_line(key)
+                "{label}: unknown field {} not imported",
+                quoted(key)
             ));
         }
     }
@@ -220,9 +283,9 @@ fn path(
         Some(Value::String(s)) if s.trim().is_empty() => None,
         Some(Value::String(s)) if Path::new(s).is_absolute() => return s.clone(),
         Some(Value::String(s)) if !s.contains(['/', '\\']) => {
-            Some(format!("{:?} is a name looked up on PATH", one_line(s)))
+            Some(format!("{} is a name looked up on PATH", quoted(s)))
         }
-        Some(Value::String(s)) => Some(format!("{:?} is a relative path", one_line(s))),
+        Some(Value::String(s)) => Some(format!("{} is a relative path", quoted(s))),
         Some(_) => Some("it is not a string".to_owned()),
     };
     if let Some(why) = why {
@@ -230,6 +293,70 @@ fn path(
     }
     to_fill.push(what.to_owned());
     String::new()
+}
+
+/// `obj` with the names in `known` in lower case, so they are found
+/// without case, as PowerShell finds them. Other names stay as they are.
+/// Two names that differ only in case are an error, as in PowerShell 7's
+/// `ConvertFrom-Json`.
+fn folded(
+    obj: &Map<String, Value>,
+    known: &[&str],
+    what: &str,
+) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for (key, value) in obj {
+        let lower = key.to_lowercase();
+        if let Some((_, first)) = seen.iter().find(|(l, _)| *l == lower) {
+            return Err(format!(
+                "{what}: the fields {} and {} differ only in case",
+                quoted(first),
+                quoted(key)
+            ));
+        }
+        seen.push((lower.clone(), key));
+        let name = if known.contains(&lower.as_str()) {
+            lower
+        } else {
+            key.clone()
+        };
+        out.insert(name, value.clone());
+    }
+    Ok(out)
+}
+
+/// Whether `text` has `//` or `/*` outside a string.
+fn has_comment(text: &str) -> bool {
+    let (mut in_string, mut escaped) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '/' && matches!(chars.peek(), Some('/' | '*')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `s` in quotes for a note: on one line, and cut to `QUOTE_MAX`
+/// characters, so a long value from the queue root cannot flood the window.
+pub(crate) fn quoted(s: &str) -> String {
+    // `{:?}` escapes control characters, so the note stays one line.
+    if s.chars().count() <= QUOTE_MAX {
+        format!("{s:?}")
+    } else {
+        let cut: String = s.chars().take(QUOTE_MAX).collect();
+        format!("{:?}", format!("{cut}…"))
+    }
 }
 
 /// The version 2 text, with the fields in a fixed order, so the owner
@@ -671,6 +798,174 @@ mod tests {
         let (v, imported) = converted(json!({ "watchers": [] }));
         assert_eq!(v, json!({ "version": 2, "cq": "", "watchers": [] }));
         assert_eq!(imported.to_fill, ["cq"]);
+    }
+
+    #[test]
+    fn field_names_are_matched_without_case() {
+        let f = Fixture::new();
+        let (v, imported) = converted(json!({
+            "CQ": s(&f.cq),
+            "Watchers": [
+                { "Name": "a", "MODE": "codex", "Id": "T", "Bin": s(&f.codex), "Enabled": false },
+                { "name": "b", "mode": "agy", "id": "C", "Broker": true, "Allow_From": ["lead"],
+                  "Sandbox_Sid": "S" },
+                { "name": "c", "mode": "codex", "id": "T", "Colour": 1 },
+            ]
+        }));
+        assert_eq!(v["cq"], json!(s(&f.cq)));
+        assert_eq!(v["watchers"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            v["watchers"][0],
+            json!({ "name": "a", "mode": "codex", "id": "T", "bin": s(&f.codex), "autostart": false })
+        );
+        assert_eq!(
+            imported.notes,
+            [
+                "watcher 'b': skipped; broker watchers come in phase 2",
+                "watcher 'c': unknown field \"Colour\" not imported",
+            ]
+        );
+        // `"Version"` is found too.
+        let err = convert(r#"{"Version": 2, "watchers": []}"#).unwrap_err();
+        assert!(err.contains("it has a \"version\""), "{err}");
+    }
+
+    #[test]
+    fn two_names_that_differ_only_in_case_are_an_error() {
+        // serde_json sorts the names, so either may come first.
+        let err = convert(r#"{"cq": "a", "CQ": "b", "watchers": []}"#).unwrap_err();
+        assert_eq!(
+            err,
+            "the config: the fields \"CQ\" and \"cq\" differ only in case"
+        );
+        let err = convert(r#"{"watchers": [{"name": "a", "enabled": true, "Enabled": false}]}"#)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            "watcher #1: the fields \"Enabled\" and \"enabled\" differ only in case"
+        );
+    }
+
+    #[test]
+    fn broker_must_be_a_bool() {
+        let err =
+            convert(r#"{"watchers": [{"name": "a", "mode": "agy", "id": "C", "broker": "yes"}]}"#)
+                .unwrap_err();
+        assert_eq!(err, "watcher 'a': \"broker\" must be true or false");
+        let (v, _) = converted(json!({
+            "watchers": [{ "name": "a", "mode": "codex", "id": "T", "broker": null }]
+        }));
+        assert_eq!(v["watchers"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn utf16_with_a_byte_order_mark_is_read() {
+        let f = Fixture::new();
+        let text = json!({ "cq": s(&f.cq), "watchers": [
+            { "name": "a", "mode": "codex", "id": "T£", "bin": s(&f.codex) }
+        ] })
+        .to_string();
+        for (bom, unit) in [
+            ([0xFF, 0xFE], u16::to_le_bytes as fn(u16) -> [u8; 2]),
+            ([0xFE, 0xFF], u16::to_be_bytes as fn(u16) -> [u8; 2]),
+        ] {
+            let mut bytes = bom.to_vec();
+            for u in text.encode_utf16() {
+                bytes.extend(unit(u));
+            }
+            fs::write(f.source(), &bytes).unwrap();
+            let imported = read(&f.source()).unwrap();
+            let v: Value = serde_json::from_str(&imported.text).unwrap();
+            assert_eq!(v["watchers"][0]["id"], json!("T£"));
+        }
+        // An odd byte count, and bytes that are not UTF-8, say what to do.
+        fs::write(f.source(), [0xFF, 0xFE, b'{']).unwrap();
+        let err = read(&f.source()).unwrap_err();
+        assert!(err.ends_with("save the file as UTF-8"), "{err}");
+        fs::write(f.source(), [b'{', 0xC3, 0x28, b'}']).unwrap();
+        let err = read(&f.source()).unwrap_err();
+        assert!(
+            err.ends_with("not UTF-8 text; save the file as UTF-8"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_comment_is_a_clear_error() {
+        for text in [
+            "{\n  // the watchers\n  \"watchers\": []\n}",
+            "{ /* x */ \"watchers\": [] }",
+        ] {
+            let err = convert(text).unwrap_err();
+            assert!(err.starts_with("it has a comment (// or /* */)"), "{err}");
+            assert!(!err.contains('\n'));
+        }
+        // `//` inside a string is not a comment; the file is still bad JSON.
+        let err = convert(r#"{"cq": "D://x", "watchers": [}"#).unwrap_err();
+        assert!(err.starts_with("not valid JSON"), "{err}");
+        // A string with `//` in valid JSON imports.
+        convert(r#"{"cq": "a//b \" // c", "watchers": []}"#).unwrap();
+    }
+
+    #[test]
+    fn a_source_over_1_mb_is_refused() {
+        let f = Fixture::new();
+        let mut text = String::from("{\"watchers\": [], \"pad\": \"");
+        text.push_str(&"x".repeat(MAX_BYTES as usize));
+        text.push_str("\"}");
+        fs::write(f.source(), text).unwrap();
+        let err = read(&f.source()).unwrap_err();
+        assert!(
+            err.ends_with("the file is over 1 MB; a watchers config is a few KB"),
+            "{err}"
+        );
+        assert!(f.import(false).is_err());
+        assert!(!f.app.watchers().exists());
+    }
+
+    #[test]
+    fn long_values_are_cut_in_notes() {
+        let long = "a".repeat(500);
+        let (_, imported) = converted(json!({ "cq": long, "watchers": [] }));
+        let note = &imported.notes[0];
+        assert!(note.len() < 150, "{note}");
+        assert!(
+            note.contains(&format!("\"{}…\"", "a".repeat(QUOTE_MAX))),
+            "{note}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_kept_network_or_device_path_fails_the_change_check() {
+        let f = Fixture::new();
+        for (cq, bin) in [
+            (r"\\server\share\cq.exe".to_owned(), s(&f.codex).to_owned()),
+            (s(&f.cq).to_owned(), r"\\.\C:\codex.exe".to_owned()),
+            (
+                s(&f.cq).to_owned(),
+                r"\\?\UNC\server\share\codex.exe".to_owned(),
+            ),
+        ] {
+            f.put(&json!({
+                "cq": cq,
+                "watchers": [{ "name": "a", "mode": "codex", "id": "T", "bin": bin }]
+            }));
+            let Outcome::Written { imported, .. } = f.import(true).unwrap() else {
+                panic!("not written");
+            };
+            assert!(imported.to_fill.is_empty(), "kept as it is: {imported:?}");
+            match check::check(&f.app).unwrap() {
+                Check::Changed(c) => {
+                    let e = c.error.clone().unwrap_or_default();
+                    assert!(
+                        !c.can_accept() && e.contains("must be on a local drive"),
+                        "{c:?}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
