@@ -271,7 +271,7 @@ The app shows a Windows notification (a toast) when a row enters one of these st
 | `stale` | NAME stale | Its watcher stopped. Run /cq-start in the session in FOLDER. | Inbox watcher stale |
 
 - Each toast shows at most once per state change. A `failing` spell toasts once, however often the app retries in it, and once more if it then stops (`gave up` or `stopped (error)`).
-- Stale toasts are for `session` rows in inbox mode only, and only for a row that this run saw go from running to stale. A row already stale when the app starts never toasts. `monitor`, `agy-session` and `other` rows never toast. This scope is pending an owner decision.
+- Stale toasts are for `session` rows in inbox mode only, and only for a row that this run saw go from running to stale. A row already stale when the app starts never toasts. `monitor`, `agy-session` and `other` rows never toast.
 - Nothing toasts in the 90 s after the PC wakes. A row still in a new state after that toasts then.
 - Nothing toasts while the Windows session ends.
 - A toast that a Settings switch turns off counts as shown, so turning the switch on later brings no old toast. The log records it.
