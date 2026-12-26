@@ -157,7 +157,8 @@ The rule is `sessions::context`. Only the context cell changes colour. The `--ht
 - Claude Code names each project folder after the session's working folder, with every character that is not an ASCII letter or digit replaced by `-`. A session is the newest transcript in a project folder. Its subagents are in `<session id>/subagents/`.
 - The real working folder comes from the first `cwd` in the transcript whose encoding matches the folder name. Nothing else is read from that line.
 - A folder is shown when a Claude process runs in it, or when its transcript was written in the last 24 hours.
-- A Claude process is a process named `claude`. Helper processes with a `--type=` argument count in the Claude totals but are not sessions. Each other process is matched to a folder by encoding its working folder.
+- A Claude process is a process named `claude`. Helper processes with a `--type=` argument and the macOS `Claude.app` Electron host (`Claude.app/Contents/MacOS/Claude`) count in the Claude totals but are not sessions; Claude Desktop's bundled `claude-code/.../claude.app/Contents/MacOS/claude` processes are sessions. Each session process is matched to a folder by encoding its working folder. On macOS, folder matching is case-insensitive and treats `/private/var` and `/private/tmp` as `/var` and `/tmp`.
+- On macOS, Homebrew's `agy` wrapper runs a binary named `antigravity` outside `Antigravity.app`, which is matched as an Antigravity CLI process (`gemini`), while `Antigravity.app` itself is not.
 - A cq watcher is a `cq` process. Its name comes from `cq watch --as NAME` in its arguments, or else from its `heartbeat/NAME.pid` file in the queue root. It belongs to the nearest session process among its parents, up to 10 steps up, because a session often runs `cq watch` from another folder. A watcher with no session above it belongs to its own working folder.
 - An inbox watcher that the Bash tool starts in the background matches the same way. On Windows it runs under three `bash` processes below the session's `claude` process (checked on 28 October 2026).
 - A sleeping name has no `cq` process. Its row is the one that last showed that name while `cq-top` ran. Else, for a Claude Code row only, it is the row for the folder in line 3 of its `members/` record (the watcher's working folder), when the record's key is a Claude Code Desktop session's (`local_...`). A sleeping Codex watcher goes only with the thread it was seen with, and a sleeping name whose owner is unknown or another agent's goes with no row. A name that matches none of these shows only on the Overview screen.
@@ -166,7 +167,7 @@ The rule is `sessions::context`. Only the context cell changes colour. The `--ht
 
 The CPU and Memory boxes count Claude and Codex like this:
 
-- A **Claude process** is a process named `claude`.
+- A **Claude process** is a process named `claude`, or a process whose executable is inside `Claude.app/Contents` (the macOS desktop app and its helpers).
 - A **Codex process** is a process named `codex` or `codex-…` (for example `codex-code-mode-host`), or a process whose executable is in a folder named `OpenAI.Codex_…`, `OpenAI/Codex`, `.codex` or `Codex.app`. On Windows the Codex app is `ChatGPT.exe` in an `OpenAI.Codex_…` package folder, so the ChatGPT app is not counted. Names and folders are compared without case.
 - Every other process counts for the nearest Claude or Codex process among its parents, the same way a session's cpu% includes its child processes. So a build that a Claude session runs counts for Claude, and a `node` that Codex runs counts for Codex.
 - No process counts for both. A Codex that a Claude session starts counts for Codex, with everything below it, and a Claude that Codex starts counts for Claude.
