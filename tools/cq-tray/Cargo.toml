@@ -1,0 +1,32 @@
+[package]
+name = "cq-tray"
+version = "0.1.0"
+edition = "2024"
+description = "Tray app that keeps cq watchers running"
+license = "MIT"
+publish = false
+
+# The library (`src/lib.rs`) holds the pure modules, such as the config, and
+# builds and tests on every platform. The app itself is Windows only for now:
+# tray-icon needs GTK on Linux, so other platforms build a stub `main` that
+# says so. Not a default workspace member, so a plain `cargo build` skips it;
+# build it with `-p cq-tray`.
+[dependencies]
+cq = { path = "../.." }
+# Wall-clock times in the row model (the heartbeat and the exit log).
+jiff = "0.2.38"
+serde_json = "1.0.154"
+# The hash of the accepted config.
+sha2 = "0.10.9"
+
+[target.'cfg(windows)'.dependencies]
+# OpenGL (glow) instead of the default wgpu: a smaller build for one window.
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow"] }
+tauri-winrt-notification = "0.8.1"
+tray-icon = "0.25.1"
+# A hidden window that hears the end of the Windows session (WM_ENDSESSION),
+# and the registry key of the toasts' AppUserModelID.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

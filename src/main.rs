@@ -18,8 +18,8 @@ use cq::done::{self, DoneRequest};
 use cq::error::{CqError, Result, exit};
 use cq::inbox::Inbox;
 use cq::message::{
-    DoneInput, EVENT_SUBJECT_MAX, MAX_BODY_BYTES, MAX_HOPS, MsgType, RATE_LIMIT, RATE_WINDOW,
-    RECIPIENT_LIMIT, SENDER_LIMIT, SendInput, Status, event_text,
+    DoneInput, MAX_BODY_BYTES, MAX_HOPS, MsgType, RATE_LIMIT, RATE_WINDOW, RECIPIENT_LIMIT,
+    SENDER_LIMIT, SendInput, Status,
 };
 use cq::send::{self, Hops, Outgoing};
 use cq::watch::{
@@ -1313,77 +1313,14 @@ fn run(cmd: Cmd) -> Result<i32> {
     Ok(exit::OK)
 }
 
-/// `cq status`: one line, and the exit code for the state. Asleep wins over
-/// running: a sleeping name's watcher is about to stop, and the session
-/// must not start one.
+/// `cq status`: one line, and the exit code for the state (see
+/// `cq::status`).
 fn status(name: &str) -> Result<i32> {
     cq::names::check_name("--as", name)?;
     let root = Root::open()?;
-    let live = watch::Liveness::read(&root, name);
-    let why = live.why_stopped();
-    let mut facts = String::new();
-    if let Some(why) = &why {
-        facts.push_str(&format!(" why={}", event_text(why, EVENT_SUBJECT_MAX)));
-    }
-    if let Some(pid) = live.pid {
-        facts.push_str(&format!(" pid={pid}"));
-    }
-    if let Some(age) = live.beat_age() {
-        facts.push_str(&format!(" heartbeat={age}s"));
-    }
-    let known_mode = members::mode_of_name(&root, name);
-    let mode = known_mode.map_or("unknown", members::Mode::as_str);
-    // What the watcher recorded about itself; only for a pid file.
-    let mut tags = String::new();
-    if live.pid_file {
-        let version = live.version();
-        tags.push_str(&format!(" version={}", version.unwrap_or("unknown")));
-        if record::is_outdated(version) {
-            tags.push_str(" outdated");
-        }
-        let target = live.record.as_ref().and_then(|r| r.target.as_ref());
-        // The caller's inbox is only comparable when the caller is this
-        // name's session: its session key is recorded for this name (as
-        // `cq session-start` finds it, also after /clear). Any other caller,
-        // such as a coordinator checking a worker, has its own inbox, which
-        // never matches.
-        let own_session = members::session_key()
-            .and_then(|k| members::name_for(&root, &k))
-            .is_some_and(|n| n == name);
-        if known_mode == Some(members::Mode::Inbox)
-            && own_session
-            && let Some(here) = record::Target::from_env()
-            && target != Some(&here)
-        {
-            tags.push_str(" stale-target");
-        }
-    }
-    let held = lock::held_by(&root, name);
-    if !held.is_empty() {
-        tags.push_str(&format!(" locks={}", held.join(",")));
-    }
-    let (line, code) = match sleep::read(&root, name) {
-        Some(rec) => {
-            let watcher = if why.is_none() { "running" } else { "stopped" };
-            (
-                format!(
-                    "asleep name={name} {} watcher={watcher}{facts} mode={mode}{tags}",
-                    rec.describe()
-                ),
-                exit::ASLEEP,
-            )
-        }
-        None if why.is_none() => (
-            format!("running name={name}{facts} mode={mode}{tags}"),
-            exit::OK,
-        ),
-        None => (
-            format!("stopped name={name}{facts} mode={mode}{tags}"),
-            exit::NOT_RUNNING,
-        ),
-    };
-    println!("{line}");
-    Ok(code)
+    let status = cq::status::read(&root, name);
+    println!("{}", status.line);
+    Ok(status.state.exit_code())
 }
 
 /// `cq lock`: one line on stdout, and the exit code `lock_help` lists.

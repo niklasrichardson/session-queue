@@ -201,6 +201,19 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 - **`PAUSE` refuses takes only.** Taking a lock starts new work, like `cq send`. Release, break, status, list and wait finish work or only read, so they still work.
 - **`locks.log`** uses the same append and rotation as `watch-exits.log`, so lines from processes that end at the same time are kept whole.
 
+## Tray app (cq-tray)
+
+[cq-tray](TRAY.md) keeps Codex and Antigravity CLI watchers running on Windows. Design: [`design/tray-app.md`](design/tray-app.md); phase 1 plan and the owner's decisions: [`design/tray-app-phase1.md`](design/tray-app-phase1.md).
+
+- **Own or supervise.** It starts only `--to-codex` and `--to-agy` watchers. Inbox, monitor and Antigravity session watchers need their own session's process and address, so the app shows their state and says which session must run `/cq-start`.
+- **It runs `cq.exe`.** The app links the `cq` library only to read the queue root, and runs `cq watch` for each watcher, so exit codes and locks behave as documented. It writes nothing in the queue root.
+- **Config outside the root.** `watchers.json` names programs to run, so it lives in `%APPDATA%\cq-tray`, not in the queue root, which is not a trust boundary. Watchers start only from the copy that the owner last accepted; a changed entry waits for **Accept**. This is a guard rail, not a boundary (see [Security](../SECURITY.md#cq-tray)).
+- **No takeover by itself.** The app starts watchers without `--takeover`. A watcher held elsewhere (exit 5) is never retried; only the owner's **Take over** adds `--takeover`, for one start.
+- **Restart by exit code,** with backoff (5 s to 30 min). After 3 failures in a row the watcher is `failing`; the app retries for 4 hours, then stops until **Restart now**, so an out-of-quota `agy` conversation does not spend turns for ever.
+- **Quit stops owned watchers.** Each watcher runs in its own Windows job, so it also ends if the app crashes. `agy` turns and `codex queue` calls are outside the job and run on. A stop sends Ctrl+Break first, so the watcher writes its exit line; after 70 s the app ends the job.
+- **One colour table.** States map to colour roles in `cq::theme`, used by both cq-top and cq-tray, so a state looks the same in both.
+- **Pure rules, thin GUI.** The config, the change check, the restart policy, the row model and the rules of each panel are pure modules with tests on every platform. The window, tray, toast, registry and process code are Windows only.
+
 ## Dependencies
 
 - clap, serde, serde_json, jiff (time zones; the bundled database on Windows), notify, sha2 (the token hash in the watcher record), windows-sys (Windows), libc (macOS and Linux). Tests: jsonschema (without default features, to avoid a network client build) and tempfile.

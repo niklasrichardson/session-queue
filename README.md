@@ -23,6 +23,7 @@ The name is short for Claude/Codex queue: it began between Claude Code sessions,
 - **Safety rails.** A hop limit and hourly rate limits stop message loops. A `PAUSE` file stops all new sends and silences the watchers; a task already in progress can still finish. A "queue scope" in each repo's instruction file lists which sessions may send it work, and what work. A message from another session never counts as your approval.
 - **Shared resources.** `cq lock` lets one session at a time use a shared resource, such as the desktop for GUI tests.
 - **A live view.** [`cq-top`](docs/CQ-TOP.md) shows the queue, the sessions and the message flow in a terminal. It never writes to the queue.
+- **A tray app (Windows, not released yet).** [`cq-tray`](docs/TRAY.md) keeps Codex and Antigravity CLI watchers running, shows every watcher's state, and notifies you when one fails or goes stale.
 
 In its first two days of real use, `cq` carried 361 messages between 10 sessions, with a median of 12 seconds from send to pick-up ([details](docs/OVERVIEW.md#why)).
 
@@ -117,6 +118,7 @@ The reasons, and what each goal costs, are in [Design: Goals](docs/DESIGN.md#goa
 | [Commands](docs/COMMANDS.md) | Every command, the exit codes, the queue folder layout |
 | [cq-top](docs/CQ-TOP.md) | The live terminal view, the HTML dashboard and the history report |
 | [Watchers](docs/WATCHERS.md) | Run Codex and Antigravity watchers from one PowerShell window |
+| [cq-tray](docs/TRAY.md) | The Windows tray app that keeps watchers running (not released yet) |
 | [Design decisions](docs/DESIGN.md) | Why `cq` behaves as it does, and known risks |
 | [Test status](docs/TESTING.md) | What has been tested live, and what has not |
 

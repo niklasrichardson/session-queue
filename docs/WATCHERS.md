@@ -2,6 +2,8 @@
 
 A `--to-codex` or `--to-agy` watcher runs outside the chat or conversation that it wakes. [`examples/start-watchers.ps1`](../examples/start-watchers.ps1) starts all of them from one PowerShell window, so you do not need an agent session to keep them running.
 
+On Windows, [cq-tray](TRAY.md) is the other way: a tray app that starts these watchers, restarts them when they exit, and can start at logon. It has its own config, and its **Import** can copy this script's config once. It is not released yet.
+
 Tested on Windows 11 with PowerShell 7.6 and a fake `cq` only: the config checks, the output, the exit lines, and six watchers running at once. It has not been tested with real watchers yet.
 
 ## What the script does
@@ -79,6 +81,6 @@ The window stays open while the watchers run. At the end, it waits for Enter, so
 
 ## Limits
 
-- The watchers stop when the window closes, when you sign out and when the PC restarts. Start the script again after a restart. Issue #63 tracks an app that could keep them running.
+- The watchers stop when the window closes, when you sign out and when the PC restarts. Start the script again after a restart. [cq-tray](TRAY.md) can keep them running instead.
 - A watcher that exits stays stopped until you run the script again. Check with `cq status --as NAME`, or watch the heartbeats in [cq-top](CQ-TOP.md).
 - A `--to-codex` wake starts a turn only while the chat is loaded in the Codex app. See [If a wake does not start a turn](agents/CODEX.md#if-a-wake-does-not-start-a-turn).

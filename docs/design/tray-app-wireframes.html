@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cq tray app wireframes</title>
+<meta name="claude:search" content="Low-fidelity wireframes for a desktop tray app that starts, watches and restarts cq queue watchers. Shows the tray menu, the watcher list window, a watcher detail with recent exits, an add and edit form, settings and desktop notifications. Grey boxes with labels, like a UX sketch sheet.">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#15171b);--ink:light-dark(#15171b,#e8e9ec);--mute:light-dark(#5c6170,#a2a7b3);--line:light-dark(#9aa0ac,#5a606c);--box:light-dark(#f2f3f5,#1f2228);--fill:light-dark(#e3e5e9,#2b2f36);--ok:light-dark(#1d7a3a,#5fcf83);--warn:light-dark(#a35a00,#f0a54a);--bad:light-dark(#b3261e,#ff7b72);--info:light-dark(#0b6e79,#5fd0dc);--note:light-dark(#0b4f8a,#8fc3ff)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,"Segoe UI",sans-serif;overflow-x:clip}
+main{max-width:1180px;margin:0 auto;padding:24px 16px 64px}
+h1{font-size:34px;line-height:1.1;margin:0 0 8px}
+h2{font-size:20px;margin:40px 0 4px}
+p.lead{color:var(--mute);margin:0 0 8px;max-width:70ch}
+p.why{color:var(--mute);margin:0 0 12px;max-width:75ch}
+nav{display:flex;flex-wrap:wrap;gap:6px 14px;margin:12px 0 0;font-size:14px}
+nav a{color:var(--note)}
+.frame{border:2px dashed var(--line);border-radius:8px;background:var(--box);padding:14px;position:relative}
+.win{border:2px solid var(--line);border-radius:6px;background:var(--bg);overflow:hidden}
+.bar{display:flex;justify-content:space-between;gap:8px;align-items:center;background:var(--fill);padding:6px 10px;font-weight:600;font-size:14px}
+.bar span:last-child{font-weight:400;color:var(--mute)}
+.pad{padding:12px}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-start}
+.note{font-size:13px;color:var(--note);border-left:3px solid var(--note);padding:2px 0 2px 8px;margin:10px 0 0;max-width:70ch}
+.btn{display:inline-block;border:1.5px solid var(--line);border-radius:4px;padding:3px 10px;font-size:13px;background:var(--box);white-space:nowrap}
+.btn.p{border-color:var(--ink);font-weight:600}
+.tag{display:inline-block;border-radius:10px;padding:0 8px;font-size:12px;border:1.5px solid currentColor;white-space:nowrap}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}.info{color:var(--info)}.mute{color:var(--mute)}
+code,.mono{font-family:ui-monospace,Consolas,monospace;font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:13.5px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--fill);vertical-align:top}
+th{font-weight:600;color:var(--mute);font-size:12.5px}
+.scroll{overflow-x:auto}
+.menu{width:290px;border:2px solid var(--line);border-radius:6px;background:var(--bg);font-size:14px}
+.menu div{padding:6px 12px;display:flex;justify-content:space-between;gap:8px}
+.menu hr{border:0;border-top:1px solid var(--fill);margin:2px 0}
+.tray{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--mute);margin-top:8px}
+.dot{width:16px;height:16px;border-radius:50%;display:inline-block;border:2px solid var(--line)}
+.banner{background:var(--fill);padding:6px 12px;font-size:13px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));gap:16px}
+label{display:block;font-size:13px;color:var(--mute);margin:10px 0 3px}
+.in{border:1.5px solid var(--line);border-radius:4px;padding:5px 8px;background:var(--bg);font-size:14px;min-height:32px}
+.chk{display:flex;gap:8px;align-items:center;font-size:14px;margin:8px 0}
+.chk i{width:16px;height:16px;border:1.5px solid var(--line);border-radius:3px;display:inline-block;font-style:normal;text-align:center;line-height:13px;font-size:12px}
+.toast{width:340px;border:2px solid var(--line);border-radius:8px;background:var(--bg);padding:10px 12px;font-size:14px}
+.toast b{display:block}
+.toast .act{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}
+.kv{display:grid;grid-template-columns:9em 1fr;gap:2px 10px;font-size:13.5px}
+.kv span:nth-child(odd){color:var(--mute)}
+.legend{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;font-size:13px}
+@media(max-width:600px){h1{font-size:28px}.menu,.toast{width:100%}}
+</style>
+</head>
+<body>
+<main>
+<h1>cq tray app: wireframes</h1>
+<p class="lead">Low-fidelity sketches for issue #63, a Windows tray app that starts, watches and restarts cq watchers. Draft of 11 Dec 2026. The design is in <code>docs/design/tray-app.md</code>. Names, IDs and times are sample data.</p>
+<nav>
+<a href="#tray">1 Tray menu</a><a href="#list">2 Watcher list</a><a href="#detail">3 Watcher detail</a><a href="#form">4 Add or edit</a><a href="#settings">5 Settings</a><a href="#toasts">6 Notifications</a>
+</nav>
+
+<h2 id="tray">1. Tray icon and menu</h2>
+<p class="why">Right-click the tray icon. The icon colour is the worst state of any watcher. A left click opens the watcher list.</p>
+<div class="frame">
+<div class="row">
+<div class="menu">
+<div><b>cq watchers</b><span class="mute">cq 1.18.2</span></div>
+<hr>
+<div><span>6 running</span><span class="tag ok">ok</span></div>
+<div><span>1 failing: worker-a-codex</span><span class="tag bad">!</span></div>
+<div><span>1 stale: lead (inbox)</span><span class="tag bad">!</span></div>
+<hr>
+<div>Open watcher list</div>
+<div>Restart failing watchers</div>
+<div>Start all auto-start</div>
+<div>Stop all owned watchers</div>
+<hr>
+<div>Settings</div>
+<div>Quit <span class="mute">(stops owned watchers)</span></div>
+</div>
+<div>
+<div class="tray"><span class="dot" style="background:var(--ok)"></span> green: all running or asleep</div>
+<div class="tray"><span class="dot" style="background:var(--warn)"></span> amber: starting, stopping or backoff</div>
+<div class="tray"><span class="dot" style="background:var(--bad)"></span> red: failing, stale, needs review, held elsewhere, or PAUSE exists in the queue root</div>
+<div class="tray"><span class="dot" style="background:var(--fill)"></span> grey: nothing runs (no watchers, or all stopped)</div>
+</div>
+</div>
+<p class="note">Quit stops owned watchers only if open question 3 is answered "stop". Supervised inbox watchers are never touched.</p>
+</div>
+
+<h2 id="list">2. Main window: watcher list</h2>
+<p class="why">One row per name. "Owner" says who starts the watcher: the app, or a chat session. Only owned rows get Start, Stop and Restart.</p>
+<div class="frame">
+<div class="win">
+<div class="bar"><span>cq watchers</span><span>root: %LOCALAPPDATA%\cq</span></div>
+<div class="banner"><span><b>PAUSE</b> is off.</span><span class="mute">Shown as a red banner when the queue root has a PAUSE file.</span></div>
+<div class="pad">
+<div class="row" style="justify-content:space-between;margin-bottom:8px"><span class="btn p">+ Add watcher</span><span class="row" style="gap:6px"><span class="btn">Filter: all</span><span class="btn">Restart outdated</span></span></div>
+<div class="scroll">
+<table>
+<thead><tr><th>Name</th><th>Kind</th><th>Owner</th><th>State</th><th>Heartbeat</th><th>Mode</th><th>Last exit</th><th>Actions</th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+</div>
+<div class="legend"><span class="tag ok">running</span><span class="tag info">asleep</span><span class="tag warn">backoff</span><span class="tag mute">stopped</span><span class="tag bad">stale</span><span class="tag bad">failing</span><span class="tag bad">needs review</span><span class="tag bad">held elsewhere</span></div>
+</div>
+</div>
+<p class="note">Heartbeat is the age of <code>heartbeat/NAME</code>. Stale means over 90 s and the process is gone, as <code>cq status</code> rules. Click a row for the detail. The colours follow cq-top: stale and PAUSE red, asleep cyan (phase 1 decision Q2 (a), 16 Dec 2026).</p>
+</div>
+
+<h2 id="detail">3. Watcher detail</h2>
+<p class="why">Opens from a row. Shows the command line the app runs, the restart state and recent lines from <code>watch-exits.log</code> for this name.</p>
+<div class="frame">
+<div class="win">
+<div class="bar"><span>worker-a-codex</span><span class="bad">failing (3 restarts in 12 min)</span></div>
+<div class="pad grid2">
+<div>
+<div class="kv">
+<span>Kind</span><span>Codex (<code>--to-codex</code>)</span>
+<span>Owner</span><span>this app</span>
+<span>State</span><span class="bad">failing, next try in 9 min 40 s</span>
+<span>PID</span><span>none</span>
+<span>Heartbeat</span><span>6 min ago</span>
+<span>cq version</span><span>1.18.2</span>
+<span>Thread</span><span class="mono">019b2c4e-...-7f1a</span>
+<span>Resume</span><span>on (needs app-server: <span class="warn">not running</span>)</span>
+</div>
+<label>Command (read-only)</label>
+<div class="in mono">C:/…/cq.exe watch --as worker-a-codex --to-codex 019b2c4e-… --codex-bin C:/…/codex.exe --codex-resume</div>
+<div class="row" style="margin-top:10px;gap:6px"><span class="btn p">Restart now</span><span class="btn">Stop</span><span class="btn">Take over</span><span class="btn">Edit</span><span class="btn">Open log folder</span></div>
+</div>
+<div>
+<label>Last output (stderr and stdout, no message text)</label>
+<div class="in mono" style="font-size:12px;line-height:1.45">
+cq watch: codex queue failed (exit 1), retry in 4 s<br>
+cq: codex queue failed 4 times; nothing wakes the chat<br>
+<span class="mute">exit 9 at 14:02:11</span>
+</div>
+</div>
+</div>
+<div class="pad" style="padding-top:0">
+<label>Recent exits (watch-exits.log)</label>
+<div class="scroll">
+<table>
+<thead><tr><th>Time (UTC)</th><th>PID</th><th>Exit</th><th>Reason</th><th>App action</th></tr></thead>
+<tbody>
+<tr><td>14:02:11</td><td>8812</td><td class="bad">9</td><td>error: codex queue failed 4 times</td><td>backoff 10 min</td></tr>
+<tr><td>13:59:40</td><td>8790</td><td class="bad">9</td><td>error: codex queue failed 4 times</td><td>backoff 2 min</td></tr>
+<tr><td>13:58:58</td><td>8744</td><td class="bad">9</td><td>error: codex queue failed 4 times</td><td>backoff 30 s</td></tr>
+<tr><td>09:15:02</td><td>4242</td><td>none</td><td>previous watcher ended without logging</td><td>restart (logon)</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+<p class="note">For a supervised inbox row, the action area shows instead: "Run /cq-start in the session in D:/Code/…/project. The app cannot start inbox watchers."</p>
+</div>
+
+<h2 id="form">4. Add or edit watcher</h2>
+<p class="why">Fields map to <code>watchers.json</code>. Kind decides which fields show. Inbox and session kinds are not offered, because a chat session must start them.</p>
+<div class="frame">
+<div class="win" style="max-width:640px">
+<div class="bar"><span>Add watcher</span><span>saves to %APPDATA%\cq-tray\watchers.json</span></div>
+<div class="pad">
+<label>Kind</label>
+<div class="row" style="gap:6px"><span class="btn p">Codex</span><span class="btn">Antigravity CLI</span><span class="btn">Antigravity broker</span><span class="btn">Codex dispatch</span></div>
+<label>Queue name (<code>--as</code>)</label><div class="in">worker-a-codex</div>
+<label>Codex thread ID or exact name</label><div class="in mono">019b2c4e-…-7f1a</div>
+<label>Codex executable (absolute path)</label><div class="row" style="gap:6px"><div class="in mono" style="flex:1">C:/Users/…/codex.exe</div><span class="btn">Browse…</span></div>
+<label>Wake prompt (fixed text, optional)</label><div class="in mute">Default: Queue check as 'worker-a-codex'. Follow the 'worker-a-codex' section of AGENTS.md…</div>
+<div class="chk"><i>✓</i> Resume unloaded chat (<code>--codex-resume</code>, needs codex-cli 0.169.0 and an app-server)</div>
+<div class="chk"><i>✓</i> Start when the app starts</div>
+<label>Restart</label>
+<div class="row" style="gap:6px"><span class="btn">Never</span><span class="btn p">On failure</span><span class="btn">Always</span></div>
+<p class="note">Check before save: name is valid, path is absolute and exists, no other entry has this name. The command preview updates as you type.</p>
+<div class="row" style="justify-content:flex-end;gap:6px;margin-top:12px"><span class="btn">Cancel</span><span class="btn p">Save and start</span></div>
+</div>
+</div>
+</div>
+
+<h2 id="settings">5. Settings</h2>
+<p class="why">App-wide options. The config file change check lives here too.</p>
+<div class="frame">
+<div class="win" style="max-width:720px">
+<div class="bar"><span>Settings</span><span></span></div>
+<div class="pad grid2">
+<div>
+<b>General</b>
+<div class="chk"><i>✓</i> Start at Windows logon</div>
+<div class="chk"><i></i> Leave owned watchers running when the app quits</div>
+<label>cq executable</label><div class="in mono">C:/Users/…/.cargo/bin/cq.exe</div>
+<label>Queue root (read from cq)</label><div class="in mono mute">%LOCALAPPDATA%\cq</div>
+<label>Codex app-server helper</label>
+<div class="chk"><i></i> Keep a Codex app-server running (for <code>--codex-resume</code>)</div>
+</div>
+<div>
+<b>Notifications</b>
+<div class="chk"><i>✓</i> Owned watcher failing or needs review</div>
+<div class="chk"><i>✓</i> Inbox watcher stale for over <span class="in" style="display:inline-block;min-height:0;padding:0 6px">180</span> s</div>
+<div class="chk"><i>✓</i> Codex check not taken</div>
+<div class="chk"><i>✓</i> Message waiting over <span class="in" style="display:inline-block;min-height:0;padding:0 6px">30</span> min</div>
+<div class="chk"><i></i> PAUSE on for over 1 hour</div>
+<b style="display:block;margin-top:12px">Config file</b>
+<div class="in" style="margin-top:6px"><span class="warn">Changed on disk at 10:41.</span> New executable: <code>D:/tools/codex.exe</code>. Nothing from this change starts until you accept it.</div>
+<div class="row" style="gap:6px;margin-top:8px"><span class="btn">Show diff</span><span class="btn p">Accept change</span><span class="btn">Revert</span></div>
+</div>
+</div>
+</div>
+</div>
+
+<h2 id="toasts">6. Notifications</h2>
+<p class="why">Windows toasts. Each one at most once per state change. A click opens the detail for that name.</p>
+<div class="frame">
+<div class="row">
+<div class="toast"><b class="bad">worker-a-codex is failing</b>codex queue failed 4 times, 3 restarts in 12 min. Next try in 10 min.<div class="act"><span class="btn p">Open</span><span class="btn">Restart now</span></div></div>
+<div class="toast"><b class="warn">lead: inbox watcher stopped</b>No heartbeat for 4 min. Run /cq-start in the Claude Code session in D:/Code/…/project.<div class="act"><span class="btn p">Open</span><span class="btn">Copy folder</span></div></div>
+<div class="toast"><b class="warn">worker-a-codex: check not taken</b>Codex queued the check 60 s ago, but no turn started. The chat may be unloaded or at its usage limit.<div class="act"><span class="btn p">Open</span></div></div>
+<div class="toast"><b class="bad">worker-c-agy needs review</b>Broker job left in needs-review. The app will not restart it. See Antigravity broker recovery.<div class="act"><span class="btn p">Open</span></div></div>
+</div>
+</div>
+</main>
+<script>
+{
+const R=[
+["worker-a-codex","Codex","app","failing","bad","6 min","codex","9, 14:02","Restart · Stop · Detail"],
+["worker-b-agy","Antigravity CLI","app","running","ok","12 s","agy","none","Restart · Stop"],
+["worker-c-agy","Antigravity broker","app","needs review","bad","40 min","agy","11, 13:20","Detail"],
+["worker-e-codex","Codex","app","asleep","info","n/a","codex","7, 08:00","Starts again after cq wake"],
+["review-codex","Codex","app","held elsewhere","bad","8 s","codex","5, 10:03","Take over"],
+["lead","Claude Code","session","stale","bad","4 min","inbox","none logged","Run /cq-start in that session"],
+["worker-d","Claude Code","session","running","ok","21 s","inbox","none","none (status only)"],
+["gemini-app","Antigravity session","session","running","ok","9 s","agy-session","none","none (status only)"]
+];
+const e=s=>String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+document.getElementById("rows").innerHTML=R.map(r=>`<tr><td><b>${e(r[0])}</b></td><td>${e(r[1])}</td><td>${e(r[2])}</td><td><span class="tag ${r[4]}">${e(r[3])}</span></td><td>${e(r[5])}</td><td class="mono">${e(r[6])}</td><td>${e(r[7])}</td><td>${e(r[8])}</td></tr>`).join("");
+}
+</script>
+</body>
+</html>
