@@ -15,6 +15,12 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Dispatch test fixture on macOS, 26 December 2026
+
+Phase 0 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `tests/dispatch.rs` builds and runs `fake-codex` once per test binary (`OnceLock`), and keeps `--timeout-seconds 1` only for the explicit timeout test (`15` for the other tests).
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` (539 tests with cq-top, 0 failed). `cargo test --locked --test dispatch` passed 5 of 5 consecutive runs (15 of 15 tests each). Nothing was run live.
+
 ## cq-top git checks on Windows, 21 December 2026
 
 cq-top 0.7.0: the git thread for the last change column runs `git` for a folder only on a sign of change, instead of every 60 seconds (see [Background work](CQ-TOP.md#background-work)). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (576 tests with cq-top, 0 failed, 1 ignored).
