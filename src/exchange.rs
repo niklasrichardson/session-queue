@@ -139,7 +139,10 @@ impl Exchange {
     /// its place before agy opens it. Windows: always Ok; the pins deny
     /// delete sharing, so nothing on the path can be renamed.
     pub fn check_trust(&self, job: &JobDir) -> io::Result<()> {
-        imp::check_trust(&self.chain(Some(job)), &job.path)
+        imp::check_trust(&self.chain(Some(job)), &job.path)?;
+        #[cfg(unix)]
+        imp::check_exchange(&self.dir, None)?;
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -1576,7 +1579,22 @@ mod imp {
     /// be, when `below`, the owner of the folder in it on the path, is
     /// root or this user: the sticky bit stops others renaming that
     /// folder. `below` is `None` for the last folder of the path.
-    pub fn check_trusted(st: &libc::stat, below: Option<u32>, at: &Path) -> io::Result<()> {
+    ///
+    /// On macOS, volume ownership (`MNT_IGNORE_OWNERSHIP`) and extended
+    /// ACLs are checked first, before the sticky-folder exception.
+    pub fn check_trusted(
+        fd: &OwnedFd,
+        st: &libc::stat,
+        below: Option<u32>,
+        at: &Path,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            macos_acl::check_mount(fd, at)?;
+            macos_acl::check_acl(fd, at, below.is_none())?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = fd;
         let me = euid();
         let trusted = |uid: u32| uid == 0 || uid == me;
         let mode = mode_bits(st);
@@ -1613,8 +1631,8 @@ mod imp {
             .iter()
             .map(|d| stat(d))
             .collect::<io::Result<Vec<_>>>()?;
-        for (i, (st, at)) in stats.iter().zip(names).enumerate() {
-            check_trusted(st, stats.get(i + 1).map(|s| s.st_uid), at)?;
+        for (i, ((fd, st), at)) in dirs.iter().zip(&stats).zip(names).enumerate() {
+            check_trusted(fd, st, stats.get(i + 1).map(|s| s.st_uid), at)?;
         }
         Ok(())
     }
@@ -1633,7 +1651,7 @@ mod imp {
         }
         let mut at = PathBuf::from("/");
         let root = open_at(libc::AT_FDCWD, c"/", DIR_FLAGS, 0)?;
-        check_trusted(&stat(&root)?, Some(euid()), &at)?;
+        check_trusted(&root, &stat(&root)?, Some(euid()), &at)?;
         let mut pins = vec![root];
         for part in parts {
             let Component::Normal(name) = part else {
@@ -1656,7 +1674,7 @@ mod imp {
             }
             let fd = open_at(parent, &c, DIR_FLAGS, 0)?;
             at.push(name);
-            check_trusted(&stat(&fd)?, Some(euid()), &at)?;
+            check_trusted(&fd, &stat(&fd)?, Some(euid()), &at)?;
             pins.push(fd);
         }
         Ok(pins)
@@ -1721,6 +1739,12 @@ mod imp {
     }
 
     pub fn check_exchange(fd: &OwnedFd, _sid: Option<&str>) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let label = Path::new("the exchange folder");
+            macos_acl::check_mount(fd, label)?;
+            macos_acl::check_acl(fd, label, true)?;
+        }
         let d = descriptor(fd)?;
         let uid = euid();
         if d.uid != uid || d.mode & 0o077 != 0 {
@@ -1733,7 +1757,7 @@ mod imp {
     }
 
     pub fn valid_sid(_sid: &str) -> bool {
-        true
+        false
     }
 
     pub fn create_exchange(parent: &OwnedFd, name: &str, sid: Option<&str>) -> io::Result<OwnedFd> {
@@ -1753,7 +1777,22 @@ mod imp {
         if unsafe { libc::mkdirat(exchange.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        open_at(exchange.as_raw_fd(), &c, DIR_FLAGS, 0)
+        let fd = open_at(exchange.as_raw_fd(), &c, DIR_FLAGS, 0)?;
+        #[cfg(target_os = "macos")]
+        {
+            let label = Path::new("the job folder");
+            macos_acl::check_mount(&fd, label)?;
+            macos_acl::check_acl(&fd, label, true)?;
+        }
+        let d = descriptor(&fd)?;
+        let uid = euid();
+        if d.uid != uid || d.mode & 0o077 != 0 {
+            return Err(io::Error::other(format!(
+                "the job folder must be owned by this user with mode 0700 (uid {}, mode {:o})",
+                d.uid, d.mode
+            )));
+        }
+        Ok(fd)
     }
 
     pub fn write_new(dir: &OwnedFd, name: &str, bytes: &[u8]) -> io::Result<()> {
@@ -1883,6 +1922,259 @@ mod imp {
         }
         Ok(())
     }
+
+    #[cfg(target_os = "macos")]
+    mod macos_acl {
+        use std::ffi::c_void;
+        use std::io;
+        use std::os::fd::{AsRawFd, OwnedFd};
+        use std::path::Path;
+
+        use super::euid;
+
+        const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+        const ACL_FIRST_ENTRY: libc::c_int = 0;
+        const ACL_NEXT_ENTRY: libc::c_int = -1;
+
+        const ACL_EXTENDED_ALLOW: libc::c_uint = 1;
+        const ACL_EXTENDED_DENY: libc::c_uint = 2;
+
+        const ACL_WRITE_DATA: libc::c_int = 1 << 2; // also ACL_ADD_FILE
+        const ACL_DELETE: libc::c_int = 1 << 4;
+        const ACL_APPEND_DATA: libc::c_int = 1 << 5; // also ACL_ADD_SUBDIRECTORY
+        const ACL_DELETE_CHILD: libc::c_int = 1 << 6;
+        const ACL_WRITE_ATTRIBUTES: libc::c_int = 1 << 8;
+        const ACL_WRITE_EXTATTRIBUTES: libc::c_int = 1 << 10;
+        const ACL_WRITE_SECURITY: libc::c_int = 1 << 12;
+        const ACL_CHANGE_OWNER: libc::c_int = 1 << 13;
+
+        const MUTATING_PERMS: [libc::c_int; 8] = [
+            ACL_WRITE_DATA,
+            ACL_DELETE,
+            ACL_APPEND_DATA,
+            ACL_DELETE_CHILD,
+            ACL_WRITE_ATTRIBUTES,
+            ACL_WRITE_EXTATTRIBUTES,
+            ACL_WRITE_SECURITY,
+            ACL_CHANGE_OWNER,
+        ];
+
+        const ACL_ENTRY_FILE_INHERIT: libc::c_int = 1 << 5;
+        const ACL_ENTRY_DIRECTORY_INHERIT: libc::c_int = 1 << 6;
+        const ACL_ENTRY_ONLY_INHERIT: libc::c_int = 1 << 8;
+
+        const INHERIT_FLAGS: [libc::c_int; 3] = [
+            ACL_ENTRY_FILE_INHERIT,
+            ACL_ENTRY_DIRECTORY_INHERIT,
+            ACL_ENTRY_ONLY_INHERIT,
+        ];
+
+        const MNT_IGNORE_OWNERSHIP: u32 = 0x0020_0000;
+
+        type AclT = *mut c_void;
+        type AclEntryT = *mut c_void;
+        type AclPermsetT = *mut c_void;
+        type AclFlagsetT = *mut c_void;
+
+        unsafe extern "C" {
+            fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> AclT;
+            fn acl_get_entry(
+                acl: AclT,
+                entry_id: libc::c_int,
+                entry_p: *mut AclEntryT,
+            ) -> libc::c_int;
+            fn acl_get_tag_type(entry_d: AclEntryT, tag_type_p: *mut libc::c_uint) -> libc::c_int;
+            fn acl_get_qualifier(entry_d: AclEntryT) -> *mut c_void;
+            fn acl_get_permset(entry_d: AclEntryT, permset_p: *mut AclPermsetT) -> libc::c_int;
+            fn acl_get_perm_np(permset_d: AclPermsetT, perm: libc::c_int) -> libc::c_int;
+            fn acl_get_flagset_np(obj_p: *mut c_void, flagset_p: *mut AclFlagsetT) -> libc::c_int;
+            fn acl_get_flag_np(flagset_d: AclFlagsetT, flag: libc::c_int) -> libc::c_int;
+            fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+            fn mbr_uid_to_uuid(uid: libc::uid_t, uu: *mut u8) -> libc::c_int;
+        }
+
+        struct Acl(AclT);
+        impl Drop for Acl {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was returned by `acl_get_fd_np` and is non-null.
+                unsafe {
+                    acl_free(self.0);
+                }
+            }
+        }
+
+        struct Qualifier(*mut c_void);
+        impl Drop for Qualifier {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was returned by `acl_get_qualifier` and is non-null.
+                unsafe {
+                    acl_free(self.0);
+                }
+            }
+        }
+
+        fn uid_to_uuid(uid: u32) -> io::Result<[u8; 16]> {
+            let mut uuid = [0u8; 16];
+            // SAFETY: `uuid` is 16 bytes (`uuid_t`).
+            let rc = unsafe { mbr_uid_to_uuid(uid, uuid.as_mut_ptr()) };
+            if rc != 0 {
+                return Err(io::Error::other(format!(
+                    "cannot resolve uid {uid} to a macOS UUID (error {rc})"
+                )));
+            }
+            Ok(uuid)
+        }
+
+        /// Refuse folders on a volume mounted with `MNT_IGNORE_OWNERSHIP`
+        /// (such as an external disk with "Ignore ownership on this volume").
+        pub fn check_mount(fd: &OwnedFd, at: &Path) -> io::Result<()> {
+            // SAFETY: an all-zero statfs is valid output space.
+            let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `fd` is open.
+            if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+                return Err(io::Error::other(format!(
+                    "{}: cannot check volume flags: {}",
+                    at.display(),
+                    io::Error::last_os_error()
+                )));
+            }
+            if fs.f_flags & MNT_IGNORE_OWNERSHIP != 0 {
+                return Err(io::Error::other(format!(
+                    "{} is on a volume that ignores ownership (MNT_IGNORE_OWNERSHIP)",
+                    at.display()
+                )));
+            }
+            Ok(())
+        }
+
+        /// Check macOS extended ACLs on `fd`.
+        ///
+        /// `ACL_EXTENDED_DENY` entries are ignored (so the default
+        /// `everyone deny delete` on `~` and `~/Library` passes, and a DENY
+        /// never cancels an ALLOW). When `strict` is true (the exchange and
+        /// job folders), any `ACL_EXTENDED_ALLOW` for a principal other than
+        /// root or `euid()` is refused. When `strict` is false (parent
+        /// folders), any `ACL_EXTENDED_ALLOW` for another principal that
+        /// grants mutating/security permissions or carries an inherit flag
+        /// is refused.
+        pub fn check_acl(fd: &OwnedFd, at: &Path, strict: bool) -> io::Result<()> {
+            // SAFETY: `fd` is open.
+            let raw = unsafe { acl_get_fd_np(fd.as_raw_fd(), ACL_TYPE_EXTENDED) };
+            if raw.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(());
+                }
+                return Err(io::Error::other(format!(
+                    "{}: cannot read ACL: {err}",
+                    at.display()
+                )));
+            }
+            let acl = Acl(raw);
+            let root_uuid = uid_to_uuid(0)?;
+            let me_uuid = uid_to_uuid(euid())?;
+
+            let mut entry: AclEntryT = std::ptr::null_mut();
+            let mut next_id = ACL_FIRST_ENTRY;
+            // SAFETY: `acl.0` is a valid ACL from `acl_get_fd_np`.
+            while unsafe { acl_get_entry(acl.0, next_id, &mut entry) } == 0 {
+                next_id = ACL_NEXT_ENTRY;
+                let mut tag: libc::c_uint = 0;
+                // SAFETY: `entry` is a valid entry from `acl_get_entry`.
+                if unsafe { acl_get_tag_type(entry, &mut tag) } != 0 {
+                    return Err(io::Error::other(format!(
+                        "{}: cannot read ACL entry tag: {}",
+                        at.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                if tag == ACL_EXTENDED_DENY {
+                    continue;
+                }
+                if tag != ACL_EXTENDED_ALLOW {
+                    return Err(io::Error::other(format!(
+                        "{}: unsupported ACL entry tag {tag}",
+                        at.display()
+                    )));
+                }
+                // SAFETY: `entry` is valid.
+                let qual_ptr = unsafe { acl_get_qualifier(entry) };
+                if qual_ptr.is_null() {
+                    return Err(io::Error::other(format!(
+                        "{}: cannot read ACL entry principal: {}",
+                        at.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                let qual = Qualifier(qual_ptr);
+                // SAFETY: for `ACL_TYPE_EXTENDED`, `acl_get_qualifier` returns
+                // a pointer to a 16-byte `uuid_t`.
+                let uuid = unsafe { *(qual.0 as *const [u8; 16]) };
+                if uuid == root_uuid || uuid == me_uuid {
+                    continue;
+                }
+                if strict {
+                    return Err(io::Error::other(format!(
+                        "{} has an ACL entry allowing another user or group access",
+                        at.display()
+                    )));
+                }
+                let mut permset: AclPermsetT = std::ptr::null_mut();
+                // SAFETY: `entry` is valid.
+                if unsafe { acl_get_permset(entry, &mut permset) } != 0 {
+                    return Err(io::Error::other(format!(
+                        "{}: cannot read ACL permissions: {}",
+                        at.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                for perm in MUTATING_PERMS {
+                    // SAFETY: `permset` is valid.
+                    let has = unsafe { acl_get_perm_np(permset, perm) };
+                    if has < 0 {
+                        return Err(io::Error::other(format!(
+                            "{}: cannot inspect ACL permission: {}",
+                            at.display(),
+                            io::Error::last_os_error()
+                        )));
+                    }
+                    if has > 0 {
+                        return Err(io::Error::other(format!(
+                            "{} has an ACL entry allowing another user or group to modify it",
+                            at.display()
+                        )));
+                    }
+                }
+                let mut flagset: AclFlagsetT = std::ptr::null_mut();
+                // SAFETY: `entry` is valid.
+                if unsafe { acl_get_flagset_np(entry, &mut flagset) } != 0 {
+                    return Err(io::Error::other(format!(
+                        "{}: cannot read ACL flags: {}",
+                        at.display(),
+                        io::Error::last_os_error()
+                    )));
+                }
+                for flag in INHERIT_FLAGS {
+                    // SAFETY: `flagset` is valid.
+                    let has = unsafe { acl_get_flag_np(flagset, flag) };
+                    if has < 0 {
+                        return Err(io::Error::other(format!(
+                            "{}: cannot inspect ACL flag: {}",
+                            at.display(),
+                            io::Error::last_os_error()
+                        )));
+                    }
+                    if has > 0 {
+                        return Err(io::Error::other(format!(
+                            "{} has an inheritable ACL entry for another user or group",
+                            at.display()
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// True when `sid` is accepted as `--agy-sandbox-sid` (Windows parses it).
@@ -1988,16 +2280,17 @@ mod unix_tests {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         st.st_uid = me;
         st.st_mode = libc::S_IFDIR | 0o1777;
-        imp::check_trusted(&st, Some(me), &sticky).unwrap();
-        imp::check_trusted(&st, Some(0), &sticky).unwrap();
-        let e = imp::check_trusted(&st, Some(other), &sticky).unwrap_err();
+        let sticky_fd: std::os::fd::OwnedFd = fs::File::open(&sticky).unwrap().into();
+        imp::check_trusted(&sticky_fd, &st, Some(me), &sticky).unwrap();
+        imp::check_trusted(&sticky_fd, &st, Some(0), &sticky).unwrap();
+        let e = imp::check_trusted(&sticky_fd, &st, Some(other), &sticky).unwrap_err();
         assert!(e.to_string().contains("sticky"), "{e}");
         // The last folder of the path may not be shared, sticky or not.
-        assert!(imp::check_trusted(&st, None, &sticky).is_err());
+        assert!(imp::check_trusted(&sticky_fd, &st, None, &sticky).is_err());
         // A folder owned by another user is refused whatever its mode.
         st.st_uid = other;
         st.st_mode = libc::S_IFDIR | 0o755;
-        assert!(imp::check_trusted(&st, Some(me), &sticky).is_err());
+        assert!(imp::check_trusted(&sticky_fd, &st, Some(me), &sticky).is_err());
     }
 
     /// Holding descriptors does not stop renames on Unix. A folder above
@@ -2030,6 +2323,150 @@ mod unix_tests {
         ex.check_trust(&job).unwrap();
         chmod(&base.join("b").join("ex").join("j1"), 0o770);
         assert!(ex.check_trust(&job).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn chmod_acl(path: &Path, args: &[&str]) {
+        let out = std::process::Command::new("/bin/chmod")
+            .args(args)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "chmod {args:?} {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_ancestor_write_allow_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let parent = base.join("parent");
+        fs::create_dir(&parent).unwrap();
+        chmod(&parent, 0o700);
+
+        for perm in [
+            "add_file",
+            "add_subdirectory",
+            "delete",
+            "delete_child",
+            "writeattr",
+            "writeextattr",
+            "writesecurity",
+            "chown",
+        ] {
+            chmod_acl(&parent, &["+a", &format!("everyone allow {perm}")]);
+            let e = Exchange::open_or_create(&parent.join("a").join("ex"), None)
+                .err()
+                .unwrap_or_else(|| panic!("expected {perm} to be refused"));
+            assert!(e.to_string().contains("ACL"), "{perm}: {e}");
+            assert!(!parent.join("a").exists(), "{perm}: created before refusal");
+            chmod_acl(&parent, &["-N"]);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_sticky_ancestor_with_delete_child_allow_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let sticky = base.join("sticky");
+        fs::create_dir(&sticky).unwrap();
+        chmod(&sticky, 0o1777);
+        chmod_acl(&sticky, &["+a", "everyone allow delete_child"]);
+        let e = Exchange::open_or_create(&sticky.join("a").join("ex"), None)
+            .err()
+            .expect("sticky folder with delete_child ACL must be refused");
+        assert!(e.to_string().contains("ACL"), "{e}");
+        assert!(!sticky.join("a").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_everyone_deny_delete_is_accepted_and_does_not_cancel_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let parent = base.join("parent");
+        fs::create_dir(&parent).unwrap();
+        chmod(&parent, 0o700);
+        // Matches macOS's default `0: group:everyone deny delete` on ~ and ~/Library.
+        chmod_acl(&parent, &["+a", "everyone deny delete"]);
+        let ex = Exchange::open_or_create(&parent.join("a").join("ex"), None).unwrap();
+        let job = ex.create_job("j1").unwrap();
+        ex.check_trust(&job).unwrap();
+
+        // A DENY entry must never cancel an ALLOW entry.
+        chmod_acl(&parent, &["+a", "everyone allow add_file"]);
+        let e = ex.check_trust(&job).unwrap_err();
+        assert!(e.to_string().contains("ACL"), "{e}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_ancestor_inheritable_read_allow_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let parent = base.join("parent");
+        fs::create_dir(&parent).unwrap();
+        chmod(&parent, 0o700);
+
+        for ace in [
+            "everyone allow read,only_inherit,file_inherit,directory_inherit",
+            "everyone allow list,directory_inherit",
+            "everyone allow read,file_inherit",
+        ] {
+            chmod_acl(&parent, &["+a", ace]);
+            let e = Exchange::open_or_create(&parent.join("a").join("ex"), None)
+                .err()
+                .unwrap_or_else(|| panic!("expected {ace} to be refused"));
+            assert!(e.to_string().contains("inheritable ACL"), "{ace}: {e}");
+            assert!(!parent.join("a").exists());
+            chmod_acl(&parent, &["-N"]);
+        }
+
+        // Non-inheriting read-only allow on an ancestor is no wider than 0755.
+        chmod_acl(&parent, &["+a", "everyone allow list"]);
+        Exchange::open_or_create(&parent.join("a").join("ex"), None).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_exchange_and_job_read_only_allow_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let ex_path = base.join("a").join("ex");
+        let ex = Exchange::open_or_create(&ex_path, None).unwrap();
+        let job = ex.create_job("j1").unwrap();
+        ex.check_trust(&job).unwrap();
+
+        // A read-only allow on the exchange folder is refused on both check_trust and open.
+        chmod_acl(&ex_path, &["+a", "everyone allow list"]);
+        assert!(ex.check_trust(&job).is_err());
+        assert!(Exchange::open_or_create(&ex_path, None).is_err());
+        chmod_acl(&ex_path, &["-N"]);
+        ex.check_trust(&job).unwrap();
+
+        // A read-only allow on the job folder is refused on check_trust.
+        let job_path = ex_path.join("j1");
+        chmod_acl(&job_path, &["+a", "everyone allow list"]);
+        assert!(ex.check_trust(&job).is_err());
+        chmod_acl(&job_path, &["-N"]);
+        ex.check_trust(&job).unwrap();
+
+        // An inheritable allow added to the exchange folder is caught on create_job.
+        chmod_acl(
+            &ex_path,
+            &["+a", "everyone allow list,directory_inherit,only_inherit"],
+        );
+        let e = ex
+            .create_job("j2")
+            .err()
+            .expect("inherited read-only ACL on new job folder must be refused");
+        assert!(e.to_string().contains("ACL"), "{e}");
     }
 }
 

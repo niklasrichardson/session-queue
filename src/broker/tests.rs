@@ -169,7 +169,7 @@ impl Env {
             conversation: CONV.into(),
             allow_from: vec!["boss".into()],
             exchange: default_exchange(&self.root, NAME),
-            sandbox_sid: Some(SID.into()),
+            sandbox_sid: cfg!(windows).then(|| SID.into()),
             bin: "agy".into(),
             prompt: None,
         }
@@ -551,18 +551,16 @@ fn the_prompt_holds_paths_only_and_a_template_needs_both_paths() {
     );
     let mut cfg = env.cfg();
     cfg.sandbox_sid = Some("S-1-x".into());
-    if cfg!(windows) {
-        assert!(
-            AgyBroker::with(
-                env.root.clone(),
-                cfg,
-                env.fake.clone(),
-                env.clock.clone(),
-                Box::new(Log::default())
-            )
-            .is_err()
-        );
-    }
+    assert!(
+        AgyBroker::with(
+            env.root.clone(),
+            cfg,
+            env.fake.clone(),
+            env.clock.clone(),
+            Box::new(Log::default())
+        )
+        .is_err()
+    );
 }
 
 #[test]

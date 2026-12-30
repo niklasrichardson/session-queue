@@ -15,6 +15,18 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Broker mode and macOS ACL checks on macOS, 30 December 2026
+
+Phase 2 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `cq watch --to-agy --agy-broker` is enabled on macOS, with macOS extended ACL (`acl_get_fd_np`, `mbr_uid_to_uuid`) and volume ownership (`MNT_IGNORE_OWNERSHIP`) checks in `src/exchange.rs`, and `--agy-sandbox-sid` is refused with exit 64 off Windows.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (549 tests with cq-top, 0 failed).
+
+- `src/exchange.rs` (5 new macOS tests using real `chmod +a` ACLs on temporary folders): mutating/security `ALLOW` entries on an ancestor are refused; a sticky ancestor with `delete_child` `ALLOW` is refused before the sticky exception; `everyone deny delete` (as on `~` and `~/Library`) is accepted and does not cancel an `ALLOW`; inheritable read-only `ALLOW` entries on an ancestor are refused while a non-inheriting `list` is accepted; read-only `ALLOW` entries on the exchange or job folder (including inherited on `create_job`) are refused.
+- `tests/agy_broker.rs` (6 tests on macOS, fake `agy` binary): reply, reject, read, no reply and wrong nonce end to end; another sender's task is rejected without a turn; a held record stops the next start with exit 5; bad flags exit 64, including `--agy-sandbox-sid` on macOS ("Windows only").
+- **Live gate M-B0 (real `agy --sandbox -p` on macOS 27.2.1):** `cq claim` inside `agy --sandbox -p` exited 70 (Seatbelt blocked `~/Library/Application Support/`), confirming broker mode is needed on macOS; `agy --sandbox --add-dir JOBDIR -p` then read `request.json` and wrote `reply.json` in a `0700` job folder under `~/Library/Application Support/` in 12 s.
+
+Not verified: a volume mounted with `MNT_IGNORE_OWNERSHIP` was not mounted during tests; a full live `cq watch --to-agy --agy-broker` run with real `agy` on macOS is still to be checked.
+
 ## Dispatch test fixture on macOS, 26 December 2026
 
 Phase 0 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `tests/dispatch.rs` builds and runs `fake-codex` once per test binary (`OnceLock`), and keeps `--timeout-seconds 1` only for the explicit timeout test (`15` for the other tests).
