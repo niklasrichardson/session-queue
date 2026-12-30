@@ -15,6 +15,18 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Session mode on macOS, 30 December 2026
+
+Phase 3 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `cq watch --to-agy-session` is enabled on macOS, with macOS start checks, `libproc` process lookup (`proc_listallpids`, `proc_pidinfo`, `proc_pidpath`), `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` listener ownership checks, `(dev, ino, size, ctime)` tamper detection on `agentapi`, macOS `CHILD_ENV`, optional `exchange` key in `[agy-session.NAME]`, and `sandbox_sids` refused with exit 64 off Windows.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (556 tests with cq-top, 0 failed).
+
+- `src/session.rs` (4 cross-platform tests + 3 macOS tests): `parse_lsof_listeners` (IPv4, IPv6, wildcards, zone IDs, unknown family, fail-closed on malformed lines); `Policy::parse` (`exchange` must be absolute; `sandbox_sids` refused off Windows); `SessionInputs::build` accepts `language_server`, `antigravity` and `agy` launchers, catches in-place `agentapi` edits via `(dev, ino, size, ctime)`, refuses a symlink `cq` (exit 64), and refuses a hard-linked `config.toml` (`st_nlink == 2`, exit 64); live `Os` test verifies `Os::processes()`, `Os::open()` and `Os::listeners()` against a real bound `127.0.0.1:0` socket.
+- **Live discovery note (macOS 27.2.1):** `/usr/sbin/netstat -anv -p tcp` silently produces empty output when spawned by an ad-hoc-signed binary (such as a source-built `cq` or Homebrew Python), whereas `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` succeeds in ~50 ms and reports listening sockets with PIDs.
+- **Live gates on macOS 27.2.1 (prior to Phase 3 code):** M-S1 (sandboxed shell blocked from `~/Library/Application Support/` and `~/.cargo/bin/`), M-L1 (no reparenting to PID 1; `/Applications` `0775 root:admin` and `/opt/homebrew/Caskroom` `0775 user:admin`), M-L2 (all four `ANTIGRAVITY_*` env vars present in App), M-L3 (`agentapi` works with `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and `TMPDIR`), M-A6 (cancelling a `BypassSandbox: true` background task cleanly kills the process).
+
+Not verified: full live end-to-end `cq watch --to-agy-session` wake inside Antigravity App and CLI on macOS (gates M-A5 and M-A8).
+
 ## Broker mode and macOS ACL checks on macOS, 30 December 2026
 
 Phase 2 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `cq watch --to-agy --agy-broker` is enabled on macOS, with macOS extended ACL (`acl_get_fd_np`, `mbr_uid_to_uuid`) and volume ownership (`MNT_IGNORE_OWNERSHIP`) checks in `src/exchange.rs`, and `--agy-sandbox-sid` is refused with exit 64 off Windows.

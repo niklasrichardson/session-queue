@@ -29,7 +29,7 @@ pub mod record;
 pub mod requeue;
 pub mod root;
 pub mod send;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub mod session;
 pub mod sleep;
 pub mod timefmt;

@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -24,7 +23,9 @@ use serde::Deserialize;
 
 use crate::config::{self, Config};
 use crate::error::{CqError, Result};
-use crate::exchange::{imp, valid_sid};
+use crate::exchange::imp;
+#[cfg(windows)]
+use crate::exchange::valid_sid;
 use crate::message::breaks_line;
 use crate::names::check_name;
 use crate::root::Root;
@@ -32,7 +33,10 @@ use crate::wake::{AGENTAPI_VAR, CONVERSATION_VAR, Link};
 
 /// The process names of an Antigravity session: the CLI and the App's
 /// language server.
+#[cfg(windows)]
 const LAUNCHERS: [&str; 2] = ["agy.exe", "language_server.exe"];
+#[cfg(target_os = "macos")]
+const LAUNCHERS: [&str; 3] = ["language_server", "antigravity", "agy"];
 /// The most parents walked to find the launching session.
 const MAX_DEPTH: usize = 32;
 /// The largest `config.toml` read.
@@ -50,9 +54,13 @@ pub struct Policy {
     /// that is missing, and must match it when both are set.
     pub conversation: Option<String>,
     pub allow_from: Vec<String>,
-    /// In v1, exactly one: the SID the exchange folder grants write to.
-    /// The root checks refuse a write grant to it too.
+    /// Windows only (in v1, exactly one): the SID the exchange folder grants
+    /// write to. The root checks refuse a write grant to it too. Empty on
+    /// macOS (where setting it is exit 64).
     pub sandbox_sids: Vec<String>,
+    /// Optional absolute exchange folder override. Default:
+    /// `CQ_ROOT/agy-exchange/NAME`.
+    pub exchange: Option<PathBuf>,
     pub ack_minutes: u64,
     pub reply_minutes: u64,
     pub resume_minutes: u64,
@@ -63,7 +71,9 @@ pub struct Policy {
 struct Table {
     conversation: Option<String>,
     allow_from: Vec<String>,
+    #[serde(default)]
     sandbox_sids: Vec<String>,
+    exchange: Option<PathBuf>,
     #[serde(default = "ack_default")]
     ack_minutes: u64,
     #[serde(default = "reply_default")]
@@ -107,10 +117,18 @@ impl Policy {
         for n in &t.allow_from {
             check_name("an allow_from name", n).map_err(|e| bad(e.message))?;
         }
+        #[cfg(windows)]
         match t.sandbox_sids.as_slice() {
             [sid] if valid_sid(sid) => {}
             [_] => return Err(bad("sandbox_sids holds an invalid SID".into())),
             _ => return Err(bad("sandbox_sids must hold exactly one SID".into())),
+        }
+        #[cfg(not(windows))]
+        if !t.sandbox_sids.is_empty() {
+            return Err(bad("sandbox_sids is Windows only".into()));
+        }
+        if t.exchange.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(bad("exchange must be an absolute path".into()));
         }
         for (key, m) in [
             ("ack_minutes", t.ack_minutes),
@@ -125,6 +143,7 @@ impl Policy {
             conversation: t.conversation,
             allow_from: t.allow_from,
             sandbox_sids: t.sandbox_sids,
+            exchange: t.exchange,
             ack_minutes: t.ack_minutes,
             reply_minutes: t.reply_minutes,
             resume_minutes: t.resume_minutes,
@@ -189,9 +208,9 @@ pub struct SessionInputs {
     /// The launching session's process ID.
     pub launcher: u32,
     pub link: SessionLink,
-    /// The root, `config.toml`, `cq.exe` and agentapi program folders, held
-    /// open without delete sharing for the watcher's life.
-    pub pins: Vec<OwnedHandle>,
+    /// The root, `config.toml`, `cq` and agentapi program folders, held
+    /// open for the watcher's life.
+    pub pins: Vec<imp::Dir>,
 }
 
 impl SessionInputs {
@@ -225,10 +244,16 @@ impl SessionInputs {
         }
         if src.exe.as_os_str().to_string_lossy().contains(' ') {
             return Err(CqError::usage(
-                "the cq.exe path holds a space; install cq in a folder without spaces",
+                "the cq path holds a space; install cq in a folder without spaces",
             ));
         }
-        pins.extend(pin(&src.exe, true, None, sids, "cq.exe")?.0);
+        let (cq_pins, _cq_file) = imp::pin_program(&src.exe, sids).map_err(|e| {
+            CqError::usage(format!(
+                "cq fails the session-mode checks: {e}. Its path must have no links or \
+                 junctions and must not be writable from the sandbox"
+            ))
+        })?;
+        pins.extend(cq_pins);
         let root = Root::pinned(path);
         if !root.ready() {
             return Err(CqError::usage(
@@ -246,9 +271,9 @@ impl SessionInputs {
                  session mode runs only that one"
             )));
         }
-        // The program every wake runs gets the cq.exe checks, and stays
+        // The program every wake runs gets the program checks, and stays
         // pinned: each wake first checks that its path still opens this file.
-        let (more, image) = imp::pin_file(&agentapi, sids).map_err(|e| {
+        let (more, image) = imp::pin_program(&agentapi, sids).map_err(|e| {
             CqError::usage(format!(
                 "the agentapi program (the launching session's own) fails the session-mode \
                  checks: {e}. Its path must have no links or junctions and must not be \
@@ -310,7 +335,7 @@ fn pin(
     read: Option<usize>,
     sids: &[String],
     what: &str,
-) -> Result<(Vec<OwnedHandle>, Option<Vec<u8>>)> {
+) -> Result<(Vec<imp::Dir>, Option<Vec<u8>>)> {
     imp::pin_trusted(path, file, read, sids).map_err(|e| {
         CqError::usage(format!(
             "{what} fails the session-mode checks: {e}. Its path must have no links or \
@@ -355,12 +380,22 @@ pub fn conversation_of(policy: &Policy, env: &dyn Fn(&str) -> Option<OsString>) 
     }
 }
 
+#[cfg(windows)]
 fn same_file(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a
             .as_os_str()
             .to_string_lossy()
             .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
 }
@@ -475,9 +510,8 @@ pub struct SessionLink {
     pid: u32,
     address: Address,
     system: Box<dyn System>,
-    /// The agentapi program, held open without write or delete sharing,
-    /// and its path.
-    image: OwnedHandle,
+    /// The agentapi program, held open, and its path.
+    image: imp::ProgramPin,
     program: PathBuf,
 }
 
@@ -500,13 +534,99 @@ impl Link for SessionLink {
     }
 
     fn program(&mut self) -> bool {
-        imp::same_folder(&self.image, &self.program).unwrap_or(false)
+        imp::same_program(&self.image, &self.program).unwrap_or(false)
     }
 }
 
-/// Windows itself.
+/// The OS itself.
 pub struct Os;
 
+/// Parse `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` output into
+/// `(SocketAddr, pid)` for every listening TCP socket.
+///
+/// Uses `lsof` rather than `netstat` because on macOS 27 `/usr/sbin/netstat`
+/// silently produces empty output when spawned by an ad-hoc-signed binary
+/// (such as a source-built `cq`). `-F pnt` emits one tagged field per line
+/// (`p<pid>`, `f<fd>`, `tIPv4`/`tIPv6`, `n<addr>:<port>`), avoiding column-
+/// width and process-name-space ambiguity. Fails closed on malformed lines.
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn parse_lsof_listeners(output: &str) -> io::Result<Vec<(SocketAddr, u32)>> {
+    let mut out = Vec::new();
+    let mut pid: Option<u32> = None;
+    let mut family: Option<&str> = None;
+
+    for line in output.lines() {
+        let Some((tag, rest)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match tag {
+            "p" => {
+                let p = rest
+                    .parse::<u32>()
+                    .map_err(|_| io::Error::other(format!("bad pid {rest:?} in lsof output")))?;
+                pid = Some(p);
+                family = None;
+            }
+            "f" => {
+                family = None;
+            }
+            "t" => {
+                family = Some(rest);
+            }
+            "n" => {
+                let owner = pid
+                    .ok_or_else(|| io::Error::other("lsof output had address before process ID"))?;
+                let (host, port_str) = rest
+                    .rsplit_once(':')
+                    .ok_or_else(|| io::Error::other(format!("bad lsof address {rest:?}")))?;
+                let port = port_str
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|&p| p != 0)
+                    .ok_or_else(|| {
+                        io::Error::other(format!("bad port in lsof address {rest:?}"))
+                    })?;
+
+                if host == "*" {
+                    match family {
+                        Some("IPv4") => {
+                            out.push((SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port), owner));
+                        }
+                        Some("IPv6") => {
+                            out.push((SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port), owner));
+                        }
+                        _ => {
+                            out.push((SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port), owner));
+                            out.push((SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port), owner));
+                        }
+                    }
+                } else if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    let bare = inner.split('%').next().unwrap_or(inner);
+                    let ip: Ipv6Addr = bare
+                        .parse()
+                        .map_err(|_| io::Error::other(format!("bad IPv6 address {host:?}")))?;
+                    out.push((SocketAddr::new(ip.into(), port), owner));
+                } else if family == Some("IPv6") {
+                    let bare = host.split('%').next().unwrap_or(host);
+                    let ip: Ipv6Addr = bare
+                        .parse()
+                        .map_err(|_| io::Error::other(format!("bad IPv6 address {host:?}")))?;
+                    out.push((SocketAddr::new(ip.into(), port), owner));
+                } else {
+                    let ip: Ipv4Addr = host
+                        .parse()
+                        .map_err(|_| io::Error::other(format!("bad IPv4 address {host:?}")))?;
+                    out.push((SocketAddr::new(ip.into(), port), owner));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(windows)]
 mod os {
     use std::ffi::OsString;
     use std::io;
@@ -728,5 +848,483 @@ mod os {
     }
 }
 
-#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod os {
+    use std::ffi::OsStr;
+    use std::io::{self, Read};
+    use std::net::SocketAddr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::{Entry, Os, Process, System, parse_lsof_listeners};
+    use crate::platform;
+
+    /// Maximum size of a path returned by `proc_pidpath` (`MAXPATHLEN * 4`).
+    const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
+    /// Hard cap on `/usr/sbin/lsof` stdout so a runaway pipe cannot exhaust memory.
+    const LSOF_CAP: usize = 4 * 1024 * 1024;
+    /// Hard timeout on `/usr/sbin/lsof`.
+    const LSOF_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn proc_pidpath(pid: u32) -> io::Result<PathBuf> {
+        let raw = libc::pid_t::try_from(pid)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| io::Error::other(format!("invalid pid {pid}")))?;
+        let mut buf = vec![0u8; PROC_PIDPATHINFO_MAXSIZE];
+        // SAFETY: `buf` holds `PROC_PIDPATHINFO_MAXSIZE` writable bytes.
+        let n = unsafe { libc::proc_pidpath(raw, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        buf.truncate(n as usize);
+        Ok(PathBuf::from(OsStr::from_bytes(&buf)))
+    }
+
+    fn proc_parent(pid: u32) -> Option<u32> {
+        let raw = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)?;
+        // SAFETY: `proc_bsdinfo` is plain data; zeroed is valid.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        // SAFETY: `info` is valid for `size` bytes.
+        let n = unsafe {
+            libc::proc_pidinfo(raw, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+        };
+        (n == size).then_some(info.pbi_ppid)
+    }
+
+    struct OsProcess {
+        pid: u32,
+        created: u64,
+    }
+
+    impl Process for OsProcess {
+        fn created(&self) -> u64 {
+            self.created
+        }
+
+        fn image(&self) -> io::Result<PathBuf> {
+            if !self.alive() {
+                return Err(io::Error::other(format!(
+                    "process {} exited or its PID was reused",
+                    self.pid
+                )));
+            }
+            proc_pidpath(self.pid)
+        }
+
+        fn alive(&self) -> bool {
+            platform::start_token(self.pid) == Some(self.created)
+        }
+    }
+
+    impl System for Os {
+        fn processes(&self) -> io::Result<Vec<Entry>> {
+            // SAFETY: null buffer asks for the current byte size needed.
+            let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+            if bytes <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Oversize to absorb processes spawned between the two calls.
+            let cap = (bytes as usize / std::mem::size_of::<libc::pid_t>()).max(64) * 2;
+            let mut pids: Vec<libc::pid_t> = vec![0; cap];
+            // SAFETY: `pids` holds `cap` writable `pid_t` values.
+            let count = unsafe {
+                libc::proc_listallpids(
+                    pids.as_mut_ptr().cast(),
+                    (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+                )
+            };
+            if count <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let count = (count as usize).min(pids.len());
+            let mut out = Vec::with_capacity(count);
+            for &raw in &pids[..count] {
+                if raw <= 0 {
+                    continue;
+                }
+                let pid = raw as u32;
+                let Some(parent) = proc_parent(pid) else {
+                    continue;
+                };
+                // Use full `proc_pidpath` file name, never the 16-byte `pbi_comm`.
+                let Ok(path) = proc_pidpath(pid) else {
+                    continue;
+                };
+                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                    continue;
+                };
+                out.push(Entry { pid, parent, name });
+            }
+            Ok(out)
+        }
+
+        fn open(&self, pid: u32) -> io::Result<Box<dyn Process>> {
+            let created = platform::start_token(pid)
+                .ok_or_else(|| io::Error::other(format!("cannot inspect process {pid}")))?;
+            Ok(Box::new(OsProcess { pid, created }))
+        }
+
+        fn listeners(&self) -> io::Result<Vec<(SocketAddr, u32)>> {
+            let mut child = Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pnt"])
+                .env_clear()
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("lsof stdout missing"))?;
+            let reader = thread::spawn(move || -> io::Result<Vec<u8>> {
+                let mut buf = Vec::new();
+                stdout
+                    .by_ref()
+                    .take(LSOF_CAP as u64 + 1)
+                    .read_to_end(&mut buf)?;
+                Ok(buf)
+            });
+            let deadline = Instant::now() + LSOF_TIMEOUT;
+            let status = loop {
+                match child.try_wait()? {
+                    Some(s) => break s,
+                    None if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = reader.join();
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "lsof timed out"));
+                    }
+                    None => thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            let bytes = reader
+                .join()
+                .map_err(|_| io::Error::other("lsof reader panicked"))??;
+            if bytes.len() > LSOF_CAP {
+                return Err(io::Error::other("lsof output exceeded size limit"));
+            }
+            // lsof exits 1 with empty output when no listening TCP sockets match.
+            if !status.success() {
+                if status.code() == Some(1) && bytes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return Err(io::Error::other(format!("lsof exited with {status}")));
+            }
+            let text = String::from_utf8(bytes)
+                .map_err(|_| io::Error::other("lsof output is not UTF-8"))?;
+            parse_lsof_listeners(&text)
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
 mod tests;
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    const MACOS_LSOF: &str = "\
+p699
+f11
+tIPv4
+n*:50165
+f12
+tIPv6
+n*:50165
+p25208
+f7
+tIPv4
+n127.0.0.1:59025
+f107
+tIPv4
+n127.0.0.1:59047
+p20460
+f33
+tIPv6
+n[::1]:7679
+p42
+f5
+tIPv6
+n[fe80::1%lo0]:1234
+p9001
+f6
+n*:8080
+";
+
+    #[test]
+    fn parse_lsof_handles_v4_v6_wildcards_zones_and_unknown_family() {
+        let listeners = parse_lsof_listeners(MACOS_LSOF).unwrap();
+        assert_eq!(
+            listeners,
+            vec![
+                (SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 50165), 699),
+                (SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 50165), 699),
+                (SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 59025), 25208),
+                (SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 59047), 25208),
+                (SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 7679), 20460),
+                (
+                    SocketAddr::new("fe80::1".parse::<Ipv6Addr>().unwrap().into(), 1234),
+                    42
+                ),
+                (SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 8080), 9001),
+                (SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 8080), 9001),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_lsof_fails_closed_on_malformed_lines() {
+        assert!(parse_lsof_listeners("n127.0.0.1:5000\n").is_err());
+        assert!(parse_lsof_listeners("pnotapid\nn127.0.0.1:5000\n").is_err());
+        assert!(parse_lsof_listeners("p123\ntIPv4\nn127.0.0.1:0\n").is_err());
+        assert!(parse_lsof_listeners("p123\ntIPv4\nnnotanip:5000\n").is_err());
+    }
+
+    #[test]
+    fn policy_exchange_must_be_absolute() {
+        let sids = if cfg!(windows) {
+            "sandbox_sids = [\"S-1-15-3-1024-1-2-3-4-5-6-7-8\"]\n"
+        } else {
+            ""
+        };
+        let abs = if cfg!(windows) {
+            "C:/ex/w"
+        } else {
+            "/tmp/ex/w"
+        };
+        let ok = format!("[agy-session.w]\nallow_from = [\"lead\"]\n{sids}exchange = \"{abs}\"\n");
+        let p = Policy::parse(&ok, "w").unwrap();
+        assert_eq!(p.exchange, Some(PathBuf::from(abs)));
+
+        let rel = format!("[agy-session.w]\nallow_from = [\"lead\"]\n{sids}exchange = \"rel/w\"\n");
+        assert!(Policy::parse(&rel, "w").is_err());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn policy_refuses_sandbox_sids_off_windows() {
+        let text = "\
+[agy-session.w]
+allow_from = [\"lead\"]
+sandbox_sids = [\"S-1-15-3-1024-1-2-3-4-5-6-7-8\"]
+";
+        let e = Policy::parse(text, "w").unwrap_err();
+        assert!(e.message.contains("Windows only"), "{}", e.message);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use std::fs;
+    use std::net::TcpListener;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+    use crate::error::exit;
+    use crate::wake::ADDRESS_VAR;
+
+    const NAME: &str = "w";
+    const SELF: u32 = 100;
+    const SHELL: u32 = 50;
+    const SERVER: u32 = 40;
+    const PORT: u16 = 5000;
+
+    struct FakeProcess {
+        created: u64,
+        image: PathBuf,
+    }
+
+    impl Process for FakeProcess {
+        fn created(&self) -> u64 {
+            self.created
+        }
+        fn image(&self) -> io::Result<PathBuf> {
+            Ok(self.image.clone())
+        }
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeSystem {
+        procs: Vec<(u32, u32, &'static str, u64)>,
+        listeners: Vec<(SocketAddr, u32)>,
+        server_image: PathBuf,
+    }
+
+    impl FakeSystem {
+        fn new(server_name: &'static str, server_image: PathBuf) -> Self {
+            FakeSystem {
+                procs: vec![
+                    (SELF, SHELL, "cq", 30),
+                    (SHELL, SERVER, "zsh", 20),
+                    (SERVER, 1, server_name, 10),
+                    (1, 0, "launchd", 1),
+                ],
+                listeners: vec![(SocketAddr::from(([127, 0, 0, 1], PORT)), SERVER)],
+                server_image,
+            }
+        }
+    }
+
+    impl System for FakeSystem {
+        fn processes(&self) -> io::Result<Vec<Entry>> {
+            Ok(self
+                .procs
+                .iter()
+                .map(|&(pid, parent, name, _)| Entry {
+                    pid,
+                    parent,
+                    name: name.into(),
+                })
+                .collect())
+        }
+        fn open(&self, pid: u32) -> io::Result<Box<dyn Process>> {
+            let &(_, _, name, created) = self
+                .procs
+                .iter()
+                .find(|p| p.0 == pid)
+                .ok_or_else(|| io::Error::other("no such process"))?;
+            let image = if pid == SERVER {
+                self.server_image.clone()
+            } else {
+                PathBuf::from(format!("/usr/bin/{name}"))
+            };
+            Ok(Box::new(FakeProcess { created, image }))
+        }
+        fn listeners(&self) -> io::Result<Vec<(SocketAddr, u32)>> {
+            Ok(self.listeners.clone())
+        }
+    }
+
+    const POLICY: &str = r#"
+[agy-session.w]
+conversation = "conv-1"
+allow_from = ["lead"]
+reply_minutes = 30
+"#;
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        base: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(launcher_name: &str) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = fs::canonicalize(tmp.path()).unwrap();
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+            let root = base.join("root");
+            Root::at(root.clone()).init().unwrap();
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            let cfg = root.join(config::FILE);
+            fs::write(&cfg, POLICY).unwrap();
+            fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+            let bin = base.join("bin");
+            fs::create_dir(&bin).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            let cq = bin.join("cq");
+            fs::write(&cq, b"cq-bin").unwrap();
+            fs::set_permissions(&cq, fs::Permissions::from_mode(0o755)).unwrap();
+            let server = bin.join(launcher_name);
+            fs::write(&server, b"server-bin").unwrap();
+            fs::set_permissions(&server, fs::Permissions::from_mode(0o755)).unwrap();
+            Fixture { _tmp: tmp, base }
+        }
+
+        fn root(&self) -> PathBuf {
+            self.base.join("root")
+        }
+
+        fn cq(&self) -> PathBuf {
+            self.base.join("bin/cq")
+        }
+
+        fn server(&self, name: &str) -> PathBuf {
+            self.base.join("bin").join(name)
+        }
+    }
+
+    fn build_with(
+        fx: &Fixture,
+        launcher_name: &'static str,
+        exe: PathBuf,
+    ) -> Result<SessionInputs> {
+        let server = fx.server(launcher_name);
+        let env = |k: &str| match k {
+            ADDRESS_VAR => Some(format!("127.0.0.1:{PORT}").into()),
+            CONVERSATION_VAR => Some("conv-1".into()),
+            AGENTAPI_VAR => Some(server.as_os_str().to_owned()),
+            _ => None,
+        };
+        SessionInputs::build(
+            NAME,
+            Sources {
+                build_root: Some(fx.root()),
+                exe,
+                pid: SELF,
+                env: &env,
+                system: Box::new(FakeSystem::new(launcher_name, server.clone())),
+            },
+        )
+    }
+
+    #[test]
+    fn macos_session_inputs_accepts_all_launchers_and_catches_program_tamper() {
+        for launcher in ["language_server", "antigravity", "agy"] {
+            let fx = Fixture::new(launcher);
+            let mut inputs = build_with(&fx, launcher, fx.cq()).unwrap();
+            assert_eq!(inputs.conversation, "conv-1");
+            assert!(inputs.link.program(), "{launcher}");
+
+            // Modifying the agentapi binary in place changes size/ctime and is caught.
+            fs::write(fx.server(launcher), b"tampered-server-bin").unwrap();
+            assert!(
+                !inputs.link.program(),
+                "{launcher}: in-place edit not caught"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_session_inputs_refuses_symlink_cq_and_hardlinked_config() {
+        let fx = Fixture::new("language_server");
+        let link = fx.base.join("bin/cq-link");
+        symlink(fx.cq(), &link).unwrap();
+        let e = build_with(&fx, "language_server", link).err().unwrap();
+        assert_eq!(e.code, exit::USAGE);
+        assert!(e.message.contains("symbolic link"), "{}", e.message);
+
+        // Hard-linking config.toml raises st_nlink to 2 and is refused.
+        let cfg = fx.root().join(config::FILE);
+        fs::hard_link(&cfg, fx.base.join("cfg-hardlink")).unwrap();
+        let e = build_with(&fx, "language_server", fx.cq()).err().unwrap();
+        assert_eq!(e.code, exit::USAGE);
+        assert!(e.message.contains("hard links"), "{}", e.message);
+    }
+
+    #[test]
+    fn macos_os_finds_this_process_and_its_listener() {
+        let me = std::process::id();
+        let procs = Os.processes().unwrap();
+        assert!(procs.iter().any(|p| p.pid == me));
+        let proc = Os.open(me).unwrap();
+        assert!(proc.alive());
+        assert!(proc.image().unwrap().is_file());
+
+        let sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = sock.local_addr().unwrap();
+        let listeners = Os.listeners().unwrap();
+        assert!(
+            listeners.contains(&(addr, me)),
+            "expected ({addr}, {me}) in listeners"
+        );
+    }
+}
