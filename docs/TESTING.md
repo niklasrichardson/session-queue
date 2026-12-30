@@ -15,6 +15,16 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Unix watcher launcher script on macOS, 30 December 2026
+
+Phase 4 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): added `examples/start-watchers.sh` (reading v1 `watchers.json` with built-in `/usr/bin/osascript -l JavaScript` on macOS and `python3` on Linux, no auto-restart, refusing `sandbox_sid` off Windows) and updated `skills/cq-start` and `skills/cq-stop` for macOS.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (0 failed).
+
+- `tests/start_watchers_sh.rs` (3 tests, macOS and Linux, fake `cq` script): prints `Starting watchers with cq 1.18.4 (...)`, runs enabled `codex` and `agy` (with `broker`, `allow_from`, `exchange`) watchers with `--takeover`, skips `enabled: false`, prefixes output with `[NAME]`, prints `[NAME] exited with code N`, warns and still starts watchers when `cq --version` fails, and refuses bad JSON, unknown fields, duplicate names, `sandbox_sid` on Unix, relative `exchange` and configs with no enabled watchers.
+
+Not verified: `examples/start-watchers.sh` has not been run against real Codex or Antigravity watchers yet.
+
 ## Dispatch test fixture on macOS, 26 December 2026
 
 Phase 0 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `tests/dispatch.rs` builds and runs `fake-codex` once per test binary (`OnceLock`), and keeps `--timeout-seconds 1` only for the explicit timeout test (`15` for the other tests).

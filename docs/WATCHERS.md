@@ -1,8 +1,8 @@
 # Run watchers outside an agent session
 
-A `--to-codex` or `--to-agy` watcher runs outside the chat or conversation that it wakes. [`examples/start-watchers.ps1`](../examples/start-watchers.ps1) starts all of them from one PowerShell window, so you do not need an agent session to keep them running.
+A `--to-codex` or `--to-agy` watcher runs outside the chat or conversation that it wakes. [`examples/start-watchers.ps1`](../examples/start-watchers.ps1) (Windows, PowerShell 7) and [`examples/start-watchers.sh`](../examples/start-watchers.sh) (macOS and Linux, bash) start all of them from one terminal window, so you do not need an agent session to keep them running.
 
-Tested on Windows 11 with PowerShell 7.6 and a fake `cq` only: the config checks, the output, the exit lines, and six watchers running at once. It has not been tested with real watchers yet.
+Tested with a fake `cq` only: `start-watchers.ps1` on Windows 11 with PowerShell 7.6, and `start-watchers.sh` via `tests/start_watchers_sh.rs` on macOS and Linux. Neither script has been tested with real watchers yet.
 
 ## What the script does
 
@@ -15,25 +15,33 @@ Tested on Windows 11 with PowerShell 7.6 and a fake `cq` only: the config checks
 
 ## Before you start
 
-1. Install PowerShell 7 (`pwsh`). The script does not run in Windows PowerShell 5.1.
+1. **Windows:** install PowerShell 7 (`pwsh`). The PowerShell script does not run in Windows PowerShell 5.1. **macOS:** `start-watchers.sh` uses the built-in `/usr/bin/osascript` (JavaScript) and needs no extra tools. **Linux:** `start-watchers.sh` needs `python3`.
 2. Use the default queue root, or set `CQ_ROOT` as in [Configuration](SETUP.md#configuration). The watchers get the environment of the window.
 3. Set up each chat or conversation first: [Wake a Codex chat](agents/CODEX.md#wake-a-codex-chat-with-cq-watch---to-codex) and [Antigravity setup](agents/ANTIGRAVITY.md). You need its queue name, and the Codex thread ID or the `agy` conversation ID.
 
 ## Set up the script
 
-1. Copy `examples/watchers.example.json` to `watchers.json` in the queue root, for example `%LOCALAPPDATA%\cq\watchers.json` on Windows. If your root is elsewhere because an agent's sandbox does not write the default root for real ([check](SETUP.md#check-that-agents-write-the-root-for-real)), put `watchers.json` in that root. Then start the script with `-Config PATH`, or with `CQ_ROOT` set. `-Config` only chooses the `watchers.json` file: the watchers still use cq's own queue root, so `CQ_ROOT` or the build's `CQ_DEFAULT_ROOT` must name that same root.
+1. Copy `examples/watchers.example.json` to `watchers.json` in the queue root (`%LOCALAPPDATA%\cq\watchers.json` on Windows, `~/Library/Application Support/cq/watchers.json` on macOS, `~/.local/share/cq/watchers.json` on Linux). If your root is elsewhere because an agent's sandbox does not write the default root for real ([check](SETUP.md#check-that-agents-write-the-root-for-real)), put `watchers.json` in that root. Then start the script with `-Config PATH` / `--config PATH`, or with `CQ_ROOT` set. The config flag only chooses the `watchers.json` file: the watchers still use cq's own queue root, so `CQ_ROOT` or the build's `CQ_DEFAULT_ROOT` must name that same root.
 2. Replace the example names and IDs with your own.
-3. Copy `examples/start-watchers.ps1` to any folder outside the repo, for example the queue root. Your copy does not change when the repo changes. If your copy does not print the `Starting watchers with cq` line, it is older: copy the new script over it.
+3. Copy `examples/start-watchers.ps1` (Windows) or `examples/start-watchers.sh` (macOS/Linux) to any folder outside the repo, for example the queue root. Your copy does not change when the repo changes. If your copy does not print the `Starting watchers with cq` line, it is older: copy the new script over it.
 4. Run the script once from a terminal, to see any config error:
+
+   Windows:
 
    ```powershell
    pwsh -NoLogo -File "$env:LOCALAPPDATA\cq\start-watchers.ps1"
    ```
 
+   macOS / Linux:
+
+   ```sh
+   "$HOME/Library/Application Support/cq/start-watchers.sh"
+   ```
+
    Expected result: `Starting watchers with cq X.Y.Z (PATH)`, then `Started N watcher(s).`, then each watcher's start line.
 5. In another terminal, check each watcher: `cq status --as NAME`. Expected result: `running`.
 
-The script finds its config in this order: `-Config PATH`, else the `CQ_WATCHERS` environment variable, else `watchers.json` in the queue root (`CQ_ROOT`, else the per-user default). A build with `CQ_DEFAULT_ROOT` uses a root that the script does not know: give it `-Config` or `CQ_WATCHERS`. Add `-NoWait` to close the window at the end without waiting for Enter.
+Both scripts find the config in this order: `-Config PATH` / `--config PATH`, else the `CQ_WATCHERS` environment variable, else `watchers.json` in the queue root (`CQ_ROOT`, else the per-user default). A build with `CQ_DEFAULT_ROOT` uses a root that the script does not know: give it `--config` / `-Config` or `CQ_WATCHERS`. On Windows, add `-NoWait` to close the window at the end without waiting for Enter.
 
 ## The config
 
@@ -56,9 +64,9 @@ The script finds its config in this order: `-Config PATH`, else the `CQ_WATCHERS
 | `prompt` | The fixed wake prompt, for `--codex-prompt` or `--agy-prompt`. Never put text from a queue message in it. | The watcher's default prompt |
 | `bin` | The Codex or `agy` executable, for `--codex-bin` or `--agy-bin`. | `codex` or `agy` on `PATH` |
 | `enabled` | `false` skips the watcher. | `true` |
-| `broker` | `agy` only, Windows only: `true` adds `--agy-broker` ([Broker mode](agents/ANTIGRAVITY.md#broker-mode)). | `false` |
+| `broker` | `agy` only, Windows and macOS: `true` adds `--agy-broker` ([Broker mode](agents/ANTIGRAVITY.md#broker-mode)). | `false` |
 | `allow_from` | With `broker`: a non-empty list of sender names, one `--agy-allow-from` each. | None: required with `broker` |
-| `sandbox_sid` | With `broker`: `--agy-sandbox-sid`, the SID of `agy`'s sandbox. | None: required with `broker` |
+| `sandbox_sid` | With `broker`, Windows only: `--agy-sandbox-sid`, the SID of `agy`'s sandbox. Refused on macOS and Linux. | None: required with `broker` on Windows |
 | `exchange` | With `broker`: `--agy-exchange`, an absolute path. | `CQ_ROOT/agy-exchange/NAME` |
 
 The script stops with a clear message, and starts nothing, if the config is missing or not valid JSON, `cq` cannot be found, a field is unknown or has a wrong value, two enabled watchers have the same name, or no watcher is enabled.

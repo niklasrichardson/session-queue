@@ -33,7 +33,7 @@ In its first two days of real use, `cq` carried 361 messages between 10 sessions
 | Platform | Status |
 | --- | --- |
 | Windows 11 | Tested live with Claude Code, Codex and Antigravity |
-| macOS | Partly tested: the build, most tests and one live Claude Code session passed ([#1](https://github.com/niklasrichardson/session-queue/issues/1)) |
+| macOS | Built and tested in CI on every pull request; one live Claude Code session passed; full macOS parity tracked in [#149](https://github.com/niklasrichardson/session-queue/issues/149) ([#1](https://github.com/niklasrichardson/session-queue/issues/1)) |
 | Linux | Built and tested in CI on every pull request, but never run live ([#2](https://github.com/niklasrichardson/session-queue/issues/2)) |
 
 What has been tested with each agent, and its limits, is in the [support table](docs/OVERVIEW.md#support-by-agent-and-surface). Two Antigravity modes are experimental: the CLI watcher (`--to-agy`) and broker mode. Known bugs are in the [open issues](https://github.com/niklasrichardson/session-queue/issues).
@@ -116,7 +116,7 @@ The reasons, and what each goal costs, are in [Design: Goals](docs/DESIGN.md#goa
 | [Message protocol](docs/PROTOCOL.md) | Claim, finish, reply, reject, loop limits, overdue tasks, locks |
 | [Commands](docs/COMMANDS.md) | Every command, the exit codes, the queue folder layout |
 | [cq-top](docs/CQ-TOP.md) | The live terminal view, the HTML dashboard and the history report |
-| [Watchers](docs/WATCHERS.md) | Run Codex and Antigravity watchers from one PowerShell window |
+| [Watchers](docs/WATCHERS.md) | Run Codex and Antigravity watchers from one terminal window (PowerShell or bash) |
 | [Design decisions](docs/DESIGN.md) | Why `cq` behaves as it does, and known risks |
 | [Test status](docs/TESTING.md) | What has been tested live, and what has not |
 
