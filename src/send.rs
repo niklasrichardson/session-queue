@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde_json::Value;
@@ -10,6 +11,7 @@ use serde_json::Value;
 use crate::bridge::MAX_SUBJECT_BYTES;
 use crate::bridge::aliases::{AliasList, BRIDGE_NAME};
 use crate::bridge::incoming::Origin;
+use crate::bridge::locks;
 use crate::bridge::names::{Aliases, check_local};
 use crate::bridge::values::TransferId;
 use crate::error::{CqError, Result, exit};
@@ -118,18 +120,37 @@ pub fn check(root: &Root, out: &Outgoing, hops: Hops) -> Result<Checked> {
 }
 
 /// Put a message for a remote session into the outbox. What `check` found is
-/// looked at again under the computer lock.
+/// looked at again under the computer lock, and the task of a result under
+/// the claim lock of its session too.
 fn queue(root: &Root, out: Outgoing, remote: ToRemote) -> Result<Sent> {
     let now = timefmt::now();
-    let computer = remote.route.computer.clone();
+    let route = remote.route.clone();
+    let computer = route.computer.clone();
     let (from, kind) = (out.from.clone(), out.kind);
+    let answers = out.reply_to.clone().filter(|_| kind == MsgType::Result);
+    // Held until the entry is in place, so that no `cq requeue` brings the
+    // task back meanwhile.
+    let _claim_lock = if answers.is_some() {
+        root.ensure_session_dirs(&from)?;
+        Some(locks::claim(root, &from)?)
+    } else {
+        None
+    };
     let outbox = Outbox::open(root, remote.route)?;
     pause::check(root, "send")?;
     outbox::check_rule(outbox.list(), &from, &out.to, kind)?;
     check_limits(root, &from, &out.to, now)?;
+    let task = match &answers {
+        Some(id) => {
+            let (transfer, path) = answered(root, &from, id, &route)?;
+            keep_finished(root, &from, id, &path)?;
+            Some(transfer)
+        }
+        None => None,
+    };
     let message = prepare(out, 0, now);
     let id = message.id.clone();
-    let entry = outbox.entry(outbox::content(message, remote.task), now)?;
+    let entry = outbox.entry(outbox::content(message, task), now)?;
     outbox.check_room(&entry)?;
     outbox.check_first_answer(&entry)?;
     let staged = outbox.stage(&entry)?;
@@ -231,7 +252,7 @@ fn check_remote(
         ));
     }
     let task = match (out.kind, &out.reply_to) {
-        (MsgType::Result, Some(id)) => Some(answered(root, &out.from, id, route)?),
+        (MsgType::Result, Some(id)) => Some(answered(root, &out.from, id, route)?.0),
         (MsgType::Result, None) => {
             return refuse(format!(
                 "a result for {to} needs --reply-to with the task that it answers"
@@ -255,8 +276,8 @@ fn check_remote(
 }
 
 /// The transfer of the task `id`, which `from` claimed and which the session
-/// of `route` sent.
-fn answered(root: &Root, from: &str, id: &str, route: &Route) -> Result<TransferId> {
+/// of `route` sent, and the file of the task.
+fn answered(root: &Root, from: &str, id: &str, route: &Route) -> Result<(TransferId, PathBuf)> {
     let refuse = |why: String| Err(CqError::refused(format!("{why}, nothing was sent")));
     let found = [root.processing(from), root.done(from), root.rejected(from)]
         .into_iter()
@@ -280,7 +301,7 @@ fn answered(root: &Root, from: &str, id: &str, route: &Route) -> Result<Transfer
     }
     match Origin::of(&bytes) {
         Origin::Remote(remote) if remote.registration == route.registration => {
-            Ok(remote.transfer_id)
+            Ok((remote.transfer_id, path))
         }
         Origin::Remote(_) | Origin::Local => refuse(format!(
             "{} is not the session that sent {id}",
@@ -288,6 +309,29 @@ fn answered(root: &Root, from: &str, id: &str, route: &Route) -> Result<Transfer
         )),
         Origin::Unreadable => refuse(format!("the field `remote` of {id} cannot be read")),
     }
+}
+
+/// Make the place of the finished task `id`, at `path`, durable before its
+/// answer is queued. Else a power cut could bring the task back, next to its
+/// answer. A task that is still claimed is not finished, so nothing is done
+/// for it. The caller holds the claim lock of `from`.
+fn keep_finished(root: &Root, from: &str, id: &str, path: &Path) -> Result<()> {
+    let claimed = root.processing(from);
+    let dir = path.parent().expect("a message is in a folder");
+    if dir == claimed {
+        return Ok(());
+    }
+    fsutil::durable_dir(dir)
+        .and_then(|()| fsutil::flush_moved(&claimed, path))
+        .map_err(|e| {
+            CqError::io(
+                format!(
+                    "nothing was queued: a power cut could bring the task {id} back, because its place at {} is not safely on the disk",
+                    path.display()
+                ),
+                e,
+            )
+        })
 }
 
 /// The hop limit. Returns the hops of the new message.

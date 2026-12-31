@@ -275,8 +275,8 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         match fsutil::move_durable(s, d) {
             Ok(()) => Ok(()),
             Err(DurableMoveError::NotMoved(e)) => Err(e),
-            Err(DurableMoveError::NotDurable(e)) => {
-                not_durable = Some(e);
+            Err(DurableMoveError::NotDurable(_)) => {
+                not_durable = fsutil::flush_moved(&root.processing(name), d).err();
                 Ok(())
             }
             Err(DurableMoveError::Unknown(e)) => {
@@ -327,13 +327,15 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     let mut report = DoneReport {
         moved_to,
         reply_id: None,
-        note: not_durable.map(|e| {
-            format!("warning: a power cut could undo the move to {moved_to}/{name}/ ({e})")
-        }),
+        note: None,
     };
     let queued = answer.map(|answer| {
         fsutil::step_done("done.moved");
-        let queued = answer.queue(&mut report);
+        let queued = match not_durable {
+            // A power cut could bring the task back, next to its answer.
+            Some(e) => Err(answer.give_up(&e)),
+            None => answer.queue(&mut report),
+        };
         fsutil::step_done("done.queued");
         queued
     });
@@ -604,6 +606,19 @@ impl Answer {
             from: name,
             resend,
         })
+    }
+
+    /// Exit 4 without an answer, because the task has moved, but not for good
+    /// (`why`).
+    fn give_up(self, why: &std::io::Error) -> CqError {
+        self.staged.discard();
+        CqError::new(
+            exit::REPLY_NOT_SENT,
+            format!(
+                "{}, but a power cut could undo that ({why}), so the answer was not queued. The task is finished, so do not run it again. To finish, {}",
+                self.moved, self.resend
+            ),
+        )
     }
 
     /// Put it into the outbox, after the task has moved. An error is exit 4:

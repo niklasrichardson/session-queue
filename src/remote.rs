@@ -111,7 +111,7 @@ fn read_all<T: Record>(dir: &Path) -> (Vec<(String, T)>, Vec<Broken>) {
 
 /// The state to show. Nobody changes an entry while no bridge runs, but an
 /// entry whose time is over is not sent any more.
-fn shown_state(entry: &Entry, now: Time) -> State {
+pub(crate) fn shown_state(entry: &Entry, now: Time) -> State {
     if now.get() <= entry.expires_at.get() {
         return entry.state;
     }

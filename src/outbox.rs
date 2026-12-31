@@ -27,7 +27,7 @@ use crate::bridge::{self, Bridge, Folder, ReadError, Record};
 use crate::error::{CqError, Result};
 use crate::fsutil::{self, DurableMoveError, MoveError};
 use crate::message::{Message, MsgType, line_text};
-use crate::remote::word;
+use crate::remote::{shown_state, word};
 use crate::root::{Root, message_file};
 use crate::timefmt;
 
@@ -138,7 +138,11 @@ impl Outbox {
     /// is not the one of `route` any more.
     pub fn open(root: &Root, route: Route) -> Result<Self> {
         let bridge = Bridge::of(root);
-        bridge.make_durable(&[Folder::Locks, Folder::Outbox])?;
+        let own = [Folder::Outbox, Folder::Sent]
+            .map(|folder| bridge.folder(folder).join(route.computer.as_str()));
+        let shared = [Folder::Tmp, Folder::Locks].map(|folder| bridge.folder(folder));
+        bridge.check_not_redirected(own.into_iter().chain(shared))?;
+        bridge.make_durable(&[Folder::Locks, Folder::Outbox, Folder::Sent])?;
         let lock = locks::computer(&bridge, &route.computer)?;
         let aliases = Aliases::of(root);
         aliases.usable(root)?;
@@ -198,32 +202,88 @@ impl Outbox {
             .transfer(Folder::Outbox, &entry.computer, &entry.transfer_id)
     }
 
-    /// Refuse (exit 5) an entry for which the outbox has no room.
+    /// Write `entry`, which is at `path` in the outbox, durably as `expired`
+    /// when it still waits although its time is over, and move it to `sent/`,
+    /// as the bridge would. False when it stays as it is. Under this lock,
+    /// `waiting` proves that nothing of it is on its way. A `tried` entry
+    /// proves no such thing, whatever the time.
+    fn expire(&self, path: &Path, entry: &Entry) -> Result<bool> {
+        let now = timefmt::now().into();
+        if entry.state != State::Waiting || shown_state(entry, now) != State::Expired {
+            return Ok(false);
+        }
+        let expired = Entry {
+            state: State::Expired,
+            next_try: None,
+            finished_at: Some(now),
+            ..entry.clone()
+        };
+        self.bridge.write(path, &expired).map_err(|e| {
+            CqError::io(
+                format!(
+                    "nothing was queued: an earlier entry has expired, but {} could not be written durably",
+                    path.display()
+                ),
+                e,
+            )
+        })?;
+        fsutil::step_done("outbox.expired");
+        let sent = self
+            .bridge
+            .transfer(Folder::Sent, &entry.computer, &entry.transfer_id);
+        // The state is what counts. The bridge moves an entry that stays here.
+        if fsutil::durable_dir(&folder(&sent)).is_ok() {
+            let _ = fsutil::move_durable(path, &sent);
+        }
+        Ok(true)
+    }
+
+    /// Refuse (exit 5) an entry for which the outbox has no room. An entry
+    /// that is finished does not wait any more, so it takes none.
     pub fn check_room(&self, entry: &Entry) -> Result<()> {
         let dir = folder(&self.path(entry));
         let failed = |e| CqError::io(format!("read {}", dir.display()), e);
         let stems = fsutil::try_json_stems(&dir, |_| true).map_err(failed)?;
-        let mut bytes = bridge::file_bytes(entry).len() as u64;
-        for stem in &stems {
-            bytes += fs::metadata(message_file(&dir, stem))
-                .map_err(failed)?
-                .len();
+        let mut waiting = Vec::new();
+        for path in stems.iter().map(|stem| message_file(&dir, stem)) {
+            let size = fs::metadata(&path).map_err(failed)?.len();
+            waiting.push((path, size));
         }
         let most = self.computer().max_waiting as usize;
-        if stems.len() < most && bytes <= MAX_OUTBOX_BYTES {
+        let size = bridge::file_bytes(entry).len() as u64;
+        let total = |waiting: &[(PathBuf, u64)]| size + waiting.iter().map(|(_, n)| n).sum::<u64>();
+        let fits = |waiting: &[_]| waiting.len() < most && total(waiting) <= MAX_OUTBOX_BYTES;
+        if fits(&waiting) {
             return Ok(());
         }
+        // Only now, because this reads every file. One that cannot be read
+        // counts.
+        let mut left = Vec::new();
+        for (path, size) in waiting {
+            let finished = match bridge::read::<Entry>(&path) {
+                Ok(entry) => entry.state.is_final() || self.expire(&path, &entry)?,
+                Err(_) => false,
+            };
+            if !finished {
+                left.push((path, size));
+            }
+        }
+        if fits(&left) {
+            return Ok(());
+        }
+        let bytes = total(&left);
         Err(CqError::refused(format!(
             "the outbox for {} is full: {} of at most {most} entries wait, and with this one they would have {bytes} of at most {MAX_OUTBOX_BYTES} bytes. \
              Run the same command again later",
             self.route.computer,
-            stems.len()
+            left.len()
         )))
     }
 
     /// Refuse (exit 5) a second answer to one task. One that is `refused` or
     /// `expired` was not delivered, so another may follow it, once that state
-    /// is durable. A file that cannot be read may be an answer (exit 70).
+    /// is durable. That goes for one whose time is over while it waits, too.
+    /// A file that cannot be read may be an answer (exit 70).
     pub fn check_first_answer(&self, entry: &Entry) -> Result<()> {
         let Content::Message {
             reply_to_transfer: Some(task),
@@ -247,17 +307,21 @@ impl Outbox {
                     ..
                 } = &earlier.content
                     && answered == task
+                    && !self.expire(&path, &earlier)?
                 {
                     if !matches!(earlier.state, State::Refused | State::Expired) {
                         return Err(CqError::refused(format!(
                             "an answer to this task was queued or sent already: {}, transfer {}, state {}",
                             message.id,
                             earlier.transfer_id,
-                            word(earlier.state)
+                            word(shown_state(&earlier, timefmt::now().into()))
                         )));
                     }
-                    fsutil::rewrite_durable(&path, &self.bridge.folder(Folder::Tmp)).map_err(
-                        |e| {
+                    fsutil::durable_dir(&dir)
+                        .and_then(|()| {
+                            fsutil::rewrite_durable(&path, &self.bridge.folder(Folder::Tmp))
+                        })
+                        .map_err(|e| {
                             CqError::io(
                                 format!(
                                     "nothing was queued: an earlier answer was not delivered, but {} could not be made durable",
@@ -265,8 +329,7 @@ impl Outbox {
                                 ),
                                 e,
                             )
-                        },
-                    )?;
+                        })?;
                 }
             }
         }

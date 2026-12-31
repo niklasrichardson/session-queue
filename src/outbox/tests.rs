@@ -174,6 +174,19 @@ pub fn reply() -> DoneRequest {
     }
 }
 
+/// `entry`, whose time is not over on any day that this test runs.
+fn in_time(mut entry: Entry) -> Entry {
+    entry.expires_at = value("2099-01-01T00:00:00Z");
+    entry
+}
+
+/// `entry`, whose time is over.
+fn overdue(mut entry: Entry) -> Entry {
+    entry.expires_at = value(QUEUED);
+    entry.queued_at = value("2026-12-30T10:15:00Z");
+    entry
+}
+
 fn message(entry: &Entry) -> &Message {
     match &entry.content {
         Content::Message { message, .. } => message,
@@ -341,7 +354,7 @@ fn the_hourly_limits_count_the_outbox() {
 fn a_full_outbox_refuses_and_keeps_the_task() {
     let fx = fx();
     fx.change(|list| list.computers.get_mut(&value("mac")).unwrap().max_waiting = 1);
-    fx.entry(&task_out());
+    fx.entry(&in_time(task_out()));
     assert_error(
         fx.send(out(MsgType::Task)),
         exit::REFUSED,
@@ -415,7 +428,7 @@ fn a_second_answer_needs_a_first_one_that_was_not_delivered() {
         State::Held,
     ] {
         let fx = fx();
-        fx.entry(&in_state(result_out(), state));
+        fx.entry(&in_time(in_state(result_out(), state)));
         let text = format!("transfer {RESULT_OUT}, state {}", word(state));
         assert_error(fx.send(out(MsgType::Result)), exit::REFUSED, &text);
         assert_claimed(&fx, fx.reply(), exit::REFUSED, &text);
@@ -439,6 +452,131 @@ fn a_second_answer_needs_a_first_one_that_was_not_delivered() {
         assert_eq!(fx.queued().len(), 1);
         assert!(path.exists());
     }
+}
+
+/// An answer whose time is over while it waits was never sent, so another
+/// may follow it. The first one is `expired` before that, for good.
+#[test]
+fn an_overdue_waiting_answer_expires_and_makes_way() {
+    let fx = fx();
+    let earlier = overdue(result_out());
+    let path = fx.entry(&earlier);
+    let sent = fx
+        .bridge
+        .transfer(Folder::Sent, &earlier.computer, &earlier.transfer_id);
+    let disk = Disk::watch();
+    assert!(
+        disk.crash_after("outbox.expired", || fx.reply().map(drop))
+            .is_none()
+    );
+    disk.power_cut();
+    assert_eq!(fx.task(), ["claimed"]);
+    let expired: Entry = bridge::read(&path).unwrap();
+    assert_eq!(expired.state, State::Expired);
+    assert!(!expired.noticed && expired.finished_at.is_some());
+
+    // The move to `sent/` is left to the bridge, or done by the next run.
+    fx.entry(&earlier);
+    fx.reply().unwrap();
+    disk.power_cut();
+    assert_eq!(fx.task(), ["done"]);
+    assert!(!path.exists());
+    let expired: Entry = bridge::read(&sent).unwrap();
+    assert_eq!(expired.state, State::Expired);
+    let answer = fx.only();
+    assert_ne!(answer.transfer_id, earlier.transfer_id);
+}
+
+/// The other computer may have an answer that was tried, whatever the time.
+/// The error has the state that `cq list --outgoing` shows.
+#[test]
+fn an_overdue_answer_that_was_tried_does_not_make_way() {
+    let fx = fx();
+    let earlier = overdue(in_state(result_out(), State::Tried));
+    let path = fx.entry(&earlier);
+    let text = format!("transfer {RESULT_OUT}, state unclear");
+    assert_error(fx.send(out(MsgType::Result)), exit::REFUSED, &text);
+    assert_claimed(&fx, fx.reply(), exit::REFUSED, &text);
+    assert_eq!(bridge::read::<Entry>(&path).unwrap(), earlier);
+}
+
+#[test]
+fn an_overdue_answer_that_cannot_be_written_queues_nothing() {
+    let fx = fx();
+    let earlier = overdue(result_out());
+    let path = fx.entry(&earlier);
+    let disk = Disk::watch();
+    disk.at(Step::Renamed, &path, || {
+        Err(std::io::Error::other("no flush"))
+    });
+    assert_claimed(&fx, fx.reply(), exit::ERROR, "nothing was queued");
+    disk.power_cut();
+    assert_eq!(bridge::read::<Entry>(&path).unwrap(), earlier);
+}
+
+/// Only what still waits takes room in the outbox.
+#[test]
+fn an_overdue_or_finished_entry_takes_no_room() {
+    let fx = fx();
+    fx.change(|list| list.computers.get_mut(&value("mac")).unwrap().max_waiting = 1);
+    let waits = fx.entry(&overdue(task_out()));
+    // A crash left it in the outbox.
+    let finished = in_state(control_out(), State::Applied);
+    let mac = value("mac");
+    let path = fx
+        .bridge
+        .transfer(Folder::Outbox, &mac, &finished.transfer_id);
+    fx.bridge.write(&path, &finished).unwrap();
+    let tried = fx.entry(&overdue(in_state(result_out(), State::Tried)));
+    assert_error(
+        fx.send(out(MsgType::Task)),
+        exit::REFUSED,
+        "1 of at most 1 entries",
+    );
+    assert!(!waits.exists());
+    fs::remove_file(tried).unwrap();
+    fx.send(out(MsgType::Task)).unwrap();
+}
+
+/// What `cq` relies on is durable with its folder, also in `sent/`.
+#[test]
+fn the_folder_of_an_earlier_answer_is_made_durable_too() {
+    let fx = fx();
+    let disk = Disk::watch();
+    let earlier = in_state(result_out(), State::Expired);
+    let dir = fx.bridge.folder(Folder::Sent).join("mac");
+    let path = message_file(&dir, RESULT_OUT);
+    fsutil::durable_dir(&dir).unwrap();
+    fs::write(&path, bridge::file_bytes(&earlier)).unwrap();
+    disk.fail_flush(&fx.bridge.folder(Folder::Sent));
+    let e = fx.send(out(MsgType::Result)).unwrap_err();
+    assert_eq!(e.code, exit::ERROR, "{e}");
+    fx.send(out(MsgType::Result)).unwrap();
+    disk.power_cut();
+    assert_eq!(bridge::read::<Entry>(&path).unwrap(), earlier);
+}
+
+/// A junction would put the entry into the outbox of another computer.
+#[test]
+fn a_redirected_outbox_takes_nothing() {
+    let fx = fx();
+    for folder in [Folder::Outbox, Folder::Sent] {
+        let top = fx.bridge.folder(folder);
+        let (mac, pc) = (top.join("mac"), top.join("pc"));
+        fs::create_dir(&pc).unwrap();
+        redirect(&mac, &pc);
+        assert_error(
+            fx.send(out(MsgType::Task)),
+            exit::REFUSED,
+            "link or a junction",
+        );
+        assert_claimed(&fx, fx.reply(), exit::REFUSED, "link or a junction");
+        assert_eq!(fs::read_dir(&pc).unwrap().count(), 0);
+        fs::remove_dir(&mac)
+            .or_else(|_| fs::remove_file(&mac))
+            .unwrap();
+    }
+    fx.reply().unwrap();
 }
 
 /// The new answer relies on the state of the earlier one, so that state must
@@ -637,20 +775,206 @@ fn a_task_that_cannot_move_gets_no_answer() {
     fx.reply().unwrap();
 }
 
-/// The task moved, but a power cut can undo that: the answer still goes, and
-/// `cq done` warns.
+/// The move of the task is not durable at once. The second flush works, so
+/// no power cut brings the task back after its answer is queued.
 #[test]
-fn a_task_whose_move_is_not_durable_is_finished() {
+fn a_task_whose_move_is_flushed_again_gets_its_answer() {
     let fx = fx();
     let moved = message_file(&fx.root.done("queue-admin"), TASK_IN_ID);
     let disk = Disk::watch();
     disk.at(Step::Renamed, &moved, || {
         Err(std::io::Error::other("no flush"))
     });
-    let note = fx.reply().unwrap().note.unwrap();
-    assert!(note.contains("could undo the move to done/"), "{note}");
+    fx.reply().unwrap();
+    disk.power_cut();
     assert_eq!(fx.task(), ["done"]);
     assert_eq!(fx.queued().len(), 1);
+}
+
+/// The second flush fails too: no answer is queued, neither by `cq done` nor
+/// by `cq send`, until the task stays where it is.
+#[test]
+fn a_task_that_could_come_back_gets_no_answer() {
+    for reject in [false, true] {
+        let command = format!(
+            "cq send --from queue-admin --to mac-admin --type result --status {} --reply-to {TASK_IN_ID}",
+            if reject { "rejected" } else { "ok" }
+        );
+        let undone = |fx: &Fx, disk: &Disk| {
+            let name = "queue-admin";
+            let dir = if reject {
+                fx.root.rejected(name)
+            } else {
+                fx.root.done(name)
+            };
+            let moved = message_file(&dir, TASK_IN_ID);
+            disk.at(Step::Renamed, &moved, || {
+                Err(std::io::Error::other("no flush"))
+            });
+            disk.fail_flush(&moved);
+            let run = || if reject { fx.reject() } else { fx.reply() };
+            let e = run().unwrap_err();
+            assert_eq!(e.code, exit::REPLY_NOT_SENT, "{e}");
+            assert!(e.message.contains("a power cut could undo that"), "{e}");
+            assert!(e.message.contains(&command), "{e}");
+            assert!(!e.message.contains(SECRET), "{e}");
+            assert_eq!(fx.queued().len(), 0);
+            assert_eq!(fx.temporary(), 0);
+            moved
+        };
+        let again = || {
+            let status = if reject { Status::Rejected } else { Status::Ok };
+            Outgoing {
+                status: Some(status),
+                ..out(MsgType::Result)
+            }
+        };
+
+        // The task comes back, and it has no answer.
+        let fx = fx();
+        let disk = Disk::watch();
+        undone(&fx, &disk);
+        disk.power_cut();
+        assert_eq!(fx.task(), ["claimed"]);
+        assert!(fx.queued().is_empty());
+        drop(disk);
+
+        // The command from the error makes the move durable first.
+        let fx = self::fx();
+        let disk = Disk::watch();
+        let moved = undone(&fx, &disk);
+        disk.fail_flush(&moved);
+        let e = fx.send(again()).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+        assert!(e.message.contains("bring the task"), "{e}");
+        assert!(fx.queued().is_empty());
+        fx.send(again()).unwrap();
+        disk.power_cut();
+        assert_eq!(fx.task(), [if reject { "rejected" } else { "done" }]);
+        assert_eq!(fx.queued().len(), 1);
+    }
+}
+
+/// `cq done` without `--reply` does not flush. The answer that follows does.
+#[test]
+fn an_answer_by_hand_makes_the_task_stay_finished() {
+    let fx = fx();
+    let disk = Disk::watch();
+    let plain = DoneRequest {
+        reply: false,
+        input: DoneInput {
+            reply: None,
+            reason: None,
+        },
+        ..reply()
+    };
+    done::done(&fx.root, plain).unwrap();
+    fx.send(out(MsgType::Result)).unwrap();
+    disk.power_cut();
+    assert_eq!(fx.task(), ["done"]);
+    assert_eq!(fx.queued().len(), 1);
+}
+
+/// `cq requeue` brings the task back between the first look and the lock of
+/// the session.
+#[test]
+fn an_answer_by_hand_looks_for_its_task_under_the_claim_lock() {
+    let fx = fx();
+    fx.reject().unwrap();
+    fs::remove_dir_all(fx.bridge.folder(Folder::Outbox).join("mac")).unwrap();
+    let lock = locks::claim(&fx.root, "queue-admin").unwrap();
+    let root = fx.root.path().to_owned();
+    let sender = std::thread::spawn(move || {
+        let sent = send::send(&Root::at(root), out(MsgType::Result), Hops::Lookup);
+        sent.map(|sent| sent.id).map_err(|e| (e.code, e.message))
+    });
+    // It has looked, and waits for the lock.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!sender.is_finished());
+    let name = "queue-admin";
+    let from = message_file(&fx.root.rejected(name), TASK_IN_ID);
+    fs::rename(from, message_file(&fx.root.inbox(name), TASK_IN_ID)).unwrap();
+    drop(lock);
+    let (code, text) = sender.join().unwrap().unwrap_err();
+    assert_eq!(code, exit::REFUSED, "{text}");
+    assert!(text.contains("is not in"), "{text}");
+    assert!(fx.queued().is_empty());
+    assert_eq!(fx.temporary(), 0);
+}
+
+/// `requeue` cannot run while the entry of the answer is on its way.
+#[test]
+fn an_answer_by_hand_holds_the_claim_lock_until_it_is_queued() {
+    let fx = fx();
+    let path = fx.root.claim_lock("queue-admin");
+    let disk = Disk::watch();
+    let tried = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = tried.clone();
+    // Directly after the rename of the entry, whose name is not known here.
+    let folder = fx.bridge.folder(Folder::Outbox).join("mac");
+    disk.at(Step::Flush, &folder, move || {
+        let free = fsutil::open_lock_file(&path).unwrap().try_lock().is_ok();
+        seen.set(Some(free));
+        Ok(())
+    });
+    fx.send(out(MsgType::Result)).unwrap();
+    assert_eq!(tried.get(), Some(false));
+}
+
+/// Exit 4 after the move, through `cq done`: the rename of the entry fails,
+/// or nobody can tell whether it worked. The command in the error sends the
+/// answer, once.
+#[test]
+fn an_answer_that_is_not_queued_can_be_sent_by_hand() {
+    for unknown in [false, true] {
+        let fx = fx();
+        let name = "queue-admin";
+        let moved = message_file(&fx.root.done(name), TASK_IN_ID);
+        let folder = fx.bridge.folder(Folder::Outbox).join("mac");
+        let tmp = fx.bridge.folder(Folder::Tmp);
+        let disk = Disk::watch();
+        let mac = folder.clone();
+        disk.at(Step::Renamed, &moved, move || {
+            if unknown {
+                for file in fs::read_dir(tmp)? {
+                    fs::remove_file(file?.path())?;
+                }
+                Ok(())
+            } else {
+                fs::remove_dir(&mac)?;
+                fs::write(mac, "")
+            }
+        });
+        let e = fx.reply().unwrap_err();
+        assert_eq!(e.code, exit::REPLY_NOT_SENT, "{e}");
+        let what = if unknown {
+            "nobody can tell whether the answer is queued"
+        } else {
+            "the answer was not queued"
+        };
+        assert!(e.message.contains(what), "{e}");
+        assert!(
+            e.message.contains(&format!(
+                "cq send --from {name} --to mac-admin --type result --status ok --reply-to {TASK_IN_ID}"
+            )),
+            "{e}"
+        );
+        assert!(!e.message.contains(SECRET), "{e}");
+        assert_eq!(fx.task(), ["done"]);
+        assert_eq!(fx.temporary(), 0);
+        if !unknown {
+            fs::remove_file(&folder).unwrap();
+        }
+        assert!(fx.queued().is_empty());
+
+        fx.send(out(MsgType::Result)).unwrap();
+        assert_eq!(fx.queued().len(), 1);
+        assert_error(
+            fx.send(out(MsgType::Result)),
+            exit::REFUSED,
+            "an answer to this task",
+        );
+    }
 }
 
 /// The task is at neither place after the move, for example because its
