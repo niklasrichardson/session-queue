@@ -142,7 +142,7 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
             "queue paused by {by}: the owner must first update cq or cq-bridge so that both support the same format of the bridge files, and can then {lift}"
         ),
         (Aliases::Unreadable { .. }, _) => format!(
-            "queue paused by {by}: {} cannot be read, so the owner must first start cq-bridge, which writes it again, and can then {lift}",
+            "queue paused by {by}: {} cannot be read, so the owner must first start cq-bridge, which repairs it, and can then {lift}",
             bridge.remotes().display()
         ),
         (_, Some(_)) => {
