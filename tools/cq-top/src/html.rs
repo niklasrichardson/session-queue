@@ -285,8 +285,8 @@ pub fn dashboard(root: &Path, s: &Snapshot) -> String {
             "The queue is paused: watchers deliver nothing until PAUSE is removed.",
         ));
     }
-    for held in s.holds() {
-        notes.push(chip(Tone::Critical, "■", &pause::how_to_lift(&held)));
+    for lift in &s.lifts {
+        notes.push(chip(Tone::Critical, "■", lift));
     }
     if !stale.is_empty() {
         notes.push(chip(

@@ -193,6 +193,8 @@ struct Snapshot {
     now: i64,
     /// Who paused the queue: `PAUSE`, and each remote computer with a hold.
     paused: Vec<PausedBy>,
+    /// How the owner ends each hold in `paused`.
+    lifts: Vec<String>,
     watchers: Vec<Watcher>,
     in_flight: Vec<Msg>,
     recent: Vec<Msg>,
@@ -208,25 +210,25 @@ struct Snapshot {
     limits: Limits,
 }
 
+fn holds(paused: &[PausedBy]) -> Vec<Held> {
+    let held = |by: &PausedBy| match by {
+        PausedBy::Owner => None,
+        PausedBy::Remote(held) => Some(held.clone()),
+    };
+    paused.iter().filter_map(held).collect()
+}
+
 impl Snapshot {
     /// `PAUSED` for `PAUSE`, and the remote computers that hold the queue. None when it runs.
     fn paused_label(&self) -> Option<String> {
         let owner = self.paused.contains(&PausedBy::Owner);
-        let by = pause::computers(&self.holds());
+        let by = pause::computers(&holds(&self.paused));
         Some(match (owner, by.is_empty()) {
             (false, true) => return None,
             (true, true) => "PAUSED".to_owned(),
             (false, false) => format!("PAUSED by {by}"),
             (true, false) => format!("PAUSED, also by {by}"),
         })
-    }
-
-    fn holds(&self) -> Vec<Held> {
-        let held = |by: &PausedBy| match by {
-            PausedBy::Owner => None,
-            PausedBy::Remote(held) => Some(held.clone()),
-        };
-        self.paused.iter().filter_map(held).collect()
     }
 
     /// Tasks in flight that are overdue.
@@ -966,7 +968,8 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
         watchers.push(Watcher {
             name: name.clone(),
             beat_age,
-            asleep: asleep.contains(name),
+            // Not `asleep`, which lacks the names whose stop flag cannot be looked for.
+            asleep: cq::sleep::is_asleep(root, name),
             folder: folders.get(name).cloned(),
             mode: modes.get(name).copied(),
             agent,
@@ -1040,9 +1043,16 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
         .collect();
     recent.sort_by_key(|m| std::cmp::Reverse(m.ts));
 
+    let paused = pause::paused_by(root);
+    let lifts = holds(&paused)
+        .iter()
+        .map(|held| pause::how_to_lift(root, held))
+        .collect();
+
     Snapshot {
         now,
-        paused: pause::paused_by(root),
+        paused,
+        lifts,
         watchers,
         in_flight,
         recent,
@@ -1269,6 +1279,7 @@ mod tests {
         Snapshot {
             now: 1_793_100_400,
             paused: Vec::new(),
+            lifts: Vec::new(),
             watchers: vec![
                 Watcher {
                     name: "w1".into(),
@@ -2830,6 +2841,21 @@ mod tests {
         fs::write(bridge.join("holds").join(format!("{mac}.json")), "").unwrap();
         let s = snap(&root, &mut Beats::new());
         assert_eq!(s.paused_label().as_deref(), Some("PAUSED by ?"));
+    }
+
+    /// As `cq status` does, a row counts as asleep when nobody can look for its stop flag, so
+    /// an old heartbeat is not reported as stale.
+    #[test]
+    fn a_failed_look_for_stop_flags_counts_as_asleep() {
+        let (_dir, root) = temp_queue();
+        fs::write(root.heartbeat("w1"), "2026-10-27T11:26:32Z\n").unwrap();
+        fs::create_dir_all(root.path().join("bridge")).unwrap();
+        let stale = |s: &Snapshot| html::dashboard(root.path(), s).contains("stale (heartbeat");
+        assert!(stale(&snap(&root, &mut Beats::new())));
+        fs::write(root.path().join("bridge/stops"), "").unwrap();
+        let s = snap(&root, &mut Beats::new());
+        assert!(s.watchers.iter().any(|w| w.name == "w1" && w.asleep));
+        assert!(!stale(&s));
     }
 
     /// Every theme shows an overdue task in its warning colour: the count in the header, the

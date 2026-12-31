@@ -23,7 +23,7 @@ use crate::bridge::{self, Bridge, Folder, ReadError, Record, locks};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil;
 use crate::message::{EVENT_SUBJECT_MAX, breaks_line, event_text, line_text};
-use crate::names::id_parts;
+use crate::names::{id_parts, is_valid_name};
 use crate::pause::{self, Held};
 use crate::root::{Root, message_file};
 use crate::timefmt;
@@ -461,7 +461,14 @@ pub fn list(root: &Root, as_json: bool) -> String {
     let mut out = Vec::new();
     if let Some(problem) = problem {
         out.push(problem);
-        out.push(format!("RESERVED {}", view.aliases.reserved().join(" ")));
+        // Of a damaged list, so a name can hold anything, also a line end.
+        let reserved: Vec<&str> = view
+            .aliases
+            .reserved()
+            .into_iter()
+            .filter(|name| is_valid_name(name))
+            .collect();
+        out.push(format!("RESERVED {}", reserved.join(" ")));
     }
     out.extend(computers.iter().map(|c| c.line(&view, bridge)));
     out.extend(unknown.into_iter().map(hold_line));
@@ -673,32 +680,62 @@ fn to_lift(bridge: &Bridge, computer: &ComputerName) -> Result<Vec<Seen>> {
     let dir = bridge.folder(Folder::Holds);
     let stems = fsutil::try_json_stems(&dir, |_| true)
         .map_err(|e| CqError::io(format!("read {}", dir.display()), e))?;
-    let mut seen = Vec::new();
-    for stem in stems {
-        let path = message_file(&dir, &stem);
-        // Before the hold itself: a change in between shows later.
-        let modified = fsutil::modified(&path);
-        let bytes = fsutil::read_with_retry(&path).ok();
-        let hold = match bridge::read(&path) {
-            Ok(hold) => Some(hold),
-            Err(ReadError::Missing) => continue,
-            Err(_) => None,
+    Ok(stems
+        .iter()
+        .filter_map(|stem| see(message_file(&dir, stem)))
+        .filter(|seen| {
+            let hold = seen.held.hold.as_ref();
+            hold.is_none_or(|h| h.computer == *computer)
+        })
+        .collect())
+}
+
+/// The hold file at `path`, or `None` when it is gone.
+fn see(path: PathBuf) -> Option<Seen> {
+    // Before the hold itself: a change in between shows later.
+    let modified = fsutil::modified(&path);
+    let bytes = fsutil::read_with_retry(&path).ok();
+    let hold = match bridge::read(&path) {
+        Ok(hold) => Some(hold),
+        Err(ReadError::Missing) => return None,
+        Err(_) => None,
+    };
+    Some(Seen {
+        held: Held { path, hold },
+        bytes,
+        modified,
+    })
+}
+
+/// Remove the holds that the owner saw, durably. The caller holds the lock of
+/// the typed computer. A hold that cannot be read can be of another computer,
+/// whose bridge may replace it under a lock that nobody can name. So each file
+/// is compared again directly before its removal. What stays is the moment
+/// between that look and the removal: a hold that another computer sets in it
+/// is lost, and that computer must pause again.
+fn remove(seen: &[Seen], tmp: &Path) -> Result<()> {
+    let mut failed = None;
+    for old in seen {
+        let path = &old.held.path;
+        let error = if see(path.clone()).as_ref() != Some(old) {
+            CqError::refused(format!(
+                "{} changed meanwhile, so it was not removed. Look with cq remote list, then run it again",
+                path.display()
+            ))
+        } else if let Err(e) = fsutil::remove_durable(path, tmp) {
+            not_lasting(path, e)
+        } else {
+            continue;
         };
-        let held = Held { path, hold };
-        if held.hold.as_ref().is_none_or(|h| h.computer == *computer) {
-            seen.push(Seen {
-                held,
-                bytes,
-                modified,
-            });
-        }
+        failed.get_or_insert(error);
     }
-    Ok(seen)
+    failed.map_or(Ok(()), Err)
 }
 
 /// Remove the holds of the computer `name`, after the owner has typed its
 /// name. Returns what to print. Exit 5, with nothing changed, without a
-/// terminal, for another answer, or when a hold changed meanwhile. Exit 70
+/// terminal, for another answer, or when a hold changed meanwhile. Only a
+/// change in the last moment, in `remove`, can leave a part removed. Exit 70
 /// when a removal may not last.
 pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<String> {
     ask::need(terminal, "cq remote lift")?;
@@ -715,18 +752,20 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     }
     let view = View::of(root);
     let computer = known(&view, name).or_else(|e| {
-        // Without an alias list, nothing names the computer of a hold that
-        // cannot be read. The owner must still be able to remove it.
-        let nameless =
-            matches!(view.aliases, Aliases::Missing) && view.holds.iter().any(|h| h.hold.is_none());
+        // Without an alias list, nobody can tell which computers are known.
+        // The owner must still be able to remove a hold that cannot be read,
+        // and to run this again after exit 70.
         match ComputerName::try_from(name.to_owned()) {
-            Ok(computer) if nameless => Ok(computer),
+            Ok(computer) if matches!(view.aliases, Aliases::Missing) => Ok(computer),
             _ => Err(e),
         }
     })?;
     let seen = to_lift(&bridge, &computer)?;
     if seen.is_empty() {
-        return Ok(format!("{computer} does not pause the queue\n"));
+        return Ok(format!(
+            "{computer} does not pause the queue\n{}",
+            still_paused(root)
+        ));
     }
 
     let mut effect = format!("This removes the pause of the queue by {computer}:\n");
@@ -753,24 +792,21 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
             "the holds of {computer} changed while you were reading. Nothing was changed. Run cq remote lift {computer} again."
         )));
     }
-    let mut failed = None;
-    for Seen { held, .. } in &seen {
-        if let Err(e) = fsutil::remove_durable(&held.path, &tmp) {
-            failed.get_or_insert(not_lasting(&held.path, e));
-        }
-    }
+    let removed = remove(&seen, &tmp);
     drop(lock);
-    if let Some(e) = failed {
-        return Err(e);
+    removed?;
+    Ok(format!(
+        "{computer} does not pause the queue any more\n{}",
+        still_paused(root)
+    ))
+}
+
+/// Who else pauses the queue, as a line, or nothing.
+fn still_paused(root: &Root) -> String {
+    if !pause::is_paused(root) {
+        return String::new();
     }
-    let mut out = format!("{computer} does not pause the queue any more\n");
-    if pause::is_paused(root) {
-        out.push_str(&format!(
-            "The queue is still paused by {}.\n",
-            pause::holders(root)
-        ));
-    }
-    Ok(out)
+    format!("The queue is still paused by {}.\n", pause::holders(root))
 }
 
 fn not_lasting(path: &Path, e: std::io::Error) -> CqError {

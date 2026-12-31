@@ -1254,7 +1254,7 @@ fn pause(r: &mut Report, root: &Root) {
                     "the queue is paused by a remote computer ({}), so watchers report nothing and sends are refused",
                     held.describe()
                 ),
-                pause::how_to_lift(&held),
+                pause::how_to_lift(root, &held),
             ),
         }
     }

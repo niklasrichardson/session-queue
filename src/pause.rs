@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use crate::bridge::flags::Hold;
+use crate::bridge::names::Aliases;
 use crate::bridge::{self, Bridge, Folder, ReadError};
 use crate::error::{CqError, Result};
 use crate::fsutil;
@@ -116,19 +117,38 @@ pub fn holders(root: &Root) -> String {
     names.join(" and ")
 }
 
-/// How the owner ends a pause by a remote computer.
-pub fn how_to_lift(held: &Held) -> String {
-    match &held.hold {
-        Some(hold) => {
-            let computer = &hold.computer;
-            format!(
-                "queue paused by {computer}: the owner can run cq remote lift {computer}, or resume it from {computer}"
-            )
-        }
-        None => format!(
-            "queue paused by a hold that cannot be read ({}): the owner can run cq remote lift COMPUTER, which also removes such a hold",
+/// How the owner ends a pause by a remote computer. `cq remote lift` needs a
+/// folder that can be listed, and an alias list that can be used or none.
+pub fn how_to_lift(root: &Root, held: &Held) -> String {
+    let bridge = Bridge::of(root);
+    if held.path == bridge.folder(Folder::Holds) {
+        return format!(
+            "queue paused, because {} cannot be listed and may have a hold: the owner must first make that folder readable",
             held.path.display()
+        );
+    }
+    let (by, lift) = match &held.hold {
+        Some(Hold { computer, .. }) => (
+            computer.to_string(),
+            format!("run cq remote lift {computer}"),
         ),
+        None => (
+            format!("a hold that cannot be read ({})", held.path.display()),
+            "run cq remote lift COMPUTER, which also removes such a hold".to_owned(),
+        ),
+    };
+    match (Aliases::of(root), &held.hold) {
+        (Aliases::Format(_), _) => format!(
+            "queue paused by {by}: the owner must first update cq or cq-bridge so that both support the same format of the bridge files, and can then {lift}"
+        ),
+        (Aliases::Unreadable { .. }, _) => format!(
+            "queue paused by {by}: {} cannot be read, so the owner must first start cq-bridge, which writes it again, and can then {lift}",
+            bridge.remotes().display()
+        ),
+        (_, Some(_)) => {
+            format!("queue paused by {by}: the owner can {lift}, or resume it from {by}")
+        }
+        (_, None) => format!("queue paused by {by}: the owner can {lift}"),
     }
 }
 
@@ -142,7 +162,7 @@ pub fn check(root: &Root, what: &str) -> Result<()> {
                 "queue paused: remove PAUSE to {what} ({})",
                 root.pause().display()
             ),
-            PausedBy::Remote(held) => how_to_lift(held),
+            PausedBy::Remote(held) => how_to_lift(root, held),
         })
         .collect();
     // A computer that was added again can have an old hold and a new one.
@@ -248,6 +268,34 @@ mod tests {
             assert!(e.message.contains("cq remote lift COMPUTER"), "{e}");
             assert!(e.message.contains("x.json"), "{e}");
         }
+    }
+
+    /// `cq remote lift` is refused in these states, so it is not the first
+    /// thing to do.
+    #[test]
+    fn the_hint_says_what_must_come_before_the_lift() {
+        let (_dir, root) = root();
+        hold(&root, MAC, "mac");
+        let hint = || check(&root, "send").unwrap_err().message;
+        for (list, first) in [
+            (
+                r#"{"format":2,"written_by":"x","reserved":[]}"#,
+                "first update cq or cq-bridge",
+            ),
+            ("{", "first start cq-bridge"),
+        ] {
+            fs::write(Bridge::of(&root).remotes(), list).unwrap();
+            let e = hint();
+            assert!(e.starts_with("queue paused by mac: "), "{e}");
+            assert!(e.contains(first), "{e}");
+            assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
+        }
+        let dir = Bridge::of(&root).folder(Folder::Holds);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, "").unwrap();
+        let e = hint();
+        assert!(e.contains("make that folder readable"), "{e}");
+        assert!(!e.contains("remote lift"), "{e}");
     }
 
     /// Only a file with the ending `.json` is a hold.

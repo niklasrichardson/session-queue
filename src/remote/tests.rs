@@ -280,7 +280,10 @@ fn lift_removes_every_hold_of_the_computer() {
 
     // Again: nothing to ask.
     let mut t = Pretend::typing("mac");
-    assert_eq!(fx.lift(&mut t).unwrap(), "mac does not pause the queue\n");
+    assert_eq!(
+        fx.lift(&mut t).unwrap(),
+        "mac does not pause the queue\nThe queue is still paused by lab.\n"
+    );
     assert_eq!(t.shown, "");
 }
 
@@ -386,8 +389,84 @@ fn lift_without_a_usable_alias_list() {
     fs::write(&hold, "").unwrap();
     fx.lift(&mut Pretend::typing("mac")).unwrap();
     assert!(!hold.exists());
-    assert_eq!(
-        fx.lift(&mut Pretend::typing("mac")).unwrap_err().code,
-        exit::NOT_FOUND
+    // Again, as after exit 70.
+    let mut t = Pretend::typing("mac");
+    assert_eq!(fx.lift(&mut t).unwrap(), "mac does not pause the queue\n");
+    assert_eq!(t.shown, "");
+    let e = lift(&fx.root, &mut t, "../mac").unwrap_err();
+    assert_eq!(e.code, exit::NOT_FOUND);
+}
+
+#[test]
+fn lift_on_a_queue_without_the_bridge_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path().to_owned());
+    root.init().unwrap();
+    let mut t = Pretend::typing("mac");
+    let out = lift(&root, &mut t, "mac").unwrap();
+    assert_eq!(out, "mac does not pause the queue\n");
+    assert_eq!(t.shown, "");
+    assert!(!Bridge::of(&root).dir().exists());
+}
+
+/// While the owner types, another program takes the lock of the computer and
+/// sets a hold under it. `lift` must wait for the lock, and look only then.
+#[test]
+fn lift_looks_again_under_the_computer_lock() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let newer = fx.bridge.hold(&value(OLD));
+    let mut t = Pretend::typing("mac");
+    let (root, path) = (fx.root.clone(), newer.clone());
+    let writer = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let started = writer.clone();
+    t.meanwhile = Box::new(move || {
+        let (root, path) = (root.clone(), path.clone());
+        let (locked, wait) = std::sync::mpsc::channel();
+        *started.borrow_mut() = Some(std::thread::spawn(move || {
+            let lock = locks::computer(&Bridge::of(&root), &value("mac")).unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            fs::write(&path, "").unwrap();
+            drop(lock);
+        }));
+        wait.recv().unwrap();
+    });
+    let e = fx.lift(&mut t).unwrap_err();
+    writer.borrow_mut().take().unwrap().join().unwrap();
+    assert_eq!(e.code, exit::REFUSED);
+    assert!(e.message.contains("Nothing was changed"), "{e}");
+    assert!(hold.exists() && newer.exists());
+}
+
+/// The bridge of another computer can replace a hold that could not be read
+/// under a lock that `lift` does not hold.
+#[test]
+fn lift_removes_no_hold_that_changed_in_the_last_moment() {
+    let fx = fx();
+    let mine = fx.hold(MAC, "mac", NOON);
+    let broken = fx.bridge.hold(&value("aa000000000000000000000000000001"));
+    fs::write(&broken, "").unwrap();
+    let seen = to_lift(&fx.bridge, &value("mac")).unwrap();
+    assert_eq!(seen.len(), 2);
+    fx.hold("aa000000000000000000000000000001", "lab", NOON);
+    let e = remove(&seen, &fx.bridge.folder(Folder::Tmp)).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
+    assert!(e.message.contains(&broken.display().to_string()), "{e}");
+    assert!(broken.exists() && !mine.exists());
+}
+
+/// A name in a damaged list can hold a line end and more.
+#[test]
+fn only_valid_names_are_on_the_reserved_line() {
+    let fx = fx();
+    let text =
+        r#"{"format":2,"written_by":"x","reserved":["mac-admin","a\nCOMPUTER name=x","A b"]}"#;
+    fs::write(fx.bridge.remotes(), text).unwrap();
+    let out = list(&fx.root, false);
+    assert!(
+        out.lines().any(|l| l == "RESERVED mac-admin cq-bridge"),
+        "{out}"
     );
+    assert!(!out.contains("name=x"), "{out}");
 }
