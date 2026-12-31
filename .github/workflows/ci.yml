@@ -48,5 +48,7 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      # Also after a failed test, so that neither step hides the other.
       - name: Clippy and library tests with the feature `faults`
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets --features faults -- -D warnings && cargo test --locked --lib --features faults
