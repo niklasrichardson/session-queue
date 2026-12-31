@@ -965,6 +965,18 @@ pub(crate) mod imp {
         walk_trusted(path, file, read, sids, false)
     }
 
+    pub type ProgramPin = OwnedHandle;
+
+    /// `pin_trusted` for a program (`cq.exe` or the `agentapi` binary).
+    pub fn pin_program(path: &Path, sids: &[String]) -> io::Result<(Vec<OwnedHandle>, ProgramPin)> {
+        pin_file(path, sids)
+    }
+
+    /// True when `path` still opens the same program file as `pinned`.
+    pub fn same_program(pinned: &ProgramPin, path: &Path) -> io::Result<bool> {
+        same_folder(pinned, path)
+    }
+
     /// `pin_trusted` for the file `path`, whose checked handle is held too,
     /// without write or delete sharing: while it is held, the file cannot
     /// be changed, renamed, replaced or deleted. Returns the folder handles
@@ -1501,7 +1513,7 @@ pub(crate) mod imp {
 }
 
 #[cfg(unix)]
-mod imp {
+pub(crate) mod imp {
     use std::ffi::{CStr, CString};
     use std::fs::File;
     use std::io::{self, Read, Write};
@@ -1720,6 +1732,314 @@ mod imp {
         let by_path = std::fs::metadata(path)?;
         let pinned = File::from(fd.try_clone()?).metadata()?;
         Ok(by_path.dev() == pinned.dev() && by_path.ino() == pinned.ino())
+    }
+
+    /// A pinned program file on macOS, with its start-time `(dev, ino, size, ctime)`
+    /// snapshot so both replacement and in-place modification are caught.
+    #[cfg(target_os = "macos")]
+    pub struct ProgramPin {
+        _fd: OwnedFd,
+        dev: libc::dev_t,
+        ino: libc::ino_t,
+        size: libc::off_t,
+        ctime: libc::time_t,
+        ctime_nsec: libc::c_long,
+    }
+
+    /// True when `path` (without following a symlink at the leaf) still opens
+    /// the same regular file with unchanged `(dev, ino, size, ctime)`.
+    #[cfg(target_os = "macos")]
+    pub fn same_program(pinned: &ProgramPin, path: &Path) -> io::Result<bool> {
+        let c_path = CString::new(path.as_os_str().as_encoded_bytes())
+            .map_err(|_| io::Error::other("path holds NUL"))?;
+        let fd = match open_at(
+            libc::AT_FDCWD,
+            &c_path,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(fd) => fd,
+            Err(_) => return Ok(false),
+        };
+        let now = stat(&fd)?;
+        Ok(now.st_mode & libc::S_IFMT == libc::S_IFREG
+            && now.st_nlink == 1
+            && now.st_dev == pinned.dev
+            && now.st_ino == pinned.ino
+            && now.st_size == pinned.size
+            && now.st_ctime == pinned.ctime
+            && now.st_ctime_nsec == pinned.ctime_nsec)
+    }
+
+    /// The macOS `admin` group ID. Ancestor directories of programs such as
+    /// `/Applications` (`0775 root:admin`) and `/opt/homebrew/Caskroom`
+    /// (`0775 user:admin`) are group-writable by `admin`, not by `staff` (20).
+    #[cfg(target_os = "macos")]
+    const MACOS_ADMIN_GID: u32 = 80;
+
+    /// Check the trust rule for a folder on a session-mode path. When
+    /// `allow_admin_group` is true (ancestor folders of a program path),
+    /// group-writable `admin` (gid 80) directories are accepted.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_session_dir(
+        fd: &OwnedFd,
+        st: &libc::stat,
+        below: Option<u32>,
+        at: &Path,
+        allow_admin_group: bool,
+    ) -> io::Result<()> {
+        macos_acl::check_mount(fd, at)?;
+        macos_acl::check_acl(fd, at, false)?;
+        let me = euid();
+        let trusted = |uid: u32| uid == 0 || uid == me;
+        let mode = mode_bits(st);
+        if !trusted(st.st_uid) {
+            return Err(io::Error::other(format!(
+                "{} is owned by uid {}",
+                at.display(),
+                st.st_uid
+            )));
+        }
+        if mode & 0o022 == 0 {
+            return Ok(());
+        }
+        if allow_admin_group && mode & 0o002 == 0 && st.st_gid == MACOS_ADMIN_GID {
+            return Ok(());
+        }
+        if let Some(uid) = below
+            && mode & 0o1000 != 0
+            && trusted(uid)
+        {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "{} is writable by group or others (mode {mode:o})",
+            at.display()
+        )))
+    }
+
+    /// Check a regular file (`config.toml`, `cq`, or `agentapi`) on macOS.
+    #[cfg(target_os = "macos")]
+    fn check_session_file(fd: &OwnedFd, at: &Path) -> io::Result<()> {
+        macos_acl::check_mount(fd, at)?;
+        macos_acl::check_acl(fd, at, false)?;
+        let st = stat(fd)?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                at.display()
+            )));
+        }
+        if st.st_nlink != 1 {
+            return Err(io::Error::other(format!(
+                "{} has {} hard links (must be 1)",
+                at.display(),
+                st.st_nlink
+            )));
+        }
+        let me = euid();
+        if st.st_uid != 0 && st.st_uid != me {
+            return Err(io::Error::other(format!(
+                "{} is owned by uid {}",
+                at.display(),
+                st.st_uid
+            )));
+        }
+        let mode = mode_bits(&st);
+        if mode & 0o022 != 0 {
+            return Err(io::Error::other(format!(
+                "{} is writable by group or others (mode {mode:o})",
+                at.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Walk `path` from `/` with `O_NOFOLLOW`, refusing every symlink except
+    /// the root-owned macOS system symlinks `/var`, `/tmp` and `/etc` pointing
+    /// to `private/<name>`. Checks every folder (and the leaf file when `file`
+    /// is true) against the macOS trust rule.
+    #[cfg(target_os = "macos")]
+    fn walk_trusted(
+        path: &Path,
+        file: bool,
+        read: Option<usize>,
+        allow_admin_group: bool,
+        keep_file: bool,
+    ) -> io::Result<(Vec<OwnedFd>, Option<Vec<u8>>)> {
+        let mut parts = path.components();
+        if parts.next() != Some(Component::RootDir) {
+            return Err(io::Error::other("it is not an absolute path"));
+        }
+        let names: Vec<String> = parts
+            .map(|p| match p {
+                Component::Normal(s) => s
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| io::Error::other("path is not valid Unicode")),
+                _ => Err(io::Error::other("path holds . or ..")),
+            })
+            .collect::<io::Result<_>>()?;
+        if names.is_empty() {
+            return Err(io::Error::other("path cannot be /"));
+        }
+
+        let root = open_at(libc::AT_FDCWD, c"/", DIR_FLAGS, 0)?;
+        let mut pins: Vec<(OwnedFd, PathBuf)> = vec![(root, PathBuf::from("/"))];
+        let dir_count = if file { names.len() - 1 } else { names.len() };
+        let mut at = PathBuf::from("/");
+
+        for (idx, name) in names[..dir_count].iter().enumerate() {
+            let parent_fd = pins.last().expect("root").0.as_raw_fd();
+            let c = name_c(name)?;
+            match open_at(parent_fd, &c, DIR_FLAGS, 0) {
+                Ok(fd) => {
+                    at.push(name);
+                    pins.push((fd, at.clone()));
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                    // On macOS `openat(..., O_DIRECTORY | O_NOFOLLOW)` on a symlink
+                    // returns ENOTDIR (not ELOOP). Inspect with `fstatat` to tell a
+                    // symlink from a non-directory file.
+                    let mut lst: libc::stat = unsafe { std::mem::zeroed() };
+                    // SAFETY: `parent_fd` is open and `c` is NUL-terminated.
+                    if unsafe {
+                        libc::fstatat(parent_fd, c.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
+                    } != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if lst.st_mode & libc::S_IFMT != libc::S_IFLNK {
+                        return Err(e);
+                    }
+                    if idx == 0 && matches!(name.as_str(), "var" | "tmp" | "etc") {
+                        // Allow only the standard root-owned macOS system symlinks
+                        // `/var`, `/tmp`, `/etc` -> `private/<name>`.
+                        if lst.st_uid != 0 {
+                            return Err(io::Error::other(format!("/{name} is not a root symlink")));
+                        }
+                        let mut link_buf = [0u8; 64];
+                        // SAFETY: `parent_fd` is `/` and `c` is NUL-terminated.
+                        let n = unsafe {
+                            libc::readlinkat(
+                                parent_fd,
+                                c.as_ptr(),
+                                link_buf.as_mut_ptr().cast(),
+                                link_buf.len(),
+                            )
+                        };
+                        let expected = format!("private/{name}");
+                        if n <= 0 || &link_buf[..n as usize] != expected.as_bytes() {
+                            return Err(io::Error::other(format!(
+                                "/{name} does not point to {expected}"
+                            )));
+                        }
+                        let priv_fd = open_at(parent_fd, c"private", DIR_FLAGS, 0)?;
+                        at.push("private");
+                        pins.push((priv_fd, at.clone()));
+                        let target_fd = open_at(
+                            pins.last().expect("private").0.as_raw_fd(),
+                            &c,
+                            DIR_FLAGS,
+                            0,
+                        )?;
+                        at.push(name);
+                        pins.push((target_fd, at.clone()));
+                    } else {
+                        at.push(name);
+                        return Err(io::Error::other(format!(
+                            "{} is a symbolic link",
+                            at.display()
+                        )));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        // Check every pinned folder with the actual owner of the folder below it.
+        let stats: Vec<libc::stat> = pins
+            .iter()
+            .map(|(fd, _)| stat(fd))
+            .collect::<io::Result<_>>()?;
+        for (i, ((fd, p), st)) in pins.iter().zip(&stats).enumerate() {
+            let below = stats.get(i + 1).map(|s| s.st_uid);
+            let is_ancestor = file || i + 1 < pins.len();
+            check_session_dir(fd, st, below, p, allow_admin_group && is_ancestor)?;
+        }
+
+        let mut dir_fds: Vec<OwnedFd> = pins.into_iter().map(|(fd, _)| fd).collect();
+        if !file {
+            return Ok((dir_fds, None));
+        }
+
+        let leaf = names.last().expect("leaf");
+        let parent_fd = dir_fds.last().expect("parent").as_raw_fd();
+        let c = name_c(leaf)?;
+        at.push(leaf);
+        let fd = match open_at(parent_fd, &c, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(io::Error::other(format!(
+                    "{} is a symbolic link",
+                    at.display()
+                )));
+            }
+            Err(e) => return Err(e),
+        };
+        check_session_file(&fd, &at)?;
+        let bytes = if let Some(cap) = read {
+            let mut buf = Vec::new();
+            let f = File::from(fd.try_clone()?);
+            f.take(cap as u64 + 1).read_to_end(&mut buf)?;
+            if buf.len() > cap {
+                return Err(io::Error::other(format!(
+                    "{} is larger than {cap} bytes",
+                    at.display()
+                )));
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        if keep_file {
+            dir_fds.push(fd);
+        }
+        Ok((dir_fds, bytes))
+    }
+
+    /// Pin and check the queue root or `config.toml` on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn pin_trusted(
+        path: &Path,
+        file: bool,
+        read: Option<usize>,
+        _sids: &[String],
+    ) -> io::Result<(Vec<OwnedFd>, Option<Vec<u8>>)> {
+        walk_trusted(path, file, read, false, false)
+    }
+
+    /// Pin and check a program (`cq` or `agentapi`) on macOS. Ancestor folders
+    /// may be group-writable by `admin` (gid 80), such as `/Applications` and
+    /// `/opt/homebrew/Caskroom`, but never by `staff` (gid 20) or others.
+    #[cfg(target_os = "macos")]
+    pub fn pin_program(path: &Path, _sids: &[String]) -> io::Result<(Vec<OwnedFd>, ProgramPin)> {
+        let (mut pins, _) = walk_trusted(path, true, None, true, true)?;
+        let file = pins
+            .pop()
+            .ok_or_else(|| io::Error::other("no file was opened"))?;
+        let st = stat(&file)?;
+        Ok((
+            pins,
+            ProgramPin {
+                _fd: file,
+                dev: st.st_dev,
+                ino: st.st_ino,
+                size: st.st_size,
+                ctime: st.st_ctime,
+                ctime_nsec: st.st_ctime_nsec,
+            },
+        ))
     }
 
     pub fn open_dir(parent: &OwnedFd, name: &str) -> io::Result<Option<OwnedFd>> {
