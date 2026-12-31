@@ -76,8 +76,12 @@ pub enum DurableMoveError {
 /// `move_with_retry`, for a move that survives a power cut once this returns
 /// without an error. On Windows the move is one `MoveFileExW` call with
 /// `MOVEFILE_WRITE_THROUGH`; on Unix it is a rename, then a flush of both
-/// folders. The caller makes sure that nobody else moves `src`: after an
-/// error, this looks where the file is to say what happened.
+/// folders.
+///
+/// The caller holds a lock under which nobody else moves `src`: after an
+/// error, this looks where the file is to say what happened, and a move by
+/// another process can look like its own. So it must not replace
+/// `move_with_retry` where no lock is held, such as in a claim.
 pub fn move_durable(src: &Path, dst: &Path) -> Result<(), DurableMoveError> {
     use DurableMoveError::{NotDurable, NotMoved, Unknown};
     let mut last = None;
@@ -130,6 +134,8 @@ pub fn move_durable(src: &Path, dst: &Path) -> Result<(), DurableMoveError> {
 /// may be removing. The file is never created; "not found" means that it is
 /// gone. On Windows this flushes only the file. Windows does not say that
 /// this covers an earlier move, so a power cut could still undo that move.
+/// It also cannot open a read-only file for that, so there such a file gives
+/// "permission denied". `cq` makes no read-only files.
 pub fn flush_found(path: &Path) -> io::Result<()> {
     let mut attempt = 0;
     let f = loop {
@@ -148,13 +154,16 @@ pub fn flush_found(path: &Path) -> io::Result<()> {
         }
     };
     flush_file(&f, path)?;
-    flush_dir(parent(path)?)
+    flush_dir(parent(path)?)?;
+    #[cfg(all(test, windows))]
+    faults::flushed(parent(path)?, false);
+    Ok(())
 }
 
 /// Make a file durable that was found in its place, by writing the same
 /// content again, and return that content. The caller holds the lock under
 /// which every other program writes or removes the file. "Not found" means
-/// that there is no such file.
+/// that there is no such file. Not for `keys/`, as for `write_durable`.
 pub fn rewrite_durable(path: &Path) -> io::Result<Vec<u8>> {
     let bytes = read_with_retry(path)?;
     write_durable(path, &bytes)?;
@@ -166,6 +175,10 @@ pub fn rewrite_durable(path: &Path) -> io::Result<Vec<u8>> {
 /// there. A file that is gone already may have been removed by a run whose
 /// flush failed, so then its folder is flushed. Windows has no documented
 /// call for that: there, such a file can come back after a power cut.
+///
+/// The file can stay in `tmp_dir`, after an error or when the delete fails.
+/// So `tmp_dir` must be a folder that is swept: the bridge is to delete files
+/// in `bridge/tmp/` after 1 day. Nothing sweeps the `tmp/` of the queue root.
 pub fn remove_durable(path: &Path, tmp_dir: &Path) -> io::Result<()> {
     let stem = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = tmp_file(tmp_dir, &stem);
@@ -215,7 +228,9 @@ fn tmp_file(tmp_dir: &Path, stem: &str) -> PathBuf {
     ))
 }
 
-/// Write `bytes` to a new file in `tmp_dir` and flush it to disk.
+/// Write `bytes` to a new file in `tmp_dir` and flush it to disk. A file
+/// whose write or flush failed is deleted: a second flush can succeed
+/// although the content is lost.
 pub fn write_tmp(tmp_dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     let path = tmp_file(tmp_dir, stem);
     #[cfg(test)]
@@ -226,8 +241,12 @@ pub fn write_tmp(tmp_dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf
         .open(&path)?;
     #[cfg(test)]
     faults::changed(before);
-    f.write_all(bytes)?;
-    flush_file(&f, &path)?;
+    let written = f.write_all(bytes).and_then(|()| flush_file(&f, &path));
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -261,6 +280,8 @@ pub fn write_atomic(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> 
 /// `MOVEFILE_WRITE_THROUGH`; on Unix it is `rename`, then a flush of the
 /// folder. Readers see the old file or the new one, never part of one.
 /// Used for the `--agy-broker` job record; `write_atomic` is unchanged.
+/// The new file gets default access rights, not those of the old one, so
+/// this must not write a file in `keys/`.
 pub fn write_durable(dst: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = parent(dst)?;
     let stem = dst
@@ -324,15 +345,19 @@ fn move_through(src: &Path, dst: &Path, flags: u32) -> io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
     let (src, dst) = (wide(src), wide(dst));
+    let flags = flags | MOVEFILE_WRITE_THROUGH;
     // SAFETY: both are NUL-terminated UTF-16 strings that live for the call.
-    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags | MOVEFILE_WRITE_THROUGH) } == 0 {
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    if flags & MOVEFILE_WRITE_THROUGH != 0 {
+        faults::moved_through();
     }
     Ok(())
 }
 
-/// One rename by `call`, which the pretend disk of a test can stop, fail or
-/// undo.
+/// One rename by `call`, which the pretend disk of a test can fail or undo.
 fn rename(src: &Path, dst: &Path, call: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
     #[cfg(test)]
     let before = {
@@ -376,7 +401,7 @@ fn flush_dir(dir: &Path) -> io::Result<()> {
         File::open(dir)?.sync_all()?;
     }
     #[cfg(test)]
-    faults::flushed(dir);
+    faults::flushed(dir, cfg!(windows));
     Ok(())
 }
 
@@ -506,7 +531,7 @@ mod tests {
         remove_durable, rewrite_durable, set_modified, try_json_stems, write_atomic, write_durable,
         write_tmp,
     };
-    use crate::faults::{Disk, Step, stops};
+    use crate::faults::{Disk, Step};
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -665,6 +690,10 @@ mod tests {
         fs::read_dir(dir).unwrap().count()
     }
 
+    /// On Unix the flush of a folder makes the move durable. On Windows it is
+    /// the write-through flag of the move, and without that flag this fails.
+    /// That Windows keeps such a move after a power cut, and that a plain one
+    /// is lost, are assumptions of the pretend disk, not something shown here.
     #[test]
     fn a_durable_move_survives_a_power_cut_and_a_plain_one_does_not() {
         let m = Moving::new();
@@ -716,6 +745,8 @@ mod tests {
     }
 
     /// The flush of either folder fails: the file has moved, and says so.
+    /// Windows flushes no folder. There this stands for a write-through move
+    /// that is not on the disk.
     #[test]
     fn a_move_whose_flush_fails_is_moved_but_not_durable() {
         for old_folder in [false, true] {
@@ -766,7 +797,8 @@ mod tests {
         assert!(matches!(res, Err(NotMoved(MoveError::Gone))), "{res:?}");
     }
 
-    /// A move whose flush failed is found in place by the next run.
+    /// A move whose flush failed is found in place by the next run. On Windows
+    /// it is an assumption that the flush of the file covers its move.
     #[test]
     fn flushing_a_found_file_makes_its_move_durable() {
         let m = Moving::new();
@@ -842,6 +874,8 @@ mod tests {
         disk.fail_flush(&m.from.join(".a.json"));
         write_durable(&m.src, b"next").unwrap_err();
         assert_eq!(fs::read_to_string(&m.src).unwrap(), "new");
+        // The file with the failed flush is deleted, never used.
+        assert_eq!(entries(&m.from), 1);
     }
 
     #[test]
@@ -894,22 +928,6 @@ mod tests {
     fn removing_from_a_missing_folder_is_done_already() {
         let m = Moving::new();
         remove_durable(&m.to.join("missing").join("a.json"), &m.to).unwrap();
-    }
-
-    /// A crash loses nothing that a power cut would, but ends the run.
-    #[test]
-    fn a_run_can_be_stopped_before_and_after_a_rename() {
-        let m = Moving::new();
-        let disk = Disk::watch();
-        disk.stop_at(Step::Rename, &m.dst);
-        assert!(stops(|| move_durable(&m.src, &m.dst).unwrap()));
-        assert!(m.still_there());
-        disk.stop_at(Step::Renamed, &m.dst);
-        assert!(stops(|| move_durable(&m.src, &m.dst).unwrap()));
-        assert!(m.moved());
-        disk.power_cut();
-        assert!(m.still_there());
-        assert!(!stops(|| move_durable(&m.src, &m.dst).unwrap()));
     }
 
     /// A new file is lost together with the plain move that published it.

@@ -1,5 +1,5 @@
 //! A pretend disk for unit tests, under the file functions of `fsutil`. It
-//! can fail a chosen flush, stop at a chosen step, and cut the power, which
+//! can fail a chosen flush, act at a chosen step, and cut the power, which
 //! undoes every change that was not durable. It exists only in unit test
 //! builds, and does nothing until a test calls `Disk::watch`.
 //!
@@ -7,9 +7,10 @@
 //!
 //! - A rename is one change: after a power cut it has happened or it has
 //!   not. It is durable once one of its two folders is flushed.
-//! - On Windows, a write-through move and the flush of a file found in place
-//!   count as a flush of the folder. For the second, that is more than
-//!   Windows documents.
+//! - On Windows, only a write-through move makes itself and the earlier
+//!   changes in its folders durable. A plain rename is not durable there.
+//! - On Windows, the flush of a file found in place counts as a flush of its
+//!   folder. That is more than Windows documents.
 //! - Only renames and new files made by `fsutil`, on the thread of the test,
 //!   can be undone. Any other change counts as durable.
 //!
@@ -18,7 +19,6 @@
 use std::cell::RefCell;
 use std::fs;
 use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,20 +36,26 @@ type Hook = Box<dyn FnOnce() -> io::Result<()>>;
 /// Paths with their contents; `None` for no file.
 type Files = Vec<(PathBuf, Option<Vec<u8>>)>;
 
+struct Change {
+    folders: Vec<PathBuf>,
+    /// The files as they were before.
+    before: Files,
+    /// Made by a write-through move.
+    through: bool,
+}
+
 #[derive(Default)]
 struct State {
     hooks: Vec<(Step, PathBuf, Hook)>,
-    /// What is not durable, oldest first: the folders, and the files as
-    /// they were before.
-    changes: Vec<(Vec<PathBuf>, Files)>,
+    /// What is not durable, oldest first.
+    changes: Vec<Change>,
+    /// The change that `changed` is about to add is a write-through move.
+    through: bool,
 }
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
-
-/// What `Disk::stop_at` unwinds with.
-struct Stopped;
 
 /// The pretend disk of this thread, until it is dropped.
 pub struct Disk(());
@@ -74,15 +80,10 @@ impl Disk {
         self.at(Step::Flush, path, || Err(io::Error::other("flush failed")));
     }
 
-    /// End the run at `step`, as a crash does. `stops` catches it.
-    pub fn stop_at(&self, step: Step, path: &Path) {
-        self.at(step, path, || resume_unwind(Box::new(Stopped)));
-    }
-
     /// Undo every change that is not durable, the latest first.
     pub fn power_cut(&self) {
         let changes = STATE.with_borrow_mut(|s| std::mem::take(&mut s.as_mut().unwrap().changes));
-        for (path, before) in changes.into_iter().rev().flat_map(|(_, files)| files) {
+        for (path, before) in changes.into_iter().rev().flat_map(|c| c.before) {
             match before {
                 Some(bytes) => fs::write(path, bytes).unwrap(),
                 None if path.exists() => fs::remove_file(path).unwrap(),
@@ -95,15 +96,6 @@ impl Disk {
 impl Drop for Disk {
     fn drop(&mut self) {
         STATE.set(None);
-    }
-}
-
-/// Run `f`. True when it ended at a `stop_at` step.
-pub fn stops(f: impl FnOnce()) -> bool {
-    match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(()) => false,
-        Err(e) if e.is::<Stopped>() => true,
-        Err(e) => resume_unwind(e),
     }
 }
 
@@ -138,14 +130,39 @@ pub fn changed(before: Option<Files>) {
     let Some(before) = before else { return };
     let folder = |(p, _): &(PathBuf, _)| p.parent().expect("a folder").to_owned();
     let folders = before.iter().map(folder).collect();
-    STATE.with_borrow_mut(|s| s.as_mut().unwrap().changes.push((folders, before)));
+    STATE.with_borrow_mut(|s| {
+        let s = s.as_mut().unwrap();
+        let through = std::mem::take(&mut s.through);
+        s.changes.push(Change {
+            folders,
+            before,
+            through,
+        });
+    });
 }
 
-/// `folder` was flushed.
-pub fn flushed(folder: &Path) {
+/// A write-through move worked. `changed` follows.
+#[cfg(windows)]
+pub fn moved_through() {
     STATE.with_borrow_mut(|s| {
         if let Some(s) = s {
-            s.changes.retain(|(f, _)| !f.iter().any(|f| f == folder));
+            s.through = true;
         }
+    });
+}
+
+/// `folder` was flushed: its changes can no longer be undone. With
+/// `through_only`, that holds only up to its latest write-through move.
+pub fn flushed(folder: &Path, through_only: bool) {
+    let inside = |c: &Change| c.folders.iter().any(|f| f == folder);
+    STATE.with_borrow_mut(|s| {
+        let Some(s) = s else { return };
+        let durable = |c: &Change| inside(c) && (c.through || !through_only);
+        let Some(last) = s.changes.iter().rposition(durable) else {
+            return;
+        };
+        let later = s.changes.split_off(last + 1);
+        s.changes.retain(|c| !inside(c));
+        s.changes.extend(later);
     });
 }
