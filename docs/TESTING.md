@@ -15,6 +15,22 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Rules files of cq-bridge on Windows, 31 December 2026
+
+Slice 5 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the new program [`cq-bridge`](../tools/cq-bridge/README.md) with `check` and `can`. It has no network code and is not ready for use.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (835 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- Unit tests in `tools/cq-bridge/src/` (54): the two examples of the specification, each rule for a value, unknown fields in every table, and each row of the table in section 2.5: an addition waits, a removal works at once, also when one edit does both. Also a missing or damaged file, and the reasons that `can` gives.
+- `tests/cli.rs` (7) runs the real program with a temporary settings folder and queue: exit codes, text, JSON, and that no file is added or removed.
+- `tests/handshake.rs` (7) does TLS handshakes in memory, with no socket and with keys made in the test. Both sides use TLS 1.3 with `X25519MLKEM768` and see the pinned certificate. These are refused: a wrong certificate on each side, no certificate, a certificate without its key, and a side that offers only classic groups, before any certificate is sent.
+- `tests/dependencies.rs` (3): no TLS or network library in `cq` or in the default build, and in `rustls` only the features of section 5.7.
+
+Not verified:
+
+- macOS and Linux: the code and the TLS libraries were not compiled or run there locally. The new CI step does that. It has not run yet.
+- A connection between two computers. The settings of the handshake are in the test, because the program has no network code yet.
+
 ## Holds, stop flags and cq remote on Windows, 31 December 2026
 
 Slice 3 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq` and `cq-top` read the files in `bridge/`. `cq-bridge` does not exist yet, so the tests write these files themselves.

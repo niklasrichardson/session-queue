@@ -191,7 +191,7 @@ Windows (cq 1.17.0, issue #104) and macOS (issue #149). `cq watch --to-agy-sessi
 - **The version of a watcher** comes from `heartbeat/<name>.watcher`, which names the process that wrote it. Without that record, the version is reported as unknown.
 - **Nothing private in the output.** People paste it into issues. So it holds no message text, session key, lock purpose or value from a settings file. It does show paths and queue names.
 - **Skills are compared as text** with the copies built into `cq`, because the skills have no version number. Line endings and a `disable-model-invocation` line do not count. `cq doctor` cannot tell an old copy from one that the user edited, and says so.
-- **Reuse.** `src/check.rs` holds the result type, the text and the JSON. It knows nothing about the queue, so the planned `cq-bridge` can use it.
+- **Reuse.** `src/check.rs` holds the result type, the text and the JSON. It knows nothing about the queue, so `cq-bridge check` uses it too.
 - **Not checked:** the tables under `agy-session` in `config.toml`, project-level Claude Code settings, Codex and Antigravity hooks, the version of another `cq` on `PATH` (it would have to be run), two watchers for one name (the watcher lock prevents them), and a job record that a stopped `cq dispatch` left unfinished without a claimed message, for example after exit 4: the name reads as OK, although `cq dispatch` refuses to start until the record is dealt with.
 
 ## Sleep
@@ -226,7 +226,7 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 
 ## Bridge between computers
 
-**`cq-bridge` is not built.** `cq` already reads the shared files, but sends nothing across yet ([Remote computers](COMMANDS.md#remote-computers)). `cq-bridge` will pass messages between computers of one owner ([#157](https://github.com/niklasrichardson/session-queue/issues/157)). The full text is in the [cq-bridge specification](BRIDGE.md), the threat model in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model). The main decisions:
+**`cq-bridge` is in development and cannot connect yet.** So far it only checks its rules files ([README](../tools/cq-bridge/README.md)). `cq` already reads the shared files, but sends nothing across yet ([Remote computers](COMMANDS.md#remote-computers)). `cq-bridge` will pass messages between computers of one owner ([#157](https://github.com/niklasrichardson/session-queue/issues/157)). The full text is in the [cq-bridge specification](BRIDGE.md), the threat model in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model). The main decisions:
 
 - **A separate, optional program.** `cq` stays free of network code and works fully without the bridge. Each computer keeps its own queue root; a root is never shared.
 - **An alias per remote session.** `mac-admin` stands for the session `admin` on the computer `mac`. Aliases are reserved, so a message for one never lands in a local inbox.
@@ -234,6 +234,7 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 - **Mutual TLS 1.3 with pinned certificates.** No public CA and no trust on first use. The key exchange is post-quantum (`X25519MLKEM768` only). Certificates are Ed25519, which is not post-quantum.
 - **Simple rules, default deny.** One rule names a sender, a recipient and the message types. Both computers check their own rules. No roles, no wildcards.
 - **Prepare and accept.** AI sessions may run every `cq-bridge` command. A change that widens access waits until the owner accepts it in a terminal. A change that narrows access works at once. This guards against mistakes; it is not a security boundary.
+- **In force is worked out at each read.** `cq-bridge` compares `bridge.toml` with the accepted copy each time, in one function (`tools/cq-bridge/src/force.rs`). A rule counts only when both files have it. A file that cannot be read or has any error gives no rules at all.
 - **Registrations.** Each stay of a remote computer or session has an ID that is never used again. Outbox entries, remote tasks, holds and stop flags store it. So nothing old can reach another session that gets the same alias later.
 - **Holds next to `PAUSE`, stop flags next to sleep.** A remote computer pauses the queue or stops a session with a file of its own. It can never lift the owner's `PAUSE` or end a sleep that it did not start. A remote `wake` only removes that file: it starts no session, because `/cq-start` would end every other sleep too.
 - **A failed read counts as a pause.** A hold or a stop flag that cannot be read, or a folder that cannot be listed, counts as set, by `?`. The other way round, a queue could run while a computer believes that it is paused. A watcher that cannot look for stop flags delivers nothing, but keeps running and looks again. Exit 7 means "do not start again", so one failed look must not cause it.
@@ -244,6 +245,7 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 ## Dependencies
 
 - clap, serde, serde_json, jiff (time zones; the bundled database on Windows), notify, sha2 (the token hash in the watcher record), getrandom (random IDs for the bridge from the system's random source, which returns an error when that source fails), windows-sys (Windows), libc (macOS and Linux). Tests: jsonschema (without default features, to avoid a network client build) and tempfile.
+- `cq-bridge` adds rustls and rcgen, both with `aws-lc-rs` and without default features, and sha2 for the fingerprint of a certificate. Only its tests use them until it has network code. The reasons are in the [specification](BRIDGE.md#57-library). It is not a default member of the workspace, and a test fails when a TLS or network library appears in the dependencies of `cq`.
 
 ## Codex dispatcher
 
