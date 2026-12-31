@@ -9,13 +9,14 @@ Every command has `--help`. Message text never goes on the command line: `send` 
 | Command | What it does |
 | --- | --- |
 | `cq init` | Create the layout under `CQ_ROOT`. |
-| `cq send --from A --to B --type task\|result\|info [--reply-to ID] [--parent ID] [--status ok\|failed\|rejected] [--input FILE]` | Read `{"subject": "...", "body": "..."}`, write the message, print its ID. |
+| `cq send --from A --to B --type task\|result\|info [--reply-to ID] [--parent ID] [--status ok\|failed\|rejected] [--input FILE]` | Read `{"subject": "...", "body": "..."}`, write the message, print its ID. When `B` is a session on [another computer](#remote-computers), the message is queued for the bridge. |
 | `cq watch --as B [--takeover] [--max-seconds 1790] [--idle-after 5m] [--idle-every 1h] [--to-inbox \| --to-codex THREAD [--codex-bin PATH] [--codex-prompt TEXT] [--codex-check-seconds 60] [--codex-queue-db PATH] [--codex-resume] [--debug] \| --to-agy CONVERSATION_ID [--agy-bin PATH] [--agy-prompt TEXT] [--agy-broker --agy-allow-from NAME... [--agy-exchange DIR] [--agy-sandbox-sid SID]] \| --to-agy-session]` | Print one `CQ-NEW` line per new message. One watcher per name. While `B` is asleep, print `CQ-SLEEP` and exit 7 (a `--to-agy-session` watcher keeps running while asleep and wakes nothing). For a coordinator, also print `CQ-WAKE` lines (see [Sleep and wake](#sleep-and-wake)), `CQ-OVERDUE` lines (see [Overdue tasks](#overdue-tasks)), and `CQ-LOCK-ORPHAN` and `CQ-LOCK-STALE` lines (see [Locks](#locks)). `--to-inbox` posts the lines into the Claude Code session's own inbox instead, the default for Claude Code (see [Watch into the inbox](#watch-into-the-inbox)). `--to-codex` runs `codex queue` to wake a Codex chat instead, the default for Codex (see [Wake a Codex chat](#wake-a-codex-chat)). `--to-agy` runs an `agy` turn to wake an Antigravity CLI conversation instead (see [Wake an Antigravity CLI conversation](#wake-an-antigravity-cli-conversation)). `--to-agy-session` is started by an open Antigravity session and wakes that session, Windows and macOS; it takes only `--as` and `--takeover` (see [Session mode](#session-mode)). When `B` is listed in `CQ_ROOT/idle-alerts`, also send the idle alert after a turn end recorded by `cq turn-end`, once no activity is observed for `--idle-after` (see [Idle alerts](#idle-alerts)). |
 | `cq dispatch --as B --codex FILE --workspace DIR --instructions FILE --allow-from NAME [--allow-from NAME ...] [--sandbox read-only\|workspace-write] [--timeout-seconds 600] [--once]` | Run one fresh Codex process per task, serially. See [Codex setup](agents/CODEX.md). |
 | `cq claim --as B ID` | Move the message to `.processing/` and print its JSON. |
-| `cq done --as B ID [--reply [--status ok\|failed] \| --reject] [--input FILE]` | Finish a claimed message. With no flag, sends no reply, and refuses (exit 64, nothing moved) if input is waiting on stdin. `--reply` reads `{"reply": "..."}` (tasks only); `--reject` reads `{"reason": "..."}` and tells the sender (see [Rejections](#rejections)). |
+| `cq done --as B ID [--reply [--status ok\|failed] \| --reject] [--input FILE]` | Finish a claimed message. With no flag, sends no reply, and refuses (exit 64, nothing moved) if input is waiting on stdin. `--reply` reads `{"reply": "..."}` (tasks only); `--reject` reads `{"reason": "..."}` and tells the sender (see [Rejections](#rejections)). An answer to a session on [another computer](#remote-computers) is queued for the bridge. |
 | `cq list --as B [--stale-minutes 60]` | List unclaimed, stale claimed and dead-lettered messages, oldest first. No bodies. Starts with a `HOLD by=... since=...` line for each remote computer that [pauses the queue](#remote-computers), then an `ASLEEP by=... reason="..."` line for each flag that keeps `B` asleep. A claimed message is checked under `B`'s claim lock, as for [overdue tasks](#overdue-tasks), so a claim in progress is never shown as stale. If that lock stays held for 1 second, or its file exists but cannot be opened or locked, claimed messages are not checked, and one line on stderr says so, for example `cq list: claimed messages not checked for B: the claim lock stayed held for 1s; run again`. It never creates the lock file. |
 | `cq list --as B --rejected` | List the messages `B` rejected and the messages from `B` that others rejected, oldest first, with the reasons. No bodies. Cannot be combined with `--stale-minutes` or `--overdue`. See [Rejections](#rejections). |
+| `cq list --as A --outgoing [--all]` | List the messages and control commands from `A` to [other computers](#remote-computers), oldest first, then a `TOTAL` line. No bodies. Finished ones show for 24 hours, with `--all` as long as they are stored. Cannot be combined with the other forms of `list`. |
 | `cq requeue --as B ID` | Move a message from `rejected/B/` back to `inbox/B/`, with its original ID. See [Rejections](#rejections). |
 | `cq list --overdue [--unclaimed-minutes 30] [--claimed-minutes 120]` | List the overdue tasks in every inbox, oldest first, then a `TOTAL` line. No bodies. Read only, and works under `PAUSE`. See [Overdue tasks](#overdue-tasks). |
 | `cq leave --as B` | Forget which session owns `B` (remove its `members/` record). Exit 0 when there is none. |
@@ -33,6 +34,9 @@ Every command has `--help`. Message text never goes on the command line: `send` 
 | `cq remote list [--json]` | Print one line per remote computer. Reads only. See [Remote computers](#remote-computers). |
 | `cq remote show COMPUTER [TRANSFER_ID] [--json]` | Print everything the queue holds of one remote computer, without message texts, or one transfer with its text. Reads only. Exit 6 when it is not known. |
 | `cq remote lift COMPUTER` | For the owner: end the pause that `COMPUTER` set. Asks for the computer's name in a terminal. Without a terminal it exits 5 and changes nothing. |
+| `cq remote ask pause\|resume COMPUTER --as A [--json]` and `cq remote ask stop\|wake SESSION --as A [--json]` | Ask a remote computer to pause or resume its queue, or to stop or wake one of its sessions. Print the transfer ID. |
+| `cq remote settle COMPUTER TRANSFER_ID --outcome OUTCOME` | For the owner: close a transfer whose outcome nobody knows, or drop a held result. Needs a terminal, as `lift`. |
+| `cq remote clean COMPUTER` | For the owner: mark a computer as removed, and remove what is left of it. Needs a terminal, as `lift`. |
 | `cq session-start [--debug]` | For the Claude Code SessionStart hook. Prints the rejoin reminder when this session owns a name, a "you are asleep" note when that name is asleep, else nothing. The text ends with a note that a subagent ignores it, because subagents share the host session ID. Always exits 0. |
 | `cq turn-end [--debug]` | For the Claude Code Stop hook. When this session owns a name listed in `CQ_ROOT/idle-alerts`, record the turn end in `idle/<name>.turn-end` for the name's watcher. Records nothing when the hook input lists other running background work. A Monitor task does not count. Prints nothing and always exits 0. See [Idle alerts](#idle-alerts). |
 | `cq idle-alert [--every 1h] [--debug]` | For the Claude Code Notification hook (matcher `idle_prompt`), or manual use. When this session owns a name listed in `CQ_ROOT/idle-alerts`, send its lead one fixed `info` message at once, at most once per `--every`. The desktop app does not send `idle_prompt`: use `cq turn-end` there. Prints nothing and exits 0. A bad `--every` value is a configuration error and exits 64. See [Idle alerts](#idle-alerts). |
@@ -322,15 +326,15 @@ Windows (cq 1.17.0) and macOS (exit 64 on Linux). `cq watch --as B --to-agy-sess
 
 ## Remote computers
 
-[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The planned program `cq-bridge` will pass messages between computers. It is not built yet, but `cq` already reads the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
+[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The planned program `cq-bridge` will pass messages between computers. It is not built yet, so nothing leaves this computer. But `cq` already reads and writes the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
 
 - **Aliases.** `bridge/remotes.json` lists the remote computers and an alias for each remote session: `mac-admin` is the session `admin` on the computer `mac`.
 - **Reserved names.** An alias, also a removed one, and `cq-bridge` are reserved while `bridge/remotes.json` exists. No session here can use such a name: `watch`, `claim`, `done`, `sleep`, `wake`, `dispatch`, `lock`, `requeue`, `leave`, `status`, `list --as`, `doctor --as` and `send --from` refuse it with exit 5.
-- **No sending yet.** `cq send` to an alias is refused with exit 5, and nothing is written. A later version stores the message for the bridge.
-- **Tasks from a remote session.** A message that came through the bridge has a `remote` field. `done` without a flag works as always. `done --reply`, and `done --reject` of a task, are refused with exit 5 before the message moves, because the answer cannot be sent yet. The message stays claimed. `done --reject` of an info or result works, and tells nobody.
+- **Sending.** `cq send` to an alias stores the message in the outbox, `bridge/outbox/<computer>/`, for the bridge. See [Send to a remote session](#send-to-a-remote-session).
+- **Tasks from a remote session.** A message that came through the bridge has a `remote` field. `done` without a flag works as always. The answer of `done --reply`, and of `done --reject` of a task, goes into the outbox. See [Answer a remote task](#answer-a-remote-task). `done --reject` of an info or result works, and tells nobody.
 - **Holds.** A remote computer pauses the queue with a hold, `bridge/holds/<registration>.json`. A hold does all that `PAUSE` does. It never touches `PAUSE`, and removing `PAUSE` does not end it. The refusal names the computer: `queue paused by mac: the owner can run cq remote lift mac, or resume it from mac`. A hold that cannot be read still pauses the queue and shows as `by=? since=-`. When something must come before `lift`, such as an update of `cq` or a start of `cq-bridge`, the refusal says so.
-- **Another format.** `remotes.json` has a `format` number. With a number that this `cq` does not support, commands for remote sessions, `cq remote show` and `cq remote lift` exit 5 and say which versions fit. Local messages still work. The reserved names, holds and stop flags still count, and `cq remote list` still works.
-- **A damaged `remotes.json`.** The names that can still be read stay reserved. A command that would make the first folder of a new name (`send`, `watch`, `claim`, `done`, `requeue`, `dispatch`) is refused, because the name could be an alias. `cq remote lift` is refused too. `cq-bridge` repairs the file when it starts.
+- **Another format.** `remotes.json` has a `format` number. With a number that this `cq` does not support, commands for remote sessions, and every `cq remote` command but `list`, exit 5 and say which versions fit. Local messages still work. The reserved names, holds and stop flags still count, and `cq remote list` still works.
+- **A damaged `remotes.json`.** The names that can still be read stay reserved. A command that would make the first folder of a new name (`send`, `watch`, `claim`, `done`, `requeue`, `dispatch`) is refused, because the name could be an alias. `cq remote ask`, `lift`, `settle` and `clean` are refused too. `cq-bridge` repairs the file when it starts.
 
 `cq remote list` prints one line per computer:
 
@@ -347,6 +351,95 @@ COMPUTER name=mac state=active waiting=2 unclear=0 held=0 hold=2026-12-31T10:15:
 `cq remote lift COMPUTER` shows the holds and asks the owner to type the computer's name. It removes every hold of that computer and every hold that cannot be read. It leaves `PAUSE`, the holds of other computers and all stop flags. When a hold changed while the owner was reading, it changes nothing and exits 5. It compares each file again directly before it removes it. It leaves one that changed since, removes the others, and exits 5. When it cannot be sure that a removal lasts, it exits 70 and says to run it again. When both happen, it reports both and exits 70. When the computer has no hold, it says so and exits 0. Without a `remotes.json` that holds for every valid computer name. When something else still pauses the queue, the last line names it.
 
 `--json` prints the same as one object. Neither `list` nor `show` takes a computer's lock or creates a file. Both try the bridge's own lock for a moment, to see whether a bridge runs.
+
+### Send to a remote session
+
+`cq send` prints the message ID and exits 0 when the message is in the outbox. On stderr it says:
+
+```text
+cq: queued for mac, not delivered yet. To follow it: cq list --as queue-admin --outgoing
+```
+
+It refuses the message with exit 5, and writes nothing, in these cases:
+
+- The alias is not accepted yet, was removed, or changed while `cq` was working.
+- No rule in `remotes.json` lets this sender send this type to the alias. The error gives the `cq-bridge allow` command.
+- `--parent` is given. A `result` has no `--reply-to`, or another type has one. The task that `--reply-to` names is not from that session.
+- The subject is over 1024 bytes, or an [hourly limit](PROTOCOL.md#storm-limits) is reached. Messages in the outbox and in `sent/` count.
+- The outbox of that computer is full: `max_waiting` entries in `remotes.json`, or 8 MiB.
+- An answer to the same task is queued or was sent. Another one is possible only after a `refused` or `expired` one.
+
+It exits 70 when it cannot store the message. When nobody can tell whether the message is in the outbox, the error has its ID. Then look at `cq list --as A --outgoing` before you send it again.
+
+`cq list --as A --outgoing` prints one line per message or control command:
+
+```text
+OUTGOING id=20261231T101500Z-queue-admin-3f9a to=mac-admin type=task state=waiting tries=0 last_try=- next_try=- expires=2027-01-01T10:15:00Z code=- transfer=5b0c1a52e4c94f0d8a6be3b1f9d2c847 subject="Review the diff"
+TOTAL outgoing=1 waiting=1 tried=0 unclear=0 finished=0
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | Not sent yet. |
+| `tried` | Sent, but no answer came. The bridge tries again. |
+| `stored` | In the inbox of the remote session. |
+| `applied` | The control command was carried out. |
+| `held` | The result arrived, but was put aside there, not delivered. |
+| `refused` | The other computer does not take it. `code` says why. |
+| `expired` | Its time ran out, and it was not delivered. |
+| `unclear` | Nobody knows whether it arrived. The owner closes it with `settle`. |
+
+A control command has `id=-`, `type=control`, and its name as `subject`. A file that cannot be read gives a warning on stderr.
+
+### Answer a remote task
+
+`cq done --reply`, and `--reject` of a task, check first whether the answer can be queued. If not, they exit 5, the message stays claimed, and the error says what to do. The cases are those of `cq send` to an alias, and these:
+
+- The computer or the session was removed, or the alias now stands for another session. Finish the message with `cq done --as B ID`. No answer can be sent.
+- `PAUSE` or a hold is active. Run the same command again after it. For a local task, `done --reply` still finishes the task and exits 4.
+- The claimed file cannot be read. Finish it with `cq done --as B ID`.
+
+When the task has moved but the answer could not be queued, `done` exits 4. The task is finished: do not run it again. The error gives the `cq send --type result --reply-to` command that sends the answer. That command is safe to run: it is refused when the first answer is queued.
+
+A crash of `cq done` leaves one of these states. Before the move, the message is still claimed, and the same command works. After the move, the task is finished. `cq list --outgoing` then shows whether the answer is queued.
+
+### Ask a remote computer
+
+`cq remote ask pause mac --as A` asks `mac` to pause its queue, and `resume` ends that pause. `cq remote ask stop mac-builder --as A` puts that session to sleep, and `wake` ends that sleep. The command goes into the outbox as a message does, so it works only once the bridge delivers it. It prints the transfer ID. `--json` prints an object with `transfer_id`, `computer`, `command`, `target`, `state` and `expires_at`.
+
+It works also while this queue is paused. It needs a rule for this command, else it exits 5. An unknown computer or session is exit 6. A session for `pause`, or a computer for `stop`, is exit 64.
+
+### Close an unclear transfer
+
+`cq remote settle COMPUTER TRANSFER_ID --outcome OUTCOME` is for the owner. A transfer is `unclear` when no program can tell whether it arrived. Look at the other computer first, then say what happened. The command shows the transfer and asks the owner to type the computer's name.
+
+| Case | `--outcome` |
+| --- | --- |
+| Outgoing `task` or `info` | `stored`, `not-stored` |
+| Outgoing `result` | `stored`, `held`, `not-stored` |
+| Outgoing control command | `applied`, `not-applied` |
+| Incoming message | `stored`, `not-stored` |
+| Incoming result that was to be held | `held`, `not-stored` |
+| Incoming control command | `applied`, `not-applied` |
+| Held result | `drop`: the result is deleted |
+
+- An outcome that does not fit exits 64 and lists those that do.
+- It only records the outcome. It never sends, delivers or takes back anything.
+- An outcome is final. The same command again exits 0. Another outcome exits 5.
+- When the transfer changed while the owner was reading, or it is not unclear, it exits 5 and changes nothing.
+- When it cannot be sure that the outcome lasts, it exits 70. Run the same command again.
+
+### Remove what is left of a computer
+
+`cq remote clean COMPUTER` is for the owner. First run `cq-bridge computer remove COMPUTER`: `clean` exits 5 while the computer is `active` and a bridge runs. When no bridge runs, for example because it was uninstalled, it goes on and says so.
+
+- It shows the aliases, the messages in the outbox, held results, holds, stop flags, and the messages from that computer in local inboxes. Then it asks the owner to type the computer's name.
+- It first marks the computer and its aliases as `removed` in `remotes.json`, and drops their rules. Then it removes the files of that computer from `outbox/`, `sent/`, `staging/`, `held/`, `holds/`, `stops/` and `limits/`.
+- Messages in local folders stay. They can no longer be answered. Finish a claimed one with `cq done --as NAME ID`.
+- The records of received transfers stay, so no message can arrive twice. The aliases stay reserved.
+- When something changed while the owner was reading, or there is no `remotes.json`, it exits 5 and changes nothing.
+- After a crash or exit 70, run it again. It does the rest. When nothing is left, it does not ask.
+- A hold that cannot be read and has an unknown registration stays. `cq remote lift` removes it.
 
 ## Watcher status and exit log
 
@@ -458,9 +551,9 @@ The example is shortened. When several names have the same problem and the same 
 | 1 | `claim`: the message is no longer in the inbox (another claim won, or a duplicate event). Ignore it. `lock take` and `lock status`: another name holds the lock. `lock release`: the lock is not held, or not by this name. `lock break`: the lock is not held. |
 | 2 | A rename still failed after 3 retries over 1 second. `lock wait`: the lock is still held at `--max`. |
 | 3 | `claim`: the message is invalid and went to `dlq/`. The sender was told, when known. |
-| 4 | `done` or `dispatch` completion: the message is finished, but the reply was not sent. This includes `done --reply` or `done --reject` on a claimed file that cannot be read. |
-| 5 | Refused: bad name, body over 20 KB, hop limit, a pair, recipient or sender limit, `PAUSE`, a hold of a [remote computer](#remote-computers), missing parent, a name reserved for the bridge, bridge files in a format that this `cq` does not support, a watcher already running, `done --reply` or `send --reply-to` on a `result` or `info`, or `sleep` of another name by a name that is not a coordinator. `lock`: a bad lock name, `--as owner`, `--for` over 200 characters, `--owner` or `break` by a name that is not a coordinator, or a session acting as a name other than its recorded one. `remote lift`: also no terminal, a wrong answer, or a hold that changed meanwhile. `watch --agy-broker`: a job record that is torn, unknown or needs review, a claimed message without a record, or more than one unfinished record. `watch --to-agy-session`: also a watcher that already holds the name. |
-| 6 | `done`: the message is not claimed by this session. `requeue`: the message is not in this session's `rejected/` folder. `remote`: the computer or the transfer is not known. |
+| 4 | `done` or `dispatch` completion: the message is finished, but the reply was not sent. This includes `done --reply` or `done --reject` on a claimed file that cannot be read. For a remote task: the answer could not be put into the outbox. |
+| 5 | Refused: bad name, body over 20 KB, hop limit, a pair, recipient or sender limit, `PAUSE`, a hold of a [remote computer](#remote-computers), missing parent, a name reserved for the bridge, bridge files in a format that this `cq` does not support, a remote session or computer that is not registered or has no rule for this, a full outbox, a second answer to a remote task, a watcher already running, `done --reply` or `send --reply-to` on a `result` or `info`, or `sleep` of another name by a name that is not a coordinator. `lock`: a bad lock name, `--as owner`, `--for` over 200 characters, `--owner` or `break` by a name that is not a coordinator, or a session acting as a name other than its recorded one. `remote lift`, `settle` and `clean`: also no terminal, a wrong answer, or something that changed meanwhile. `remote clean`: also an active computer while a bridge runs. `watch --agy-broker`: a job record that is torn, unknown or needs review, a claimed message without a record, or more than one unfinished record. `watch --to-agy-session`: also a watcher that already holds the name. |
+| 6 | `done`: the message is not claimed by this session. `requeue`: the message is not in this session's `rejected/` folder. `remote`: the computer, the session or the transfer is not known. |
 | 7 | `watch`: the name is asleep (`sleep/<name>` or a stop flag of a remote computer exists). Do not re-arm. `status`: the name is asleep. |
 | 8 | `watch --to-inbox`: the session's inbox could not be reached, or took no data for 5 seconds, after 4 tries. The session has probably ended. `watch --to-agy-session`: the launching process exited, the address failed 3 connects in a row, agentapi failed 4 times in a row, the agentapi path no longer opens the file checked at start, or no `started` came within `ack_minutes`. `--to-inbox`: start the watcher again with the same line. `--to-agy-session`: follow the stop line it prints last; when no `started` came, it says not to restart, because a restart would stop again at once. |
 | 9 | `watch --to-codex`: `codex queue` failed 4 times in a row. Nothing wakes the Codex chat until the watcher is started again. |

@@ -15,6 +15,24 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Outbox, answers and owner commands for remote computers on Windows, 31 December 2026
+
+Slice 4 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq send` and `cq done` for remote sessions, `cq list --outgoing`, and `cq remote ask`, `settle` and `clean`. `cq-bridge` does not exist yet, so the tests write the states that a bridge leaves themselves.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (817 tests with cq-top, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `src/outbox/tests.rs`: each refusal of `send` and `done` and their order, limits, a full outbox, a second answer, a damaged entry, a crash after each step of `send`, `done --reply` and `done --reject`, failed and lost moves on the pretend disk, a power cut, and both locks while `done` works.
+- `src/remote/control.rs`: each command of `ask`, its refusals, a change just before the lock, and a crash after each step.
+- `src/remote/settle/tests.rs`: each kind of transfer with each outcome, an outcome that does not fit, a transfer that is not unclear, a change while the owner reads, a second outcome, a crash, a failed write, a failed flush and a power cut.
+- `src/remote/clean/tests.rs`: which files go and which stay, a bridge that runs or starts while the owner reads, seven changes while the owner reads, no usable alias list, a mark that may not last, a crash after the mark and after the first removal, and a removal that may not last.
+- `tests/remote.rs` and `tests/dispatch.rs` run the real `cq`: a message, an answer and a command through the outbox and `cq list --outgoing`, `lift`, `settle` and `clean` without a terminal, a queue without a bridge that gets no `bridge/` folder, and the dispatcher with a remote sender outside `--allow-from`.
+
+Not verified:
+
+- `settle` and `clean` in a real terminal. The tests use a pretend one, and a pipe for the refusal.
+- That a bridge delivers what is in the outbox, or that a different result arrives after `settle`: that code does not exist yet.
+- macOS and Linux: the code was not compiled or run there locally.
+
 ## Holds, stop flags and cq remote on Windows, 31 December 2026
 
 Slice 3 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq` and `cq-top` read the files in `bridge/`. `cq-bridge` does not exist yet, so the tests write these files themselves.
