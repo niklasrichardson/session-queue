@@ -160,17 +160,11 @@ fn boolean(key: &str, v: &Value) -> Result<bool, String> {
 pub fn render(settings: &Settings, old: &str) -> Result<String, String> {
     let old = old.strip_prefix('\u{FEFF}').unwrap_or(old);
     let was = parse(old)?;
-    let mut doc: DocumentMut = old
+    // The comments at the top stay there, above any field added.
+    let (head, body) = split_head(old);
+    let mut doc: DocumentMut = body
         .parse()
         .map_err(|e: toml_edit::TomlError| format!("not valid TOML ({})", one_line(e.message())))?;
-    // In a file with only comments, they stay at the top.
-    let head = if doc.is_empty() {
-        let head = doc.trailing().as_str().unwrap_or_default().to_owned();
-        doc.set_trailing("");
-        head
-    } else {
-        String::new()
-    };
     let mut set = |key: &str, same: bool, value: toml_edit::Value| {
         match doc.get_mut(key).and_then(|item| item.as_value_mut()) {
             Some(_) if same => {}
@@ -206,7 +200,7 @@ pub fn render(settings: &Settings, old: &str) -> Result<String, String> {
         // At most `STALE_MAX_S`, so it fits.
         (settings.stale_after_s as i64).into(),
     );
-    let mut text = head;
+    let mut text = head.to_owned();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
@@ -216,6 +210,23 @@ pub fn render(settings: &Settings, old: &str) -> Result<String, String> {
         text = text.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     Ok(text)
+}
+
+/// `text` split after the comments at its top. Comments right above the
+/// first field or table, with no blank line between, belong to it and stay
+/// in the second part. In a file with only comments, all are at the top.
+fn split_head(text: &str) -> (&str, &str) {
+    let mut at = 0;
+    let mut head = 0;
+    for line in text.split_inclusive('\n') {
+        match line.trim_start().chars().next() {
+            None => head = at,
+            Some('#') => {}
+            Some(_) => return text.split_at(head),
+        }
+        at += line.len();
+    }
+    (text, "")
 }
 
 /// The settings as read from `tray.toml`.
@@ -671,6 +682,32 @@ mod tests {
                     "{head}theme = \"classic\"\ntoast_owned = true\ntoast_stale = true\nstale_after_s = 90\n"
                 )
             );
+        }
+    }
+
+    #[test]
+    fn save_into_a_file_with_only_a_table_keeps_the_top_comments_first() {
+        let (_t, path) = file();
+        let fields =
+            "theme = \"classic\"\ntoast_owned = true\ntoast_stale = true\nstale_after_s = 90\n";
+        for (top, rest) in [
+            ("# My settings.\n", "\n[future]\na = 1\n"),
+            // A comment right above the table stays with it.
+            (
+                "# My settings.\n\n# Mine.\n",
+                "\n# For later.\n[future]\na = 1\n",
+            ),
+            ("", "# For later.\n[future]\na = 1\n"),
+        ] {
+            for end in ["\n", "\r\n"] {
+                fs::write(&path, format!("{top}{rest}").replace('\n', end)).unwrap();
+                let mut s = Stored::load(&path);
+                s.save(&path, Settings::default()).unwrap();
+                assert_eq!(
+                    fs::read_to_string(&path).unwrap(),
+                    format!("{top}{fields}{rest}").replace('\n', end)
+                );
+            }
         }
     }
 

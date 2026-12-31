@@ -714,7 +714,7 @@ mod tests {
         assert_eq!(imported.watchers, 1);
         assert_eq!(fs::read_to_string(f.app.watchers()).unwrap(), imported.text);
         // It passes the config check, and waits for Accept.
-        let config = config::load(&f.app.watchers(), f.app.config_dir()).unwrap();
+        let config = config::load(&f.app.watchers(), f.app.state_dir()).unwrap();
         assert_eq!(config.unwrap().watchers[0].name, "a");
         match check::check(&f.app).unwrap() {
             Check::Changed(c) => assert!(c.first_run && c.can_accept(), "{c:?}"),
@@ -730,7 +730,7 @@ mod tests {
             "watchers": [{ "name": "b", "mode": "agy", "id": "C", "bin": s(&f.agy) }]
         }));
         f.import(false).unwrap();
-        let err = config::load(&f.app.watchers(), f.app.config_dir()).unwrap_err();
+        let err = config::load(&f.app.watchers(), f.app.state_dir()).unwrap_err();
         assert!(err.contains("\"cq\" must be an absolute path"), "{err}");
         match check::check(&f.app).unwrap() {
             Check::Changed(c) => assert!(!c.can_accept() && c.error.is_some(), "{c:?}"),
@@ -741,7 +741,7 @@ mod tests {
         v["cq"] = json!(s(&f.cq));
         v["watchers"][0]["cwd"] = json!(s(&f.project));
         fs::write(f.app.watchers(), config::toml_text(&v)).unwrap();
-        config::load(&f.app.watchers(), f.app.config_dir())
+        config::load(&f.app.watchers(), f.app.state_dir())
             .unwrap()
             .unwrap();
     }
@@ -932,7 +932,7 @@ mod tests {
                 "watcher 'a': prompt: left empty; it is not a string",
             ]
         );
-        let e = config::parse(&imported.text, f.app.config_dir()).unwrap_err();
+        let e = config::parse(&imported.text, f.app.state_dir()).unwrap_err();
         assert!(e.starts_with("watcher 'a': \"id\" must be"), "{e}");
     }
 
@@ -951,7 +951,7 @@ mod tests {
                                "prompt": prompt }]
             }));
             assert_eq!(v["watchers"][0]["prompt"], json!(prompt));
-            let c = config::parse(&imported.text, f.app.config_dir()).unwrap();
+            let c = config::parse(&imported.text, f.app.state_dir()).unwrap();
             assert_eq!(c.watchers[0].prompt.as_deref(), Some(prompt));
         }
     }

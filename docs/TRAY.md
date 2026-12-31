@@ -31,7 +31,7 @@ In the state folder, `.cq/state/tray/`:
 
 Each TOML file is written to a temporary file in the same folder, then renamed, so no reader sees half a file. `cq-tray.log` is appended to.
 
-**`CQ_CONFIG_DIR`.** Set it to an absolute path to use another folder in place of `.cq`. Use it for tests and live checks, so your real settings stay untouched. An empty value counts as unset. The settings folder must be outside the queue root: the app refuses to start watchers from a folder inside it. The queue's own [`config.toml`](SETUP.md#configtoml) stays in the queue root, and `cq` itself does not read `CQ_CONFIG_DIR`.
+**`CQ_CONFIG_DIR`.** Set it to an absolute path to use another folder in place of `.cq`. Use it for tests and live checks, so your real settings stay untouched. An empty value counts as unset. If the old variable `CQ_TRAY_DIR` is set and `CQ_CONFIG_DIR` is not, the window shows an error and nothing starts. The settings folder must be outside the queue root: the app refuses to start watchers from a folder inside it. The queue's own [`config.toml`](SETUP.md#configtoml) stays in the queue root, and `cq` itself does not read `CQ_CONFIG_DIR`.
 
 One app runs per settings folder. A second start shows the first app's window and exits. A test app with its own `CQ_CONFIG_DIR` does not clash with the real one. If this guard cannot be set up, the app runs anyway and says so in the window and the log.
 
@@ -73,7 +73,7 @@ cwd = "D:/Code/project-b"
 | `codex_resume` | Optional. `true` (`codex` only) or `false` (default). |
 | `autostart` | Optional. `true` (default) or `false`. Start the watcher when the app starts. |
 | `restart` | Optional. `never`, `on-failure` (default) or `always`. See [Restart policy](#restart-policy). |
-| `cwd` | Required for `agy` (the conversation's project folder); optional for `codex` (default: the settings folder). Absolute path to an existing folder. The watcher runs in it, and so do its `agy` turns. |
+| `cwd` | Required for `agy` (the conversation's project folder); optional for `codex` (default: the state folder, `.cq/state/tray`, which the app creates if it is missing). Absolute path to an existing folder. The watcher runs in it, and so do its `agy` turns. |
 
 - `cq`, `bin` and `cwd` must be on a local drive letter (`C:/...`). Network shares and device paths are refused.
 - Write `version` and `cq` above the first `[[watchers]]`. Below it, TOML reads them as fields of that watcher.

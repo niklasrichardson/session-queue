@@ -193,7 +193,7 @@ mod win {
     use std::io::{BufRead, BufReader, Read};
     use std::os::windows::io::{AsHandle, OwnedHandle};
     use std::os::windows::process::CommandExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
@@ -252,6 +252,8 @@ mod win {
     /// lock and the channel for `Event`s.
     pub struct Supervisor {
         options: Arc<Options>,
+        /// The state folder.
+        dir: PathBuf,
         log: Arc<Mutex<Log>>,
         /// Held while a stop helper runs: one at a time.
         helper: Arc<Mutex<()>>,
@@ -259,12 +261,13 @@ mod win {
     }
 
     impl Supervisor {
-        /// A supervisor that logs to `cq-tray.log` in `log_dir` and sends
-        /// an `Event` on `events` when a watcher ends.
-        pub fn new(log_dir: &Path, options: Options, events: Sender<Event>) -> Supervisor {
+        /// A supervisor that logs to `cq-tray.log` in `dir`, the state
+        /// folder, and sends an `Event` on `events` when a watcher ends.
+        pub fn new(dir: &Path, options: Options, events: Sender<Event>) -> Supervisor {
             Supervisor {
                 options: Arc::new(options),
-                log: Arc::new(Mutex::new(Log::new(log_dir))),
+                log: Arc::new(Mutex::new(Log::new(dir))),
+                dir: dir.to_owned(),
                 helper: Arc::new(Mutex::new(())),
                 events,
             }
@@ -277,8 +280,11 @@ mod win {
         }
 
         /// Start `command` (from `super::command`) as watcher `name`. Its
-        /// stdin is empty; its stdout and stderr are read on threads.
+        /// stdin is empty; its stdout and stderr are read on threads. Makes
+        /// the state folder if it is missing: a `codex` watcher without
+        /// `cwd` runs in it.
         pub fn spawn(&self, name: &str, mut command: Command) -> std::io::Result<Running> {
+            cq::settings_dir::create(&self.dir)?;
             command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -868,6 +874,18 @@ mod tests {
                 "{lines:?}"
             );
             assert!(lines.contains(&"cq session []".to_owned()), "{lines:?}");
+        }
+
+        #[test]
+        fn a_missing_state_folder_is_made_before_the_start() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state").join("tray");
+            let (sup, rx) = supervisor(&state, &[CMD, "/c", "exit 1"], STOP_AFTER);
+            let mut c = cmd(&["/c", "echo cq cwd %CD%"]);
+            c.current_dir(&state);
+            let running = sup.spawn("t-codex", c).unwrap();
+            rx.recv_timeout(WAIT).unwrap();
+            assert_eq!(running.lines(), [format!("cq cwd {}", state.display())]);
         }
 
         #[test]

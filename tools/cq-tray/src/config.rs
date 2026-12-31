@@ -102,7 +102,7 @@ pub struct Watcher {
     pub autostart: bool,
     pub restart: Restart,
     /// The working folder: `cwd`, or for a `codex` watcher without it, the
-    /// settings folder. `agy` turns run in it, and the member record stores it.
+    /// state folder. `agy` turns run in it, and the member record stores it.
     pub cwd: PathBuf,
 }
 
@@ -146,7 +146,7 @@ pub struct Config {
 
 /// Read and check the config at `path`. A missing file is no config, not
 /// an error. `default_cwd` is the working folder of a `codex` watcher
-/// without `cwd`: the settings folder. An error is one line that starts with
+/// without `cwd`: the state folder. An error is one line that starts with
 /// the file's path.
 pub fn load(path: &Path, default_cwd: &Path) -> Result<Option<Config>, String> {
     let text = match fs::read_to_string(path) {
@@ -1038,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn cwd_defaults_to_the_settings_folder_for_codex() {
+    fn cwd_defaults_to_the_given_folder_for_codex() {
         let f = Fixture::new();
         let w = f.watcher_after(|_| {});
         assert_eq!(w.cwd, f.app);

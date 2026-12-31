@@ -775,7 +775,7 @@ mod tray {
             let spawned = std::thread::Builder::new()
                 .name("cq-tray-open".to_owned())
                 .spawn(move || {
-                    let opened = std::fs::create_dir_all(&path).and_then(|()| {
+                    let opened = cq::settings_dir::create(&path).and_then(|()| {
                         std::process::Command::new(&explorer)
                             .arg(&path)
                             .spawn()

@@ -149,7 +149,7 @@ pub fn compare(
     current: Option<&[u8]>,
 ) -> Result<Check, String> {
     let path = dir.watchers();
-    let parse = |bytes: &[u8]| parse(bytes, dir.config_dir());
+    let parse = |bytes: &[u8]| parse(bytes, dir.state_dir());
     match (accepted, current) {
         (None, None) => Ok(Check::NoConfig),
         (Some(old), Some(new)) if hash(old) == hash(new) => parse(new)
@@ -202,7 +202,7 @@ pub fn accept(dir: &AppDir, shown: &Change) -> Result<Option<Config>, String> {
     let accepted = dir.accepted();
     match current {
         Some(bytes) => {
-            let config = parse(&bytes, dir.config_dir())
+            let config = parse(&bytes, dir.state_dir())
                 .map_err(|e| format!("{}: {e}", shown_path(&dir.watchers())))?;
             write(&accepted, &bytes)?;
             Ok(Some(config))
@@ -348,7 +348,7 @@ fn changed(text: String) -> Line {
 /// The accepted copy, parsed; if it fails the config check, `None` and a
 /// note in `lines`.
 fn parse_accepted(dir: &AppDir, bytes: &[u8], lines: &mut Vec<Line>) -> Option<Config> {
-    match parse(bytes, dir.config_dir()) {
+    match parse(bytes, dir.state_dir()) {
         Ok(c) => Some(c),
         Err(e) => {
             lines.push(note(format!(
@@ -528,7 +528,7 @@ mod tests {
         assert!(added.contains(&format!("worker-a-codex: bin {}", f.codex.display())));
         assert!(added.contains(&format!(
             "worker-a-codex: cwd {}",
-            f.app.config_dir().display()
+            f.app.state_dir().display()
         )));
         assert!(added.contains(&format!("worker-b-agy: cwd {}", f.project.display())));
         assert!(!f.app.accepted().exists());
@@ -617,7 +617,7 @@ mod tests {
                 "worker-c-codex: mode codex".to_owned(),
                 "worker-c-codex: id T2".to_owned(),
                 format!("worker-c-codex: bin {}", f.codex2.display()),
-                format!("worker-c-codex: cwd {}", f.app.config_dir().display()),
+                format!("worker-c-codex: cwd {}", f.app.state_dir().display()),
                 // The whole prompt, on one line.
                 r#"worker-c-codex: prompt "Check the queue.\nThen stop.""#.to_owned(),
                 "worker-c-codex: codex_resume true".to_owned(),

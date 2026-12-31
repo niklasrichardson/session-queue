@@ -8,9 +8,13 @@
 //! Neither is ever inside the queue root: the config names programs to
 //! run, and the queue root is not a trust boundary.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use cq::settings_dir;
+
+/// The variable that `CQ_CONFIG_DIR` replaced.
+const OLD_ENV: &str = "CQ_TRAY_DIR";
 
 /// The app's two folders.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,7 +27,12 @@ pub struct AppDir {
 
 impl AppDir {
     /// The folders in the settings folder that `cq::settings_dir` finds.
+    /// An error if only the old `CQ_TRAY_DIR` is set.
     pub fn from_env() -> Result<Self, String> {
+        check_old_variable(
+            std::env::var_os(OLD_ENV),
+            std::env::var_os(settings_dir::ENV),
+        )?;
         settings_dir::find().map(Self::at)
     }
 
@@ -35,13 +44,14 @@ impl AppDir {
         }
     }
 
-    /// The settings folder: the config and the settings. It is also the
-    /// working folder of a `codex` watcher without `cwd`.
+    /// The settings folder: the config and the settings.
     pub fn config_dir(&self) -> &Path {
         &self.config
     }
 
     /// The state folder: the accepted copy, the kept copies and the log.
+    /// It is also the working folder of a `codex` watcher without `cwd`:
+    /// not the settings folder, which holds other programs' files too.
     pub fn state_dir(&self) -> &Path {
         &self.state
     }
@@ -83,6 +93,20 @@ impl AppDir {
     }
 }
 
+/// Refuse to go on with `CQ_TRAY_DIR` set and `CQ_CONFIG_DIR` not, given
+/// their values: a test command from before the change would otherwise use
+/// the real settings folder. An empty variable counts as unset.
+fn check_old_variable(old: Option<OsString>, new: Option<OsString>) -> Result<(), String> {
+    let set = |v: Option<OsString>| v.is_some_and(|v| !v.is_empty());
+    if set(old) && !set(new) {
+        return Err(format!(
+            "{OLD_ENV} is set, but the app no longer reads it; set {} instead, or unset {OLD_ENV} to use the default settings folder",
+            settings_dir::ENV
+        ));
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `path`, one of the files above, through a temporary
 /// file in the same folder and a rename, so a reader sees the old file or
 /// the new one, never part of one. Makes the folder if it is missing.
@@ -115,6 +139,24 @@ mod tests {
             dir.before_import("20261216T101500Z"),
             state.join("watchers.before-import-20261216T101500Z.toml")
         );
+    }
+
+    #[test]
+    fn the_old_variable_alone_is_an_error_that_names_the_new_one() {
+        let v = |v: &str| Some(OsString::from(v));
+        for new in [None, v("")] {
+            let e = check_old_variable(v("C:/test/app"), new).unwrap_err();
+            assert!(e.starts_with("CQ_TRAY_DIR is set"), "{e}");
+            assert!(e.contains("set CQ_CONFIG_DIR instead"), "{e}");
+        }
+        for (old, new) in [
+            (None, None),
+            (v(""), None),
+            (None, v("C:/test/config")),
+            (v("C:/test/app"), v("C:/test/config")),
+        ] {
+            check_old_variable(old, new).unwrap();
+        }
     }
 
     #[test]
