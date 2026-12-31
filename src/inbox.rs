@@ -244,6 +244,11 @@ impl<T: Transport, C: Clock> Sink for Inbox<T, C> {
         !self.held.is_empty()
     }
 
+    fn forget(&mut self) -> bool {
+        self.batch_start = None;
+        std::mem::take(&mut self.held).is_empty()
+    }
+
     /// Post the held lines and the stopped line, together when they fit
     /// in one message, so the session gets one turn, not two.
     fn stopped(&mut self, reason: &str, ended: Ended) -> bool {
@@ -525,6 +530,20 @@ mod tests {
                 "cq watch (w): queue events\nCQ-NEW a\ncq watch (w) stopped: --max-seconds 60 reached. Run /cq-start to re-arm."
             ]
         );
+    }
+
+    #[test]
+    fn forgotten_lines_are_not_posted_with_the_stopped_line() {
+        let (mut ib, t, _c) = inbox();
+        ib.line("CQ-NEW a").unwrap();
+        assert!(!ib.forget(), "said that nothing was dropped");
+        assert!(!ib.holding());
+        assert!(ib.stopped("--max-seconds 60 reached", Ended::Normal));
+        assert_eq!(
+            contents(&t),
+            ["cq watch (w) stopped: --max-seconds 60 reached. Run /cq-start to re-arm."]
+        );
+        assert!(ib.forget());
     }
 
     #[test]

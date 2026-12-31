@@ -799,19 +799,24 @@ impl<R: Runner, C: Clock> Sink for CodexQueue<R, C> {
         self.held > 0 || self.posting.is_some()
     }
 
+    /// Also stops a call that still runs: a failed one would be tried again.
+    fn forget(&mut self) -> bool {
+        let running = self.posting.take().is_some();
+        if running {
+            self.runner.kill();
+            eprintln!(
+                "cq watch: stopped the codex queue that still ran; the messages wait in the queue"
+            );
+        }
+        std::mem::take(&mut self.held) == 0 && !running
+    }
+
     /// Queue what is held, unless the name is asleep: then the messages
     /// wait until it wakes, and a call that still runs is stopped. Keeps
     /// the gap and the retries, but waits at most `EXIT_WAIT` in all.
     fn stopped(&mut self, _reason: &str, ended: Ended) -> bool {
         if ended != Ended::Normal {
-            let running = self.posting.take().is_some();
-            if running {
-                self.runner.kill();
-                eprintln!(
-                    "cq watch: stopped the codex queue that still ran; the messages wait in the queue"
-                );
-            }
-            return self.held == 0 && !running;
+            return self.forget();
         }
         let deadline = self.clock.now() + EXIT_WAIT;
         loop {
@@ -1154,6 +1159,23 @@ mod tests {
         assert_eq!(*r.killed.borrow(), 1);
         assert!(c.slept.borrow().is_empty(), "waited");
         assert!(q.stopped("again", Ended::Asleep), "nothing is held now");
+    }
+
+    #[test]
+    fn a_stop_queues_nothing_for_forgotten_lines() {
+        let (mut q, r, c) = sink();
+        *r.hang.borrow_mut() = true;
+        q.line(NEW).unwrap();
+        c.advance(BATCH_WINDOW);
+        q.tick().unwrap();
+        q.line(NEW).unwrap();
+        assert!(!q.forget(), "said that nothing was dropped");
+        assert_eq!(*r.killed.borrow(), 1);
+        assert!(!q.holding());
+        assert!(q.stopped("stopped by a signal", Ended::Normal));
+        assert_eq!(r.calls(), 1);
+        assert!(c.slept.borrow().is_empty(), "waited");
+        assert!(q.forget());
     }
 
     /// A normal stop waits for a call that still runs, tries again as

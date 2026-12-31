@@ -545,6 +545,10 @@ impl<R: Runner, C: Clock> Sink for AgyTurn<R, C> {
         self.held > 0
     }
 
+    fn forget(&mut self) -> bool {
+        std::mem::take(&mut self.held) == 0
+    }
+
     /// Start a last turn for what is held, unless the name is asleep or a
     /// turn still runs: then the messages wait in the queue. The running
     /// turn runs `cq list` and may take them anyway; only one turn runs at a
@@ -792,6 +796,17 @@ mod tests {
         );
         assert!(q.stopped("again", Ended::Normal));
         assert_eq!(r.calls(), 1, "started with nothing held");
+    }
+
+    #[test]
+    fn a_stop_starts_no_turn_for_forgotten_lines() {
+        let (mut q, r, _c, _log) = sink();
+        q.line(NEW).unwrap();
+        assert!(!q.forget(), "said that nothing was dropped");
+        assert!(!q.holding());
+        assert!(q.stopped("stopped by a signal", Ended::Normal));
+        assert_eq!(r.calls(), 0);
+        assert!(q.forget());
     }
 
     #[test]
