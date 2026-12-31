@@ -283,15 +283,15 @@ More rules:
 **Writing a removal into the accepted copy.** A removal must stay a removal when someone puts the line back later. So the accepted copy is reduced too. `run`, `accept` and every command that changes a rules file start with the same steps, under the rules lock:
 
 1. Read both files and the alias list. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is.
-2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If the write fails, nothing is in force (see below).
+2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
 3. Bring the alias list up to date ([3.3](#33-alias-list-remotesjson)).
 
 Only then does the command make its own change. So no command can bring back an access that somebody took out by hand before it.
 
-- `deny`, `remove` and the other narrowing commands reduce the accepted copy first and then change `bridge.toml`. They touch only what the command names, so other prepared changes stay prepared. After a crash between the two writes, the removed item shows as a prepared change and is not in force.
+- `deny`, `remove` and the other narrowing commands reduce the accepted copy first and then change `bridge.toml`. They touch only what the command names, so other prepared changes stay prepared. After a crash or an error between the two writes, the removed item shows as a prepared change and is not in force.
 - The running bridge does these steps as soon as it reads a changed file. A half-saved file that happens to be valid can therefore take away more than the editor meant. `accept` brings it back.
 
-**A removal counts once it is saved.** If step 2 fails, for example on a full disk:
+**A removal counts once it is saved.** If step 2 fails, for example on a full disk, or if the new copy is in its place but not durable:
 
 - The running bridge has nothing in force and stands still. It keeps the removal in memory and tries every second to save it. A line that comes back in the meantime does not cancel it.
 - A command changes nothing else and exits 70.
@@ -302,7 +302,7 @@ Only then does the command make its own change. So no command can bring back an 
 - One that none of these programs read before it was put back.
 - One that could not be saved before the bridge ended. On a full disk, no marker could be saved either.
 
-To be sure, for example with a stolen key, use the command (`computer remove`, `computer key --remove`). It exits 0 only when the removal is saved.
+To be sure, for example with a stolen key, use the command (`computer remove`, `computer key --remove`). It exits 0 only when the removal is saved. After exit 70, run it again: step 2 saves the copy again, also when the removal already shows in it.
 
 **When a file cannot be used:**
 
@@ -325,7 +325,7 @@ bridge.toml has an error in line 12, so it could not be changed, and the bridge 
 Repair the file and take mac out of it. If mac stays in it, it shows as a prepared change. Do not accept that one.
 ```
 
-If nothing in the accepted copy matches, there is nothing to reduce. Then the command exits 3.
+If nothing in the accepted copy matches, the command writes the copy again as it is, says `mac is not in the accepted copy, and that is saved`, and exits 3.
 
 ### 2.6 Accepting
 
@@ -361,7 +361,7 @@ If nothing in the accepted copy matches, there is nothing to reduce. Then the co
 4. For each new fingerprint, the owner types the name of its computer. For an existing computer with a new fingerprint or address, the text also lists every right that the computer has, because they all apply to the new key or address. At the end the owner types `accept`. Any other input changes nothing and exits 5.
 5. It takes the rules lock and reads both files again. If the content of either differs from what was shown (SHA-256), it exits 5: `the files changed while you were reading. Nothing was accepted. Run accept again.`
 6. Each computer and session that is new in the accepted copy gets its registration. A computer gets a random 128-bit number, written like a transfer ID as 32 hex digits. A session gets the registration of its computer, a hyphen and 32 random digits of its own. With numbers of this size, no list of used ones is needed, also when the accepted copy was lost. A new key or address of an existing computer keeps the registration: the owner accepts it as the same computer. For another machine, remove the computer and add it again.
-7. It writes the shown content as the new accepted copy with `write_durable`: a temporary file, then a rename. A crash leaves the old copy or the new one, never a part. After an error it reads the file again and says which of the two is there ([3.5](#35-writing-safely)).
+7. It writes the shown content as the new accepted copy with `write_durable`: a temporary file, then a rename. A crash leaves the old copy or the new one, never a part. After an error it reads the file again and says which of the two is there. If the new copy is there but not durable, it exits 70 and asks the owner to run `accept` again, which then only saves it. The running bridge does not use a copy before it has done step 2 of [2.5](#25-the-accepted-copy-and-what-is-in-force) with it.
 8. It prints when the change takes effect.
 
 All prepared changes are accepted together. To leave one out, take it back first with `deny` or `remove`. There is no `--yes` flag and no environment variable that skips the terminal.
@@ -421,7 +421,7 @@ CQ_ROOT/bridge/
 | --- | --- | --- | --- |
 | `remotes.json` | `cq-bridge` | `cq-bridge`, `cq remote clean` | nobody |
 | `outbox/` | `cq` | bridge; `cq remote settle` | bridge, by moving it to `sent/` |
-| `sent/` | bridge, by a move | bridge (result received); `cq remote settle` (the note about a result) | bridge, 14 days after the entry finished |
+| `sent/` | bridge, by a move | bridge (result received) | bridge, 14 days after the entry finished |
 | `staging/` | bridge | bridge | bridge |
 | `prepared/` | bridge | bridge | bridge |
 | `receipts/` | bridge | `cq remote settle` | bridge, 30 days after it was written; never when `unclear` |
@@ -496,8 +496,37 @@ The present functions in `src/fsutil.rs` cover most steps:
 | Found | Then |
 | --- | --- |
 | The new file is not in its place | It did not happen. Report the failure. |
-| The new file is in its place | It happened. Try the flush again. If that fails too, go on and warn that a power cut could undo it. The receiver does not go on: it closes without an answer, and recovery decides ([8.3](#83-recovery)). |
+| The new file is in its place | It happened, but it is not durable yet. Make it durable, as described below. If that fails too, the next rule holds. |
 | Cannot look | Not known. Say so, with the ID. For a `task` or `info`, advise a look at `cq list --outgoing` before sending again. A second `result` needs no such care, because it is refused ([10.2](#102-cq-send-to-an-alias)). |
+
+**What is not durable allows nothing.** As long as a write, a move or a deletion is not durable, or nobody can tell, no program does one of these three things because of it:
+
+- have an effect outside: send a frame, an answer or a notice
+- report that a removal is saved
+- delete or replace something that a later check needs, such as a receipt record
+
+**Finding it in place is not enough.** A repeat can find the work done by a run whose flush failed. So before a program relies on a state that it finds for one of these three things, it makes that state durable:
+
+- **A file in the settings folder or in `bridge/`:** write the same content again with `write_durable`, under its lock.
+- **A message in `inbox/` or another local message folder:** flush the file and its folder. Never write it again, because a session may be moving it. On Windows this is `FlushFileBuffers` on the file. Its documentation does not say that this covers an earlier move.
+- **A deletion of a hold or a stop flag,** by the bridge or by `cq remote lift`: `move_durable` into `bridge/tmp/`, then delete it there. If the file is gone already, flush the folder that it was in. Windows has no documented way to do that. So there, a hold or flag whose deletion failed once can come back after a power cut. That is the safe side: the queue stays paused or the session asleep, and `cq` shows it.
+
+| Operation | This must be durable | Before | If it is not |
+| --- | --- | --- | --- |
+| Narrow ([2.5](#25-the-accepted-copy-and-what-is-in-force)) | The reduced accepted copy | Alias list, `bridge.toml`, exit 0 | Nothing is in force; exit 70 |
+| Accept ([2.6](#26-accepting)) | The new accepted copy | The bridge uses it; exit 0 | The bridge stands still; exit 70 |
+| `cq send`, `cq done`, `cq remote ask` ([10.2](#102-cq-send-to-an-alias), [10.3](#103-cq-done-for-a-remote-message), [11.1](#111-asking)) | Nothing yet. The entry can only leave after an attempt has written it again. | | In its place: exit 0 with a warning that a power cut could undo it |
+| Another answer to the same task (10.2, 10.3) | The final state `refused` or `expired` of the earlier answer | The new one is queued | Nothing is queued; exit 70 |
+| Attempt ([7.3](#73-one-attempt-and-one-query)) | `tried`, written by this attempt | The frame is sent | The attempt stops. Nothing is sent. |
+| Final state of an entry (7.3) | That state | The notice of [15.3](#153-notices-to-a-session) | The bridge writes it again later |
+| Receive ([8.1](#81-steps-for-a-message)) | Staging file, prepared record, move, note in the task, final record | Each before the next one; the last before the answer | Close without an answer; recovery |
+| Lookup (8.1) | The record that was found | The answer from it | Close without an answer |
+| Result after an unclear one ([9.2](#92-accepting-a-result)) | The settled record of the earlier result | The new one goes on | Close without an answer |
+| `settle` ([10.6](#106-cq-remote)) | The new outcome | Exit 0 | Exit 70; run it again |
+| `clean` (10.6) | The mark `removed` | The first deletion | Exit 70; nothing is deleted |
+| `lift` (10.6) | The deletion of each hold | Exit 0 | Exit 70; run it again |
+| Prune ([8.4](#84-pruning-receipt-records)) | The time in `replay.json` | The first deletion | Nothing is deleted that day |
+| Control command ([11.2](#112-steps-at-the-receiver)) | Prepared record, change of the hold or flag, final record | Each before the next one; the last before the answer | Close without an answer; recovery gives `unclear` |
 
 Locks, always taken in this order, and never held while waiting for the network or for the owner:
 
@@ -550,7 +579,7 @@ The new fingerprint is approved before the old one is removed, so there is no ga
 
 1. On the PC: `cq-bridge key new`. It makes `keys/bridge-next.pem` and prints the new fingerprint. The old key stays in use.
 2. On each other computer: `cq-bridge computer key pc --add SHA256:NEW`, then the owner runs `cq-bridge accept` there. Both keys are accepted now.
-3. On the PC: `cq-bridge key use`. The next key replaces the old one, durably. The running bridge sees this within a second and opens its connections again with the new key.
+3. On the PC: `cq-bridge key use`. The next key replaces the old one, durably; without that it exits 70. The running bridge sees this within a second and opens its connections again with the new key.
 4. On each other computer: `cq-bridge computer key pc --remove SHA256:OLD`.
 
 **A stolen key:** do step 4, or `cq-bridge computer remove pc`, on every other computer first. That is what stops the thief, and it needs no `accept`. A new key on the PC alone does not stop anyone.
@@ -861,10 +890,11 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 | Field | Content |
 | --- | --- |
 | `transfer_id`, `kind` | `kind` is `message` or `control` |
-| `computer`, `registration` | From the alias list when the entry was made. The registration is that of the alias; for `pause` and `resume` that of the computer. Neither ever changes in the entry. |
+| `computer`, `registration` | From the alias list when the entry was made. The registration is that of the alias; for `pause` and `resume` that of the computer. It is the one that the checks of [10.2](#102-cq-send-to-an-alias) were made with, never one from a later look at the list. Neither ever changes in the entry. |
 | `state` | See 7.2 |
 | `queued_at`, `expires_at` | By this computer's clock |
 | `tries`, `last_try`, `next_try`, `code` | For display and for the next attempt |
+| `finished_at` | When the entry got its final state. The bridge deletes it from `sent/` 14 days later. |
 | `message` | The `cq` message as `cq send` would write it, with `to` as the alias, and without session IDs |
 | `reply_to_transfer` | For a result: the task's transfer ID |
 | `control` | For a control command: `command`, `from`, `target` as an alias or computer name |
@@ -921,9 +951,9 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 
 1. Take the rules lock and the computer lock. Read the entry, the rules in force, `PAUSE` and the holds again.
 2. Stop here if the entry's registration is not in force, no outgoing rule allows it, the entry expired, or (for a message) the queue is paused. A control command passes during a pause.
-3. Set `tried`, raise `tries`, set `last_try`. Write it durably. **From this point the message counts as sent (R15).** A rule that is removed later stops a new attempt, but cannot call this one back.
+3. Set `tried`, raise `tries`, set `last_try`. Write it durably, in every attempt, also when the entry already says `tried`. **If the write is not durable, stop: nothing is sent**, and the next attempt writes again. From the durable write on, the message counts as sent (R15). A rule that is removed later stops a new attempt, but cannot call this one back.
 4. Release the locks. Send the frame. Wait up to 30 seconds for the receipt. With no receipt, close the connection and leave the entry as it is.
-5. Take the computer lock. Read the entry again. If it is not final yet, write the new state durably.
+5. Take the computer lock. Read the entry again. If it is gone or final, change nothing. Else write the new state of [7.2](#72-states) durably. If the entry became `unclear` while the receipt was on its way, the receipt counts as a query answer, and `later` changes nothing.
 6. For a final state, move the entry to `sent/` with `move_durable`.
 
 **A query** is for an entry that is `unclear`. It never sends the message, never sets `tried` and does not look at `expires_at`, the pause or the message rules. It needs only the computer's registration in force: the first 32 digits of the entry's registration. The answer goes through steps 5 and 6. The bridge asks when it is connected, or dials for it, at most once an hour and for 30 days.
@@ -937,7 +967,7 @@ Per computer, control commands go first, then messages. Each group goes in the o
 | Before the entry is moved into `outbox/` | A file in `bridge/tmp/` | `cq send` printed no ID. Nothing is sent. The bridge deletes temporary files after 1 day. |
 | After that move, before the ID is printed | `waiting` | The bridge sends it. The session did not see the ID, as can happen with `cq send` today. |
 | In `cq done`, after its move and before the entry is in `outbox/` | The task in `done/`, a file in `bridge/tmp/` | No answer is sent, as after such a crash today. The session sends it with `cq send --type result --reply-to`. If the entry was in `outbox/` after all, that command is refused ([10.2](#102-cq-send-to-an-alias)). |
-| Before step 3 is durable | `waiting` | Sent in the next attempt. |
+| Before step 3 is durable, or its write gave an error | `waiting` or `tried` | Nothing was sent. The next attempt writes `tried` again and sends. If the entry has expired: `waiting` becomes `expired`, which is true, and `tried` becomes `unclear`, which a query clears up. |
 | After step 3, before or during sending | `tried` | Sent again with the same transfer ID. The receiver publishes it once. |
 | After the receipt, before step 5 is durable | `tried` | Sent again. The receiver gives the same receipt. |
 | After step 5, before step 6 | A final state in `outbox/` | The bridge moves it at its next start. |
@@ -955,7 +985,7 @@ All under the rules lock and the computer lock of the sending computer, from ste
 1. **Live check** ([5.4](#54-dialling)). Count the frame for the limits ([section 14](#14-limits)), also when it is refused later.
 2. **Recovery.** Finish every transfer of this computer in `prepared/` and `staging/` ([8.3](#83-recovery)). Usually there is none. If that fails, close without an answer.
 3. **Lookup** of the transfer ID: first in `prepared/` of every other computer, then in `receipts/`.
-   - A record in `receipts/` with the same computer registration, kind and digest: answer from the record. A query has no digest, so only the first two count.
+   - A record in `receipts/` with the same computer registration, kind and digest: answer from the record, after making it durable ([3.5](#35-writing-safely)). A query has no digest, so only the first two count.
    - Any other record: `unclear`, `id-reused`.
    - No record, and `queued_at` is not later than the time in `replay.json`: `unclear`, `pruned`.
 4. Read the rules in force. The `from` name must be a registered session of **this** computer, and a rule must allow this `from`, `to` and type. Check `queued_at` and, for a result, [9.2](#92-accepting-a-result). A failed check is `refused`; for a result, 9.2 can decide `held`.
@@ -998,11 +1028,12 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 | A record in `receipts/`, and leftovers in `staging/` or `prepared/` | Crash in step 10, or during a clean-up | Delete the staging file, then the prepared record |
 | A staging file alone | Crash after step 6. Not published, no answer given. | Delete it. The sender's retry starts again. |
 | Prepared record and staging file | Crash after step 7. Not published. | If the target is `held`, or the record's registration and rule are still in force: go on from step 8. If not: write the final record `refused`, `no-rule`, durably; then delete the staging file, then the prepared record. |
-| Prepared record, no staging file; a file with the local ID **that can be read and has this transfer ID** is in `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/` or `held/` | Crash after step 8. Published. | Go on from step 9. |
+| Prepared record, no staging file; a file with the local ID **that can be read and has this transfer ID** is in `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/` or `held/`; or the task entry already names this result, and not as `unclear` | Crash after step 8. Published. | Go on from step 9. |
 | Prepared record, no staging file, and no such message | Cannot tell: published and then pruned or deleted, damaged, or the staging file was lost. | For a result with an inbox as target, note it in the task entry as `unclear` ([9.2](#92-accepting-a-result)). Then write the final record `unclear`, `crash`. **For a person.** |
 | Prepared record of a control command | Cannot tell whether it was carried out. | Write the final record `unclear`, `crash`. |
 
-- Recovery flushes each file that it found, and its folder, before it goes on. The error that ended the last attempt may have been a failed flush.
+- Recovery makes each file that it found durable before it goes on ([3.5](#35-writing-safely)). The error that ended the last attempt may have been a failed flush.
+- A session can see a message as soon as step 8 has moved it. After a power cut before the flush, the message can come back as new, as a local message can today.
 - A file that has the local ID but cannot be read is no proof. It counts as not found, and stays where it is.
 - A staging file that cannot be read was never published. The bridge deletes its prepared record, then the file, and the retry starts again.
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
@@ -1014,10 +1045,10 @@ This holds for a retry of the same entry: the same transfer ID and `queued_at`. 
 
 ### 8.4 Pruning receipt records
 
-Once a day the bridge removes records that are more than 30 days old by its own clock, except `unclear` ones.
+Once a day the bridge removes records that are more than 30 days old, except `unclear` ones. It compares its own clock with the time in the record, not with the file time, because a file can be written again as it is.
 
-1. It takes the latest `queued_at` of the records that it will delete. If that is later than the time in `replay.json`, it writes it there, durably. The time in the file never goes back.
-2. Then it deletes the records.
+1. It takes the latest `queued_at` of the records that it will delete. It writes the later one of that and the present time in `replay.json` to that file, durably, also when nothing changes. So the time never goes back.
+2. Only when that write is durable, it deletes the records. If `replay.json` cannot be read or written, it deletes nothing.
 
 A lookup reads the record first and `replay.json` second. So whatever the clocks do, a transfer whose record is gone gets `unclear`, never a second publication and never `unknown`. If the receiver's clock jumps far ahead, everything is pruned at once, and transfers that were not queued after the last pruned one go to a person.
 
@@ -1054,16 +1085,18 @@ The receiver of a result is the computer that sent the task. It looks for the ta
 | The result's `to` is the task's sender | `held`, `no-task` |
 | The task entry is `tried`, `unclear` or `stored` | `held`, `no-task` |
 | The task was queued less than 14 days ago, by this computer's clock | `held`, `task-expired` |
-| The task has no result yet | `held`, `second-result`; or `held`, `result-unclear` when the earlier one is noted as `unclear` |
+| The task entry notes no result; or it notes one as `unclear`, and the receipt record of that one is `refused` by now | `held`, `result-unclear` when the noted one is `unclear` and its record is still `unclear` or is missing; else `held`, `second-result` |
 
 The checks run after recovery and lookup. So a retry of an accepted result is answered from its record and does not come here, and no other result of this computer is half finished.
+
+**The receipt record decides about an `unclear` note.** `cq remote settle` changes only the record of the unclear result ([10.6](#106-cq-remote)), in one write, and never the note. So there is no half-finished settlement, and settling one result cannot touch the note of another one.
 
 **Passed:** the message gets `reply_to` = the ID that `cq send` printed, and goes through steps 5 to 8 of [8.1](#81-steps-for-a-message). Step 9 then marks the task. **Only a verified publication marks a task as answered:** step 8 returned without an error, or recovery found the message with this transfer ID.
 
 - It writes the result's transfer ID, local ID and time into the task entry, durably.
 - If the task was `tried` or `unclear`, it becomes `stored`, and the entry moves to `sent/` with `move_durable` if it is still in `outbox/`, as after a receipt: a valid result proves that the task arrived.
-- When recovery cannot tell whether the result was published, it does the same, but notes the result as `unclear`. The task does not count as answered. A later result for it is held, so that a person decides. `cq remote settle` of the unclear record settles the note too.
-- Doing step 9 twice changes nothing. A task entry that the owner settled keeps its state. One that is gone is not made again.
+- When recovery cannot tell whether the result was published, it does the same, but notes the result as `unclear`. The task does not count as answered. A later result for it is held until a person has settled the record of this one: with `stored` the task counts as answered, with `not-stored` the next result is accepted.
+- Step 9 writes its note only when the entry notes no result, the same result, or an `unclear` one whose record is `refused`. A note about any other result stays, and the log says so. Doing step 9 twice changes nothing. A task entry that the owner settled keeps its state. One that is gone is not made again.
 
 **Failed:** the result goes through the same steps with the target `held`, and without step 9. A held result is never delivered. The owner can read it with `cq remote show`.
 
@@ -1102,18 +1135,18 @@ Existing exit codes, the `CQ-NEW` line and the output for a queue without `bridg
 
 ### 10.2 cq send to an alias
 
-After today's argument checks, in this order. Each failure is exit 5 and writes nothing.
+After today's argument checks, in this order. A refusal by one of these checks is exit 5 and writes nothing. A failed read or write is exit 70, as today.
 
 1. The format is supported ([10.8](#108-version-mismatch)).
-2. The alias is `active`. If it is `prepared`: `mac-admin waits for the owner to run cq-bridge accept`. If it is `removed`: `mac-admin is not registered any more, nothing was sent`.
+2. The alias is `active`. If it is `prepared`: `mac-admin waits for the owner to run cq-bridge accept`. If it is `removed`: `mac-admin is not registered any more, nothing was sent`. `cq` keeps the registration that it finds here for all later steps.
 3. `PAUSE` and the holds.
-4. No `--parent`. A `result` needs `--reply-to`, and nothing else may have it. It must name a task in `.processing/`, `done/` or `rejected/` of the sender, and the registration in the task's `remote` field must be the alias's present one. For local messages, `--reply-to` looks only in `.processing/` and `done/`, as today.
+4. No `--parent`. A `result` needs `--reply-to`, and nothing else may have it. It must name a task in `.processing/`, `done/` or `rejected/` of the sender, and the registration in the task's `remote` field must be the one of check 2. For local messages, `--reply-to` looks only in `.processing/` and `done/`, as today.
 5. The list of outgoing rules has this sender, alias and type. If not, the error gives the command: `cq-bridge allow queue-admin to mac-admin --types task`.
 6. The subject is at most 1024 bytes. Local messages have no subject limit today, and keep none.
 7. The hop limit, and the pair, recipient and sender limits. Entries in `outbox/` and `sent/` count as messages to the alias.
-8. Under the computer lock: check 2 again with a fresh alias list, then fewer than `max_waiting` entries, and at most 8 MiB in `outbox/<computer>/`. For a `result`: no other result for the same task in `outbox/` or `sent/`, except one that is `refused` or `expired`. The error names that entry and its state. So an answer cannot be queued twice, whatever happened before.
+8. Under the computer lock, read the alias list again. The alias must still be `active` **with the registration of check 2**. If not: `mac-admin changed in the meantime, nothing was sent`. Then fewer than `max_waiting` entries, and at most 8 MiB in `outbox/<computer>/`. For a `result`: no other result for the same task in `outbox/` or `sent/`, except one that is `refused` or `expired`. The error names that entry and its state. `cq` makes a `refused` or `expired` that it relies on durable first ([3.5](#35-writing-safely)). So an answer cannot be queued twice, whatever happened before.
 
-Then, still under the computer lock, `cq` writes the entry to `bridge/tmp/` and moves it into the outbox with `move_durable`. If that gives an error, it looks as in [3.5](#35-writing-safely): when the entry is in the outbox, the message is queued, and `cq send` says so with the ID and a warning. When it cannot tell, it exits 70 and prints the ID on stderr. It prints the message ID on stdout and exits 0, as today. On stderr:
+Then, still under the computer lock, `cq` writes the entry, with the registration of check 2, to `bridge/tmp/` and moves it into the outbox with `move_durable`. If that gives an error, it looks as in [3.5](#35-writing-safely): when the entry is in the outbox, the message is queued, and `cq send` says so with the ID and a warning. When it cannot tell, it exits 70 and prints the ID on stderr. It prints the message ID on stdout and exits 0, as today. On stderr:
 
 ```text
 cq: queued for mac, not delivered yet. To follow it: cq list --as queue-admin --outgoing
@@ -1139,7 +1172,7 @@ Refused **before the move**, exit 5, message stays claimed:
 
 - Every one of these errors ends with `Nothing was moved; the message is still claimed.`
 - Rejecting a remote `info` or `result` needs no outbox, so only the format check applies.
-- `cq done` builds the whole outbox entry and writes it to `bridge/tmp/` **before** the move. After the move, it only renames it into the outbox. It holds the claim lock and the computer lock from the last checks until the rename.
+- `cq done` builds the whole outbox entry and writes it to `bridge/tmp/` **before** the move. After the move, it only renames it into the outbox. It holds the claim lock and the computer lock from the last checks until the rename. The last checks compare a fresh alias list with the registration in the task's `remote` field, and the entry gets that registration.
 - If that rename gives an error, `cq done` looks as in [3.5](#35-writing-safely). When the entry is in the outbox, the answer is queued: exit 0 with a warning. Otherwise it exits 4, as today when a reply fails. The task is finished and is not run again (R16). The error gives the transfer ID and the `cq send --type result --reply-to` command that sends the answer. That command is safe also when nobody could tell: it is refused if the first answer is queued. It works for a rejected task too, with `--status rejected`.
 - Plain `cq done` works in every case. It needs no bridge and no supported format.
 
@@ -1195,7 +1228,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 "Terminal needed": the plan leaves these three to the owner (R7, R10, D2b). Without a terminal they exit 5 at once, change nothing and do not wait for input. In a terminal they show the effect and ask the owner to type the computer's name. After the answer they take the locks and look again. If anything that they showed has changed, or anything new is there, they exit 5 and change nothing. So nobody removes something that the owner did not see. As in [2.6](#26-accepting), this is a guard and not a boundary.
 
-**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is. It does not touch stop flags: `cq wake NAME` ends those.
+**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is. It does not touch stop flags: `cq wake NAME` ends those. It exits 0 only when each deletion is durable.
 
 **`settle`** changes records only. It never sends or publishes.
 
@@ -1211,7 +1244,9 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 - Any other outcome for a case is refused (exit 64), and the error lists the ones that fit. So a query always gets an answer that [6.5](#65-receipt-outcomes-and-codes) allows for its kind.
 - The record has all fields that the receipt needs. `stored_at` is the time of settling.
-- For an incoming result, `settle` first settles the note in the task entry: with `stored` it is a normal result, with `not-stored` it is removed, so that a new result can come. Then it changes the record. After a crash between the two, the record is still `unclear`, and the owner settles again.
+- `settle` makes its decision in one durable write: the receipt record, or for an outgoing case the entry. For an outgoing case it then moves the entry to `sent/`. If a crash prevents that, the bridge does it at its next start.
+- It never changes the note in a task entry. For an incoming result with an inbox as target, [9.2](#92-accepting-a-result) reads the outcome from the record. Settling a result for `held/` has no effect on the task.
+- A settled case keeps its outcome. The same command again only makes it durable and exits 0. Another outcome is refused with exit 5. So after a crash or exit 70, the owner runs the same command again, whatever happened in between.
 - The transfer ID stays used in every case, so a retry is never published.
 - `id-reused` and `pruned` leave no record at the receiver. Only the sender settles those.
 
@@ -1220,7 +1255,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 - It is refused (exit 5) while the computer is `active` and a bridge runs. The error names `cq-bridge computer remove`. If no bridge runs, for example because it was uninstalled, it goes on and says so.
 - Before it asks, it prints: the aliases; waiting, unclear and held entries with sender, subject and age; the hold and stop flags; and **every claimed or unclaimed message from that computer in a local inbox**, with the session that has it. For those it says: `These messages stay where they are. They can no longer be answered. Finish a claimed one with cq done --as NAME ID.`
 - After the confirmation it takes `bridge.lock`, if the computer is `active`, so that no bridge can start in between. Then it takes the computer lock and looks again, as above.
-- First it sets the computer and its aliases to `removed`, durably. From here no new entry can be made, and a bridge that starts later does not bring the computer back without `accept` ([3.3](#33-alias-list-remotesjson)).
+- First it sets the computer and its aliases to `removed`, durably, also when they are marked already. If that write is not durable, it deletes nothing and exits 70. From here no new entry can be made, and a bridge that starts later does not bring the computer back without `accept` ([3.3](#33-alias-list-remotesjson)).
 - Then it removes that computer's files from `outbox/`, `staging/`, `held/`, `holds/`, `stops/` and `limits/`, and its finished entries from `sent/`. A crash leaves the rest for the next run.
 - It never touches `inbox/`, `done/`, `rejected/` or `dlq/`, and never `prepared/`, `receipts/` or `replay.json`. The next recovery closes a prepared record as `stored` if it finds the message, else as `unclear`. So a message cannot be published twice if the computer is added again.
 - The aliases stay reserved for good. This version has no command that frees one, because old messages, locks and logs can still name it.
@@ -1270,7 +1305,7 @@ cq remote ask pause pc --as admin
 cq remote ask stop mac-builder --as queue-admin
 ```
 
-`cq` checks the list of outgoing control rules, writes an outbox entry of kind `control`, prints the transfer ID and exits 0. It works during `PAUSE` and holds. The entry is shown by `cq list --as NAME --outgoing`, with `type=control` and the command as subject. It expires after 10 minutes.
+`cq` checks the format, the target and the list of outgoing control rules. As in [10.2](#102-cq-send-to-an-alias), it takes the target's registration once, at the first look. Under the computer lock it compares it with a fresh alias list (exit 5 if it differs), checks the limits of the outbox, and moves an entry of kind `control` with that registration into the outbox. It prints the transfer ID and exits 0. Errors of that move are handled as in 10.2. It works during `PAUSE` and holds. The entry is shown by `cq list --as NAME --outgoing`, with `type=control` and the command as subject. It expires after 10 minutes.
 
 Each command needs a rule on both computers: an outgoing one here and an incoming one there. The receiver never relies on the asking side's rules.
 
@@ -1281,10 +1316,10 @@ Control is a frame type of its own. Message text can never become a control comm
 1. Live check, recovery and lookup, as in steps 1 to 3 of [8.1](#81-steps-for-a-message).
 2. `queued_at`: at most 1 hour old and 1 hour in the future, else `refused`, `time`. The control rule in force for this `from`, `command` and target. The limits. `PAUSE` and holds are **not** checked.
 3. Write the record to `prepared/`, durably.
-4. Carry out the command. Its file change is durable before step 5.
+4. Carry out the command. Its file change is durable before step 5, also for `already` ([3.5](#35-writing-safely)): a hold or flag that exists is written again as it is, and for one that is gone the folder is flushed.
 5. Write the final record `applied`, durably, delete the prepared one, and send the receipt.
 
-A crash or a failure between 3 and 5 gives `unclear`, and the command is **not** repeated: in the meantime the owner may have lifted the hold. The asking session sees `unclear` and can ask again, with a new transfer ID. The same record makes an old command harmless, also after a restart (R10).
+A crash or a failure from step 3 on closes the connection without an answer. If the final record is not there, recovery gives `unclear`, and the command is **not** repeated: in the meantime the owner may have lifted the hold. The asking session sees `unclear` and can ask again, with a new transfer ID. The same record makes an old command harmless, also after a restart (R10).
 
 ### 11.3 pause, resume, stop
 
@@ -1367,7 +1402,7 @@ The owner and AI sessions may run every command (R19). One style, which `cq` wil
 - A command takes the rules lock, reads both files, checks the whole result, reads `bridge.toml` again to see that no editor changed it in the meantime (exit 5 if so), and writes with `write_durable`.
 - A command that adds something refuses (exit 3) when `bridge.toml` is invalid before the change. A command that removes something works on the accepted copy then ([2.5](#25-the-accepted-copy-and-what-is-in-force)).
 - After the change it says what comes next: `Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal.`, or `In force now.`
-- A command with no effect, such as a rule that exists, says so and exits 0.
+- A command with no effect, such as a rule that exists, says so and exits 0. It has done step 2 of 2.5 by then, so for a removal, 0 still means saved.
 
 ### 12.3 The commands in detail
 
@@ -1575,7 +1610,7 @@ An idle session does not poll its outbox. So the bridge publishes a local `info`
 
 - From the reserved name `cq-bridge`, subject `Not delivered: <subject>` or `Delivery unclear: <subject>`, with the ID, the alias, the state, the code and the command that shows more.
 - The usual limits and the pause apply. If it cannot be published, the bridge tries again until it can.
-- `noticed` is written after the notice is published. After a crash between the two, the notice can appear twice. It is never lost.
+- The notice comes only after the new state is durable. `noticed` is written after the notice is published. After a crash between the two, the notice can appear twice. It is never lost.
 - For `unclear` it says plainly: the other session may have the message. Do not send it again without asking.
 
 ### 15.4 What the owner sees
@@ -1622,7 +1657,7 @@ Local sessions on one computer share one account and are not covered by any of t
 
 Kinds: **U** is a unit test. **P** is two `cq-bridge` processes on one computer, with two throwaway queue roots, two settings folders (`CQ_CONFIG_DIR`) and loopback addresses. **C** needs two computers. No test uses a real queue root or the real settings folder.
 
-For a crash test, the library has a hook that ends the process after a named durable step. For `accept`, the library takes the terminal as a parameter, so a unit test can use a fake one. Neither exists in a release build as a flag or environment variable.
+For a crash test, the library has a hook that ends the process after a named durable step. For a power cut, a test layer under the file functions can fail a chosen flush and then drop everything that is not durable. For `accept`, the library takes the terminal as a parameter, so a unit test can use a fake one. None of these exists in a release build as a flag or environment variable.
 
 | Test from the plan (item 3) | Section | Kind |
 | --- | --- | --- |
@@ -1676,6 +1711,10 @@ More tests that this page needs:
 | `stop` and `wake` next to a local `cq sleep`, in every order; no `wake` sends a message or clears another flag | 10.7, 11.4 | U, P |
 | A removal that cannot be saved; then the old text comes back; then a restart | 2.5 | U, P |
 | A folder flush that fails after the rename, in `accept`, `send`, `done` and each receiver step | 3.5, 10.2, 10.3 | U with a failing flush |
+| The flush of `tried` fails, in the first attempt and in a retry; then a power cut and a restart after the expiry: no frame was sent, and "not delivered" is true | 3.5, 7.3 | U with the power-cut layer |
+| An alias that is given to another session between the first check and the lock, in `send`, `send --reply-to`, `done` and `ask`: nothing is queued, and no entry has the new registration | 7.1, 10.2, 10.3, 11.1 | U |
+| `settle` with a crash or a failed flush, then a different result, then `settle` again: the note of the different result stays, and a third result is held. Also for a result with the target `held` | 9.2, 10.6 | U with the power-cut layer |
+| Every row of the table of durable steps: the flush fails, the step runs again and finds the state in place, then a power cut | 3.5 | U with the power-cut layer |
 | A second answer to one task is refused, also after exit 4 | 10.2, 10.3 | U |
 | Recovery with a missing or unreadable message: the task is not answered, a later result is held, `settle` frees it | 8.3, 9.2, 10.6 | U |
 | `settle` for each kind and target, followed by a query | 6.5, 10.6 | U, P |
@@ -1695,7 +1734,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
-| 1 | `cq` library: `move_durable`; split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
+| 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
 | 2 | `cq` library, shared by both programs: the formats of all files in `bridge/`, registrations, locks and their order, the crash hook, and test fixtures for each row of the state and recovery tables | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
