@@ -45,10 +45,10 @@ use serde_json::Value;
 use crate::error::{CqError, Result};
 use crate::fsutil;
 use crate::message::{self, Message, MsgType};
-use crate::names::is_valid_name;
+use crate::names::{check_name, id_parts};
 use crate::root::{Root, message_file};
 use crate::send;
-use values::{Registration, TransferId};
+use values::{ComputerName, Registration, TransferId};
 
 /// The longest subject of a message to or from a remote session, in bytes.
 pub const MAX_SUBJECT_BYTES: usize = 1024;
@@ -123,13 +123,13 @@ impl Bridge {
         self.dir.join(folder.name())
     }
 
-    /// Make `bridge/` and `folders` durable, and create the missing ones. A
-    /// program does this once at its start, for every folder that it will
-    /// write in, also when they exist (see `fsutil::durable_dir`). `cq` does
-    /// it only in a command that writes in `bridge/`. After an error it must
-    /// not use the folders.
+    /// Make `bridge/`, `tmp/` and `folders` durable, and create the missing
+    /// ones. A program does this once at its start, for every folder that it
+    /// will write in, also when they exist (see `fsutil::durable_dir`). `cq`
+    /// does it only in a command that writes in `bridge/`. After an error it
+    /// must not use the folders.
     pub fn make_durable(&self, folders: &[Folder]) -> Result<()> {
-        let paths = folders.iter().map(|f| self.folder(*f));
+        let paths = [Folder::Tmp].iter().chain(folders).map(|f| self.folder(*f));
         for dir in [self.dir.clone()].into_iter().chain(paths) {
             fsutil::durable_dir(&dir)
                 .map_err(|e| CqError::io(format!("make {} durable", dir.display()), e))?;
@@ -149,7 +149,7 @@ impl Bridge {
         self.dir.join("bridge.lock")
     }
 
-    pub fn computer_lock(&self, computer: &str) -> PathBuf {
+    pub fn computer_lock(&self, computer: &ComputerName) -> PathBuf {
         self.folder(Folder::Locks).join(format!("{computer}.lock"))
     }
 
@@ -159,8 +159,8 @@ impl Bridge {
 
     /// The file of one transfer in `outbox/`, `sent/`, `staging/`,
     /// `prepared/` or `held/`.
-    pub fn transfer(&self, folder: Folder, computer: &str, id: &TransferId) -> PathBuf {
-        message_file(&self.folder(folder).join(computer), id.as_str())
+    pub fn transfer(&self, folder: Folder, computer: &ComputerName, id: &TransferId) -> PathBuf {
+        message_file(&self.folder(folder).join(computer.as_str()), id.as_str())
     }
 
     /// The record of a finished transfer, of any computer.
@@ -175,10 +175,27 @@ impl Bridge {
     }
 
     /// The stop flag for the local session `name` of the computer that
-    /// `registration` belongs to.
-    pub fn stop(&self, registration: &Registration, name: &str) -> PathBuf {
+    /// `registration` belongs to. An invalid name is refused.
+    pub fn stop(&self, registration: &Registration, name: &str) -> Result<PathBuf> {
+        check_name("session name", name)?;
+        let folder = self.folder(Folder::Stops);
         let computer = registration.computer();
-        message_file(&self.folder(Folder::Stops).join(computer.as_str()), name)
+        Ok(message_file(&folder.join(computer.as_str()), name))
+    }
+
+    /// Write the file at `path` in `bridge/`, or replace it, so that it
+    /// survives a power cut once this returns without an error. Its folder is
+    /// made durable first. The temporary file goes in `tmp/`, which the
+    /// bridge sweeps. The caller holds the lock for the file. A record that
+    /// `read` would refuse is not written.
+    pub fn write<T: Record>(&self, path: &Path, record: &T) -> io::Result<()> {
+        record
+            .check(path)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if let Some(folder) = path.parent() {
+            fsutil::durable_dir(folder)?;
+        }
+        fsutil::write_durable_via(&self.folder(Folder::Tmp), path, &file_bytes(record))
     }
 }
 
@@ -236,33 +253,6 @@ pub fn file_bytes(record: &impl Record) -> Vec<u8> {
     bytes
 }
 
-/// Write the file at `path`, or replace it, so that it survives a power cut
-/// once this returns without an error. Its folder is made durable first. The
-/// caller holds the lock for the file. A record that `read` would refuse is
-/// not written.
-pub fn write<T: Record>(path: &Path, record: &T) -> io::Result<()> {
-    record
-        .check(path)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if let Some(folder) = path.parent() {
-        fsutil::durable_dir(folder)?;
-    }
-    fsutil::write_durable(path, &file_bytes(record))
-}
-
-/// The name of a remote computer: 1 to 15 lowercase letters and digits. It
-/// has no hyphen, so an alias before its first hyphen is the computer.
-pub fn is_valid_computer(name: &str) -> bool {
-    name.len() <= 15 && !name.contains('-') && is_valid_name(name)
-}
-
-/// `alias` can name a session on `computer`.
-pub fn is_alias_on(alias: &str, computer: &str) -> bool {
-    is_valid_computer(computer)
-        && is_valid_name(alias)
-        && alias.split_once('-').is_some_and(|(c, _)| c == computer)
-}
-
 /// `Err(problem)` unless `ok`.
 fn ensure(ok: bool, problem: &str) -> std::result::Result<(), String> {
     if ok { Ok(()) } else { Err(problem.to_owned()) }
@@ -279,10 +269,15 @@ fn folder_name(path: &Path) -> &str {
 }
 
 /// The rules for a message to or from a remote session, on top of those for
-/// every message: no session IDs and no link to a parent, a short subject,
-/// and only the hops that a message without links can have.
+/// every message: an ID made for its sender, no session IDs and no link to a
+/// parent, a short subject, and only the hops that a message without links
+/// can have.
 fn check_message(msg: &Message) -> std::result::Result<(), String> {
     message::validate(&send::file_bytes(msg), &msg.to, &msg.id).map_err(|e| e.reason)?;
+    ensure(
+        id_parts(&msg.id).is_some_and(|(_, from)| from == msg.from),
+        "the message ID names another sender",
+    )?;
     ensure(
         msg.from_session_id.is_none() && msg.from_host_session_id.is_none(),
         "the message has a session ID",

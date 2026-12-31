@@ -7,9 +7,9 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::aliases::Command;
-use super::receipt::{Code, Receipt};
-use super::values::{Registration, Time, TransferId};
-use super::{Record, check_message, ensure, folder_name, is_alias_on, is_valid_computer, stem};
+use super::receipt::{Code, Outcome, Receipt};
+use super::values::{ComputerName, Registration, Time, TransferId};
+use super::{Record, check_message, ensure, folder_name, stem};
 use crate::message::{Message, MsgType};
 use crate::names::{is_valid_id, is_valid_name};
 
@@ -34,6 +34,26 @@ impl State {
     /// Nothing changes the state any more.
     pub fn is_final(self) -> bool {
         !matches!(self, State::Waiting | State::Tried | State::Unclear)
+    }
+
+    /// An entry in this state can have `code`. One that waits, is tried again
+    /// or expired can still say why it had to wait. `refused` always has a
+    /// code.
+    fn allows(self, code: Option<Code>) -> bool {
+        let Some(code) = code else {
+            return self != State::Refused;
+        };
+        let of = code.outcome();
+        match self {
+            State::Waiting | State::Tried | State::Expired => {
+                of == Some(Outcome::Later) || matches!(code, Code::NoRule | Code::Removed)
+            }
+            State::Unclear => of == Some(Outcome::Unclear),
+            State::Stored => false,
+            State::Applied => of == Some(Outcome::Applied),
+            State::Held => of == Some(Outcome::Held),
+            State::Refused => of == Some(Outcome::Refused),
+        }
     }
 }
 
@@ -79,7 +99,7 @@ pub enum Content {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub transfer_id: TransferId,
-    pub computer: String,
+    pub computer: ComputerName,
     /// The one of the alias that the entry was made for, or of the computer
     /// for `pause` and `resume`. It never changes.
     pub registration: Registration,
@@ -115,7 +135,7 @@ impl Entry {
             } => {
                 check_message(message)?;
                 ensure(
-                    is_alias_on(&message.to, &self.computer) && self.registration.is_session(),
+                    self.computer.has_alias(&message.to) && self.registration.is_session(),
                     "the recipient or the registration is not that of an alias on the computer",
                 )?;
                 let is_result = message.kind == MsgType::Result;
@@ -140,9 +160,9 @@ impl Entry {
             Content::Control { control } => {
                 ensure(is_valid_name(&control.from), "invalid from")?;
                 let target = if control.command.for_session() {
-                    is_alias_on(&control.target, &self.computer) && self.registration.is_session()
+                    self.computer.has_alias(&control.target) && self.registration.is_session()
                 } else {
-                    control.target == self.computer && !self.registration.is_session()
+                    control.target == self.computer.as_str() && !self.registration.is_session()
                 };
                 ensure(
                     target,
@@ -164,8 +184,16 @@ impl Record for Entry {
             "the file is not named after the transfer ID",
         )?;
         ensure(
-            is_valid_computer(&self.computer) && folder_name(path) == self.computer,
+            folder_name(path) == self.computer.as_str(),
             "the file is not in the folder of the computer",
+        )?;
+        ensure(
+            self.state.is_final() || path.parent().map(folder_name) != Some("sent"),
+            "the entry is not finished, but in sent/",
+        )?;
+        ensure(
+            self.state.allows(self.code),
+            "the code does not fit the state",
         )?;
         self.check_content()?;
         ensure(

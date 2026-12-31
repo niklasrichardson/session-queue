@@ -8,14 +8,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::values::{Registration, Time, TransferId};
-use super::{Record, ensure, folder_name, is_alias_on, stem};
+use super::values::{ComputerName, Registration, Time, TransferId};
+use super::{Record, ensure, folder_name, stem};
 use crate::names::is_valid_name;
 
 /// The contents of `holds/<registration>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
-    pub computer: String,
+    pub computer: ComputerName,
     /// The alias that asked.
     pub by: String,
     pub time: Time,
@@ -44,7 +44,7 @@ impl Record for Hold {
             "the file is not named after a computer's registration",
         )?;
         ensure(
-            is_alias_on(&self.by, &self.computer),
+            self.computer.has_alias(&self.by),
             "by is not an alias on the computer",
         )
     }
@@ -57,7 +57,8 @@ impl Record for Stop {
             "the file is not named after a session in the folder of a registration",
         )?;
         let computer = self.by.split('-').next().unwrap_or("");
-        ensure(is_alias_on(&self.by, computer), "by is not an alias")?;
+        let computer = ComputerName::try_from(computer.to_owned())?;
+        ensure(computer.has_alias(&self.by), "by is not an alias")?;
         ensure(
             self.reason == format!("asked by {computer}"),
             "the reason is not the fixed text",

@@ -64,13 +64,20 @@ pub fn value<T: TryFrom<String, Error = String>>(s: &str) -> T {
 }
 
 /// The alias list on `pc`. `queue-admin` may send to `mac-admin`, stop
-/// `mac-builder` and pause `mac`. The other names are not in force.
+/// `mac-builder` and pause `mac`. The other names are not in force: `lab` and
+/// its alias were removed before they were ever accepted.
 pub fn alias_list() -> AliasList {
     let alias = |name: &str, registration: Option<&str>, state| Alias {
-        computer: "mac".to_owned(),
+        computer: value("mac"),
         registration: registration.map(value),
         remote_name: name.to_owned(),
         state,
+    };
+    let computer = |registration: Option<&str>, state| Computer {
+        registration: registration.map(value),
+        state,
+        expire_hours: 24,
+        max_waiting: 200,
     };
     let from = || "queue-admin".to_owned();
     let gone = format!("{MAC}-00000000000000000000000000000001");
@@ -79,6 +86,7 @@ pub fn alias_list() -> AliasList {
         written_by: "cq-bridge 0.1.0".to_owned(),
         reserved: [
             BRIDGE_NAME,
+            "lab-admin",
             "mac-admin",
             "mac-builder",
             "mac-old",
@@ -86,16 +94,18 @@ pub fn alias_list() -> AliasList {
         ]
         .map(str::to_owned)
         .to_vec(),
-        computers: BTreeMap::from([(
-            "mac".to_owned(),
-            Computer {
-                registration: Some(value(MAC)),
-                state: InForce::Active,
-                expire_hours: 24,
-                max_waiting: 200,
-            },
-        )]),
+        computers: BTreeMap::from([
+            (value("lab"), computer(None, InForce::Removed)),
+            (value("mac"), computer(Some(MAC), InForce::Active)),
+        ]),
         aliases: BTreeMap::from([
+            (
+                "lab-admin".to_owned(),
+                Alias {
+                    computer: value("lab"),
+                    ..alias("admin", None, InForce::Removed)
+                },
+            ),
             (
                 "mac-admin".to_owned(),
                 alias("admin", Some(MAC_ADMIN), InForce::Active),
@@ -156,7 +166,7 @@ fn message(id: &str, from: &str, to: &str, kind: MsgType, subject: &str, body: &
 fn entry(id: &str, registration: &str, expires_at: &str, content: Content) -> Entry {
     Entry {
         transfer_id: value(id),
-        computer: "mac".to_owned(),
+        computer: value("mac"),
         registration: value(registration),
         content,
         state: State::Waiting,
@@ -262,7 +272,7 @@ pub enum Event {
     Created,
     /// The bridge is about to send it.
     Sending,
-    /// `expires_at` has passed.
+    /// Nothing but the clock: `expires_at` has passed when `now` is later.
     TimePassed,
     /// No outgoing rule allows it any more.
     RuleRemoved,
@@ -297,12 +307,17 @@ pub fn state_rows() -> Vec<StateRow> {
     use Event::*;
     use State::*;
 
+    // `task_out` expires a second earlier.
+    let late = value("2027-01-01T10:15:01Z");
     let mut rows = Vec::new();
     let mut row = |name, before: &Entry, event, state, code| {
-        let late = event == TimePassed;
         rows.push(StateRow {
             name,
-            now: if late { before.expires_at } else { value(SOON) },
+            now: if event == TimePassed {
+                late
+            } else {
+                value(SOON)
+            },
             before: (event != Created).then(|| before.clone()),
             event,
             state,
@@ -376,7 +391,7 @@ pub fn state_rows() -> Vec<StateRow> {
         &tried,
         Answer(other),
         Unclear,
-        None,
+        Some(Code::IdReused),
     );
 
     let unclear = in_state(task.clone(), Unclear);
@@ -417,6 +432,16 @@ pub fn state_rows() -> Vec<StateRow> {
     let stored = in_state(task, Stored);
     let event = answer(&stored, Outcome::Refused, Some(Code::NoRule));
     row("the first final state wins", &stored, event, Stored, None);
+
+    let new = task_out();
+    rows.push(StateRow {
+        name: "not expired at expires_at itself",
+        now: new.expires_at,
+        before: Some(new),
+        event: TimePassed,
+        state: Waiting,
+        code: None,
+    });
     rows
 }
 
@@ -426,7 +451,7 @@ fn received(id: &str, transfer: &str, original: &str, mut message: Message) -> R
     Received {
         message,
         remote: Remote {
-            computer: "mac".to_owned(),
+            computer: value("mac"),
             registration: value(MAC_ADMIN),
             transfer_id: value(transfer),
             from: "admin".to_owned(),
@@ -472,7 +497,6 @@ fn prepared(id: &str, digest: &str, content: incoming::Content) -> Prepared {
         queued_at: value(QUEUED),
         from: "admin".to_owned(),
         content,
-        code: None,
     }
 }
 
@@ -483,6 +507,8 @@ pub fn task_in_prepared() -> Prepared {
         to: "queue-admin".to_owned(),
         target: Target::Inbox,
         local_id: TASK_IN_ID.to_owned(),
+        reply_to_transfer: None,
+        held_code: None,
     };
     prepared(TASK_IN, TASK_IN_DIGEST, content)
 }
@@ -495,10 +521,10 @@ pub fn result_in_prepared(target: Target) -> Prepared {
         to: "queue-admin".to_owned(),
         target,
         local_id: RESULT_IN_ID.to_owned(),
+        reply_to_transfer: Some(value(TASK_OUT)),
+        held_code: (target == Target::Held).then_some(Code::SecondResult),
     };
-    let mut record = prepared(RESULT_IN, RESULT_IN_DIGEST, content);
-    record.code = (target == Target::Held).then_some(Code::SecondResult);
-    record
+    prepared(RESULT_IN, RESULT_IN_DIGEST, content)
 }
 
 /// The prepared record of `CONTROL_IN`.
@@ -511,11 +537,11 @@ pub fn control_in_prepared() -> Prepared {
 }
 
 /// The final record that follows `prepared`.
-pub fn finished(mut prepared: Prepared, outcome: Outcome, code: Option<Code>) -> Finished {
-    prepared.code = code;
+pub fn finished(prepared: Prepared, outcome: Outcome, code: Option<Code>) -> Finished {
     Finished {
         transfer: prepared,
         outcome,
+        code,
         stored_at: value("2026-12-31T10:15:02Z"),
     }
 }
@@ -626,7 +652,7 @@ impl RecoveryRow {
 
 /// The file of a transfer with `mac`, from the queue root.
 fn in_bridge(folder: Folder, id: &TransferId) -> PathBuf {
-    Bridge::of(&Root::at(PathBuf::new())).transfer(folder, "mac", id)
+    Bridge::of(&Root::at(PathBuf::new())).transfer(folder, &value("mac"), id)
 }
 
 /// `inbox/queue-admin/<id>.json`, or the same in another folder of the queue.

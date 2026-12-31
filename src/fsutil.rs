@@ -163,10 +163,11 @@ pub fn flush_found(path: &Path) -> io::Result<()> {
 /// Make a file durable that was found in its place, by writing the same
 /// content again, and return that content. The caller holds the lock under
 /// which every other program writes or removes the file. "Not found" means
-/// that there is no such file. Not for `keys/`, as for `write_durable`.
-pub fn rewrite_durable(path: &Path) -> io::Result<Vec<u8>> {
+/// that there is no such file. Not for `keys/`, as for `write_durable`. The
+/// temporary file goes in `tmp_dir`, as for `write_durable_via`.
+pub fn rewrite_durable(path: &Path, tmp_dir: &Path) -> io::Result<Vec<u8>> {
     let bytes = read_with_retry(path)?;
-    write_durable(path, &bytes)?;
+    write_durable_via(tmp_dir, path, &bytes)?;
     Ok(bytes)
 }
 
@@ -283,20 +284,30 @@ pub fn write_atomic(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> 
 /// The new file gets default access rights, not those of the old one, so
 /// this must not write a file in `keys/`.
 pub fn write_durable(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = parent(dst)?;
-    let stem = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = write_tmp(dir, &format!(".{stem}"), bytes)?;
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = write_tmp(parent(dst)?, &format!(".{name}"), bytes)?;
+    put_durable(&tmp, dst)
+}
+
+/// `write_durable` with the temporary file in `tmp_dir`, on the same volume.
+/// A crash can leave it there, so `tmp_dir` must be a folder that is swept,
+/// as for `remove_durable`.
+pub fn write_durable_via(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> {
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = write_tmp(tmp_dir, &name, bytes)?;
+    put_durable(&tmp, dst)
+}
+
+/// Move the new file `tmp` over `dst`, or delete it.
+fn put_durable(tmp: &Path, dst: &Path) -> io::Result<()> {
     let mut attempt = 0;
     loop {
-        match replace_durable(&tmp, dst) {
+        match replace_durable(tmp, dst) {
             Ok(()) => return Ok(()),
             // Without `tmp` the file is in its place and only the flush
             // failed, so another try would find nothing to move.
             Err(e) if attempt >= RETRIES || matches!(tmp.try_exists(), Ok(false)) => {
-                let _ = fs::remove_file(&tmp);
+                let _ = fs::remove_file(tmp);
                 return Err(e);
             }
             Err(_) => {
@@ -551,27 +562,13 @@ pub fn random_u16() -> u16 {
     (v ^ (v >> 16) ^ (v >> 32) ^ (v >> 48)) as u16
 }
 
-/// 128 random bits as 32 lowercase hex digits, from the same source.
-pub fn random_hex() -> String {
-    let part = |salt: u64| {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(salt);
-        h.write_u32(std::process::id());
-        if let Ok(d) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-            h.write_u128(d.as_nanos());
-        }
-        h.finish()
-    };
-    format!("{:016x}{:016x}", part(1), part(2))
-}
-
 #[cfg(test)]
 mod tests {
     use super::DurableMoveError::{NotDurable, NotMoved, Unknown};
     use super::{
         MoveError, durable_dir, entries_where, flush_found, modified, move_durable,
-        move_with_retry, random_hex, remove_durable, rewrite_durable, set_modified, try_json_stems,
-        write_atomic, write_durable, write_tmp,
+        move_with_retry, remove_durable, rewrite_durable, set_modified, try_json_stems,
+        write_atomic, write_durable, write_durable_via, write_tmp,
     };
     use crate::faults::{Disk, Step};
     use std::fs;
@@ -927,16 +924,36 @@ mod tests {
         disk.fail_flush(&m.from);
         write_durable(&m.src, b"next").unwrap_err();
         disk.fail_flush(&m.from);
-        rewrite_durable(&m.src).unwrap_err();
-        assert_eq!(rewrite_durable(&m.src).unwrap(), b"next");
+        rewrite_durable(&m.src, &m.to).unwrap_err();
+        assert_eq!(rewrite_durable(&m.src, &m.to).unwrap(), b"next");
         disk.power_cut();
         assert_eq!(fs::read_to_string(&m.src).unwrap(), "next");
 
         assert_eq!(
-            rewrite_durable(&m.dst).unwrap_err().kind(),
+            rewrite_durable(&m.dst, &m.to).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         assert!(!m.dst.exists());
+    }
+
+    /// The temporary file is only in the named folder, also after a crash
+    /// between its write and the move.
+    #[test]
+    fn a_durable_write_through_another_folder() {
+        let m = Moving::new();
+        let disk = Disk::watch();
+        write_durable_via(&m.to, &m.src, b"next").unwrap();
+        disk.power_cut();
+        assert_eq!(fs::read_to_string(&m.src).unwrap(), "next");
+        assert_eq!((entries(&m.from), entries(&m.to)), (1, 0));
+
+        disk.at(Step::Rename, &m.src, || {
+            std::panic::resume_unwind(Box::new("crash"))
+        });
+        let crash = std::panic::AssertUnwindSafe(|| write_durable_via(&m.to, &m.src, b"last"));
+        std::panic::catch_unwind(crash).unwrap_err();
+        assert_eq!(fs::read_to_string(&m.src).unwrap(), "next");
+        assert_eq!((entries(&m.from), entries(&m.to)), (1, 1));
     }
 
     #[test]
@@ -1044,12 +1061,5 @@ mod tests {
         let m = Moving::new();
         assert!(durable_dir(&m.src).is_err());
         assert!(m.still_there());
-    }
-
-    #[test]
-    fn random_hex_is_128_bits_and_not_repeated() {
-        let ids: std::collections::HashSet<String> = (0..1000).map(|_| random_hex()).collect();
-        assert_eq!(ids.len(), 1000);
-        assert!(ids.iter().all(|i| i.len() == 32));
     }
 }

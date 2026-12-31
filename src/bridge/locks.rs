@@ -2,14 +2,29 @@
 //!
 //! 1. The rules lock in the settings folder. Only `cq-bridge` uses it.
 //! 2. The claim lock of a local session, when `cq done` needs it.
-//! 3. The computer lock, for every file of one remote computer.
+//! 3. The computer lock, for every lookup and change in the files of one
+//!    remote computer, by both programs, with the exceptions below.
 //! 4. The lock of the alias list.
+//!
+//! These need no computer lock:
+//!
+//! - `cq wake`, which only removes a stop flag.
+//! - Reading `receipts/` to see whose record it is. A record is replaced in
+//!   one step, and its registration never changes.
+//! - Reading `prepared/` of other computers in the lookup of a transfer. Only
+//!   the bridge writes there, always under the rules lock too, and the lookup
+//!   holds that lock.
+//! - Pruning `receipts/`, with `replay.json`, which uses the rules lock.
 //!
 //! Two programs that take them in another order can wait for each other for
 //! ever. That would show only now and then, so each lock remembers its place:
 //! taking one that does not come after all that this thread holds fails at
 //! once, also when nobody else holds it. That includes a second lock of the
 //! same kind. No lock may be held while waiting for the network or the owner.
+//!
+//! `cq claim`, `cq done` and `cq requeue` still take the claim lock
+//! themselves, so this check does not see it. Slice 4 of issue #157, the
+//! first that takes a computer lock under it, must move them to `claim`.
 
 use std::cell::RefCell;
 use std::fs::{File, TryLockError};
@@ -17,8 +32,10 @@ use std::marker::PhantomData;
 use std::path::Path;
 
 use super::Bridge;
+use super::values::ComputerName;
 use crate::error::{CqError, Result};
 use crate::fsutil;
+use crate::names::check_name;
 use crate::root::Root;
 
 /// The place in the order.
@@ -59,12 +76,14 @@ pub fn rules(path: &Path) -> Result<Lock> {
 
 /// The claim lock of the local session `name`, the one of `cq claim`.
 pub fn claim(root: &Root, name: &str) -> Result<Lock> {
+    check_name("session name", name)?;
     take(Kind::Claim, &root.claim_lock(name))
 }
 
 /// The lock for the outbox, sent, staging, prepared, receipt, held, hold and
-/// stop files of `computer`. `locks/` must exist.
-pub fn computer(bridge: &Bridge, computer: &str) -> Result<Lock> {
+/// stop files of `computer`, but for the exceptions above. `locks/` must
+/// exist.
+pub fn computer(bridge: &Bridge, computer: &ComputerName) -> Result<Lock> {
     take(Kind::Computer, &bridge.computer_lock(computer))
 }
 
@@ -114,6 +133,7 @@ mod tests {
     use std::time::Duration;
 
     use super::super::Folder;
+    use super::super::fixtures::value;
     use super::*;
 
     struct Fx {
@@ -142,7 +162,7 @@ mod tests {
             match kind {
                 Kind::Rules => rules(&self.rules),
                 Kind::Claim => claim(&self.root, "a"),
-                Kind::Computer => computer(&self.bridge, "mac"),
+                Kind::Computer => computer(&self.bridge, &value("mac")),
                 Kind::Aliases => aliases(&self.bridge),
             }
         }
@@ -184,9 +204,17 @@ mod tests {
     #[test]
     fn only_one_computer_is_locked_at_a_time() {
         let fx = fx();
-        let _mac = computer(&fx.bridge, "mac").unwrap();
-        let e = computer(&fx.bridge, "pc").unwrap_err();
+        let _mac = computer(&fx.bridge, &value("mac")).unwrap();
+        let e = computer(&fx.bridge, &value("pc")).unwrap_err();
         assert!(e.message.contains("Computer lock"), "{e}");
+    }
+
+    #[test]
+    fn a_claim_lock_needs_a_valid_name() {
+        let fx = fx();
+        let e = claim(&fx.root, "../bridge/x").unwrap_err();
+        assert_eq!(e.code, crate::error::exit::REFUSED);
+        drop(fx.take(Kind::Claim).unwrap());
     }
 
     #[test]
@@ -202,13 +230,13 @@ mod tests {
     #[test]
     fn a_lock_keeps_others_out_until_it_is_dropped() {
         let fx = fx();
-        let mac = computer(&fx.bridge, "mac").unwrap();
+        let mac = computer(&fx.bridge, &value("mac")).unwrap();
         let (tx, rx) = mpsc::channel();
         let bridge = fx.bridge.clone();
         let other = std::thread::spawn(move || {
-            drop(computer(&bridge, "pc").unwrap());
+            drop(computer(&bridge, &value("pc")).unwrap());
             tx.send("pc").unwrap();
-            drop(computer(&bridge, "mac").unwrap());
+            drop(computer(&bridge, &value("mac")).unwrap());
             tx.send("mac").unwrap();
         });
         let wait = Duration::from_secs(10);
@@ -231,7 +259,7 @@ mod tests {
     #[test]
     fn a_second_bridge_finds_the_lock_taken() {
         let fx = fx();
-        let _computer = computer(&fx.bridge, "mac").unwrap();
+        let _computer = computer(&fx.bridge, &value("mac")).unwrap();
         let first = bridge(&fx.bridge).unwrap();
         assert!(first.is_some());
         assert!(bridge(&fx.bridge).unwrap().is_none());

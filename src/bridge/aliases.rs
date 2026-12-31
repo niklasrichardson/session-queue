@@ -4,12 +4,15 @@
 //! not for trust: the bridge checks each message again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::values::Registration;
-use super::{Bridge, ReadError, Record, ensure, is_alias_on, is_valid_computer, parse, read_bytes};
+use super::values::{ComputerName, Registration};
+use super::{Bridge, ReadError, Record, ensure, parse, read_bytes};
 use crate::message::MsgType;
 use crate::names::is_valid_name;
 
@@ -30,8 +33,8 @@ pub enum State {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Computer {
-    /// None while `Prepared`; the last one when `Removed`. The same for an
-    /// alias.
+    /// None while `Prepared`. The last one when `Removed`, if it was ever
+    /// accepted. The same for an alias.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<Registration>,
     pub state: State,
@@ -43,7 +46,7 @@ pub struct Computer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Alias {
-    pub computer: String,
+    pub computer: ComputerName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration: Option<Registration>,
     /// The session's name on its own computer.
@@ -90,11 +93,58 @@ pub struct AliasList {
     pub written_by: String,
     /// Every alias in any state, and `cq-bridge`.
     pub reserved: Vec<String>,
-    pub computers: BTreeMap<String, Computer>,
+    #[serde(deserialize_with = "no_repeats")]
+    pub computers: BTreeMap<ComputerName, Computer>,
+    #[serde(deserialize_with = "no_repeats")]
     pub aliases: BTreeMap<String, Alias>,
     /// Only what is in force, as for `outgoing_control`.
     pub outgoing: Vec<MessageRule>,
     pub outgoing_control: Vec<ControlRule>,
+}
+
+/// A map in which no key is twice. The usual one keeps the last value.
+fn no_repeats<'de, D, K, V>(from: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord + fmt::Debug,
+    V: Deserialize<'de>,
+{
+    struct Map<K, V>(PhantomData<(K, V)>);
+
+    impl<'de, K, V> Visitor<'de> for Map<K, V>
+    where
+        K: Deserialize<'de> + Ord + fmt::Debug,
+        V: Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = from.next_entry::<K, V>()? {
+                if map.contains_key(&key) {
+                    return Err(Error::custom(format!("{key:?} is there twice")));
+                }
+                map.insert(key, value);
+            }
+            Ok(map)
+        }
+    }
+
+    from.deserialize_map(Map(PhantomData))
+}
+
+/// `registration` can go with `state`. A removed one that was never accepted
+/// has none.
+fn fits(registration: Option<&Registration>, state: State) -> bool {
+    match state {
+        State::Active => registration.is_some(),
+        State::Prepared => registration.is_none(),
+        State::Removed => true,
+    }
 }
 
 /// The part that every format has, so that any version can name the format
@@ -129,11 +179,9 @@ impl AliasList {
         parse(&bytes, &path).map_err(damaged)
     }
 
-    fn check_computer(&self, name: &str) -> Result<(), String> {
-        let c = &self.computers[name];
-        ensure(is_valid_computer(name), "not a valid computer name")?;
+    fn check_computer(&self, c: &Computer) -> Result<(), String> {
         ensure(
-            c.registration.is_none() == (c.state == State::Prepared)
+            fits(c.registration.as_ref(), c.state)
                 && c.registration.as_ref().is_none_or(|r| !r.is_session()),
             "the registration does not fit",
         )?;
@@ -150,13 +198,13 @@ impl AliasList {
     fn check_alias(&self, name: &str) -> Result<(), String> {
         let a = &self.aliases[name];
         ensure(
-            is_alias_on(name, &a.computer) && name != BRIDGE_NAME,
+            a.computer.has_alias(name) && name != BRIDGE_NAME,
             "not a valid alias on its computer",
         )?;
         ensure(is_valid_name(&a.remote_name), "invalid remote_name")?;
         ensure(self.reserved.iter().any(|r| r == name), "is not reserved")?;
         ensure(
-            a.registration.is_none() == (a.state == State::Prepared)
+            fits(a.registration.as_ref(), a.state)
                 && a.registration.as_ref().is_none_or(|r| r.is_session()),
             "the registration does not fit",
         )?;
@@ -193,8 +241,8 @@ impl AliasList {
                 self.is_active(&rule.target)
             } else {
                 self.computers
-                    .get(&rule.target)
-                    .is_some_and(|c| c.state == State::Active)
+                    .iter()
+                    .any(|(name, c)| name.as_str() == rule.target && c.state == State::Active)
             };
             ensure(
                 local(&rule.from) && target,
@@ -216,13 +264,20 @@ impl Record for AliasList {
                 && self.reserved.iter().any(|r| r == BRIDGE_NAME),
             "reserved has an invalid name, or not cq-bridge",
         )?;
-        for name in self.computers.keys() {
-            self.check_computer(name)
-                .map_err(|e| format!("computer {name:?}: {e}"))?;
+        for (name, computer) in &self.computers {
+            self.check_computer(computer)
+                .map_err(|e| format!("computer \"{name}\": {e}"))?;
         }
         for name in self.aliases.keys() {
             self.check_alias(name)
                 .map_err(|e| format!("alias {name:?}: {e}"))?;
+        }
+        // Each is that of one stay, also after it ended.
+        let computers = self.computers.values().map(|c| &c.registration);
+        let aliases = self.aliases.values().map(|a| &a.registration);
+        let mut seen = BTreeSet::new();
+        for registration in computers.chain(aliases).flatten() {
+            ensure(seen.insert(registration), "a registration is there twice")?;
         }
         self.check_rules()
     }
