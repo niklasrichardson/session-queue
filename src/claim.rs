@@ -6,6 +6,7 @@ use std::time::SystemTime;
 use serde_json::json;
 
 use crate::bridge::incoming::Origin;
+use crate::bridge::locks;
 use crate::bridge::names::{Aliases, check_owned};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
@@ -26,12 +27,7 @@ pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
     // either moves it, then both report success for the same destination.
     // Serialise the claim transaction per recipient; never remove this lock
     // file while another process could hold an open handle to it.
-    let claim_lock_path = root.claim_lock(name);
-    let claim_lock =
-        fsutil::open_lock_file(&claim_lock_path).map_err(|e| CqError::io("open claim lock", e))?;
-    claim_lock
-        .lock()
-        .map_err(|e| CqError::io("lock claim transaction", e))?;
+    let _claim_lock = locks::claim(root, name)?;
 
     let src = message_file(&root.inbox(name), id);
     let dst = message_file(&root.processing(name), id);

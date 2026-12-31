@@ -5,6 +5,7 @@
 use std::fs;
 use std::io;
 
+use crate::bridge::locks;
 use crate::bridge::names::check_owned;
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
@@ -22,12 +23,7 @@ pub fn requeue(root: &Root, name: &str, id: &str) -> Result<Option<String>> {
     // Hold the recipient's claim lock, as `cq claim` does, until the reason
     // file is gone. Otherwise a fast claim and reject of the requeued
     // message could write a new reason file that this one then removes.
-    let claim_lock_path = root.claim_lock(name);
-    let claim_lock =
-        fsutil::open_lock_file(&claim_lock_path).map_err(|e| CqError::io("open claim lock", e))?;
-    claim_lock
-        .lock()
-        .map_err(|e| CqError::io("lock claim transaction", e))?;
+    let _claim_lock = locks::claim(root, name)?;
 
     let dir = root.rejected(name);
     let src = message_file(&dir, id);

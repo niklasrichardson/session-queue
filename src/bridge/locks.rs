@@ -23,10 +23,6 @@
 //! taking one that does not come after all that this thread holds fails at
 //! once, also when nobody else holds it. That includes a second lock of the
 //! same kind. No lock may be held while waiting for the network or the owner.
-//!
-//! `cq claim`, `cq done` and `cq requeue` still take the claim lock
-//! themselves, so this check does not see it. Slice 4 of issue #157, the
-//! first that takes a computer lock under it, must move them to `claim`.
 
 use std::cell::RefCell;
 use std::fs::{File, TryLockError};

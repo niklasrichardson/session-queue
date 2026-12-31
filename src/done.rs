@@ -14,6 +14,7 @@ use serde_json::json;
 
 use crate::bridge::aliases::State;
 use crate::bridge::incoming::Origin;
+use crate::bridge::locks;
 use crate::bridge::names::{Aliases, check_owned};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
@@ -199,12 +200,7 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     // and the reply. On Windows two renames of one file can both report
     // success, so two `cq done` runs for one message could both send a
     // reply. The lock is released when `done` returns.
-    let claim_lock_path = root.claim_lock(name);
-    let claim_lock =
-        fsutil::open_lock_file(&claim_lock_path).map_err(|e| CqError::io("open claim lock", e))?;
-    claim_lock
-        .lock()
-        .map_err(|e| CqError::io("lock claim transaction", e))?;
+    let _claim_lock = locks::claim(root, name)?;
     let src = message_file(&root.processing(name), id);
     if !src.is_file() {
         return Err(CqError::new(
