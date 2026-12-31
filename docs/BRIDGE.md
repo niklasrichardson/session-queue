@@ -507,7 +507,7 @@ The present functions in `src/fsutil.rs` cover most steps:
 
 **Finding it in place is not enough.** A repeat can find the work done by a run whose flush failed. So before a program relies on a state that it finds for one of these three things, it makes that state durable:
 
-- **A file in the settings folder or in `bridge/`:** write the same content again with `write_durable`, under its lock.
+- **A file in the settings folder or in `bridge/`:** write the same content again with `write_durable`, under its lock. Not a stop flag: `cq wake` removes it without that lock, and a rewrite could bring back a flag that `cq wake` has just removed. Open the existing file, flush it and its folder, and never create it at this step. If it is gone, somebody has ended that stop.
 - **A message in `inbox/` or another local message folder:** flush the file and its folder. Never write it again, because a session may be moving it. On Windows this is `FlushFileBuffers` on the file. Its documentation does not say that this covers an earlier move. So on Windows one gap stays: if the move fails with an error although the file is in its place, and the power is cut soon after the retry, a message that was reported as `stored` can be lost.
 - **A deletion of a hold or a stop flag,** by the bridge or by `cq remote lift`: `move_durable` into `bridge/tmp/`, then delete it there. If the file is gone already, flush the folder that it was in. Windows has no documented way to do that. So there, a hold or flag whose deletion failed once can come back after a power cut. That is the safe side: the queue stays paused or the session asleep, and `cq` shows it.
 
@@ -1316,7 +1316,7 @@ Control is a frame type of its own. Message text can never become a control comm
 1. Live check, recovery and lookup, as in steps 1 to 3 of [8.1](#81-steps-for-a-message).
 2. `queued_at`: at most 1 hour old and 1 hour in the future, else `refused`, `time`. The control rule in force for this `from`, `command` and target. The limits. `PAUSE` and holds are **not** checked.
 3. Write the record to `prepared/`, durably.
-4. Carry out the command. Its file change is durable before step 5, also for `already` ([3.5](#35-writing-safely)): a hold or flag that exists is written again as it is, and for one that is gone the folder is flushed.
+4. Carry out the command. Its file change is durable before step 5, also for `already` ([3.5](#35-writing-safely)): a hold that exists is written again as it is, a stop flag that exists is only flushed, and for one that is gone the folder is flushed. If the flag is gone when `stop` opens it to flush it, a local `cq wake` came in between. That counts as the later decision: the flag is not made again, and the answer is still `applied`, `already`.
 5. Write the final record `applied`, durably, delete the prepared one, and send the receipt.
 
 A crash or a failure from step 3 on closes the connection without an answer. If the final record is not there, recovery gives `unclear`, and the command is **not** repeated: in the meantime the owner may have lifted the hold. The asking session sees `unclear` and can ask again, with a new transfer ID. The same record makes an old command harmless, also after a restart (R10).
@@ -1711,7 +1711,9 @@ More tests that this page needs:
 | `stop` and `wake` next to a local `cq sleep`, in every order; no `wake` sends a message or clears another flag | 10.7, 11.4 | U, P |
 | A removal that cannot be saved; then the old text comes back; then a restart | 2.5 | U, P |
 | A folder flush that fails after the rename, in `accept`, `send`, `done` and each receiver step | 3.5, 10.2, 10.3 | U with a failing flush |
-| The flush of `tried` fails, in the first attempt and in a retry; then a power cut and a restart after the expiry: no frame was sent, and "not delivered" is true | 3.5, 7.3 | U with the power-cut layer |
+| The flush of `tried` fails, in the first attempt and in a retry; then a power cut and a restart after the expiry: the failed attempt sent no frame. If no earlier attempt sent one, "not delivered" is true | 3.5, 7.3 | U with the power-cut layer |
+| The first attempt was sent and its receipt was lost; the flush of `tried` fails in the retry; then a restart after the expiry: `unclear`, never "not delivered" | 3.5, 7.3 | U with the power-cut layer |
+| A second `stop` is paused after it has found the flag, `cq wake` runs, then the `stop` goes on: the flag is not back | 3.5, 11.2 | U |
 | An alias that is given to another session between the first check and the lock, in `send`, `send --reply-to`, `done` and `ask`: nothing is queued, and no entry has the new registration | 7.1, 10.2, 10.3, 11.1 | U |
 | `settle` with a crash or a failed flush, then a different result, then `settle` again: the note of the different result stays, and a third result is held. Also for a result with the target `held` | 9.2, 10.6 | U with the power-cut layer |
 | Every row of the table of durable steps: the flush fails, the step runs again and finds the state in place, then a power cut | 3.5 | U with the power-cut layer |
