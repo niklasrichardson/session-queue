@@ -45,11 +45,14 @@ Exit codes:
       computer, missing parent, a reply to a result or info, watcher running,
       sleeping another name without being a coordinator, an agy broker job
       record that needs review or is torn, a name reserved for the bridge, a
-      format of the bridge files that this cq does not support). remote lift:
-      also with no terminal, a wrong answer, or a hold that changed
+      format of the bridge files that this cq does not support). For a remote
+      session or computer: not registered, no rule, or a full outbox.
+      remote lift, settle and clean: also with no terminal, a wrong answer,
+      or something that changed; clean: also an active computer while a
+      bridge runs
   6   done: the message is not claimed by this session; requeue: the
-      message is not in this session's rejected/. remote: no such computer
-      or transfer
+      message is not in this session's rejected/. remote: no such computer,
+      session or transfer
   7   watch: the name is asleep; do not re-arm. status: the name is asleep
   8   watch --to-inbox: the session's inbox cannot be reached (session gone).
       watch --to-agy-session: the session has gone, agentapi failed, or no
@@ -154,7 +157,13 @@ fn send_help() -> String {
   PAUSE            while CQ_ROOT/PAUSE exists, every send is refused
   hold             while a remote computer pauses the queue, every send is refused
 The per-hour counts cover the recipient's inbox, .processing/, done/,
-rejected/ and dlq/, by the time stamp and sender in each file name.
+rejected/ and dlq/, by the time stamp and sender in each file name. For a
+session on another computer they cover its messages in the outbox and sent/.
+
+A message to such a session needs a rule that cq-bridge accepted, no --parent,
+a subject of at most 1024 bytes, and room in the outbox (8 MiB, and the most
+messages that the owner allows). It is queued for cq-bridge and not delivered
+yet: cq list --as NAME --outgoing shows what became of it.
 
 {}",
         exit_help()
@@ -373,6 +382,9 @@ enum Cmd {
     /// --reply ({"reply": "..."}, sent to a task's sender) or --reject
     /// ({"reason": "..."}). With neither, it reads no input, sends nothing,
     /// and refuses (exit 64, nothing moved) if input is waiting on stdin.
+    ///
+    /// The answer to a session on another computer is queued for cq-bridge.
+    /// If it cannot be sent, done exits 5 and the message stays claimed.
     #[command(after_help = exit_help())]
     Done {
         /// Your session name.
@@ -524,8 +536,10 @@ enum Cmd {
     },
 
     /// Show what the queue holds of remote computers, which cq-bridge
-    /// connects, ask one of them to pause or to stop a session, and end a
-    /// pause that one of them set. Works without cq-bridge.
+    /// connects, and ask one of them to pause or to stop a session. For the
+    /// owner: end a pause that one of them set, close a transfer whose
+    /// outcome nobody knows, and remove what is left of a computer. Works
+    /// without cq-bridge.
     #[command(after_help = exit_help())]
     Remote {
         #[command(subcommand)]

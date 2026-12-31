@@ -19,12 +19,14 @@ pub mod exit {
     /// recipient or sender limit, `PAUSE`, a hold of a remote computer,
     /// missing parent, watcher already running, sleeping another name without
     /// being a coordinator, a name reserved for the bridge, bridge files in
-    /// another format). `cq remote lift`: also without a terminal, for a
-    /// wrong answer, or when a hold changed meanwhile.
+    /// another format, a remote session that is not registered or has no
+    /// rule, a full outbox). `cq remote lift`, `settle` and `clean`: also
+    /// without a terminal, for a wrong answer, or when something changed
+    /// meanwhile. `clean`: also for an active computer while a bridge runs.
     pub const REFUSED: i32 = 5;
     /// `cq done`: the message is not claimed by this session. `cq requeue`:
     /// the message is not in this session's `rejected/`. `cq remote`: the
-    /// computer or the transfer is not known.
+    /// computer, the session or the transfer is not known.
     pub const NOT_FOUND: i32 = 6;
     /// `cq watch`: the name is asleep (see `sleep`). The session
     /// does not re-arm. `cq status`: the name is asleep.
