@@ -8,6 +8,7 @@
 compile_error!("the feature `faults` is only for tests: it must not be in a release build");
 
 pub mod agy;
+pub mod bridge;
 pub mod broker;
 pub mod check;
 pub mod claim;

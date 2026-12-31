@@ -1,0 +1,241 @@
+//! The locks around the files in `bridge/`, always taken in this order:
+//!
+//! 1. The rules lock in the settings folder. Only `cq-bridge` uses it.
+//! 2. The claim lock of a local session, when `cq done` needs it.
+//! 3. The computer lock, for every file of one remote computer.
+//! 4. The lock of the alias list.
+//!
+//! Two programs that take them in another order can wait for each other for
+//! ever. That would show only now and then, so each lock remembers its place:
+//! taking one that does not come after all that this thread holds fails at
+//! once, also when nobody else holds it. That includes a second lock of the
+//! same kind. No lock may be held while waiting for the network or the owner.
+
+use std::cell::RefCell;
+use std::fs::{File, TryLockError};
+use std::marker::PhantomData;
+use std::path::Path;
+
+use super::Bridge;
+use crate::error::{CqError, Result};
+use crate::fsutil;
+use crate::root::Root;
+
+/// The place in the order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Rules,
+    Claim,
+    Computer,
+    Aliases,
+}
+
+thread_local! {
+    /// What this thread holds, in the order it was taken.
+    static HELD: RefCell<Vec<Kind>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A held lock, until it is dropped.
+#[derive(Debug)]
+#[must_use = "the lock is released when this is dropped"]
+pub struct Lock {
+    kind: Kind,
+    _file: File,
+    /// Stays on its thread, because `HELD` is per thread.
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // The latest is not always the first to go. No kind is in twice.
+        HELD.with_borrow_mut(|held| held.retain(|k| *k != self.kind));
+    }
+}
+
+/// The rules lock, `state/bridge/rules.lock` in the settings folder.
+pub fn rules(path: &Path) -> Result<Lock> {
+    take(Kind::Rules, path)
+}
+
+/// The claim lock of the local session `name`, the one of `cq claim`.
+pub fn claim(root: &Root, name: &str) -> Result<Lock> {
+    take(Kind::Claim, &root.claim_lock(name))
+}
+
+/// The lock for the outbox, sent, staging, prepared, receipt, held, hold and
+/// stop files of `computer`. `locks/` must exist.
+pub fn computer(bridge: &Bridge, computer: &str) -> Result<Lock> {
+    take(Kind::Computer, &bridge.computer_lock(computer))
+}
+
+/// The lock for replacing the alias list, from reading the old one on.
+pub fn aliases(bridge: &Bridge) -> Result<Lock> {
+    take(Kind::Aliases, &bridge.remotes_lock())
+}
+
+fn take(kind: Kind, path: &Path) -> Result<Lock> {
+    if let Some(held) = HELD.with_borrow(|held| held.iter().copied().find(|h| *h >= kind)) {
+        return Err(CqError::error(format!(
+            "bug: the {kind:?} lock was asked for while the {held:?} lock is held"
+        )));
+    }
+    let file = open(path)?;
+    file.lock()
+        .map_err(|e| CqError::io(format!("lock {}", path.display()), e))?;
+    HELD.with_borrow_mut(|held| held.push(kind));
+    Ok(Lock {
+        kind,
+        _file: file,
+        _thread: PhantomData,
+    })
+}
+
+/// The lock that a running `cq-bridge` holds for its whole life, or `None`
+/// when another process has it. It is outside the order, because nobody waits
+/// for it.
+pub fn bridge(bridge: &Bridge) -> Result<Option<File>> {
+    let path = bridge.bridge_lock();
+    let file = open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(CqError::io(format!("lock {}", path.display()), e)),
+    }
+}
+
+fn open(path: &Path) -> Result<File> {
+    fsutil::open_lock_file(path).map_err(|e| CqError::io(format!("open {}", path.display()), e))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::super::Folder;
+    use super::*;
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        root: Root,
+        bridge: Bridge,
+        rules: PathBuf,
+    }
+
+    fn fx() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let bridge = Bridge::of(&root);
+        bridge.make_durable(&[Folder::Locks]).unwrap();
+        Fx {
+            rules: dir.path().join("rules.lock"),
+            _dir: dir,
+            root,
+            bridge,
+        }
+    }
+
+    impl Fx {
+        fn take(&self, kind: Kind) -> Result<Lock> {
+            match kind {
+                Kind::Rules => rules(&self.rules),
+                Kind::Claim => claim(&self.root, "a"),
+                Kind::Computer => computer(&self.bridge, "mac"),
+                Kind::Aliases => aliases(&self.bridge),
+            }
+        }
+    }
+
+    const ALL: [Kind; 4] = [Kind::Rules, Kind::Claim, Kind::Computer, Kind::Aliases];
+
+    /// Every pair: only a later kind can be taken, and at once.
+    #[test]
+    fn locks_are_taken_in_one_order_only() {
+        let fx = fx();
+        for first in ALL {
+            for second in ALL {
+                let held = fx.take(first).unwrap();
+                assert_eq!(
+                    fx.take(second).is_ok(),
+                    first < second,
+                    "{first:?} then {second:?}"
+                );
+                drop(held);
+            }
+        }
+    }
+
+    #[test]
+    fn all_four_can_be_held_and_a_released_one_taken_again() {
+        let fx = fx();
+        let mut held: Vec<Lock> = ALL.iter().map(|k| fx.take(*k).unwrap()).collect();
+        // Released out of turn: the later ones still count.
+        drop(held.remove(0));
+        assert!(fx.take(Kind::Rules).is_err());
+        held.clear();
+        for kind in ALL {
+            drop(fx.take(kind).unwrap());
+        }
+    }
+
+    /// Two computers at once could wait for each other.
+    #[test]
+    fn only_one_computer_is_locked_at_a_time() {
+        let fx = fx();
+        let _mac = computer(&fx.bridge, "mac").unwrap();
+        let e = computer(&fx.bridge, "pc").unwrap_err();
+        assert!(e.message.contains("Computer lock"), "{e}");
+    }
+
+    #[test]
+    fn a_failed_lock_is_not_counted_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Bridge::of(&Root::at(dir.path().join("missing")));
+        assert!(aliases(&bridge).is_err());
+        drop(fx().take(Kind::Rules).unwrap());
+    }
+
+    /// Another thread, as another program would, waits for the same computer
+    /// and not for another one. The order is that of each thread alone.
+    #[test]
+    fn a_lock_keeps_others_out_until_it_is_dropped() {
+        let fx = fx();
+        let mac = computer(&fx.bridge, "mac").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let bridge = fx.bridge.clone();
+        let other = std::thread::spawn(move || {
+            drop(computer(&bridge, "pc").unwrap());
+            tx.send("pc").unwrap();
+            drop(computer(&bridge, "mac").unwrap());
+            tx.send("mac").unwrap();
+        });
+        let wait = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "pc");
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(mac);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), "mac");
+        other.join().unwrap();
+    }
+
+    /// The claim lock is the file that `cq claim` and `cq done` lock today.
+    #[test]
+    fn the_claim_lock_is_that_of_cq_claim() {
+        let fx = fx();
+        let _held = claim(&fx.root, "a").unwrap();
+        let file = fsutil::open_lock_file(&fx.root.claim_lock("a")).unwrap();
+        assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+    }
+
+    #[test]
+    fn a_second_bridge_finds_the_lock_taken() {
+        let fx = fx();
+        let _computer = computer(&fx.bridge, "mac").unwrap();
+        let first = bridge(&fx.bridge).unwrap();
+        assert!(first.is_some());
+        assert!(bridge(&fx.bridge).unwrap().is_none());
+        drop(first);
+        assert!(bridge(&fx.bridge).unwrap().is_some());
+    }
+}

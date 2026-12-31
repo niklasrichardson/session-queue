@@ -1,0 +1,640 @@
+use std::collections::BTreeSet;
+use std::fmt::Debug;
+use std::fs;
+
+use serde_json::json;
+
+use super::aliases::{AliasError, AliasList, Command};
+use super::fixtures::*;
+use super::flags::{Hold, Stop};
+use super::incoming::{Finished, Prepared, Received, Replay, Target};
+use super::outgoing::{Content, Entry, State};
+use super::receipt::{Code, Outcome, Receipt, check_code};
+use super::*;
+use crate::faults::Disk;
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    root: Root,
+    bridge: Bridge,
+}
+
+/// A queue with a new `bridge/`.
+fn fx() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path().to_owned());
+    root.init().unwrap();
+    let bridge = Bridge::of(&root);
+    bridge.make_durable(&Folder::ALL).unwrap();
+    Fx {
+        _dir: dir,
+        root,
+        bridge,
+    }
+}
+
+fn hold() -> Hold {
+    Hold {
+        computer: "mac".to_owned(),
+        by: "mac-admin".to_owned(),
+        time: value(QUEUED),
+        transfer_id: value(CONTROL_IN),
+    }
+}
+
+fn stop() -> Stop {
+    Stop {
+        by: "mac-admin".to_owned(),
+        time: value(QUEUED),
+        transfer_id: value(CONTROL_IN),
+        reason: "asked by mac".to_owned(),
+    }
+}
+
+/// `read` gives back what `write` wrote. A file with an unknown field, with
+/// a `null` that the format does not write, with a field less or cut short
+/// is damaged, and so is each of `bad`: a JSON pointer and what to put there.
+fn check_format<T: Record + PartialEq + Debug>(path: &Path, good: &T, bad: &[(&str, Value)]) {
+    write(path, good).unwrap();
+    assert_eq!(&read::<T>(path).unwrap(), good);
+    let written = fs::read(path).unwrap();
+    assert!(written.ends_with(b"}\n"));
+    let whole: Value = serde_json::from_slice(&written).unwrap();
+
+    let refuse = |bytes: &[u8], what: &str| {
+        fs::write(path, bytes).unwrap();
+        match read::<T>(path) {
+            Err(ReadError::Damaged(_)) => {}
+            other => panic!("{what}: {other:?}"),
+        }
+    };
+    refuse(&written[..written.len() / 2], "cut short");
+    refuse(b"", "empty");
+    refuse(b"[]", "not an object");
+    for unknown in [json!(1), Value::Null] {
+        let mut v = whole.clone();
+        v["new_field"] = unknown;
+        refuse(v.to_string().as_bytes(), "an unknown field");
+    }
+    // The checks need every field that is there, but for these two.
+    let optional = |k: &&String| ["receipt", "result"].contains(&k.as_str());
+    for key in whole.as_object().unwrap().keys().filter(|k| !optional(k)) {
+        let mut v = whole.clone();
+        v.as_object_mut().unwrap().remove(key);
+        refuse(v.to_string().as_bytes(), key);
+    }
+    for (pointer, value) in bad {
+        let mut v = whole.clone();
+        match v.pointer_mut(pointer) {
+            Some(field) => *field = value.clone(),
+            None => {
+                let (object, key) = pointer.rsplit_once('/').unwrap();
+                v.pointer_mut(object).unwrap()[key] = value.clone();
+            }
+        }
+        refuse(v.to_string().as_bytes(), &format!("{pointer} {value}"));
+    }
+
+    fs::remove_file(path).unwrap();
+    assert!(matches!(read::<T>(path), Err(ReadError::Missing)));
+}
+
+/// Neither the paths nor a failed read make a folder.
+#[test]
+fn a_queue_without_the_bridge_gets_no_bridge_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path().to_owned());
+    root.init().unwrap();
+    let bridge = Bridge::of(&root);
+    assert!(matches!(
+        AliasList::read(&bridge),
+        Err(AliasError::File(ReadError::Missing))
+    ));
+    assert!(locks::aliases(&bridge).is_err());
+    assert!(!bridge.dir().exists());
+}
+
+#[test]
+fn the_start_makes_the_named_folders_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Bridge::of(&Root::at(dir.path().to_owned()));
+    let disk = Disk::watch();
+    bridge.make_durable(&[Folder::Holds]).unwrap();
+    let path = bridge.hold(&mac());
+    write(&path, &hold()).unwrap();
+    disk.power_cut();
+    assert_eq!(read::<Hold>(&path).unwrap(), hold());
+    assert!(!bridge.folder(Folder::Outbox).exists());
+}
+
+/// Made by a program that ended before the flush: the next start repeats it,
+/// for `bridge/` as well, and fails when it cannot.
+#[test]
+fn the_start_makes_folders_durable_that_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Bridge::of(&Root::at(dir.path().to_owned()));
+    let disk = Disk::watch();
+    for parent in [dir.path(), bridge.dir()] {
+        disk.fail_flush(parent);
+        let e = bridge.make_durable(&Folder::ALL).unwrap_err();
+        assert_eq!(e.code, crate::error::exit::ERROR, "{e}");
+    }
+    bridge.make_durable(&Folder::ALL).unwrap();
+    write(&bridge.hold(&mac()), &hold()).unwrap();
+    disk.power_cut();
+    // On Windows only a file that is moved in keeps a new folder. The next
+    // start makes the others again.
+    for folder in Folder::ALL {
+        let kept = folder == Folder::Holds || !cfg!(windows);
+        assert_eq!(bridge.folder(folder).is_dir(), kept, "{folder:?}");
+    }
+}
+
+/// A folder per computer is made when the first file goes in, and is made
+/// durable each time.
+#[test]
+fn a_record_is_durable_with_its_folder() {
+    let fx = fx();
+    let entry = task_out();
+    let path = fx
+        .bridge
+        .transfer(Folder::Outbox, "mac", &entry.transfer_id);
+    let disk = Disk::watch();
+    disk.fail_flush(&fx.bridge.folder(Folder::Outbox));
+    write(&path, &entry).unwrap_err();
+    assert!(!path.exists());
+    write(&path, &entry).unwrap();
+    disk.power_cut();
+    assert_eq!(read::<Entry>(&path).unwrap(), entry);
+}
+
+/// The file stays as it was, and no temporary file is left.
+#[test]
+fn a_record_that_is_not_valid_is_not_written() {
+    let fx = fx();
+    let mut entry = task_out();
+    let path = fx
+        .bridge
+        .transfer(Folder::Outbox, "mac", &entry.transfer_id);
+    write(&path, &entry).unwrap();
+    entry.state = State::Stored;
+    let e = write(&path, &entry).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(read::<Entry>(&path).unwrap(), task_out());
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_not_called_damaged() {
+    let fx = fx();
+    let folder = fx.bridge.folder(Folder::Holds);
+    assert!(matches!(read::<Hold>(&folder), Err(ReadError::Failed(_))));
+}
+
+#[test]
+fn computer_names_and_aliases() {
+    for good in ["m", "mac", "pc2", "0123456789abcde"] {
+        assert!(is_valid_computer(good), "{good}");
+    }
+    for bad in ["", "Mac", "my-mac", "mac_1", "0123456789abcdef", "../x"] {
+        assert!(!is_valid_computer(bad), "{bad}");
+    }
+    assert!(is_alias_on("mac-queue-admin", "mac"));
+    for (alias, computer) in [
+        ("mac", "mac"),
+        ("mac2-admin", "mac"),
+        ("my-mac-admin", "my-mac"),
+    ] {
+        assert!(!is_alias_on(alias, computer), "{alias}");
+    }
+}
+
+#[test]
+fn the_alias_list() {
+    let fx = fx();
+    check_format(
+        &fx.bridge.remotes(),
+        &alias_list(),
+        &[
+            ("/format", json!(2)),
+            ("/format", json!("1")),
+            ("/reserved", json!(["mac-admin"])),
+            ("/computers/mac/state", json!("gone")),
+            ("/computers/mac/state", json!("removed")),
+            ("/computers/mac/registration", json!(MAC_ADMIN)),
+            ("/computers/mac/registration", Value::Null),
+            ("/computers/mac/expire_hours", json!(0)),
+            ("/computers/mac/expire_hours", json!(169)),
+            ("/computers/mac/max_waiting", json!(1001)),
+            ("/computers/mac/address", json!("192.168.1.20")),
+            ("/aliases/mac-admin/registration", json!(MAC)),
+            (
+                "/aliases/mac-admin/registration",
+                json!(TASK_IN.to_owned() + &MAC_ADMIN[32..]),
+            ),
+            ("/aliases/mac-admin/computer", json!("pc")),
+            ("/aliases/mac-admin/remote_name", json!("Admin")),
+            ("/aliases/mac-writer/registration", json!(MAC_ADMIN)),
+            ("/aliases/mac-writer/state", json!("active")),
+            ("/outgoing/0/to", json!("mac-old")),
+            ("/outgoing/0/to", json!("queue-admin")),
+            ("/outgoing/0/from", json!("mac-admin")),
+            ("/outgoing/0/types", json!([])),
+            ("/outgoing/0/types", json!(["task", "task"])),
+            ("/outgoing/0/note", json!("x")),
+            ("/outgoing_control/0/target", json!("mac")),
+            ("/outgoing_control/1/target", json!("mac-admin")),
+            ("/outgoing_control/0/command", json!("shutdown")),
+        ],
+    );
+    let mut list = alias_list();
+    list.reserved.retain(|r| r != "mac-old");
+    let e = list.check(&fx.bridge.remotes()).unwrap_err();
+    assert_eq!(e, "alias \"mac-old\": is not reserved");
+}
+
+/// Another format is told apart from a damaged file, whatever else it has,
+/// and still names the reserved names.
+#[test]
+fn an_alias_list_in_another_format_gives_its_fixed_part() {
+    let fx = fx();
+    let put = |v: Value| fs::write(fx.bridge.remotes(), v.to_string()).unwrap();
+    put(json!({
+        "format": 2, "written_by": "cq-bridge 9.0.0", "reserved": ["cq-bridge", "mac-admin"],
+        "computers": [], "shape": "new",
+    }));
+    match AliasList::read(&fx.bridge) {
+        Err(AliasError::Format(fixed)) => {
+            assert_eq!((fixed.format, &*fixed.written_by), (2, "cq-bridge 9.0.0"));
+            assert_eq!(fixed.reserved, ["cq-bridge", "mac-admin"]);
+        }
+        other => panic!("{other:?}"),
+    }
+    put(json!({"format": 2}));
+    assert!(matches!(
+        AliasList::read(&fx.bridge),
+        Err(AliasError::File(ReadError::Damaged(_)))
+    ));
+    write(&fx.bridge.remotes(), &alias_list()).unwrap();
+    assert_eq!(AliasList::read(&fx.bridge).unwrap(), alias_list());
+}
+
+fn entry_path(fx: &Fx, entry: &Entry) -> PathBuf {
+    let folder = match entry.state.is_final() {
+        true => Folder::Sent,
+        false => Folder::Outbox,
+    };
+    fx.bridge.transfer(folder, "mac", &entry.transfer_id)
+}
+
+#[test]
+fn an_entry_for_a_task() {
+    let fx = fx();
+    let mut entry = answered_task(State::Stored, Some(result_note(true)));
+    entry.receipt = Some(receipt_for(&entry, Outcome::Stored, None));
+    check_format(
+        &entry_path(&fx, &entry),
+        &entry,
+        &[
+            ("/kind", json!("control")),
+            ("/transfer_id", json!(RESULT_OUT)),
+            ("/computer", json!("pc")),
+            ("/registration", json!(MAC)),
+            ("/state", json!("sent")),
+            ("/state", json!("tried")),
+            ("/state", json!("held")),
+            ("/state", json!("applied")),
+            ("/queued_at", json!("2026-12-31T10:15:00.5Z")),
+            ("/tries", json!(0)),
+            ("/code", Value::Null),
+            ("/code", json!("other")),
+            ("/reply_to_transfer", json!(TASK_IN)),
+            ("/message/to", json!("queue-admin")),
+            ("/message/type", json!("info")),
+            ("/message/parent", json!(TASK_IN_ID)),
+            ("/message/reply_to", json!(TASK_IN_ID)),
+            ("/message/hops", json!(1)),
+            ("/message/subject", json!("é".repeat(513))),
+            ("/message/from_session_id", json!("s")),
+            ("/message/from_host_session_id", json!("s")),
+            ("/message/remote", json!({})),
+            ("/result/local_id", json!("../x")),
+            ("/result/note", json!(1)),
+            ("/receipt/transfer_id", json!(TASK_IN)),
+            ("/receipt/outcome", json!("later")),
+        ],
+    );
+}
+
+#[test]
+fn an_entry_for_a_result_or_a_control_command() {
+    let fx = fx();
+    let mut result = in_state(result_out(), State::Held);
+    result.code = Some(Code::NoTask);
+    let path = entry_path(&fx, &result);
+    write(&path, &result).unwrap();
+    assert_eq!(read::<Entry>(&path).unwrap(), result);
+    if let Content::Message { result: note, .. } = &mut result.content {
+        *note = Some(result_note(false));
+    }
+    assert!(result.check(&path).is_err());
+
+    let control = in_state(control_out(), State::Applied);
+    check_format(
+        &entry_path(&fx, &control),
+        &control,
+        &[
+            ("/state", json!("stored")),
+            ("/registration", json!(MAC)),
+            ("/control/command", json!("pause")),
+            ("/control/target", json!("mac")),
+            ("/control/from", json!("Admin")),
+            ("/control/reason", json!("x")),
+            ("/message", json!({})),
+        ],
+    );
+    let mut pause = control;
+    pause.registration = mac();
+    pause.content = Content::Control {
+        control: outgoing::Control {
+            command: Command::Pause,
+            from: "queue-admin".to_owned(),
+            target: "mac".to_owned(),
+        },
+    };
+    pause.check(&entry_path(&fx, &pause)).unwrap();
+}
+
+/// Every outcome has its own fields, and no others.
+#[test]
+fn the_fields_of_a_receipt_follow_the_outcome() {
+    let entry = task_out();
+    for (outcome, code, fields) in [
+        (Outcome::Stored, None, "digest local_id stored_at"),
+        (Outcome::Applied, None, "digest stored_at"),
+        (
+            Outcome::Applied,
+            Some(Code::Already),
+            "code digest stored_at",
+        ),
+        (Outcome::Held, Some(Code::NoTask), "code digest stored_at"),
+        (Outcome::Refused, Some(Code::Time), "code"),
+        (Outcome::Later, Some(Code::Limit), "code retry_after"),
+        (Outcome::Unclear, Some(Code::Pruned), "code"),
+        (Outcome::Unknown, None, ""),
+    ] {
+        let good = receipt_for(&entry, outcome, code);
+        good.check().unwrap();
+        let v = serde_json::to_value(&good).unwrap();
+        let mut found: Vec<&str> = v.as_object().unwrap().keys().map(|k| &**k).collect();
+        found.sort_unstable();
+        found.retain(|k| !["outcome", "transfer_id"].contains(k));
+        assert_eq!(found.join(" "), fields, "{outcome:?}");
+
+        for (field, value) in [
+            ("code", json!("no-rule")),
+            ("digest", json!(TASK_OUT_DIGEST)),
+            ("local_id", json!(TASK_OUT_ID)),
+            ("stored_at", json!(QUEUED)),
+            ("retry_after", json!(60)),
+        ] {
+            let mut changed = v.clone();
+            let object = changed.as_object_mut().unwrap();
+            if object.remove(field).is_none() {
+                object.insert(field.to_owned(), value);
+            }
+            let changed: Receipt = serde_json::from_value(changed).unwrap();
+            let may = outcome == Outcome::Applied && field == "code" && code.is_some();
+            assert_eq!(changed.check().is_ok(), may, "{outcome:?} {field}");
+        }
+    }
+    let mut later = receipt_for(&entry, Outcome::Later, Some(Code::Limit));
+    for (seconds, ok) in [(0, false), (1, true), (3600, true), (3601, false)] {
+        later.retry_after = Some(seconds);
+        assert_eq!(later.check().is_ok(), ok, "{seconds}");
+    }
+}
+
+#[test]
+fn a_code_goes_with_one_outcome() {
+    assert!(check_code(Outcome::Refused, Some(Code::NoRule)).is_ok());
+    assert!(check_code(Outcome::Later, Some(Code::NoRule)).is_err());
+    assert!(check_code(Outcome::Unclear, None).is_err());
+    assert_eq!(Code::Removed.outcome(), None);
+    assert_eq!(json!(Code::StorageFull), json!("storage-full"));
+}
+
+#[test]
+fn a_prepared_record() {
+    let fx = fx();
+    let record = result_in_prepared(Target::Held);
+    let path = |r: &Prepared| fx.bridge.transfer(Folder::Prepared, "mac", &r.transfer_id);
+    check_format(
+        &path(&record),
+        &record,
+        &[
+            ("/transfer_id", json!(TASK_IN)),
+            ("/registration", json!(MAC)),
+            ("/digest", json!(MAC)),
+            ("/from", json!("Admin")),
+            ("/to", json!("../x")),
+            ("/type", json!("task")),
+            ("/target", json!("inbox")),
+            ("/target", json!("done")),
+            ("/local_id", json!("x")),
+            ("/code", json!("no-rule")),
+            ("/command", json!("stop")),
+            ("/outcome", json!("stored")),
+        ],
+    );
+    let record = control_in_prepared();
+    check_format(
+        &path(&record),
+        &record,
+        &[
+            ("/command", json!("pause")),
+            ("/target", Value::Null),
+            ("/code", json!("already")),
+            ("/local_id", json!(TASK_IN_ID)),
+        ],
+    );
+}
+
+#[test]
+fn a_final_record() {
+    let fx = fx();
+    let held = Some(Code::SecondResult);
+    let record = finished(result_in_prepared(Target::Held), Outcome::Held, held);
+    let path = fx.bridge.receipt(&record.transfer.transfer_id);
+    check_format(
+        &path,
+        &record,
+        &[
+            ("/outcome", json!("stored")),
+            ("/outcome", json!("later")),
+            ("/outcome", json!("unknown")),
+            ("/code", json!("crash")),
+            ("/target", json!("inbox")),
+            ("/stored_at", json!("")),
+            ("/retry_after", json!(1)),
+        ],
+    );
+    // The prepared record has a code for `held`. Another outcome replaces it.
+    let crash = Some(Code::Crash);
+    let unclear = finished(record.transfer, Outcome::Unclear, crash);
+    unclear.check(&path).unwrap();
+    let applied = finished(control_in_prepared(), Outcome::Applied, None);
+    let path = fx.bridge.receipt(&applied.transfer.transfer_id);
+    applied.check(&path).unwrap();
+}
+
+#[test]
+fn a_received_message() {
+    let fx = fx();
+    let message = result_in();
+    let staged = fx
+        .bridge
+        .transfer(Folder::Staging, "mac", &message.remote.transfer_id);
+    check_format(
+        &staged,
+        &message,
+        &[
+            ("/from", json!("queue-admin")),
+            ("/from", json!("pc-admin")),
+            ("/parent", json!(TASK_IN_ID)),
+            ("/from_session_id", json!("s")),
+            ("/schema_version", json!(2)),
+            ("/remote/registration", json!(MAC)),
+            ("/remote/transfer_id", json!(TASK_IN)),
+            ("/remote/original_id", json!("x")),
+            ("/remote/from", json!("")),
+            ("/remote/address", json!("192.168.1.20")),
+        ],
+    );
+    // In the queue it is a normal message under its own ID, and today's `cq`
+    // reads it.
+    let inbox = root_file(&fx, "inbox", &message.message.id);
+    message.check(&inbox).unwrap();
+    assert!(message.check(&root_file(&fx, "inbox", TASK_IN_ID)).is_err());
+    let read = message::validate(&file_bytes(&message), "queue-admin", stem(&inbox)).unwrap();
+    assert_eq!(read, message.message);
+}
+
+fn root_file(fx: &Fx, folder: &str, id: &str) -> PathBuf {
+    message_file(&fx.root.path().join(folder).join("queue-admin"), id)
+}
+
+#[test]
+fn holds_stops_and_the_replay_time() {
+    let fx = fx();
+    // The file is that of the computer, whichever session asked.
+    let path = fx.bridge.hold(&value(MAC_ADMIN));
+    assert_eq!(path, fx.bridge.hold(&mac()));
+    check_format(
+        &path,
+        &hold(),
+        &[
+            ("/computer", json!("pc")),
+            ("/by", json!("mac")),
+            ("/time", json!("now")),
+            ("/transfer_id", json!("1")),
+        ],
+    );
+    assert!(hold().check(&path.with_file_name("mac.json")).is_err());
+
+    let path = fx.bridge.stop(&value(MAC_ADMIN), "queue-admin");
+    check_format(
+        &path,
+        &stop(),
+        &[
+            ("/by", json!("admin")),
+            ("/reason", json!("asked by pc")),
+            ("/transfer_id", json!("1")),
+        ],
+    );
+    let replay = Replay {
+        time: value(QUEUED),
+    };
+    check_format(&fx.bridge.replay(), &replay, &[("/time", json!(0))]);
+}
+
+/// The entry before and after each row is a valid file, and every state is
+/// left and reached.
+#[test]
+fn the_state_rows_are_complete_and_valid() {
+    let fx = fx();
+    let rows = state_rows();
+    let names: BTreeSet<_> = rows.iter().map(|r| r.name).collect();
+    assert_eq!(names.len(), rows.len());
+    for row in &rows {
+        let mut entry = row.before.clone().unwrap_or_else(task_out);
+        entry.check(&entry_path(&fx, &entry)).expect(row.name);
+        assert_eq!(entry.expires_at <= row.now, row.event == Event::TimePassed);
+        if let Event::Answer(receipt) = &row.event {
+            receipt.check().expect(row.name);
+            assert_eq!(receipt.transfer_id, entry.transfer_id);
+        }
+        entry.state = row.state;
+        entry.code = row.code;
+        entry.finished_at = row.state.is_final().then_some(row.now);
+        if row.event == Event::Sending {
+            entry.tries = 1;
+            entry.last_try = Some(row.now);
+        }
+        entry.check(&entry_path(&fx, &entry)).expect(row.name);
+    }
+    let reached: BTreeSet<_> = rows.iter().map(|r| format!("{:?}", r.state)).collect();
+    assert_eq!(reached.len(), 8, "{reached:?}");
+}
+
+/// Each file is readable or damaged on purpose, and is where the program
+/// looks for it.
+#[test]
+fn the_recovery_rows_are_complete_and_valid() {
+    let rows = recovery_rows();
+    let names: BTreeSet<_> = rows.iter().map(|r| r.name).collect();
+    assert_eq!(names.len(), rows.len());
+    for row in &rows {
+        let fx = fx();
+        row.put(&fx.root);
+        let mut damaged = 0;
+        for file in row.files() {
+            let path = fx.root.path().join(file);
+            let text = file.to_string_lossy().replace('\\', "/");
+            let result = if text.starts_with("bridge/prepared/") {
+                read::<Prepared>(&path).map(drop)
+            } else if text.starts_with("bridge/receipts/") {
+                read::<Finished>(&path).map(drop)
+            } else if text.starts_with("bridge/outbox/") || text.starts_with("bridge/sent/") {
+                read::<Entry>(&path).map(drop)
+            } else {
+                read::<Received>(&path).map(drop)
+            };
+            match result {
+                Ok(()) => {}
+                Err(ReadError::Damaged(_)) => damaged += 1,
+                Err(e) => panic!("{}: {e:?}", row.name),
+            }
+        }
+        let on_purpose = usize::from(row.name.contains("damaged"));
+        assert_eq!(damaged, on_purpose, "{}", row.name);
+        for path in &row.untouched {
+            assert!(row.files().any(|f| f == path), "{}", row.name);
+        }
+        if let Some((outcome, code)) = row.record {
+            let prepared = [
+                task_in_prepared(),
+                control_in_prepared(),
+                result_in_prepared(match outcome {
+                    Outcome::Held => Target::Held,
+                    _ => Target::Inbox,
+                }),
+            ]
+            .into_iter()
+            .find(|p| p.transfer_id == row.transfer)
+            .expect(row.name);
+            let path = fx.bridge.receipt(&row.transfer);
+            write(&path, &finished(prepared, outcome, code)).expect(row.name);
+        }
+    }
+}
