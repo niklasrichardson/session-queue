@@ -145,6 +145,7 @@ fn a_queue_without_the_bridge_gets_no_bridge_folder() {
         &["list", "--as", "a", "--outgoing", "--all"],
         &["remote", "ask", "pause", "mac", "--as", "a"],
         &["remote", "settle", "mac", TRANSFER, "--outcome", "stored"],
+        &["remote", "clean", "mac"],
     ] {
         env.run(args, None);
     }
@@ -665,7 +666,8 @@ fn what_the_owner_must_confirm_is_refused_without_a_terminal() {
     let env = with(&alias_list());
     hold(&env);
     let settle = ["remote", "settle", "mac", TRANSFER, "--outcome", "stored"];
-    for args in [&["remote", "lift", "mac"][..], &settle] {
+    let clean = ["remote", "clean", "mac"];
+    for args in [&["remote", "lift", "mac"][..], &settle, &clean] {
         let out = env.run(args, Some("mac\n"));
         assert_eq!(code(&out), 5, "{args:?}");
         assert!(

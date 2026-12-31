@@ -3,13 +3,12 @@ use std::fs;
 use super::*;
 use crate::ask::Pretend;
 use crate::bridge::fixtures::*;
-use crate::bridge::flags::Hold;
 use crate::bridge::incoming::Target;
 use crate::bridge::receipt::Code;
 use crate::faults::Disk;
 
 /// The registration of an earlier stay of `mac`.
-const OLD: &str = "000102030405060708090a0b0c0d0e0f";
+pub(super) const OLD: &str = "000102030405060708090a0b0c0d0e0f";
 
 pub(super) struct Fx {
     _dir: tempfile::TempDir,

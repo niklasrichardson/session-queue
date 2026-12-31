@@ -2,7 +2,8 @@
 //! only read `bridge/`, without a lock, because they only say what is there
 //! at this moment, and so does `cq list --outgoing`. `lift` removes the holds
 //! of one computer, after the owner has confirmed it in a terminal, and
-//! `settle` closes a case that no program can. `ask` queues a control command.
+//! `settle` closes a case that no program can. `clean` removes what is left of
+//! a computer. `ask` queues a control command.
 //! None of them needs `cq-bridge`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::ask::{self, Terminal};
 use crate::bridge::aliases::{Alias, AliasList, State as InForce};
-use crate::bridge::flags::Stop;
+use crate::bridge::flags::{Hold, Stop};
 use crate::bridge::incoming::{self, Finished, Received};
 use crate::bridge::names::{Aliases, check_local, format_problem};
 use crate::bridge::outgoing::{Content, Entry, State};
@@ -23,15 +24,18 @@ use crate::bridge::values::{ComputerName, Registration, Time, TransferId};
 use crate::bridge::{self, Bridge, Folder, ReadError, Record, locks};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil;
+use crate::list::created_of;
 use crate::message::{EVENT_SUBJECT_MAX, breaks_line, event_text, line_text};
 use crate::names::{id_parts, is_valid_name};
 use crate::pause::{self, Held};
 use crate::root::{Root, message_file};
 use crate::timefmt;
 
+mod clean;
 mod control;
 mod settle;
 
+pub use clean::clean;
 pub use control::ask;
 pub use settle::{Settled, settle};
 

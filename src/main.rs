@@ -647,6 +647,21 @@ enum RemoteCmd {
         #[arg(long, value_enum)]
         outcome: Settled,
     },
+    /// Mark a remote computer as removed, and remove what is left of it in
+    /// the bridge files of this queue: waiting and finished messages to it,
+    /// held results, holds and stop flags. The messages from it in the local
+    /// inboxes stay, and the names of its sessions stay reserved. While the
+    /// computer is active and a bridge runs, it is refused (exit 5).
+    ///
+    /// It shows what it is about to do, and you type the computer's name. If
+    /// something changes while you read, it exits 5 and changes nothing. It
+    /// needs a terminal; without one it exits 5 and changes nothing. After a
+    /// crash or exit 70, run the same command again: it does the rest.
+    #[command(after_help = exit_help())]
+    Clean {
+        /// The name of the remote computer.
+        computer: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1590,6 +1605,7 @@ fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
             }
             text
         }
+        RemoteCmd::Clean { computer } => remote::clean(&root, &mut ask::Console, &computer)?,
         RemoteCmd::Lift { computer } => remote::lift(&root, &mut ask::Console, &computer)?,
     };
     print!("{text}");
