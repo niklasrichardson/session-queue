@@ -224,8 +224,57 @@ pub fn members(root: &Root) -> Vec<(String, String)> {
     out
 }
 
+/// The names in `members/`, for a caller that must know that a name is not
+/// there: a record that `members` would skip is an error here. Only a
+/// `members/` that is really absent gives an empty list. A folder, and a
+/// file whose name no key can have (a desktop program can leave one), are
+/// no records.
+pub fn all_names(root: &Root) -> Result<Vec<String>> {
+    let dir = root.members();
+    let failed = |path: &Path, e| CqError::io(format!("read {}", path.display()), e);
+    let gone = |path: &Path| {
+        let look = fs::symlink_metadata(path);
+        look.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) if gone(&dir) => return Ok(Vec::new()),
+        Err(e) => return Err(failed(&dir, e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| failed(&dir, e))?;
+        let path = entry.path();
+        if entry.file_type().map_err(|e| failed(&path, e))?.is_dir() {
+            continue;
+        }
+        let key = entry.file_name().into_string().ok();
+        let is_key = key.is_some_and(|k| sanitise_key(&k).as_deref() == Some(k.as_str()));
+        match fsutil::read_with_retry(&path) {
+            Ok(bytes) => match std::str::from_utf8(&bytes).ok().and_then(first_name) {
+                Some(name) => names.push(name),
+                None if is_key => {
+                    return Err(CqError::error(format!(
+                        "{} has no queue name",
+                        path.display()
+                    )));
+                }
+                None => {}
+            },
+            // A session left while this looked.
+            Err(_) if !is_key || gone(&path) => {}
+            Err(e) => return Err(failed(&path, e)),
+        }
+    }
+    Ok(names)
+}
+
 fn read_name(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
+    first_name(&fs::read_to_string(path).ok()?)
+}
+
+/// The name on the first line of a record.
+fn first_name(text: &str) -> Option<String> {
     let name = text.lines().next()?.trim();
     is_valid_name(name).then(|| name.to_owned())
 }
@@ -244,6 +293,25 @@ mod tests {
         assert_eq!(sanitise_key(&"x".repeat(80)).map(|k| k.len()), Some(64));
         assert_eq!(sanitise_key(""), None);
         assert_eq!(sanitise_key("  "), None);
+    }
+
+    #[test]
+    fn all_names_fails_where_members_skips() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Root::at(t.path().to_owned());
+        assert_eq!(all_names(&root).unwrap(), Vec::<String>::new());
+        let dir = root.members();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("key-a"), "worker\nmore\n").unwrap();
+        fs::write(dir.join("notes.txt"), b"\xff").unwrap();
+        fs::create_dir(dir.join("folder")).unwrap();
+        assert_eq!(all_names(&root).unwrap(), ["worker"]);
+
+        fs::write(dir.join("key-b"), b"\xff\n").unwrap();
+        let one = [("key-a".to_owned(), "worker".to_owned())];
+        assert_eq!(members(&root), one);
+        let e = all_names(&root).unwrap_err().to_string();
+        assert!(e.contains("key-b has no queue name"), "{e}");
     }
 
     #[test]
