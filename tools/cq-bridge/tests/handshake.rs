@@ -1,12 +1,19 @@
 //! One handshake with the TLS settings of `docs/BRIDGE.md`, sections 5.5 and
 //! 5.6, in memory: no socket is opened. It shows that the TLS libraries
 //! build and do what the bridge will need, before its network code is
-//! written. The settings here are of this test only.
+//! written.
+//!
+//! The settings and the verifier here are of this test only, so they prove
+//! nothing about the product. Slice 9 must build the configs of these tests
+//! with the product's own functions, and remove the copies here.
 
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519};
+use rcgen::{
+    CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ED25519,
+    SignatureAlgorithm,
+};
 use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
@@ -15,10 +22,11 @@ use rustls::crypto::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
 use rustls::{
     AlertDescription, ClientConfig, ClientConnection, DigitallySignedStruct,
     DistinguishedName as RootHint, Error, HandshakeKind, NamedGroup, PeerIncompatible,
-    ProtocolVersion, ServerConfig, ServerConnection, SignatureScheme,
+    PeerMisbehaved, ProtocolVersion, ServerConfig, ServerConnection, SignatureScheme,
 };
 use sha2::{Digest, Sha256};
 
@@ -35,7 +43,11 @@ struct Side {
 
 impl Side {
     fn new() -> Self {
-        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        Self::with(&PKCS_ED25519)
+    }
+
+    fn with(algorithm: &'static SignatureAlgorithm) -> Self {
+        let key = KeyPair::generate_for(algorithm).unwrap();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
         params.distinguished_name = DistinguishedName::new();
         params
@@ -51,6 +63,58 @@ impl Side {
     fn pin(&self) -> [u8; 32] {
         Sha256::digest(&self.cert).into()
     }
+
+    /// Send `chain` with this key, whatever it holds: the usual functions of
+    /// the library refuse a certificate and a key that do not belong
+    /// together.
+    fn showing(&self, chain: Vec<CertificateDer<'static>>) -> Arc<SingleCertAndKey> {
+        let key = default_provider()
+            .key_provider
+            .load_private_key(self.key.clone_key())
+            .unwrap();
+        let key = Arc::new(Stubborn(key));
+        Arc::new(SingleCertAndKey::from(CertifiedKey::new(chain, key)))
+    }
+}
+
+/// A key that signs also when the other side accepts none of its schemes.
+#[derive(Debug)]
+struct Stubborn(Arc<dyn SigningKey>);
+
+impl SigningKey for Stubborn {
+    fn choose_scheme(&self, _: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        self.0.choose_scheme(&[
+            SignatureScheme::ED25519,
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+        ])
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.0.algorithm()
+    }
+}
+
+/// Connect a dialler that shows `chain` to a good listener, and give the
+/// error of the listener. It pins the first certificate of the chain.
+fn dial_showing(own: &Side, chain: Vec<CertificateDer<'static>>) -> (Option<Error>, usize) {
+    let mac = Side::new();
+    let pinned = Pinned::new(Sha256::digest(&chain[0]).into());
+    let mut config = dialler(None, Pinned::new(mac.pin()), HYBRID);
+    config.client_auth_cert_resolver = own.showing(chain);
+    let pair = connect(config, listener(&mac, pinned.clone(), HYBRID));
+    assert!(pair.server.is_handshaking());
+    (pair.server_error, pinned.seen())
+}
+
+/// The same for a listener that shows `chain`, and the error of the dialler.
+fn listen_showing(own: &Side, chain: Vec<CertificateDer<'static>>) -> (Option<Error>, usize) {
+    let pc = Side::new();
+    let pinned = Pinned::new(Sha256::digest(&chain[0]).into());
+    let mut config = listener(own, Pinned::new(pc.pin()), HYBRID);
+    config.cert_resolver = own.showing(chain);
+    let pair = connect(dialler(Some(&pc), pinned.clone(), HYBRID), config);
+    assert!(pair.client.is_handshaking() && pair.server.is_handshaking());
+    (pair.client_error, pinned.seen())
 }
 
 /// Exactly one certificate, and it is the pinned one. The proof of the key
@@ -67,7 +131,7 @@ impl Pinned {
     fn new(pin: [u8; 32]) -> Arc<Self> {
         Arc::new(Self {
             pin,
-            schemes: default_provider().signature_verification_algorithms,
+            schemes: only_ed25519(),
             seen: Mutex::new(0),
         })
     }
@@ -92,8 +156,22 @@ impl Pinned {
         cert: &CertificateDer,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        assert_eq!(signed.scheme, SignatureScheme::ED25519);
         verify_tls13_signature(message, cert, signed, &self.schemes)
+    }
+}
+
+/// The offer to the other side is only a request, so the check itself must
+/// know no other kind of key.
+fn only_ed25519() -> WebPkiSupportedAlgorithms {
+    let mapping = default_provider()
+        .signature_verification_algorithms
+        .mapping
+        .split(|(scheme, _)| *scheme != SignatureScheme::ED25519)
+        .find(|found| !found.is_empty())
+        .unwrap();
+    WebPkiSupportedAlgorithms {
+        all: mapping[0].1,
+        mapping,
     }
 }
 
@@ -344,29 +422,44 @@ fn a_dialler_without_a_certificate_is_refused() {
 
 /// The pin alone is no proof: the certificate is public.
 #[test]
-fn the_right_certificate_without_its_key_is_refused() {
-    let (pc, mac, thief) = (Side::new(), Side::new(), Side::new());
-    let stolen = Side {
-        cert: pc.cert.clone(),
-        key: thief.key,
-    };
-    // The library refuses the pair, so the key is given to it apart.
-    let key = default_provider()
-        .key_provider
-        .load_private_key(stolen.key.clone_key())
-        .unwrap();
-    let certified = rustls::sign::CertifiedKey::new(vec![stolen.cert.clone()], key);
+fn the_right_certificate_without_its_key_is_refused_on_each_side() {
+    let (owner, thief) = (Side::new(), Side::new());
+    let refused = Some(Error::InvalidCertificate(
+        rustls::CertificateError::BadSignature,
+    ));
+    let stolen = || vec![owner.cert.clone()];
+    assert_eq!(dial_showing(&thief, stolen()), (refused.clone(), 1));
+    assert_eq!(listen_showing(&thief, stolen()), (refused, 1));
+}
+
+/// The pin is right and the key is its own, but of another kind.
+#[test]
+fn a_pinned_certificate_that_is_not_ed25519_is_refused_on_each_side() {
+    let other = Side::with(&PKCS_ECDSA_P256_SHA256);
+    let refused = Some(Error::PeerMisbehaved(
+        PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+    ));
+    let own = || vec![other.cert.clone()];
+    assert_eq!(dial_showing(&other, own()), (refused.clone(), 1));
+    assert_eq!(listen_showing(&other, own()), (refused, 1));
+}
+
+#[test]
+fn a_certificate_after_the_pinned_one_is_refused_on_each_side() {
+    let (own, extra) = (Side::new(), Side::new());
+    let refused = Some(Error::General("not the pinned certificate".to_owned()));
+    // Alone it is accepted, so the refusal is for the second one.
+    let mac = Side::new();
     let mut config = dialler(None, Pinned::new(mac.pin()), HYBRID);
-    config.client_auth_cert_resolver = Arc::new(rustls::sign::SingleCertAndKey::from(certified));
-    let pinned = Pinned::new(pc.pin());
-    let pair = connect(config, listener(&mac, pinned.clone(), HYBRID));
-    assert_eq!(pinned.seen(), 1);
-    assert_eq!(
-        pair.server_error,
-        Some(Error::InvalidCertificate(
-            rustls::CertificateError::BadSignature
-        ))
-    );
+    config.client_auth_cert_resolver = own.showing(vec![own.cert.clone()]);
+    let pair = connect(config, listener(&mac, Pinned::new(own.pin()), HYBRID));
+    assert_eq!((pair.client_error, pair.server_error), (None, None));
+
+    for second in [&extra, &own] {
+        let chain = || vec![own.cert.clone(), second.cert.clone()];
+        assert_eq!(dial_showing(&own, chain()), (refused.clone(), 1));
+        assert_eq!(listen_showing(&own, chain()), (refused.clone(), 1));
+    }
 }
 
 #[test]
