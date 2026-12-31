@@ -1,6 +1,6 @@
 # cq-bridge
 
-> **In development. Do not use it yet.** This version only reads the rules files. It has no network code, no keys and no command that accepts a rule, so it cannot connect two computers.
+> **In development. Do not use it yet.** This version makes the keys of this computer and reads the rules files. It has no network code and no command that accepts a rule, so it cannot connect two computers.
 
 `cq-bridge` will pass messages between the `cq` queues of two computers of one owner. The [specification](../../docs/BRIDGE.md) says how, and the [threat model](../../SECURITY.md#cq-bridge-threat-model) says what it protects. The work is tracked in [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
@@ -8,17 +8,32 @@
 
 | Command | What it does | Exit code |
 | --- | --- | --- |
+| `cq-bridge init --name NAME --listen ADDRESS... [--port N] [--root PATH] [--json]` | Makes `bridge.toml` and the first key, and prints its fingerprint. It never replaces a file. Without `--listen` it lists the private addresses of this computer | 0, 5 when `bridge.toml` or a key exists, 64 for a wrong value |
+| `cq-bridge fingerprint [--next] [--json]` | Prints the fingerprint of the key in use, or of the next key | 0, 3 without a valid key, 5 when others have access to it |
+| `cq-bridge key new [--json]` | Makes the next key. The key in use stays | 0, 3 without `bridge.toml`, 5 when there is a next key already |
+| `cq-bridge key use [--json]` | Puts the next key in the place of the key in use, in one step | 0, 3 without a valid next key, 5 when others have access to it |
+| `cq-bridge key protect [--json]` | Takes the access of other users to `keys/` away | 0, also when there was nothing to do; 3 without a `keys/` folder |
 | `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
 
-Both also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found. With `--json` these errors are one JSON object too. They write nothing.
+All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check` and `can` write nothing.
 
 `can` adds a note when the answer is yes but the other computer has no fingerprint or no address in force, so it cannot connect yet. The exit code stays 0.
 
 The rules are in `bridge.toml` in the settings folder: `~/.cq`, or the folder in `CQ_CONFIG_DIR`. The format is in [section 2](../../docs/BRIDGE.md#2-rules-file-bridgetoml) of the specification. A rule that widens access is in force only when the accepted copy, `state/bridge/accepted.toml`, has it too. No command makes that copy yet, so on a real computer nothing is in force.
 
 Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a file in `members/` cannot be read.
+
+## Keys
+
+`keys/bridge.pem` in the settings folder holds the private key and its certificate, and `keys/bridge-next.pem` the next pair during a key change. No command prints a private key. Keep `keys/` out of synced folders and shared backups.
+
+- **Access.** Only the owner has access to `keys/` and its files (on Windows also SYSTEM), from the moment that they are made. Each command checks that before it reads a key, and exits 5 when somebody else has access. `cq-bridge key protect` repairs that. If somebody may have read the key, change it too.
+- **Fingerprint.** It is on two lines in a terminal, to compare by eye, and on one line everywhere else.
+- **A key change.** `key new` here, add the new fingerprint on the other computers, `key use` here, then remove the old fingerprint there. The two steps on the other computers have no command yet.
+- **A crash.** The file has the old pair or the new pair, never a mix. When `key use` exits 70, run it again. When `init` ended after it wrote `bridge.toml`, `key new` and `key use` make the key.
+- **The own fingerprint.** `bridge.toml` with the fingerprint of this computer itself, at another computer, is an error, so nothing is in force.
 
 ## Build and test
 
@@ -28,8 +43,10 @@ cargo test -p cq-bridge
 
 A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 
-- `tests/cli.rs` runs the program with temporary folders.
+- `tests/cli.rs` runs the program with temporary folders. It also ends the program after each durable step.
 - `tests/handshake.rs` does TLS handshakes in memory, with the settings of the specification and keys that it makes itself.
-- `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. It also checks that there are only the agreed features in `rustls`.
+- `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. `cq-bridge` itself has a list too. It also checks that there are only the agreed features in `rustls` and `rcgen`.
 
-The TLS libraries (`rustls`, `rcgen`) are dependencies of the tests only, until the program has network code. They need a C compiler, as `cq` does.
+`rcgen` makes the certificates. `rustls` is a dependency of the tests only, until the program has network code. Both need a C compiler, as `cq` does, and no NASM.
+
+The tests use the feature `faults` of `cq`, which does not build without debug assertions. So `cargo test --release` does not work for this crate.
