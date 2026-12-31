@@ -81,7 +81,7 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | --- | --- | --- | --- |
 | `format` | integer | Must be 1. | required |
 | `name` | string | This computer's name: `^[a-z0-9]{1,15}$`, no hyphen. On every system, not a Windows device name: `con`, `nul`, `aux`, `prn`, `com1` to `com9`, `lpt1` to `lpt9`. | required |
-| `queue_root` | string | Absolute path of the queue root, on a drive of this computer. A network path is an error (`\\host\share`, `//host/share`, `\\?\UNC\...`), also when a link or a drive letter leads to one. It must hold a queue. The settings folder and both rules files must not be inside it, also not through a link. | required |
+| `queue_root` | string | Absolute path of the queue root, on a local volume. A network path is an error (`\\host\share`, `//host/share`, `\\?\UNC\...`). It must hold a queue. The settings folder and both rules files must not be inside it. The limits of these checks are below the table. | required |
 | `listen.addresses` | array of strings | 1 to 8 single addresses of this computer, see [5.1](#51-addresses). | required |
 | `listen.port` | integer | 1024 to 65535. | 47810 |
 | `computers.NAME` | table | A remote computer. `NAME` follows the rule for `name` and must differ from it. At most 16. | none |
@@ -98,6 +98,11 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | `allow` | array of tables | Message rules, [2.2](#22-message-rules). At most 256. | none |
 | `control` | array of tables | Control rules, [2.3](#23-control-rules). At most 256. | none |
 | `scopes.SESSION` | string | A note on where the queue scope of this local session has its rules for remote senders. 1 to 200 characters. Not enforced ([section 16](#16-queue-scope-for-remote-senders)). | none |
+
+**Limits of the checks of `queue_root`:**
+
+- The check for a network path looks at the path as it is written and as the system resolves it. It does not look at the volume. So it does not notice a network volume that is mounted under a local path, for example SMB or NFS in a folder on macOS or Linux. The owner must make sure that the queue root is on a local volume.
+- The check that the settings folder and the rules files are outside the queue root follows links to their end. It does not notice a path that leads through the queue root and out again.
 
 A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`. When one of them cannot be read, nothing is in force, because it could hold the name.
 
@@ -1583,7 +1588,7 @@ Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3
 | `key.match` | The key and certificate in `bridge.pem` do not belong together. WARN when a next key is waiting |
 | `listen.address` | An address in `listen.addresses` is not on this computer now |
 | `firewall` | A rule blocks the port, or allows it more widely than the listed addresses (WARN). "Could not read" is a WARN, never OK |
-| `queue.root` | The folder is missing, is no queue, or differs from the root that `cq` uses |
+| `queue.root` | The folder is missing, is no queue, is on a network volume where the system tells, or differs from the root that `cq` uses |
 | `queue.format` | The format in `remotes.json` is not supported by `cq-bridge` or by the `cq` on `PATH` |
 | `cq.version` | The `cq` on `PATH` or a running watcher is older than bridge support, or `inbox/<alias>/` exists |
 | `queue.paused` | `PAUSE` or a hold is active (WARN, with the holder and age) |
@@ -1849,7 +1854,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
-| 14 | `doctor` | Setup problems come with a fix | 4, 9 |
+| 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9 |
 | 15 | Setup page with firewall rules, travelling computers and start at login, `docs/TESTING.md`, a job that checks for security advisories, release packaging | Others can install it | 12, 13, 14 |
 | 16 | Live test on two computers, Windows with macOS | Allows use with real queues and the first release | 15 |
 

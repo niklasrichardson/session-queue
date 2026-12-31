@@ -18,7 +18,7 @@ Both also exit 64 for a wrong word in the command, and 70 when the settings fold
 
 The rules are in `bridge.toml` in the settings folder: `~/.cq`, or the folder in `CQ_CONFIG_DIR`. The format is in [section 2](../../docs/BRIDGE.md#2-rules-file-bridgetoml) of the specification. A rule that widens access is in force only when the accepted copy, `state/bridge/accepted.toml`, has it too. No command makes that copy yet, so on a real computer nothing is in force.
 
-Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a file in `members/` cannot be read.
+Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a session record in `members/` cannot be read. A network volume that is mounted under a local path is not noticed: keep the queue root on a local volume ([limits](../../docs/BRIDGE.md#21-fields)).
 
 ## Build and test
 
