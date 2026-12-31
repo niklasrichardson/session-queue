@@ -175,7 +175,7 @@ fn a_reserved_name_cannot_act_as_a_local_session() {
     }
     let out = env.run(&["sleep", "--as", "b", "mac-admin"], None);
     assert!(
-        stderr(&out).contains("cq remote ask stop mac-admin --as b"),
+        stderr(&out).contains("run cq sleep for it on that computer"),
         "{}",
         stderr(&out)
     );
@@ -389,6 +389,64 @@ fn a_hold_that_cannot_be_read_still_pauses() {
     assert!(stderr(&out).contains("x.json"), "{}", stderr(&out));
     let out = env.run(&["list", "--as", "b"], None);
     assert!(stdout(&out).starts_with("HOLD by=? since=-\n"));
+}
+
+/// A failed look for stop flags is no flag: the watcher stays, delivers
+/// nothing, and looks again. It says so once each time that this starts.
+#[test]
+fn a_watcher_outlasts_a_failed_look_for_stop_flags() {
+    const NOT_YET: Duration = Duration::from_secs(2);
+    const SOON: Duration = Duration::from_secs(10);
+    let env = Env::new();
+    let stops = env.path("bridge/stops");
+    let block = || {
+        fs::create_dir_all(env.path("bridge")).unwrap();
+        fs::write(&stops, "").unwrap();
+    };
+    block();
+    let first = env.send("a", "b", "task", "s", "t");
+    // At the start.
+    let mut watcher = env.watch("b", &["--rescan-seconds", "1"]);
+    assert_eq!(watcher.lines_for(NOT_YET), [""; 0]);
+    assert!(watcher.child.try_wait().unwrap().is_none());
+    // A single check cannot wait, and takes the safe side.
+    assert_eq!(code(&env.run(&["status", "--as", "b"], None)), 7);
+    fs::remove_file(&stops).unwrap();
+    let line = watcher.line(SOON).expect("a CQ-NEW line");
+    assert_eq!(event_id(&line), first);
+
+    // Later.
+    block();
+    std::thread::sleep(Duration::from_secs(1));
+    let second = env.send("a", "b", "task", "s", "t");
+    assert_eq!(watcher.lines_for(NOT_YET), [""; 0]);
+    assert!(watcher.child.try_wait().unwrap().is_none());
+    fs::remove_file(&stops).unwrap();
+    let line = watcher.line(SOON).expect("a CQ-NEW line");
+    assert_eq!(event_id(&line), second);
+
+    // A flag that is there ends it, also when it cannot be read.
+    fs::create_dir_all(stops.join(MAC)).unwrap();
+    fs::write(stops.join(MAC).join("b.json"), "").unwrap();
+    let line = watcher.line(SOON).expect("a CQ-SLEEP line");
+    assert_eq!(line, r#"CQ-SLEEP by=? reason="""#);
+    assert_eq!(watcher.child.wait().unwrap().code(), Some(7));
+    let err = watcher.stderr_text();
+    let said = err.matches("cannot tell whether b is asleep").count();
+    assert_eq!(said, 2, "{err}");
+}
+
+#[test]
+fn members_and_status_agree_when_stop_flags_cannot_be_looked_for() {
+    let env = Env::new();
+    fs::create_dir_all(env.path("members")).unwrap();
+    fs::write(env.path("members/s-1"), "b\n").unwrap();
+    let members = || stdout(&env.run(&["members"], None));
+    assert_eq!(members().trim_end(), "s-1 -> b");
+    fs::create_dir_all(env.path("bridge")).unwrap();
+    fs::write(env.path("bridge/stops"), "").unwrap();
+    assert_eq!(code(&env.run(&["status", "--as", "b"], None)), 7);
+    assert_eq!(members().trim_end(), "s-1 -> b (asleep)");
 }
 
 #[test]

@@ -537,6 +537,10 @@ impl<R: Runner, C: Clock> Sink for AgyTurn<R, C> {
         Ok(())
     }
 
+    fn rest(&mut self) -> io::Result<()> {
+        self.check()
+    }
+
     fn holding(&self) -> bool {
         self.held > 0
     }
@@ -735,6 +739,24 @@ mod tests {
         assert_eq!(r.calls(), 1, "started inside the gap");
         c.advance(MIN_GAP);
         q.tick().unwrap();
+        q.tick().unwrap();
+        assert_eq!(r.calls(), 2);
+    }
+
+    #[test]
+    fn rest_ends_a_running_turn_and_starts_none() {
+        let (mut q, r, c, _log) = sink();
+        q.line(NEW).unwrap();
+        c.advance(BATCH_WINDOW);
+        q.tick().unwrap();
+        q.line(NEW).unwrap();
+        r.end(ok());
+        q.rest().unwrap();
+        assert!(!*r.running.borrow(), "the turn that ran was forgotten");
+        c.advance(MIN_GAP + BATCH_WINDOW);
+        q.rest().unwrap();
+        assert_eq!(r.calls(), 1);
+        assert!(q.holding());
         q.tick().unwrap();
         assert_eq!(r.calls(), 2);
     }

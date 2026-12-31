@@ -60,6 +60,7 @@ use std::time::{Duration, Instant, SystemTime};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::bridge::names::check_owned;
+use crate::bridge::{Bridge, Folder};
 use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::exitlog::{self, Exit};
@@ -185,6 +186,11 @@ pub trait Sink {
     fn tick(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Called instead of `tick` while nobody can tell whether the name is
+    /// asleep: deliver and start nothing, but look after what already runs.
+    fn rest(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// True while a line given to `line` waits to be delivered. A line the
     /// sink drops by design is not held.
     fn holding(&self) -> bool {
@@ -224,9 +230,10 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
     let name = opts.name.as_str();
     check_owned(root, "--as", name)?;
     // Asleep at start: take no lock and record nothing. A session-mode
-    // watcher cannot be restarted from outside, so it runs on, asleep.
+    // watcher cannot be restarted from outside, so it runs on, asleep. When
+    // nobody can tell, the loop looks again.
     let stays = opts.session.is_some();
-    if !stays && let Some(rec) = sleep::read(root, name) {
+    if !stays && let Ok(Some(rec)) = sleep::look(root, name) {
         say_asleep(out, &rec);
         out.stopped("asleep", Ended::Asleep);
         let _ = writeln!(io::stderr(), "cq watch: exiting: asleep");
@@ -298,6 +305,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
     let mut announced: HashMap<String, Option<SystemTime>> = HashMap::new();
     let mut pending = true; // the start scan
     let mut was_paused = false;
+    let mut blind = false;
     let mut next_rescan = started + rescan;
     let mut next_heartbeat = started;
     let mut next_prune = started;
@@ -344,9 +352,25 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             };
             break Ok((reason, Ended::Normal));
         }
-        if !stays && let Some(rec) = sleep::read(root, name) {
-            say_asleep(out, &rec);
-            break Ok(("asleep".to_owned(), Ended::Asleep));
+        match sleep::look(root, name) {
+            Ok(Some(rec)) if !stays => {
+                say_asleep(out, &rec);
+                break Ok(("asleep".to_owned(), Ended::Asleep));
+            }
+            Ok(_) => blind = false,
+            // The look failed, which is not a flag: hold everything, as for
+            // a pause, and look again on the next tick. Said once, as the
+            // session may pay for each line.
+            Err(e) => {
+                if !blind {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "cq watch: cannot tell whether {name} is asleep ({}: {e}); delivering nothing until that works, looking again on every tick",
+                        Bridge::of(root).folder(Folder::Stops).display()
+                    );
+                }
+                blind = true;
+            }
         }
         if now >= next_heartbeat {
             heartbeat(root, name);
@@ -361,7 +385,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             next_rescan = now + rescan;
         }
 
-        let paused = pause::is_paused(root);
+        let paused = blind || pause::is_paused(root);
         if was_paused && !paused {
             pending = true;
         }
@@ -403,7 +427,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
                 break out.failed(e).map(|r| (r, Ended::Normal));
             }
         }
-        if let Err(e) = out.tick() {
+        if let Err(e) = if blind { out.rest() } else { out.tick() } {
             break out.failed(e).map(|r| (r, Ended::Normal));
         }
         if let Some(at) = out.delivered.take() {
@@ -501,6 +525,19 @@ struct Counted<'a, S: Sink> {
     delivered: Option<SystemTime>,
 }
 
+impl<S: Sink> Counted<'_, S> {
+    /// Run a `tick` or `rest` that may deliver held lines.
+    fn timed(&mut self, tick: impl FnOnce(&mut S) -> io::Result<()>) -> io::Result<()> {
+        let held = self.inner.holding();
+        let at = SystemTime::now();
+        tick(self.inner)?;
+        if held && !self.inner.holding() {
+            self.delivered = Some(at);
+        }
+        Ok(())
+    }
+}
+
 impl<S: Sink> Sink for Counted<'_, S> {
     fn line(&mut self, line: &str) -> io::Result<()> {
         let at = SystemTime::now();
@@ -514,13 +551,10 @@ impl<S: Sink> Sink for Counted<'_, S> {
         self.inner.accepts(kind)
     }
     fn tick(&mut self) -> io::Result<()> {
-        let held = self.inner.holding();
-        let at = SystemTime::now();
-        self.inner.tick()?;
-        if held && !self.inner.holding() {
-            self.delivered = Some(at);
-        }
-        Ok(())
+        self.timed(S::tick)
+    }
+    fn rest(&mut self) -> io::Result<()> {
+        self.timed(S::rest)
     }
     fn holding(&self) -> bool {
         self.inner.holding()

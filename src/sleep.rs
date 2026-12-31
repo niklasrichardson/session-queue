@@ -85,7 +85,7 @@ pub fn is_coordinator(root: &Root, name: &str) -> bool {
 /// unless `actor` is `name` itself or a coordinator.
 pub fn sleep(root: &Root, actor: &str, name: &str, reason: Option<&str>) -> Result<()> {
     check_local(root, "--as", actor)?;
-    check_flagged(root, "stop", actor, name)?;
+    check_flagged(root, "sleep", name)?;
     if actor != name && !is_coordinator(root, actor) {
         return Err(CqError::refused(format!(
             "{actor} may not sleep {name}: a name may sleep only itself, unless it is listed in {}",
@@ -116,16 +116,22 @@ pub fn sleep(root: &Root, actor: &str, name: &str, reason: Option<&str>) -> Resu
 /// wake any name. Returns false when it was not asleep.
 pub fn wake(root: &Root, actor: &str, name: &str) -> Result<bool> {
     check_local(root, "--as", actor)?;
-    check_flagged(root, "wake", actor, name)?;
-    let stops = stops_of(root, name).map_err(|e| {
-        let dir = Bridge::of(root).folder(Folder::Stops);
-        CqError::io(format!("look for stop flags in {}", dir.display()), e)
-    });
+    check_flagged(root, "wake", name)?;
+    let (stops, failed) = stops_of(root, name);
     let mut woken = remove(&root.sleep_file(name))?;
-    for path in stops? {
+    for path in stops {
         woken |= remove(&path)?;
     }
-    Ok(woken)
+    match failed {
+        Some(e) => {
+            let dir = Bridge::of(root).folder(Folder::Stops);
+            Err(CqError::io(
+                format!("look for stop flags in {}", dir.display()),
+                e,
+            ))
+        }
+        None => Ok(woken),
+    }
 }
 
 /// Remove a flag. Returns false when it is not there.
@@ -151,25 +157,44 @@ fn stop_folders(root: &Root) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// The stop flags for `name`, a valid name.
-fn stops_of(root: &Root, name: &str) -> io::Result<Vec<PathBuf>> {
+/// The stop flags for `name`, a valid name, and why there may be more.
+fn stops_of(root: &Root, name: &str) -> (Vec<PathBuf>, Option<io::Error>) {
+    let folders = match stop_folders(root) {
+        Ok(folders) => folders,
+        Err(e) => return (Vec::new(), Some(e)),
+    };
     let mut out = Vec::new();
-    for folder in stop_folders(root)? {
+    let mut failed = None;
+    for folder in folders {
         let path = message_file(&folder, name);
         match fs::metadata(&path) {
             Ok(meta) if meta.is_file() => out.push(path),
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            Err(e) => failed = Some(e),
         }
     }
-    Ok(out)
+    (out, failed)
 }
 
 /// `name` has a flag of either kind. A stop flag that cannot be looked for
-/// counts as there.
+/// counts as there. For a single check; a program that can look again asks
+/// `look`.
 pub fn is_asleep(root: &Root, name: &str) -> bool {
-    root.sleep_file(name).is_file() || stops_of(root, name).map_or(true, |s| !s.is_empty())
+    let (stops, failed) = stops_of(root, name);
+    root.sleep_file(name).is_file() || !stops.is_empty() || failed.is_some()
+}
+
+/// Like `read`, but an error when no flag was found and nobody can tell
+/// whether there is a stop flag. A watcher then delivers nothing and looks
+/// again: exiting would leave the name without a watcher after one failed
+/// read. A flag that is there but cannot be read is a flag.
+pub fn look(root: &Root, name: &str) -> io::Result<Option<Sleep>> {
+    let (flags, failed) = found(root, name);
+    match (flags.into_iter().next(), failed) {
+        (None, Some(e)) => Err(e),
+        (flag, _) => Ok(flag),
+    }
 }
 
 /// Who put `name` to sleep, or `None` when it is awake: the first of
@@ -180,13 +205,24 @@ pub fn read(root: &Root, name: &str) -> Option<Sleep> {
 
 /// Everything that keeps `name` asleep: its own flag, then the stop flags. A
 /// flag that cannot be read (for example an empty file made by hand) still
-/// means asleep; it shows `by=?` and no reason.
+/// means asleep; it shows `by=?` and no reason. So does a stop flag that
+/// cannot be looked for.
 pub fn flags(root: &Root, name: &str) -> Vec<Sleep> {
-    let unknown = || Sleep {
+    let (mut flags, failed) = found(root, name);
+    flags.extend(failed.map(|_| unknown()));
+    flags
+}
+
+fn unknown() -> Sleep {
+    Sleep {
         by: "?".to_owned(),
         time: String::new(),
         reason: None,
-    };
+    }
+}
+
+/// The flags of `name`, and why there may be more.
+fn found(root: &Root, name: &str) -> (Vec<Sleep>, Option<io::Error>) {
     let mut out = Vec::new();
     let own = root.sleep_file(name);
     if own.is_file() {
@@ -197,10 +233,7 @@ pub fn flags(root: &Root, name: &str) -> Vec<Sleep> {
             Err(_) => out.push(unknown()),
         }
     }
-    let Ok(stops) = stops_of(root, name) else {
-        out.push(unknown());
-        return out;
-    };
+    let (stops, failed) = stops_of(root, name);
     for path in stops {
         match bridge::read::<Stop>(&path) {
             Ok(stop) => out.push(Sleep {
@@ -212,7 +245,7 @@ pub fn flags(root: &Root, name: &str) -> Vec<Sleep> {
             Err(_) => out.push(unknown()),
         }
     }
-    out
+    (out, failed)
 }
 
 /// Every sleeping name, sorted. A folder that is missing or cannot be listed
@@ -336,6 +369,7 @@ mod tests {
         fs::write(folder.join("a.json"), "{\"by\": 1}").unwrap();
         assert!(is_asleep(&root, "a"));
         assert_eq!(read(&root, "a").unwrap().describe(), r#"by=? reason="""#);
+        assert_eq!(look(&root, "a").unwrap().unwrap().by, "?");
         assert!(wake(&root, "a", "a").unwrap());
         assert!(!is_asleep(&root, "a"));
     }
@@ -348,6 +382,12 @@ mod tests {
         fs::write(Bridge::of(&root).folder(Folder::Stops), "").unwrap();
         assert!(is_asleep(&root, "a"));
         assert_eq!(read(&root, "a").unwrap().by, "?");
+        assert!(look(&root, "a").is_err());
         assert_eq!(wake(&root, "a", "a").unwrap_err().code, 70);
+
+        // A flag that is there counts, whatever else cannot be looked for.
+        fs::create_dir_all(root.sleep_dir()).unwrap();
+        fs::write(root.sleep_file("a"), "").unwrap();
+        assert!(look(&root, "a").unwrap().is_some());
     }
 }

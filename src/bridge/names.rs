@@ -128,8 +128,8 @@ pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
 }
 
 /// Refuse (exit 5) to `cq sleep` or `cq wake` a remote session. `command` is
-/// what `cq remote ask` would send for it.
-pub fn check_flagged(root: &Root, command: &str, actor: &str, name: &str) -> Result<()> {
+/// one of these two.
+pub fn check_flagged(root: &Root, command: &str, name: &str) -> Result<()> {
     check_name("NAME", name)?;
     if !Aliases::of(root).is_reserved(name) {
         return Ok(());
@@ -138,7 +138,7 @@ pub fn check_flagged(root: &Root, command: &str, actor: &str, name: &str) -> Res
         return Err(reserved_for("NAME", name));
     }
     Err(CqError::refused(format!(
-        "{name} is a session on another computer; ask that computer with cq remote ask {command} {name} --as {actor}"
+        "{name} is a session on another computer; run cq {command} for it on that computer"
     )))
 }
 
@@ -188,7 +188,7 @@ mod tests {
         for name in ["mac-admin", BRIDGE_NAME] {
             check_local(&root, "--as", name).unwrap();
             check_owned(&root, "--as", name).unwrap();
-            check_flagged(&root, "stop", "a", name).unwrap();
+            check_flagged(&root, "sleep", name).unwrap();
         }
         assert!(!Bridge::of(&root).dir().exists());
     }
@@ -206,9 +206,9 @@ mod tests {
             );
         }
         check_owned(&root, "--as", "queue-admin").unwrap();
-        let e = check_flagged(&root, "stop", "a", "mac-admin").unwrap_err();
+        let e = check_flagged(&root, "sleep", "mac-admin").unwrap_err();
         assert!(
-            e.message.contains("cq remote ask stop mac-admin --as a"),
+            e.message.contains("run cq sleep for it on that computer"),
             "{e}"
         );
     }

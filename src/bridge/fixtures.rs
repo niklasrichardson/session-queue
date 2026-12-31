@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use super::aliases::{
     Alias, AliasList, BRIDGE_NAME, Command, Computer, ControlRule, MessageRule, State as InForce,
 };
+use super::flags::Hold;
 use super::incoming::{self, Finished, Prepared, Received, Remote, Target};
 use super::outgoing::{Content, Control, Entry, ResultNote, State};
 use super::receipt::{Code, Outcome, Receipt};
@@ -865,6 +866,36 @@ pub fn recovery_rows() -> Vec<RecoveryRow> {
             .published(in_queue("inbox", &renamed.message.id)),
     ]);
     rows
+}
+
+/// The two ways to pause a queue: the owner's `PAUSE`, and a hold of `mac`.
+/// Each returns its file.
+pub const PAUSES: [fn(&Root) -> PathBuf; 2] = [
+    |root| {
+        fs::write(root.pause(), "").unwrap();
+        root.pause()
+    },
+    |root| {
+        let bridge = Bridge::of(root);
+        bridge.make_durable(&[Folder::Holds]).unwrap();
+        let hold = Hold {
+            computer: value("mac"),
+            by: "mac-admin".to_owned(),
+            time: value(QUEUED),
+            transfer_id: value(CONTROL_IN),
+        };
+        bridge.write(&bridge.hold(&mac()), &hold).unwrap();
+        bridge.hold(&mac())
+    },
+];
+
+/// Make every look for a stop flag fail. Returns what must go to end that.
+pub fn no_look_for_stops(root: &Root) -> PathBuf {
+    let bridge = Bridge::of(root);
+    fs::create_dir_all(bridge.dir()).unwrap();
+    let stops = bridge.folder(Folder::Stops);
+    fs::write(&stops, "").unwrap();
+    stops
 }
 
 /// The registration of `mac`.

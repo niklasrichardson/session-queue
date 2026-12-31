@@ -1357,7 +1357,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             let records = members::members(&root);
             let asleep = sleep::asleep(&root);
             let mark = |name: &str| {
-                if asleep.iter().any(|n| n == name) {
+                if sleep::is_asleep(&root, name) {
                     " (asleep)"
                 } else {
                     ""

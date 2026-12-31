@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::*;
+use crate::bridge::fixtures::{PAUSES, no_look_for_stops};
 use crate::inbox::fake_clock::FakeClock;
 use crate::send::{self, Hops, Outgoing};
 
@@ -738,25 +739,71 @@ fn a_turn_past_the_timeout_is_stopped_and_held() {
 
 #[test]
 fn pause_holds_new_jobs_launches_and_completions() {
+    for pause in PAUSES {
+        let env = Env::new();
+        env.fake.set(|s| {
+            s.reply = Some(answer("reply", Some("ok"), Some("ok")));
+            s.hang = true;
+        });
+        let id = env.send("boss", MsgType::Task);
+        let file = pause(&env.root);
+        let mut b = env.broker();
+        b.tick().unwrap();
+        assert!(!env.claimed(&id), "{file:?}");
+        fs::remove_file(&file).unwrap();
+        env.fake.set(|s| s.spawn_errors = 1);
+        b.tick().unwrap();
+        assert_eq!(env.state(&id).phase, Phase::Prepared);
+        pause(&env.root);
+        env.clock.advance(Duration::from_secs(10));
+        b.tick().unwrap();
+        assert!(env.fake.0.borrow().specs.is_empty(), "{file:?}");
+        fs::remove_file(&file).unwrap();
+        b.tick().unwrap();
+        assert_eq!(env.state(&id).phase, Phase::Running);
+        pause(&env.root);
+        env.fake.set(|s| s.hang = false);
+        b.tick().unwrap();
+        assert_eq!(env.state(&id).phase, Phase::Completing, "{file:?}");
+        fs::remove_file(&file).unwrap();
+        b.tick().unwrap();
+        assert_eq!(env.state(&id).phase, Phase::Completed);
+    }
+}
+
+/// While nobody can tell whether the name is asleep, nothing is claimed and
+/// no turn starts, but a turn that runs is still looked after.
+#[test]
+fn a_failed_look_for_stop_flags_starts_nothing_and_ends_what_runs() {
     let env = Env::new();
-    env.fake
-        .set(|s| s.reply = Some(answer("reply", Some("ok"), Some("ok"))));
+    env.fake.set(|s| {
+        s.reply = Some(answer("reply", Some("ok"), Some("ok")));
+        s.hang = true;
+        s.spawn_errors = 1;
+    });
     let id = env.send("boss", MsgType::Task);
-    fs::write(env.root.pause(), "").unwrap();
+    let stops = no_look_for_stops(&env.root);
     let mut b = env.broker();
-    b.tick().unwrap();
+    b.rest().unwrap();
     assert!(!env.claimed(&id));
-    fs::remove_file(env.root.pause()).unwrap();
-    env.fake.set(|s| s.spawn_errors = 1);
+
+    fs::remove_file(&stops).unwrap();
     b.tick().unwrap();
     assert_eq!(env.state(&id).phase, Phase::Prepared);
-    fs::write(env.root.pause(), "").unwrap();
+    no_look_for_stops(&env.root);
     env.clock.advance(Duration::from_secs(10));
-    b.tick().unwrap();
+    b.rest().unwrap();
     assert!(env.fake.0.borrow().specs.is_empty());
-    fs::remove_file(env.root.pause()).unwrap();
+
+    fs::remove_file(&stops).unwrap();
     b.tick().unwrap();
+    assert_eq!(env.state(&id).phase, Phase::Running);
+    no_look_for_stops(&env.root);
+    env.fake.set(|s| s.hang = false);
+    let next = env.send("boss", MsgType::Task);
+    b.rest().unwrap();
     assert_eq!(env.state(&id).phase, Phase::Completed);
+    assert!(!env.claimed(&next));
 }
 
 #[test]

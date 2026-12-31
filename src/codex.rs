@@ -790,6 +790,10 @@ impl<R: Runner, C: Clock> Sink for CodexQueue<R, C> {
         Ok(())
     }
 
+    fn rest(&mut self) -> io::Result<()> {
+        self.check()
+    }
+
     /// A line in a call that still runs has not been delivered yet.
     fn holding(&self) -> bool {
         self.held > 0 || self.posting.is_some()
@@ -1015,6 +1019,26 @@ mod tests {
         q.tick().unwrap();
         assert_eq!(r.calls.borrow().len(), 2);
         assert!(c.slept.borrow().is_empty(), "tick waited");
+    }
+
+    #[test]
+    fn rest_ends_a_running_call_and_starts_none() {
+        let (mut q, r, c) = sink();
+        *r.hang.borrow_mut() = true;
+        q.line(NEW).unwrap();
+        c.advance(BATCH_WINDOW);
+        q.tick().unwrap();
+        q.line(NEW).unwrap();
+        *r.hang.borrow_mut() = false;
+        c.advance(MIN_GAP + BATCH_WINDOW);
+        q.rest().unwrap();
+        assert!(!*r.running.borrow(), "the call that ran was forgotten");
+        q.rest().unwrap();
+        assert_eq!(r.calls(), 1);
+        assert!(q.holding());
+        c.advance(MIN_GAP);
+        q.tick().unwrap();
+        assert_eq!(r.calls(), 2);
     }
 
     #[test]

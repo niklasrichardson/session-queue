@@ -125,8 +125,13 @@ pub fn alert(root: &Root, name: &str, every: Duration, hold: Duration) -> Outcom
     let Some(lead) = lead_for(root, name) else {
         return Outcome::NotListed;
     };
-    if sleep::is_asleep(root, name) {
-        return Outcome::Asleep;
+    match sleep::look(root, name) {
+        Ok(None) => {}
+        Ok(Some(_)) => return Outcome::Asleep,
+        // Not `Asleep`, which would drop the alert: a watcher tries again.
+        Err(e) => {
+            return Outcome::NotSent(CqError::io(format!("look whether {name} is asleep"), e));
+        }
     }
     // Held until this function returns, so no other hook for the name can
     // pass the check below before this one records its alert.
@@ -354,12 +359,14 @@ pub enum Marked {
 }
 
 /// Record a turn end for `name` in `idle/<name>.turn-end`, through `tmp/`,
-/// if it is listed and awake. A newer turn end replaces an older one.
+/// if it is listed and awake. A newer turn end replaces an older one. When
+/// nobody can tell whether it is awake, it is recorded: the watcher looks
+/// again before it alerts.
 pub fn mark_turn_end(root: &Root, name: &str, input: &StopInput) -> Marked {
     if lead_for(root, name).is_none() {
         return Marked::NotListed;
     }
-    if sleep::is_asleep(root, name) {
+    if let Ok(Some(_)) = sleep::look(root, name) {
         return Marked::Asleep;
     }
     let Some(transcript) = input
@@ -892,6 +899,27 @@ mod tests {
             Marked::NoTranscript
         ));
         assert!(!root.turn_end_marker("worker-a").exists());
+    }
+
+    /// A failed look for a stop flag is not a sleep, so it loses no alert.
+    #[test]
+    fn a_failed_look_for_stop_flags_keeps_the_turn_end() {
+        let (_dir, root, tx) = listed_root();
+        let stops = crate::bridge::fixtures::no_look_for_stops(&root);
+        assert!(matches!(
+            mark_turn_end(&root, "worker-a", &input(&tx, None)),
+            Marked::Written
+        ));
+        let g = plant(&root, &tx, 600, "g1");
+        let mut c = IdleCheck::default();
+        check(&mut c, &root);
+        assert_eq!(alerts(&root), 0);
+        assert_eq!(generation(&root), Some(g));
+        // The next try, once the look works.
+        fs::remove_file(stops).unwrap();
+        c.retry = None;
+        check(&mut c, &root);
+        assert_eq!((alerts(&root), generation(&root)), (1, None));
     }
 
     #[test]
