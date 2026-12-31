@@ -26,6 +26,7 @@ pub mod members;
 pub mod message;
 pub mod names;
 pub mod overdue;
+pub mod pause;
 pub mod platform;
 pub mod record;
 pub mod requeue;

@@ -69,6 +69,7 @@ use crate::members;
 use crate::message::{EVENT_SUBJECT_MAX, event_text, header};
 use crate::names::{check_name, is_valid_id};
 use crate::overdue;
+use crate::pause;
 use crate::platform;
 use crate::record::{self, Record};
 use crate::root::{Root, message_file};
@@ -359,7 +360,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             next_rescan = now + rescan;
         }
 
-        let paused = root.pause().exists();
+        let paused = pause::is_paused(root);
         if was_paused && !paused {
             pending = true;
         }

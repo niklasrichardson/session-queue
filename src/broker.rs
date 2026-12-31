@@ -43,7 +43,7 @@ use crate::platform::{self, Agent};
 use crate::root::message_file;
 use crate::timefmt::{self, rfc3339};
 use crate::watch::{Ended, Sink};
-use crate::{Root, done, fsutil, members};
+use crate::{Root, done, fsutil, members, pause};
 
 /// The job record schema of print mode.
 pub const SCHEMA: &str = "cq-agy-job/1";
@@ -1179,7 +1179,7 @@ impl<L: Launcher, C: Clock> AgyBroker<L, C> {
                 Ok(Step::Next)
             }
             Stage::Launch => {
-                if self.root.pause().exists() || self.retry_at.is_some_and(|t| now < t) {
+                if pause::is_paused(&self.root) || self.retry_at.is_some_and(|t| now < t) {
                     return Ok(Step::Wait);
                 }
                 L::launch(self, job, now)
@@ -1189,7 +1189,7 @@ impl<L: Launcher, C: Clock> AgyBroker<L, C> {
                 L::running(self, job, started, now)
             }
             Stage::Complete { finish } => {
-                if self.root.pause().exists() {
+                if pause::is_paused(&self.root) {
                     return Ok(Step::Wait);
                 }
                 let finish = finish.clone();
@@ -1263,7 +1263,7 @@ impl<L: Launcher, C: Clock> AgyBroker<L, C> {
 
     /// Claim the oldest message in the inbox, if it is time to look.
     fn scan(&mut self) -> Result<()> {
-        if self.job.is_some() || self.root.pause().exists() || !L::may_claim(self) {
+        if self.job.is_some() || pause::is_paused(&self.root) || !L::may_claim(self) {
             return Ok(());
         }
         let now = self.clock.now();
@@ -1624,7 +1624,7 @@ impl<L: Launcher, C: Clock> Sink for AgyBroker<L, C> {
             return true;
         }
         if let Stage::Complete { finish } = &job.stage
-            && !self.root.pause().exists()
+            && !pause::is_paused(&self.root)
         {
             let finish = finish.clone();
             if let Err(e) = self.finish(&mut job, &finish) {
