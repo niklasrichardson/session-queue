@@ -22,7 +22,6 @@
 
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -508,16 +507,7 @@ pub fn sort_finish(kind: MsgType) -> Finish {
 
 /// 32 random hex digits.
 pub fn new_nonce() -> String {
-    let part = |salt: u64| {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(salt);
-        h.write_u32(std::process::id());
-        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-            h.write_u128(d.as_nanos());
-        }
-        h.finish()
-    };
-    format!("{:016x}{:016x}", part(1), part(2))
+    fsutil::random_hex()
 }
 
 /// The exact `reply.json` shapes for a message of `kind`, as fixed text

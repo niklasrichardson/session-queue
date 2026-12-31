@@ -11,6 +11,12 @@ members = ["tools/cq-top"]
 # A plain `cargo build`, `cargo test` and `cargo clippy` cover cq-top too.
 default-members = [".", "tools/cq-top"]
 
+[features]
+# The pretend disk and the crash hook of `src/faults.rs`, and the fixtures of
+# `src/bridge/fixtures.rs`, for the tests of another crate. Never in a release
+# build: the library refuses to compile with it there.
+faults = []
+
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 jiff = "0.2.38"

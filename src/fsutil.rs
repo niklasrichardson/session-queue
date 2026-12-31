@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "faults"))]
 use crate::faults::{self, Step};
 use crate::platform;
 
@@ -155,7 +155,7 @@ pub fn flush_found(path: &Path) -> io::Result<()> {
     };
     flush_file(&f, path)?;
     flush_dir(parent(path)?)?;
-    #[cfg(all(test, windows))]
+    #[cfg(all(any(test, feature = "faults"), windows))]
     faults::flushed(parent(path)?, false);
     Ok(())
 }
@@ -233,13 +233,13 @@ fn tmp_file(tmp_dir: &Path, stem: &str) -> PathBuf {
 /// although the content is lost.
 pub fn write_tmp(tmp_dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     let path = tmp_file(tmp_dir, stem);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     let before = faults::files(&[&path]);
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     faults::changed(before);
     let written = f.write_all(bytes).and_then(|()| flush_file(&f, &path));
     drop(f);
@@ -350,7 +350,7 @@ fn move_through(src: &Path, dst: &Path, flags: u32) -> io::Result<()> {
     if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     if flags & MOVEFILE_WRITE_THROUGH != 0 {
         faults::moved_through();
     }
@@ -359,13 +359,13 @@ fn move_through(src: &Path, dst: &Path, flags: u32) -> io::Result<()> {
 
 /// One rename by `call`, which the pretend disk of a test can fail or undo.
 fn rename(src: &Path, dst: &Path, call: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     let before = {
         faults::reached(Step::Rename, dst)?;
         faults::files(&[src, dst])
     };
     call(src, dst)?;
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     {
         faults::changed(before);
         faults::reached(Step::Renamed, dst)?;
@@ -384,9 +384,9 @@ fn flush_move(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 fn flush_file(f: &File, path: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     faults::reached(Step::Flush, path)?;
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "faults")))]
     let _ = path;
     f.sync_all()
 }
@@ -395,14 +395,42 @@ fn flush_file(f: &File, path: &Path) -> io::Result<()> {
 /// has no documented call for this, so there it does nothing: the callers
 /// move with `MOVEFILE_WRITE_THROUGH`, or flush the file itself.
 fn flush_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     faults::reached(Step::Flush, dir)?;
     if cfg!(unix) {
         File::open(dir)?.sync_all()?;
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "faults"))]
     faults::flushed(dir, cfg!(windows));
     Ok(())
+}
+
+/// Create the folder `dir` when it is missing, and make it durable. Its
+/// parent folder must exist. The parent is flushed also when `dir` exists: a
+/// program that ended too early, or a plain `create_dir_all`, may have made
+/// it without a flush, and until then a power cut can take it away with
+/// everything in it. Windows has no documented call for that; there this
+/// only creates `dir`, and it is an assumption that NTFS saves the new folder
+/// no later than a write-through move into it.
+pub fn durable_dir(dir: &Path) -> io::Result<()> {
+    match fs::create_dir(dir) {
+        Ok(()) => {
+            #[cfg(any(test, feature = "faults"))]
+            faults::made_folder(dir);
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    flush_dir(parent(dir)?)
+}
+
+/// The durable step `name` is done. A crash test can end the program here
+/// (see `faults`); without the feature `faults` this does nothing.
+pub fn step_done(name: &str) {
+    #[cfg(any(test, feature = "faults"))]
+    faults::step_done(name);
+    #[cfg(not(any(test, feature = "faults")))]
+    let _ = name;
 }
 
 fn parent(path: &Path) -> io::Result<&Path> {
@@ -523,13 +551,27 @@ pub fn random_u16() -> u16 {
     (v ^ (v >> 16) ^ (v >> 32) ^ (v >> 48)) as u16
 }
 
+/// 128 random bits as 32 lowercase hex digits, from the same source.
+pub fn random_hex() -> String {
+    let part = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u32(std::process::id());
+        if let Ok(d) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+            h.write_u128(d.as_nanos());
+        }
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(1), part(2))
+}
+
 #[cfg(test)]
 mod tests {
     use super::DurableMoveError::{NotDurable, NotMoved, Unknown};
     use super::{
-        MoveError, entries_where, flush_found, modified, move_durable, move_with_retry,
-        remove_durable, rewrite_durable, set_modified, try_json_stems, write_atomic, write_durable,
-        write_tmp,
+        MoveError, durable_dir, entries_where, flush_found, modified, move_durable,
+        move_with_retry, random_hex, remove_durable, rewrite_durable, set_modified, try_json_stems,
+        write_atomic, write_durable, write_tmp,
     };
     use crate::faults::{Disk, Step};
     use std::fs;
@@ -939,5 +981,75 @@ mod tests {
         move_with_retry(&tmp, &m.to.join("b.json")).unwrap();
         disk.power_cut();
         assert_eq!((entries(&m.from), entries(&m.to)), (1, 0));
+    }
+
+    /// Only the flush of the parent keeps a new folder. That of the folder
+    /// itself keeps what is in it, but not the folder. Windows flushes no
+    /// folder; there the write-through move into it is taken to save both.
+    #[test]
+    fn a_new_folder_is_lost_with_its_files_until_its_parent_is_flushed() {
+        let m = Moving::new();
+        let disk = Disk::watch();
+        let new = m.to.join("new");
+        disk.fail_flush(&m.to);
+        durable_dir(&new).unwrap_err();
+        assert!(new.is_dir());
+        disk.power_cut();
+        assert!(!new.exists());
+
+        disk.fail_flush(&m.to);
+        durable_dir(&new).unwrap_err();
+        move_durable(&m.src, &new.join("a.json")).unwrap();
+        disk.power_cut();
+        assert!(!m.src.exists());
+        assert_eq!(new.join("a.json").exists(), cfg!(windows));
+    }
+
+    /// The folder was made by a program that ended before the flush.
+    #[test]
+    fn a_folder_that_exists_is_made_durable_too() {
+        let m = Moving::new();
+        let disk = Disk::watch();
+        let new = m.to.join("new");
+        disk.fail_flush(&m.to);
+        durable_dir(&new).unwrap_err();
+        // The second program meets a failed flush as well, and says so.
+        disk.fail_flush(&m.to);
+        durable_dir(&new).unwrap_err();
+        durable_dir(&new).unwrap();
+        move_durable(&m.src, &new.join("a.json")).unwrap();
+        disk.power_cut();
+        assert_eq!(fs::read_to_string(new.join("a.json")).unwrap(), "new");
+    }
+
+    /// The parent folder of the new folder is new as well.
+    #[test]
+    fn folders_in_new_folders_survive_a_power_cut() {
+        let m = Moving::new();
+        let disk = Disk::watch();
+        let (outer, inner) = (m.to.join("outer"), m.to.join("outer").join("inner"));
+        assert_eq!(
+            durable_dir(&inner).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        durable_dir(&outer).unwrap();
+        durable_dir(&inner).unwrap();
+        write_durable(&inner.join("a.json"), b"new").unwrap();
+        disk.power_cut();
+        assert_eq!(fs::read_to_string(inner.join("a.json")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_file_is_not_taken_for_a_folder() {
+        let m = Moving::new();
+        assert!(durable_dir(&m.src).is_err());
+        assert!(m.still_there());
+    }
+
+    #[test]
+    fn random_hex_is_128_bits_and_not_repeated() {
+        let ids: std::collections::HashSet<String> = (0..1000).map(|_| random_hex()).collect();
+        assert_eq!(ids.len(), 1000);
+        assert!(ids.iter().all(|i| i.len() == 32));
     }
 }
