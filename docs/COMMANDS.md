@@ -364,7 +364,7 @@ Queue root
 
 Messages
   WARN  worker-b: 1 dead letter
-        fix: read why with `cq list --as worker-b`, have the sender send again if it still matters, then delete the files in dlq/worker-b
+        fix: read why with `cq list --as worker-b`; have the sender send again if it still matters. A file here can be the only copy of its message: only the owner removes it, never a session
 
 Summary: 2 OK, 1 WARN, 0 FAIL
 ```
@@ -376,10 +376,12 @@ The example is shortened. `FAIL` means that something is broken. `WARN` means th
 | `cq.version`, `cq.path` | The version and path of this `cq`, and whether `cq` on `PATH` is the same file. |
 | `root.path`, `root.exists`, `root.layout` | Which queue root is used and why, and whether it is an absolute path to a folder with the full layout. |
 | `root.readable`, `root.writable` | Whether the access rights let you read the root's folders and add files to them. |
-| `root.private_copy` | Windows only. Warns when the root is under `AppData`, where Windows can give an app a private copy ([marker test](SETUP.md#check-that-agents-write-the-root-for-real)). |
-| `config.file`, `config.setting` | Whether `config.toml` is valid, and where each setting comes from. A value is never printed. |
-| `watcher.state`, `watcher.version` | For each name: running, stopped, asleep or a stale heartbeat, and whether a running watcher has another version than this `cq`. |
+| `root.private_copy` | Windows only. Warns when the root is under `AppData`, where Windows can give an app a private copy ([marker test](SETUP.md#check-that-agents-write-the-root-for-real)), or when `LOCALAPPDATA` or `APPDATA` is not an absolute path, so that it cannot tell. |
+| `config.file`, `config.setting` | Whether `config.toml` is valid, and where each setting comes from. A value is never printed. Warns when the rules path is relative or names no file. |
+| `config.send_limits` | The send limits in use. They are fixed, so this is always `OK`. |
+| `watcher.state`, `watcher.version` | For each name: running, stopped, ended without a clean stop, asleep or a stale heartbeat, and whether a running watcher has another version than this `cq`. |
 | `messages.unclaimed`, `messages.claimed` | Tasks that wait longer than the [overdue limits](#overdue-tasks). |
+| `messages.unread` | Info and result messages that wait unclaimed for 24 hours or more. |
 | `messages.dead`, `messages.tmp`, `messages.readable` | Dead letters, files left in `tmp/` for an hour or more, and message folders that cannot be read. The last one is listed only when it fails. |
 | `queue.pause`, `locks.state` | Whether `PAUSE` exists, and each held, stale or orphaned [lock](#locks). |
 | `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. Project settings are not read. |
@@ -388,6 +390,7 @@ The example is shortened. `FAIL` means that something is broken. `WARN` means th
 
 - **One name.** `--as B` limits the watcher, message and lock checks to `B`. A bad name exits 5.
 - **No usable root.** Without a root that it can open, `cq doctor` leaves out the checks of settings, watchers, messages and locks. It still checks `cq` and the agent setup.
+- **Dead letters.** The count is that of `cq list`. Other files in `dlq/B/`, whose names are not a message ID, are counted apart.
 - **What it never prints.** Message subjects and bodies, session keys, tokens, the `--for` text of a lock, and values from settings files.
 - **Limits.** `root.writable` looks at access rights only. A sandbox or antivirus software can still refuse a write or redirect it. An `OK` for `root.private_copy` says where the root is, not that every agent writes it for real.
 

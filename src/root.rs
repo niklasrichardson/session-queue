@@ -29,6 +29,7 @@
 //! heartbeat/<name>.lock-alerts locks a coordinator's watcher reported
 //! ```
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -72,12 +73,26 @@ pub enum Source {
 /// The queue root's path before any check, and where it comes from. No path
 /// when `CQ_ROOT` is unset and the per-user data folder is unknown.
 pub fn locate() -> (Option<PathBuf>, Source) {
-    match std::env::var_os(ENV_ROOT).filter(|v| !v.is_empty()) {
-        Some(v) => (Some(PathBuf::from(v)), Source::Env),
-        None if BUILD_DEFAULT_ROOT.is_some_and(|p| !p.is_empty()) => {
-            (default_root(), Source::Build)
-        }
-        None => (default_root(), Source::User),
+    locate_in(
+        std::env::var_os(ENV_ROOT),
+        BUILD_DEFAULT_ROOT,
+        user_data_dir(),
+    )
+}
+
+/// `locate` with the environment's value, the build's value and the
+/// per-user data folder passed in.
+fn locate_in(
+    env: Option<OsString>,
+    build: Option<&str>,
+    user: Option<PathBuf>,
+) -> (Option<PathBuf>, Source) {
+    if let Some(v) = env.filter(|v| !v.is_empty()) {
+        return (Some(PathBuf::from(v)), Source::Env);
+    }
+    match build.filter(|p| !p.is_empty()) {
+        Some(p) => (Some(PathBuf::from(p)), Source::Build),
+        None => (user.map(|d| d.join("cq")), Source::User),
     }
 }
 
@@ -337,10 +352,7 @@ impl Root {
 /// `~/Library/Application Support` on macOS, `$XDG_DATA_HOME` or
 /// `~/.local/share` elsewhere). `None` when that folder is unknown.
 pub fn default_root() -> Option<PathBuf> {
-    if let Some(p) = BUILD_DEFAULT_ROOT.filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    user_data_dir().map(|d| d.join("cq"))
+    locate_in(None, BUILD_DEFAULT_ROOT, user_data_dir()).0
 }
 
 /// An absolute path from an environment variable, or `None`.
@@ -373,4 +385,27 @@ pub fn message_file(dir: &Path, id: &str) -> PathBuf {
 /// `<dir>/<id>.reason.json`
 pub fn reason_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.reason.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_root_comes_from_cq_root_then_the_build_then_the_user() {
+        let user = || Some(PathBuf::from("data"));
+        let at = |p: &str| Some(PathBuf::from(p));
+        let of = |env: &str, build, user| locate_in(Some(env.into()), build, user);
+        assert_eq!(of("env", Some("build"), user()), (at("env"), Source::Env));
+        // An empty value counts as not set.
+        assert_eq!(of("", Some("build"), user()), (at("build"), Source::Build));
+        assert_eq!(
+            locate_in(None, Some("build"), None),
+            (at("build"), Source::Build)
+        );
+        let per_user = Some(Path::new("data").join("cq"));
+        assert_eq!(of("", Some(""), user()), (per_user.clone(), Source::User));
+        assert_eq!(locate_in(None, None, user()), (per_user, Source::User));
+        assert_eq!(locate_in(None, None, None), (None, Source::User));
+    }
 }

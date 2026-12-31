@@ -24,9 +24,13 @@ use serde_json::Value;
 use crate::check::Report;
 use crate::config::{self, Config, Problem};
 use crate::fsutil;
+use crate::job;
 use crate::lock::{self, Health};
 use crate::members::{self, Mode};
-use crate::message::header;
+use crate::message::{
+    MAX_BODY_BYTES, MAX_HOPS, RATE_LIMIT, RATE_WINDOW, RECIPIENT_LIMIT, SENDER_LIMIT, breaks_line,
+    header,
+};
 use crate::names::{is_valid_id, is_valid_name};
 use crate::overdue::{self, Limits, State};
 use crate::platform;
@@ -43,6 +47,10 @@ const TMP_LEFT_AFTER: Duration = Duration::from_secs(60 * 60);
 /// looks overdue is read again after this wait, so a claim in progress is
 /// not reported.
 const CLAIM_SETTLE: Duration = Duration::from_millis(300);
+
+/// An unclaimed info or result message older than this is reported. The
+/// overdue limits are for tasks only.
+const UNREAD_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The environment variables that the checks read.
 const VARS: [&str; 11] = [
@@ -325,6 +333,22 @@ fn private_copy(r: &mut Report, facts: &Facts, root: &Path) {
     }
     const ID: &str = "root.private_copy";
     let Some((packages, kind, rest)) = in_app_data(facts, root) else {
+        let unknown: Vec<&str> = ["LOCALAPPDATA", "APPDATA"]
+            .into_iter()
+            .filter(|var| facts.dir(var).is_none())
+            .collect();
+        if !unknown.is_empty() {
+            r.warn(
+                ID,
+                None,
+                format!(
+                    "cannot tell whether the root is under AppData: not set to an absolute path: {}",
+                    unknown.join(", ")
+                ),
+                "run `cq doctor` in a normal terminal, where Windows sets both; if the root is under AppData, do the marker test (\"Check that agents write the root for real\" in docs/SETUP.md)",
+            );
+            return;
+        }
         r.ok(
             ID,
             None,
@@ -419,13 +443,33 @@ fn settings(r: &mut Report, facts: &Facts, root: &Root) -> Duration {
         config::BUILD_RULES_PATH,
     );
     match rules.first() {
-        Some((from, path)) if Path::new(path).is_absolute() && !Path::new(path).is_file() => r
-            .warn(
-                "config.setting",
-                Some("rules"),
-                format!("{}, but it names a file that does not exist", source(*from)),
-                "correct the path, or create the rules file from docs/SESSION-RULES.example.md",
+        // As in `cq session-start`, which prints the path to each session.
+        Some((from, path)) if path.chars().any(breaks_line) => r.warn(
+            "config.setting",
+            Some("rules"),
+            format!(
+                "{}, but it holds a control character and is ignored",
+                source(*from)
             ),
+            "correct the path",
+        ),
+        // `cq` joins a path in config.toml to the root, but prints the
+        // other two as they are.
+        Some((from, path)) if !Path::new(path).is_absolute() => r.warn(
+            "config.setting",
+            Some("rules"),
+            format!(
+                "{}, but it is not an absolute path, so each session looks for it in its own folder",
+                source(*from)
+            ),
+            "use an absolute path",
+        ),
+        Some((from, path)) if !Path::new(path).is_file() => r.warn(
+            "config.setting",
+            Some("rules"),
+            format!("{}, but it names a file that does not exist", source(*from)),
+            "correct the path, or create the rules file from docs/SESSION-RULES.example.md",
+        ),
         rules => setting(r, "rules", rules.map(|(from, _)| *from)),
     }
 
@@ -472,6 +516,14 @@ fn settings(r: &mut Report, facts: &Facts, root: &Root) -> Duration {
         overdue::DEFAULT_CLAIMED_MINUTES,
     );
     minutes(r, facts, lock::ENV_STALE, lock::DEFAULT_STALE_MINUTES);
+    r.ok(
+        "config.send_limits",
+        None,
+        format!(
+            "send limits, which are fixed: in {} minutes {RATE_LIMIT} messages from one sender to one recipient, {RECIPIENT_LIMIT} to one recipient and {SENDER_LIMIT} from one sender; {MAX_BODY_BYTES} bytes for a body; refused at {MAX_HOPS} hops",
+            RATE_WINDOW.as_secs() / 60
+        ),
+    );
     let stale = minutes_or_default(facts, lock::ENV_STALE, lock::DEFAULT_STALE_MINUTES);
     Duration::from_secs(stale.saturating_mul(60))
 }
@@ -534,8 +586,10 @@ fn known_names(root: &Root) -> BTreeSet<String> {
 
 fn watchers(r: &mut Report, root: &Root, only: Option<&str>) {
     let mut names = known_names(root);
+    // A folder that cannot be listed is reported with the root.
+    let listed = fs::read_dir(root.path().join("heartbeat")).is_ok();
     if let Some(only) = only {
-        if !names.contains(only) {
+        if listed && !names.contains(only) {
             r.warn(
                 "watcher.state",
                 Some(only),
@@ -544,7 +598,7 @@ fn watchers(r: &mut Report, root: &Root, only: Option<&str>) {
             );
         }
         names.retain(|n| n == only);
-    } else if names.is_empty() {
+    } else if listed && names.is_empty() {
         r.ok("watcher.state", None, "no watcher has run in this root");
     }
     let mut current = 0;
@@ -553,13 +607,7 @@ fn watchers(r: &mut Report, root: &Root, only: Option<&str>) {
         if !watcher(r, root, name, &live) {
             continue;
         }
-        let mode = members::mode_of_name(root, name);
-        let restart = match mode {
-            Some(Mode::AgySession) => {
-                "run /cq-stop and then /cq-start in the conversation, without --takeover"
-            }
-            _ => "start the watcher again from the new cq, with --takeover",
-        };
+        let restart = restart(root, name);
         match live.version() {
             Some(VERSION) => current += 1,
             Some(v) if is_newer(v) => r.warn(
@@ -589,6 +637,32 @@ fn watchers(r: &mut Report, root: &Root, only: Option<&str>) {
             format!("{current} running on cq {VERSION}, as this cq"),
         );
     }
+}
+
+/// How to start `name`'s watcher or dispatcher again while it runs. A
+/// session that does this for another name takes that name over.
+fn restart(root: &Root, name: &str) -> String {
+    let mode = members::mode_of_name(root, name);
+    // A dispatcher has no member record, but neither has a watcher that was
+    // started without a session key, and a record can be from an earlier
+    // watcher.
+    let how = match mode {
+        Some(Mode::AgySession) => {
+            "in the Antigravity conversation that started it, run /cq-stop and then /cq-start, without --takeover"
+        }
+        Some(Mode::Agy) => {
+            "in the terminal that started it, start the watcher again with --takeover"
+        }
+        Some(_) if !job::records(root, name).is_dir() => {
+            "in the session or terminal that started it, start the watcher again with --takeover"
+        }
+        _ => {
+            "in the terminal that started it: for `cq dispatch`, stop it and start it again, as it has no --takeover; for `cq watch`, start it again with --takeover"
+        }
+    };
+    format!(
+        "{how}; not from another session, which would take over the name (\"Upgrading while watchers run\" in docs/SETUP.md)"
+    )
 }
 
 /// `v` is a later release than this `cq`.
@@ -633,13 +707,27 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
                 },
             ),
             format!(
-                "run `cq doctor` again in a minute, as the computer may have just woken; if it stays, start the watcher again with --takeover ({WATCHER_HELP})"
+                "run `cq doctor` again in a minute, as the computer may have just woken; if it stays, {}",
+                restart(root, name)
             ),
         );
         return true;
     }
+    // `None` when the inbox cannot be listed, which `messages` reports.
+    let waiting = fsutil::try_json_stems(&root.inbox(name), is_valid_id)
+        .ok()
+        .map(|ids| ids.len());
+    let shown = waiting.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
     if asleep {
-        r.ok(ID, Some(name), "asleep");
+        r.ok(
+            ID,
+            Some(name),
+            if waiting == Some(0) {
+                "asleep".to_owned()
+            } else {
+                format!("asleep; unclaimed messages waiting: {shown}")
+            },
+        );
         return false;
     }
     let why = if reused {
@@ -647,6 +735,19 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
     } else {
         live.why_stopped().unwrap_or_else(|| "unknown".to_owned())
     };
+    // A watcher or dispatcher that ends by itself removes its pid file. It
+    // may have no member record, so this does not depend on an owner.
+    if live.pid_file {
+        r.warn(
+            ID,
+            Some(name),
+            format!("ended without a clean stop ({why}); unclaimed messages waiting: {shown}"),
+            format!(
+                "the session or terminal that ran it starts it again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if the name rests or is no longer used"
+            ),
+        );
+        return false;
+    }
     // As for an orphaned lock: a watcher that a session starts again, such
     // as one under a Monitor, is briefly stopped.
     if beat.is_some_and(|s| s < ALIVE_SECS) {
@@ -659,9 +760,8 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
         );
         return false;
     }
-    let waiting = fsutil::json_stems(&root.inbox(name), is_valid_id).len();
     let owned = members::mode_of_name(root, name).is_some();
-    if waiting == 0 && !owned {
+    if waiting == Some(0) && !owned {
         r.ok(
             ID,
             Some(name),
@@ -671,9 +771,9 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
         r.warn(
             ID,
             Some(name),
-            format!("stopped ({why}); unclaimed messages waiting: {waiting}"),
+            format!("stopped ({why}); unclaimed messages waiting: {shown}"),
             format!(
-                "start the watcher again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if it rests, or `cq leave --as {name}` if no session uses the name"
+                "its own session or terminal starts the watcher again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if it rests, or `cq leave --as {name}` if no session uses the name"
             ),
         );
     }
@@ -695,6 +795,8 @@ fn ago(secs: i64) -> String {
 struct Late {
     path: PathBuf,
     age: Duration,
+    /// A task, else an info or result message.
+    task: bool,
 }
 
 fn messages(r: &mut Report, facts: &Facts, root: &Root, only: Option<&str>) {
@@ -712,39 +814,7 @@ fn messages(r: &mut Report, facts: &Facts, root: &Root, only: Option<&str>) {
     );
     let there = |d: &str| root.path().join(d).is_dir();
     if there("inbox") {
-        let names = names_in(root, "inbox", only);
-        let mut unclaimed = BTreeMap::new();
-        let mut claimed = BTreeMap::new();
-        for name in &names {
-            for (state, dir, out) in [
-                (State::Unclaimed, root.inbox(name), &mut unclaimed),
-                (State::Claimed, root.processing(name), &mut claimed),
-            ] {
-                match late(&dir, &limits, state) {
-                    Ok(found) if found.is_empty() => {}
-                    Ok(found) => {
-                        out.insert(name.clone(), found);
-                    }
-                    Err(e) => unlisted(r, name, state.as_str(), &e),
-                }
-            }
-        }
-        if !claimed.is_empty() {
-            thread::sleep(CLAIM_SETTLE);
-            let now = SystemTime::now();
-            claimed.retain(|_, found| {
-                found.retain(|l| age(&l.path, now).is_some_and(|a| a >= limits.claimed));
-                !found.is_empty()
-            });
-        }
-        report_late(
-            r,
-            "messages.unclaimed",
-            State::Unclaimed,
-            &limits,
-            &unclaimed,
-        );
-        report_late(r, "messages.claimed", State::Claimed, &limits, &claimed);
+        waiting(r, root, &limits, only);
     }
     if there("dlq") {
         dead_letters(r, root, only);
@@ -754,34 +824,137 @@ fn messages(r: &mut Report, facts: &Facts, root: &Root, only: Option<&str>) {
     }
 }
 
-/// The names with a folder in `dir`, or only `only`.
-fn names_in(root: &Root, dir: &str, only: Option<&str>) -> Vec<String> {
-    if let Some(name) = only {
-        return vec![name.to_owned()];
+/// The messages in the inboxes that have waited too long.
+fn waiting(r: &mut Report, root: &Root, limits: &Limits, only: Option<&str>) {
+    let names = match names_in(root, "inbox", only) {
+        Ok(names) => names,
+        Err(e) => return unlisted(r, None, "inbox", &e),
+    };
+    let mut unclaimed = Found::default();
+    let mut claimed = Found::default();
+    for name in &names {
+        for (state, dir, out) in [
+            (State::Unclaimed, root.inbox(name), &mut unclaimed),
+            (State::Claimed, root.processing(name), &mut claimed),
+        ] {
+            match late(&dir, limits, state) {
+                Ok(found) => out.add(name, found),
+                Err(e) => {
+                    out.partial = true;
+                    unlisted(r, Some(name), state.as_str(), &e);
+                }
+            }
+        }
     }
-    let mut names: Vec<String> = fs::read_dir(root.path().join(dir))
-        .map(|rd| {
-            rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .filter(|n| is_valid_name(n))
-                .collect()
-        })
-        .unwrap_or_default();
+    if !claimed.late.is_empty() {
+        thread::sleep(CLAIM_SETTLE);
+        let now = SystemTime::now();
+        claimed.late.retain(|_, found| {
+            found.retain(|l| age(&l.path, now).is_some_and(|a| a >= limits.claimed));
+            !found.is_empty()
+        });
+    }
+    let unread = unclaimed.split_off_unread();
+    let minutes = |state| format!("{} minutes", limits.limit(state).as_secs() / 60);
+    report_late(
+        r,
+        "messages.unclaimed",
+        "task",
+        &format!("unclaimed for {}", minutes(State::Unclaimed)),
+        &unclaimed,
+        |name| {
+            format!(
+                "check that the session of {name} works and its watcher runs; `cq list --as {name}` shows the messages"
+            )
+        },
+    );
+    report_late(
+        r,
+        "messages.unread",
+        "info or result message",
+        &format!("unclaimed for {} hours", UNREAD_AFTER.as_secs() / 3600),
+        &unread,
+        |name| {
+            format!(
+                "the session of {name} claims and finishes them; `cq list --as {name}` shows the messages"
+            )
+        },
+    );
+    report_late(
+        r,
+        "messages.claimed",
+        "task",
+        &format!("claimed for {}", minutes(State::Claimed)),
+        &claimed,
+        |name| {
+            format!(
+                "ask the session of {name} to finish or reject it; `cq list --as {name}` shows the messages"
+            )
+        },
+    );
+}
+
+/// The late messages of each name that has any.
+#[derive(Default)]
+struct Found {
+    late: BTreeMap<String, Vec<Late>>,
+    /// A folder could not be read, so there may be more.
+    partial: bool,
+}
+
+impl Found {
+    fn add(&mut self, name: &str, found: Vec<Late>) {
+        if !found.is_empty() {
+            self.late.insert(name.to_owned(), found);
+        }
+    }
+
+    /// Keep the tasks, and return the other messages.
+    fn split_off_unread(&mut self) -> Self {
+        let mut unread = Self {
+            partial: self.partial,
+            ..Self::default()
+        };
+        for (name, found) in std::mem::take(&mut self.late) {
+            let (tasks, rest) = found.into_iter().partition(|l| l.task);
+            self.add(&name, tasks);
+            unread.add(&name, rest);
+        }
+        unread
+    }
+}
+
+/// The names with a folder in `dir`, or only `only`.
+fn names_in(root: &Root, dir: &str, only: Option<&str>) -> io::Result<Vec<String>> {
+    if let Some(name) = only {
+        return Ok(vec![name.to_owned()]);
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(root.path().join(dir))? {
+        if let Ok(name) = entry?.file_name().into_string()
+            && is_valid_name(&name)
+        {
+            names.push(name);
+        }
+    }
     names.sort();
-    names
+    Ok(names)
 }
 
 fn age(path: &Path, now: SystemTime) -> Option<Duration> {
     fsutil::modified(path).map(|t| now.duration_since(t).unwrap_or_default())
 }
 
-/// The overdue tasks in `dir`. Unlike `overdue::scan`, this takes no claim
+/// The overdue tasks in `dir`, and the unclaimed info and result messages
+/// older than `UNREAD_AFTER`. Unlike `overdue::scan`, this takes no claim
 /// lock.
 fn late(dir: &Path, limits: &Limits, state: State) -> io::Result<Vec<Late>> {
     let now = SystemTime::now();
     let mut out = Vec::new();
     for id in fsutil::try_json_stems(dir, is_valid_id)? {
         let path = message_file(dir, &id);
-        let Some(age) = age(&path, now).filter(|a| *a >= limits.limit(state)) else {
+        let shortest = limits.limit(state).min(UNREAD_AFTER);
+        let Some(age) = age(&path, now).filter(|a| *a >= shortest) else {
             continue;
         };
         let kind = match fsutil::read_with_retry(&path) {
@@ -790,56 +963,57 @@ fn late(dir: &Path, limits: &Limits, state: State) -> io::Result<Vec<Late>> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if limits.is_overdue(&kind, state, age) {
-            out.push(Late { path, age });
+        let task = limits.is_overdue(&kind, state, age);
+        let unread = matches!(kind.as_str(), "info" | "result")
+            && state == State::Unclaimed
+            && age >= UNREAD_AFTER;
+        if task || unread {
+            out.push(Late { path, age, task });
         }
     }
     Ok(out)
 }
 
-fn unlisted(r: &mut Report, name: &str, what: &str, e: &io::Error) {
-    r.fail(
-        "messages.readable",
-        Some(name),
-        format!("its {what} messages cannot be read ({e})"),
-        "give your user access to the name's folders in the root",
-    );
+/// Report messages that cannot be read: those of `name`, or without a name
+/// a whole folder of the root.
+fn unlisted(r: &mut Report, name: Option<&str>, what: &str, e: &io::Error) {
+    let (detail, fix) = match name {
+        Some(_) => (
+            format!("its {what} messages cannot be read ({e})"),
+            "give your user access to the name's folders in the root",
+        ),
+        None => (
+            format!("the {what} folder cannot be listed ({e}), so it was not checked"),
+            "give your user access to the folder in the root",
+        ),
+    };
+    r.fail("messages.readable", name, detail, fix);
 }
 
+/// Report what waits too long. `what` is one message, and `waited` its
+/// state and limit.
 fn report_late(
     r: &mut Report,
     id: &'static str,
-    state: State,
-    limits: &Limits,
-    found: &BTreeMap<String, Vec<Late>>,
+    what: &str,
+    waited: &str,
+    found: &Found,
+    fix: impl Fn(&str) -> String,
 ) {
-    let limit = limits.limit(state).as_secs() / 60;
-    let what = state.as_str();
-    if found.is_empty() {
-        r.ok(
-            id,
-            None,
-            format!("no task has been {what} for {limit} minutes or more"),
-        );
+    if found.late.is_empty() && !found.partial {
+        r.ok(id, None, format!("no {what} has been {waited} or more"));
     }
-    for (name, tasks) in found {
-        let oldest = tasks.iter().map(|t| t.age).max().unwrap_or_default();
+    for (name, late) in &found.late {
+        let oldest = late.iter().map(|l| l.age).max().unwrap_or_default();
         r.warn(
             id,
             Some(name),
             format!(
-                "{} {what} for {limit} minutes or more, the oldest for {}",
-                count(tasks.len(), "task"),
+                "{} {waited} or more, the oldest for {}",
+                count(late.len(), what),
                 ago(i64::try_from(oldest.as_secs()).unwrap_or(i64::MAX))
             ),
-            match state {
-                State::Unclaimed => format!(
-                    "check that the session of {name} works and its watcher runs; `cq list --as {name}` shows the messages"
-                ),
-                State::Claimed => format!(
-                    "ask the session of {name} to finish or reject it; `cq list --as {name}` shows the messages"
-                ),
-            },
+            fix(name),
         );
     }
 }
@@ -850,27 +1024,50 @@ fn count(n: usize, what: &str) -> String {
 }
 
 fn dead_letters(r: &mut Report, root: &Root, only: Option<&str>) {
+    let names = match names_in(root, "dlq", only) {
+        Ok(names) => names,
+        Err(e) => return unlisted(r, None, "dlq", &e),
+    };
     let mut any = false;
-    for name in names_in(root, "dlq", only) {
+    for name in names {
         // Reason files end in `.reason.json`.
-        match fsutil::try_json_stems(&root.dlq(&name), |s| !s.ends_with(".reason")) {
-            Ok(found) if found.is_empty() => {}
-            Ok(found) => {
-                any = true;
-                r.warn(
-                    "messages.dead",
-                    Some(&name),
-                    count(found.len(), "dead letter"),
-                    format!(
-                        "read why with `cq list --as {name}`, have the sender send again if it still matters, then delete the files in dlq/{name}"
-                    ),
-                );
-            }
+        let files = match fsutil::try_json_stems(&root.dlq(&name), |s| !s.ends_with(".reason")) {
+            Ok(files) if files.is_empty() => continue,
+            Ok(files) => files,
             Err(e) => {
                 any = true;
-                unlisted(r, &name, "dead", &e);
+                unlisted(r, Some(&name), "dead", &e);
+                continue;
             }
+        };
+        any = true;
+        // `cq list` shows only the files with a message ID as their name.
+        let listed = files.iter().filter(|s| is_valid_id(s)).count();
+        let other = files.len() - listed;
+        let mut found = Vec::new();
+        let mut look = Vec::new();
+        if listed > 0 {
+            found.push(count(listed, "dead letter"));
+            look.push(format!("read why with `cq list --as {name}`"));
         }
+        if other > 0 {
+            found.push(format!(
+                "{} without a message ID as the name, which `cq list` does not show",
+                count(other, if listed > 0 { "other file" } else { "file" })
+            ));
+            look.push(format!(
+                "the owner looks at the files without an ID in dlq/{name} in the root"
+            ));
+        }
+        r.warn(
+            "messages.dead",
+            Some(&name),
+            found.join(", and "),
+            format!(
+                "{}; have the sender send again if it still matters. A file here can be the only copy of its message: only the owner removes it, never a session",
+                look.join("; ")
+            ),
+        );
     }
     if !any {
         r.ok("messages.dead", None, "no dead letters");
@@ -879,26 +1076,30 @@ fn dead_letters(r: &mut Report, root: &Root, only: Option<&str>) {
 
 fn left_in_tmp(r: &mut Report, root: &Root) {
     let now = SystemTime::now();
-    let left = fs::read_dir(root.tmp())
-        .map(|rd| {
-            rd.filter_map(|e| Some(e.ok()?.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "tmp"))
-                .filter(|p| age(p, now).is_some_and(|a| a >= TMP_LEFT_AFTER))
-                .count()
-        })
-        .unwrap_or(0);
-    if left == 0 {
-        r.ok("messages.tmp", None, "no temporary files are left over");
-    } else {
-        r.warn(
+    let left = fs::read_dir(root.tmp()).and_then(|rd| {
+        let mut left = 0;
+        for entry in rd {
+            let path = entry?.path();
+            if path.extension().is_some_and(|x| x == "tmp")
+                && age(&path, now).is_some_and(|a| a >= TMP_LEFT_AFTER)
+            {
+                left += 1;
+            }
+        }
+        Ok(left)
+    });
+    match left {
+        Err(e) => unlisted(r, None, "tmp", &e),
+        Ok(0) => r.ok("messages.tmp", None, "no temporary files are left over"),
+        Ok(left) => r.warn(
             "messages.tmp",
             None,
             format!(
                 "{} left in tmp for an hour or more, by a command that was stopped",
                 count(left, "file")
             ),
-            "delete the old .tmp files in the root's tmp folder; the message in one was not delivered",
-        );
+            "the owner looks at the old .tmp files in the root's tmp folder and removes them, never a session; one can be a message that was never sent, or a record, a reason or another file that `cq` was writing",
+        ),
     }
 }
 
@@ -945,7 +1146,7 @@ fn locks(r: &mut Report, root: &Root, stale_after: Duration, only: Option<&str>)
             ago(i64::try_from(held.as_secs()).unwrap_or(i64::MAX))
         );
         let fix = format!(
-            "`cq lock release {name} --as {holder}` if the work is done; else a coordinator checks with the holder and runs `cq lock break {name} --as COORDINATOR --reason TEXT`"
+            "{holder} runs `cq lock release {name} --as {holder}` if its work is done; else a coordinator checks with {holder} and runs `cq lock break {name} --as COORDINATOR --reason TEXT`"
         );
         match health {
             Health::Live => r.ok(ID, Some(&name), held),
@@ -969,7 +1170,11 @@ fn locks(r: &mut Report, root: &Root, stale_after: Duration, only: Option<&str>)
             ),
         }
     }
-    if !any {
+    // A missing folder holds no lock. One that cannot be listed is reported
+    // with the root.
+    let listed =
+        !fs::read_dir(root.locks_dir()).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
+    if !any && listed {
         r.ok(
             ID,
             None,

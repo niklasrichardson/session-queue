@@ -86,7 +86,11 @@ impl Fx {
     }
 
     fn member(&self, key: &str, name: &str) {
-        members::record(&self.root(), key, name, Mode::Inbox).unwrap();
+        self.member_as(key, name, Mode::Inbox);
+    }
+
+    fn member_as(&self, key: &str, name: &str, mode: Mode) {
+        members::record(&self.root(), key, name, mode).unwrap();
     }
 
     fn set(&mut self, var: &'static str, value: &str) {
@@ -133,6 +137,11 @@ impl Other {
     }
 }
 
+/// The ID of a process that has ended.
+fn dead_pid() -> u32 {
+    Other::start().0.id()
+}
+
 impl Drop for Other {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -158,6 +167,12 @@ fn assert_check(r: &Report, id: &str, subject: Option<&str>, status: Status, par
     assert_eq!(c.status, status, "{c:?}");
     assert!(c.detail.contains(part), "{part:?} in {c:?}");
     assert_eq!(c.fix.is_some(), status != Status::Ok, "{c:?}");
+}
+
+/// The fix of the only check with this ID and subject.
+#[track_caller]
+fn fix<'a>(r: &'a Report, id: &str, subject: Option<&str>) -> &'a str {
+    one(r, id, subject).fix.as_deref().unwrap()
 }
 
 /// Every path under `dir`, with its size and modified time.
@@ -246,6 +261,90 @@ fn an_incomplete_layout_fails() {
     assert!(!r.checks().iter().any(|c| c.id == "messages.dead"));
 }
 
+/// `r` is of a root whose folders cannot be listed: no check of what is in
+/// one says OK.
+#[track_caller]
+fn assert_nothing_listed(r: &Report) {
+    for id in [
+        "messages.unclaimed",
+        "messages.unread",
+        "messages.claimed",
+        "messages.dead",
+        "messages.tmp",
+        "watcher.state",
+        "locks.state",
+    ] {
+        assert!(!r.checks().iter().any(|c| c.id == id), "{}", r.text());
+    }
+    assert_check(r, "root.readable", None, Status::Fail, "inbox");
+    let unread = r.checks().iter().filter(|c| c.id == "messages.readable");
+    assert_eq!(unread.count(), 3, "{}", r.text());
+}
+
+const LISTED: [&str; 5] = ["inbox", "dlq", "tmp", "heartbeat", "locks"];
+
+#[cfg(unix)]
+#[test]
+fn folders_that_cannot_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let mode = |m| {
+        for d in LISTED {
+            let dir = fx.root().path().join(d);
+            fs::set_permissions(dir, fs::Permissions::from_mode(m)).unwrap();
+        }
+    };
+    mode(0o300);
+    // Root may read anywhere.
+    let as_root = fs::read_dir(fx.root().path().join("inbox")).is_ok();
+    let r = fx.run();
+    mode(0o700);
+    if !as_root {
+        assert_nothing_listed(&r);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn folders_that_cannot_be_listed() {
+    let fx = Fx::new();
+    // Deny listing to Everyone, for these folders only.
+    let icacls = |args: &[&str]| {
+        for d in LISTED {
+            let out = Command::new("icacls")
+                .arg(fx.root().path().join(d))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    };
+    icacls(&["/deny", "*S-1-1-0:(RD)"]);
+    let r = fx.run();
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    assert_nothing_listed(&r);
+}
+
+#[test]
+fn messages_of_one_name_that_cannot_be_listed() {
+    let fx = Fx::new();
+    // A file where the name's folder belongs.
+    fx.write("root/inbox/worker-a", "");
+    fx.write("root/dlq/worker-a", "");
+    let r = fx.run();
+    let failed: Vec<&str> = r
+        .checks()
+        .iter()
+        .filter(|c| c.id == "messages.readable" && c.subject.as_deref() == Some("worker-a"))
+        .map(|c| c.detail.as_str())
+        .collect();
+    assert_eq!(failed.len(), 2, "{}", r.text());
+    assert!(failed[0].contains("unclaimed") && failed[1].contains("dead"));
+    for id in ["messages.unclaimed", "messages.unread", "messages.dead"] {
+        assert!(!r.checks().iter().any(|c| c.id == id), "{}", r.text());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_folder_without_access_fails() {
@@ -318,6 +417,23 @@ fn a_root_under_app_data_warns() {
         Status::Ok,
         "not under",
     );
+
+    for (var, value) in [
+        ("LOCALAPPDATA", None),
+        ("LOCALAPPDATA", Some("relative")),
+        ("APPDATA", None),
+        ("APPDATA", Some("relative")),
+    ] {
+        let mut fx = Fx::new();
+        match value {
+            None => drop(fx.facts.vars.remove(var)),
+            Some(v) => fx.set(var, v),
+        }
+        let r = fx.run();
+        let id = "root.private_copy";
+        assert_check(&r, id, None, Status::Warn, "cannot tell");
+        assert!(one(&r, id, None).detail.ends_with(&format!(": {var}")));
+    }
 
     let root = fx.dir.path().join("appdata/Local/cq");
     Root::at(root.clone()).init().unwrap();
@@ -405,6 +521,28 @@ fn a_wrong_setting_is_reported() {
     c("tz", Status::Warn, "from the environment");
     c(overdue::ENV_UNCLAIMED, Status::Fail, "whole number");
     assert!(!r.text().contains("soon") && !r.text().contains("Mars"));
+
+    // `cq` prints a path from the environment as it is.
+    for (path, part) in [
+        ("gone.md", "not an absolute path"),
+        ("C:/a\nforged line", "control character"),
+    ] {
+        fx.set(config::ENV_RULES, path);
+        let r = fx.run();
+        assert_check(&r, "config.setting", Some("rules"), Status::Warn, part);
+        assert!(!r.text().contains("gone") && !r.text().contains("forged"));
+    }
+}
+
+#[test]
+fn the_send_limits_are_shown() {
+    let r = Fx::new().run();
+    let shown = |part| assert_check(&r, "config.send_limits", None, Status::Ok, part);
+    shown("40 messages from one sender to one recipient");
+    shown("80 to one recipient");
+    shown("120 from one sender");
+    shown("20480 bytes");
+    shown("5 hops");
 }
 
 #[test]
@@ -432,7 +570,9 @@ fn watcher_states() {
     let mut record = Record::read(&fx.root(), "reused").unwrap();
     record.started = Some(1);
     fx.write("root/heartbeat/reused.watcher", &record.text());
-    fx.message("inbox/reused", 2, "info", Duration::ZERO);
+    fx.write("root/sleep/rests-with-mail", "");
+    fx.message("inbox/rests-with-mail", 3, "task", Duration::ZERO);
+    fx.message("inbox/rests-with-mail", 4, "info", Duration::ZERO);
 
     let r = fx.run();
     let c = |name, s, part| assert_check(&r, "watcher.state", Some(name), s, part);
@@ -442,6 +582,12 @@ fn watcher_states() {
     c("waiting", Status::Warn, "waiting: 1");
     c("owned", Status::Warn, "stopped");
     c("rests", Status::Ok, "asleep");
+    assert_eq!(one(&r, "watcher.state", Some("rests")).detail, "asleep");
+    c(
+        "rests-with-mail",
+        Status::Ok,
+        "asleep; unclaimed messages waiting: 2",
+    );
     c("just-ended", Status::Ok, "less than 90s");
     if platform::start_token(pid).is_some() {
         c("reused", Status::Warn, "another program");
@@ -451,6 +597,78 @@ fn watcher_states() {
     v("new-version", "newer");
     v("no-version", "no version");
     assert!(!r.text().contains("SECRET-KEY") && !r.json().contains("SECRET-KEY"));
+}
+
+/// A watcher or dispatcher that ends by itself removes its pid file.
+#[test]
+fn a_pid_file_with_a_dead_process_warns_at_once() {
+    let fx = Fx::new();
+    let pid = dead_pid();
+    // As `cq dispatch` leaves it: no member record, and an empty inbox.
+    fx.watcher("dispatcher", pid, Some(VERSION), Duration::ZERO);
+    fx.watcher("long-ago", pid, Some(VERSION), HOUR * 24);
+    fx.watcher("owned", pid, Some(VERSION), Duration::ZERO);
+    fx.member("key-a", "owned");
+    fx.watcher("rests", pid, Some(VERSION), HOUR);
+    fx.write("root/sleep/rests", "");
+    let r = fx.run();
+    for name in ["dispatcher", "long-ago", "owned"] {
+        assert_check(
+            &r,
+            "watcher.state",
+            Some(name),
+            Status::Warn,
+            "without a clean stop",
+        );
+        assert!(fix(&r, "watcher.state", Some(name)).contains(&format!("cq sleep --as {name}")));
+    }
+    assert_check(&r, "watcher.state", Some("rests"), Status::Ok, "asleep");
+    assert!(!r.checks().iter().any(|c| c.id == "watcher.version"));
+}
+
+#[test]
+fn an_older_watcher_is_restarted_where_it_was_started() {
+    let fx = Fx::new();
+    let other = Other::start();
+    let pid = other.0.id();
+    for name in ["dispatcher", "inbox", "codex", "changed", "agy", "session"] {
+        fx.watcher(name, pid, Some("1.2.3"), Duration::ZERO);
+    }
+    fx.member("key-a", "inbox");
+    fx.member_as("key-b", "codex", Mode::Codex);
+    // Its record can be from a watcher that ran before a dispatcher.
+    fx.member_as("key-c", "changed", Mode::Codex);
+    fs::create_dir_all(job::records(&fx.root(), "changed")).unwrap();
+    fx.member_as("key-d", "agy", Mode::Agy);
+    fs::create_dir_all(job::records(&fx.root(), "agy")).unwrap();
+    fx.member_as("key-e", "session", Mode::AgySession);
+    fx.watcher("stale", pid, Some(VERSION), HOUR);
+    let r = fx.run();
+    let stale = fix(&r, "watcher.state", Some("stale"));
+    let fix = |name| fix(&r, "watcher.version", Some(name));
+    for name in ["inbox", "codex", "agy"] {
+        assert!(fix(name).contains("again with --takeover"), "{}", fix(name));
+        assert!(!fix(name).contains("dispatch"), "{}", fix(name));
+    }
+    for name in ["dispatcher", "changed"] {
+        assert!(
+            fix(name).contains("for `cq dispatch`, stop it and start it again"),
+            "{}",
+            fix(name)
+        );
+    }
+    assert!(fix("session").contains("without --takeover"));
+    for text in [
+        fix("dispatcher"),
+        fix("inbox"),
+        fix("agy"),
+        fix("session"),
+        stale,
+    ] {
+        assert!(text.contains("that started it"), "{text}");
+        assert!(text.contains("not from another session"), "{text}");
+        assert!(text.contains("Upgrading while watchers run"), "{text}");
+    }
 }
 
 #[test]
@@ -506,6 +724,40 @@ fn messages_that_wait_too_long() {
 }
 
 #[test]
+fn info_and_results_that_wait_for_a_day() {
+    let mut fx = Fx::new();
+    fx.message("inbox/worker-a", 1, "info", HOUR * 25);
+    fx.message("inbox/worker-a", 2, "result", HOUR * 30);
+    fx.message("inbox/worker-a", 3, "info", HOUR * 23);
+    fx.message("inbox/worker-a", 4, "task", HOUR * 30);
+    fx.message("inbox/worker-b", 5, "result", HOUR * 23);
+    // Claimed ones are not counted.
+    fx.message("inbox/worker-b/.processing", 6, "info", HOUR * 30);
+    // The limit for tasks does not change the one for the rest.
+    for minutes in ["30", "6000"] {
+        fx.set(overdue::ENV_UNCLAIMED, minutes);
+        let r = fx.run();
+        assert_check(
+            &r,
+            "messages.unread",
+            None,
+            Status::Warn,
+            "2 info or result messages unclaimed for 24 hours or more, the oldest for 30 hours",
+        );
+        assert_eq!(
+            one(&r, "messages.unread", None).subject.as_deref(),
+            Some("worker-a")
+        );
+        let task = one(&r, "messages.unclaimed", None);
+        if minutes == "30" {
+            assert!(task.detail.starts_with("1 task "), "{task:?}");
+        } else {
+            assert_eq!(task.status, Status::Ok);
+        }
+    }
+}
+
+#[test]
 fn a_held_claim_lock_does_not_matter() {
     let fx = Fx::new();
     fx.message("inbox/worker-a/.processing", 1, "task", HOUR * 3);
@@ -541,9 +793,17 @@ fn dead_letters_and_left_files() {
         "messages.dead",
         Some("worker-a"),
         Status::Warn,
-        "2 dead letters",
+        "1 dead letter, and 1 other file without a message ID",
     );
+    let text = fix(&r, "messages.dead", Some("worker-a"));
+    assert!(text.contains("cq list --as worker-a"), "{text}");
+    assert!(text.contains("dlq/worker-a"), "{text}");
+    assert!(text.contains("the only copy"), "{text}");
+    assert!(text.contains("only the owner removes it"), "{text}");
     assert_check(&r, "messages.tmp", None, Status::Warn, "1 file left");
+    let text = fix(&r, "messages.tmp", None);
+    assert!(text.contains("the owner"), "{text}");
+    assert!(text.contains("never a session"), "{text}");
     assert!(!r.json().contains("SECRET"));
 }
 
@@ -580,6 +840,11 @@ fn lock_states() {
     c("stale", Status::Warn, "stale");
     c("orphan", Status::Warn, "whose watcher has stopped");
     c("damaged", Status::Warn, "damaged");
+    for (lock, holder) in [("stale", "worker-a"), ("orphan", "worker-b")] {
+        let text = fix(&r, "locks.state", Some(lock));
+        let release = format!("{holder} runs `cq lock release {lock} --as {holder}`");
+        assert!(text.starts_with(&release), "{text}");
+    }
     assert!(!r.json().contains("SECRET"));
 
     let r = run(&fx.facts, Some("worker-b"));
