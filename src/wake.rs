@@ -37,7 +37,9 @@ pub trait Link {
 
 /// The variables the agentapi child gets; every other one is removed, so
 /// nothing the session set reaches it except these. Live test A12 (13 Nov
-/// 2026, CLI and App): `send-message` delivers with exactly this list.
+/// 2026, Windows, CLI and App) and M-L3 (macOS): `send-message` delivers
+/// with exactly this list.
+#[cfg(windows)]
 pub const CHILD_ENV: [&str; 5] = [
     ADDRESS_VAR,
     "ANTIGRAVITY_CSRF_TOKEN",
@@ -45,6 +47,12 @@ pub const CHILD_ENV: [&str; 5] = [
     "TEMP",
     "TMP",
 ];
+
+/// The variables the agentapi child gets on Unix (macOS). Live test M-L3
+/// confirmed `agentapi get-conversation-metadata` works with
+/// `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and `TMPDIR`.
+#[cfg(not(windows))]
+pub const CHILD_ENV: [&str; 3] = [ADDRESS_VAR, "ANTIGRAVITY_CSRF_TOKEN", "TMPDIR"];
 
 /// The language server address Antigravity gives its shell. Never printed,
 /// logged or recorded.
@@ -135,13 +143,14 @@ mod tests {
 
     #[test]
     fn the_child_gets_only_the_allowed_variables_and_the_text_as_one_argument() {
+        let allowed = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
         let api = AgentApi::new("agy.exe".into(), "conv-1".into(), |k| match k {
-            "TEMP" => Some("t".into()),
+            k if k == allowed => Some("t".into()),
             "PATH" | "CQ_ROOT" => Some("bad".into()),
             _ => None,
         });
         let names: Vec<_> = api.env.iter().map(|(k, _)| *k).collect();
-        assert_eq!(names, ["TEMP"]);
+        assert_eq!(names, [allowed]);
         assert_eq!(
             api.args("two words; and more"),
             ["agentapi", "send-message", "conv-1", "two words; and more"]

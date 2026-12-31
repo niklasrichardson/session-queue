@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::net::TcpListener;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::OwnedHandle;
 
 use super::*;
 use crate::error::exit;
