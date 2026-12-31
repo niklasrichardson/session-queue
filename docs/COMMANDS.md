@@ -14,14 +14,14 @@ Every command has `--help`. Message text never goes on the command line: `send` 
 | `cq dispatch --as B --codex FILE --workspace DIR --instructions FILE --allow-from NAME [--allow-from NAME ...] [--sandbox read-only\|workspace-write] [--timeout-seconds 600] [--once]` | Run one fresh Codex process per task, serially. See [Codex setup](agents/CODEX.md). |
 | `cq claim --as B ID` | Move the message to `.processing/` and print its JSON. |
 | `cq done --as B ID [--reply [--status ok\|failed] \| --reject] [--input FILE]` | Finish a claimed message. With no flag, sends no reply, and refuses (exit 64, nothing moved) if input is waiting on stdin. `--reply` reads `{"reply": "..."}` (tasks only); `--reject` reads `{"reason": "..."}` and tells the sender (see [Rejections](#rejections)). |
-| `cq list --as B [--stale-minutes 60]` | List unclaimed, stale claimed and dead-lettered messages, oldest first. No bodies. Starts with an `ASLEEP by=... reason="..."` line while `B` is asleep. A claimed message is checked under `B`'s claim lock, as for [overdue tasks](#overdue-tasks), so a claim in progress is never shown as stale. If that lock stays held for 1 second, or its file exists but cannot be opened or locked, claimed messages are not checked, and one line on stderr says so, for example `cq list: claimed messages not checked for B: the claim lock stayed held for 1s; run again`. It never creates the lock file. |
+| `cq list --as B [--stale-minutes 60]` | List unclaimed, stale claimed and dead-lettered messages, oldest first. No bodies. Starts with a `HOLD by=... since=...` line for each remote computer that [pauses the queue](#remote-computers), then an `ASLEEP by=... reason="..."` line for each flag that keeps `B` asleep. A claimed message is checked under `B`'s claim lock, as for [overdue tasks](#overdue-tasks), so a claim in progress is never shown as stale. If that lock stays held for 1 second, or its file exists but cannot be opened or locked, claimed messages are not checked, and one line on stderr says so, for example `cq list: claimed messages not checked for B: the claim lock stayed held for 1s; run again`. It never creates the lock file. |
 | `cq list --as B --rejected` | List the messages `B` rejected and the messages from `B` that others rejected, oldest first, with the reasons. No bodies. Cannot be combined with `--stale-minutes` or `--overdue`. See [Rejections](#rejections). |
 | `cq requeue --as B ID` | Move a message from `rejected/B/` back to `inbox/B/`, with its original ID. See [Rejections](#rejections). |
 | `cq list --overdue [--unclaimed-minutes 30] [--claimed-minutes 120]` | List the overdue tasks in every inbox, oldest first, then a `TOTAL` line. No bodies. Read only, and works under `PAUSE`. See [Overdue tasks](#overdue-tasks). |
 | `cq leave --as B` | Forget which session owns `B` (remove its `members/` record). Exit 0 when there is none. |
 | `cq members` | Print one `<session key> -> <name>` line per record, with ` (asleep)` after a sleeping name. A sleeping name with no record prints as `- -> <name> (asleep)`. |
 | `cq sleep --as A B [--reason TEXT]` | Put `B` to sleep: write `sleep/B`. `A` may be `B` itself or a coordinator. |
-| `cq wake --as A B` | Wake `B`: remove `sleep/B`. Any name may wake any name. Exit 0 when `B` was not asleep. |
+| `cq wake --as A B` | Wake `B`: remove `sleep/B`, and the stop flags of remote computers for `B`. Any name may wake any name. Exit 0 when `B` was not asleep. |
 | `cq status --as B` | Print one line saying whether `B`'s watcher runs: `running` (exit 0), `stopped` with the reason (exit 10), or `asleep` (exit 7). Reads only, and needs no session key: any session or the user may check any name. See [Watcher status and exit log](#watcher-status-and-exit-log). |
 | `cq doctor [--as B] [--json]` | Check this install and its queue, and print `OK`, `WARN` or `FAIL` per check, with the fix. Exit 12 when a check fails; a `WARN` alone exits 0. Reads only, takes no lock, and works without a usable root and under `PAUSE`. See [Check an install](#check-an-install). |
 | `cq lock take LOCK --as A --for TEXT [--owner]` | Take the named lock `LOCK`. Exit 0 when taken or already `A`'s, 1 when another name holds it (the holder is printed). Refused (exit 5) under `PAUSE`. `--owner` takes the user's hold; coordinators only. See [Locks](#locks). |
@@ -30,6 +30,9 @@ Every command has `--help`. Message text never goes on the command line: `send` 
 | `cq lock wait LOCK [--max MINUTES]` | Wait until `LOCK` is free (exit 0), or still held at `--max` (exit 2). Reads every 15 seconds; sends nothing, takes nothing. |
 | `cq lock list` | Print one line per held lock, with its holder. Reads only. |
 | `cq lock break LOCK --as A --reason TEXT` | Break `LOCK`, whoever holds it, and log why. Coordinators only (exit 5). Exit 1 when it is not held. |
+| `cq remote list [--json]` | Print one line per remote computer. Reads only. See [Remote computers](#remote-computers). |
+| `cq remote show COMPUTER [TRANSFER_ID] [--json]` | Print everything the queue holds of one remote computer, without message texts, or one transfer with its text. Reads only. Exit 6 when it is not known. |
+| `cq remote lift COMPUTER` | For the owner: end the pause that `COMPUTER` set. Asks for the computer's name in a terminal. Without a terminal it exits 5 and changes nothing. |
 | `cq session-start [--debug]` | For the Claude Code SessionStart hook. Prints the rejoin reminder when this session owns a name, a "you are asleep" note when that name is asleep, else nothing. The text ends with a note that a subagent ignores it, because subagents share the host session ID. Always exits 0. |
 | `cq turn-end [--debug]` | For the Claude Code Stop hook. When this session owns a name listed in `CQ_ROOT/idle-alerts`, record the turn end in `idle/<name>.turn-end` for the name's watcher. Records nothing when the hook input lists other running background work. A Monitor task does not count. Prints nothing and always exits 0. See [Idle alerts](#idle-alerts). |
 | `cq idle-alert [--every 1h] [--debug]` | For the Claude Code Notification hook (matcher `idle_prompt`), or manual use. When this session owns a name listed in `CQ_ROOT/idle-alerts`, send its lead one fixed `info` message at once, at most once per `--every`. The desktop app does not send `idle_prompt`: use `cq turn-end` there. Prints nothing and exits 0. A bad `--every` value is a configuration error and exits 64. See [Idle alerts](#idle-alerts). |
@@ -107,6 +110,7 @@ cq wake --as lead worker-a
   ```
 
   stderr: `cq watch: exiting: asleep`.
+- A remote computer puts a name to sleep with a stop flag of its own, `bridge/stops/<registration>/<name>.json` (see [Remote computers](#remote-computers)). It counts like `sleep/<name>` everywhere. `cq wake` removes both. A flag that cannot be read counts too.
 - `cq send` to a sleeping name still delivers the message (exit 0) and prints `cq: <name> is asleep; wake it with /cq-start <name>` on stderr.
 - A coordinator's watcher prints one `CQ-WAKE` line for each message that has been in a sleeping name's inbox for at least 2 minutes (`WAKE_AFTER` in `src/watch.rs`, by the file's modified time). It is a backup for when the sender did not wake the name. It prints each message at most once per watcher run, reports messages that have already waited 2 minutes when it starts, and checks every second. It never claims or moves the message. Under `PAUSE` it prints nothing, like `CQ-NEW`.
 
@@ -315,6 +319,34 @@ Windows (cq 1.17.0) and macOS (exit 64 on Linux). `cq watch --as B --to-agy-sess
 - **Stop line.** The last stdout line is `cq watch (B) stopped: REASON. WHAT TO DO`. Progress lines go to stderr.
 - **Status.** `cq status` shows `mode=agy-session`.
 
+## Remote computers
+
+[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The planned program `cq-bridge` will pass messages between computers. It is not built yet, but `cq` already reads the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
+
+- **Aliases.** `bridge/remotes.json` lists the remote computers and an alias for each remote session: `mac-admin` is the session `admin` on the computer `mac`.
+- **Reserved names.** An alias, also a removed one, and `cq-bridge` are reserved. No session here can use such a name: `watch`, `claim`, `done`, `sleep`, `dispatch`, `lock`, `requeue`, `leave`, `status`, `list --as` and `send --from` refuse it with exit 5.
+- **No sending yet.** `cq send` to an alias is refused with exit 5, and nothing is written. A later version stores the message for the bridge.
+- **Tasks from a remote session.** A message that came through the bridge has a `remote` field. `done` without a flag works as always. `done --reply`, and `done --reject` of a task, are refused with exit 5 before the message moves, because the answer cannot be sent yet. The message stays claimed. `done --reject` of an info or result works, and tells nobody.
+- **Holds.** A remote computer pauses the queue with a hold, `bridge/holds/<registration>.json`. A hold does all that `PAUSE` does. It never touches `PAUSE`, and removing `PAUSE` does not end it. The refusal names the computer: `queue paused by mac: the owner can run cq remote lift mac, or resume it from mac`. A hold that cannot be read still pauses the queue and shows as `by=? since=-`.
+- **Another format.** `remotes.json` has a `format` number. With a number that this `cq` does not support, commands for remote sessions exit 5 and say which versions fit. Local messages still work. The reserved names, holds and stop flags still count, and `cq remote list` still works.
+- **A damaged `remotes.json`.** The names that can still be read stay reserved. A command that would make the first folder of a new name is refused, because the name could be an alias.
+
+`cq remote list` prints one line per computer:
+
+```text
+COMPUTER name=mac state=active waiting=2 unclear=0 held=0 hold=2026-12-31T10:15:00Z bridge=stopped
+```
+
+- `state` is `active`, `prepared` (not accepted yet), `removed`, or `unknown` when the alias list does not have the computer. `waiting` counts messages that are not sent yet, or were tried with no answer, `unclear` transfers whose outcome nobody knows, and `held` results that were not delivered. `hold` is the time since when the computer pauses the queue, or `-`. `bridge` is `running`, `stopped` or `unknown`. `unreadable=N` follows when files cannot be read.
+- A `HOLD by=? since=- file=...` line stands for a hold that cannot be read. An `UNCLEAR` line at the end is a transfer of a computer that nothing names any more.
+- When `remotes.json` cannot be used, the first line says why, and `RESERVED` lists the reserved names that could be read.
+
+`cq remote show COMPUTER` starts with the same line. Then come lines that start with `ALIAS`, `HOLD`, `STOP`, `OUTGOING`, `UNCLEAR`, `HELD` and `UNREADABLE`. They show subjects, but no message text. Give the ID after `transfer=` as `TRANSFER_ID` to see one transfer with its text. A message past its `expires` time shows as `expired`, or as `unclear` when it was tried, also while no bridge runs.
+
+`cq remote lift COMPUTER` shows the holds and asks the owner to type the computer's name. It removes every hold of that computer and every hold that cannot be read. It leaves `PAUSE`, the holds of other computers and all stop flags. When a hold changed while the owner was reading, it changes nothing and exits 5. When it cannot be sure that the removal lasts, it exits 70 and says to run it again.
+
+`--json` prints the same as one object. Neither `list` nor `show` takes a computer's lock or creates a file.
+
 ## Watcher status and exit log
 
 `cq status --as B` prints one line from the files of `B`'s watcher or dispatcher. It uses the rule that `cq session-start` uses: the watcher runs when `heartbeat/B.pid` exists, the heartbeat is less than 90 seconds old, and the process in the pid file still runs. A watcher that was killed counts as stopped at once; where the process cannot be checked, it counts as running until its heartbeat is 90 seconds old. It never opens the lock file and writes nothing.
@@ -332,6 +364,7 @@ asleep name=B by=lead reason="done for today" watcher=stopped why="no pid file" 
 - The first word is the state; the exit code says the same: 0 `running`, 10 `stopped`, 7 `asleep`. A sleeping name is `asleep` even while its watcher still runs (it stops within 250 ms).
 - `why` is `no pid file`, `no heartbeat`, `heartbeat Ns old` or `process N is not running`. `pid` is the process ID in the pid file, and `heartbeat` the age of the last heartbeat, when there is one. `mode` is the mode in the `members/` record that names `B` (`monitor`, `inbox`, `codex`, `agy` or `agy-session`), or `unknown` without one.
 - With a pid file, the line ends with what the watcher or dispatcher recorded in `heartbeat/B.watcher`. `version` is its `cq` version, or `unknown` for one started by a `cq` older than 1.11.0. `outdated` follows when that is not the version of the `cq` that runs `cq status` (`unknown` counts). `stale-target` follows in `inbox` mode when the caller has `CLAUDE_CODE_MESSAGING_SOCKET` and `CLAUDE_CODE_MESSAGING_TOKEN` and the watcher's recorded address or token hash is another, or missing: its posts may not reach the caller's session. It is only checked when the caller's session key is recorded in `members/` for B (B's own session, also after `/clear`); any other caller has its own inbox, which never matches. Restart it with `cq watch --as B --to-inbox --takeover`. These words do not change the exit code.
+- The line ends with `holds=mac,lab` while remote computers [pause the queue](#remote-computers), in every state. The exit code stays the same.
 - A bad name exits 5; a root that is not initialised exits 70.
 
 `cq watch` appends one line to `CQ_ROOT/watch-exits.log` when a watcher that held the lock ends. A start refused with exit 5, and a start while the name is asleep, write nothing. The line never holds message text:
@@ -383,7 +416,7 @@ The example is shortened. When several names have the same problem and the same 
 | `messages.unclaimed`, `messages.claimed` | Tasks that wait longer than the [overdue limits](#overdue-tasks). |
 | `messages.unread` | Info and result messages, and messages whose type cannot be read, that wait unclaimed for 24 hours or more. |
 | `messages.dead`, `messages.tmp`, `messages.readable` | Dead letters, files left in `tmp/` for an hour or more, and message folders that cannot be read. The last one is listed only when it fails. |
-| `queue.pause`, `locks.state` | Whether `PAUSE` exists, and each held, stale or orphaned [lock](#locks). |
+| `queue.pause`, `locks.state` | Whether `PAUSE` exists, each hold of a [remote computer](#remote-computers), and each held, stale or orphaned [lock](#locks). |
 | `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. The command can be part of a longer shell line. When there are hooks but none names the command, for example because a script runs it, the check says that it cannot tell. It says the same, with the reason, when `disableAllHooks` is `true` or when the SessionStart matcher may leave out `startup`. Project settings are not read. |
 | `agents.skills` | Whether the installed `cq-start` and `cq-stop` skills are the same as in this `cq`. |
 | `agents.home` | Listed only when the home folder is unknown, so the hooks and skills were not checked. |
@@ -425,9 +458,9 @@ The example is shortened. When several names have the same problem and the same 
 | 2 | A rename still failed after 3 retries over 1 second. `lock wait`: the lock is still held at `--max`. |
 | 3 | `claim`: the message is invalid and went to `dlq/`. The sender was told, when known. |
 | 4 | `done` or `dispatch` completion: the message is finished, but the reply was not sent. This includes `done --reply` or `done --reject` on a claimed file that cannot be read. |
-| 5 | Refused: bad name, body over 20 KB, hop limit, a pair, recipient or sender limit, `PAUSE`, missing parent, a watcher already running, `done --reply` or `send --reply-to` on a `result` or `info`, or `sleep` of another name by a name that is not a coordinator. `lock`: a bad lock name, `--as owner`, `--for` over 200 characters, `--owner` or `break` by a name that is not a coordinator, or a session acting as a name other than its recorded one. `watch --agy-broker`: a job record that is torn, unknown or needs review, a claimed message without a record, or more than one unfinished record. `watch --to-agy-session`: also a watcher that already holds the name. |
-| 6 | `done`: the message is not claimed by this session. `requeue`: the message is not in this session's `rejected/` folder. |
-| 7 | `watch`: the name is asleep (`sleep/<name>` exists). Do not re-arm. `status`: the name is asleep. |
+| 5 | Refused: bad name, body over 20 KB, hop limit, a pair, recipient or sender limit, `PAUSE`, a hold of a [remote computer](#remote-computers), missing parent, a name reserved for the bridge, bridge files in a format that this `cq` does not support, a watcher already running, `done --reply` or `send --reply-to` on a `result` or `info`, or `sleep` of another name by a name that is not a coordinator. `lock`: a bad lock name, `--as owner`, `--for` over 200 characters, `--owner` or `break` by a name that is not a coordinator, or a session acting as a name other than its recorded one. `remote lift`: also no terminal, a wrong answer, or a hold that changed meanwhile. `watch --agy-broker`: a job record that is torn, unknown or needs review, a claimed message without a record, or more than one unfinished record. `watch --to-agy-session`: also a watcher that already holds the name. |
+| 6 | `done`: the message is not claimed by this session. `requeue`: the message is not in this session's `rejected/` folder. `remote`: the computer or the transfer is not known. |
+| 7 | `watch`: the name is asleep (`sleep/<name>` or a stop flag of a remote computer exists). Do not re-arm. `status`: the name is asleep. |
 | 8 | `watch --to-inbox`: the session's inbox could not be reached, or took no data for 5 seconds, after 4 tries. The session has probably ended. `watch --to-agy-session`: the launching process exited, the address failed 3 connects in a row, agentapi failed 4 times in a row, the agentapi path no longer opens the file checked at start, or no `started` came within `ack_minutes`. `--to-inbox`: start the watcher again with the same line. `--to-agy-session`: follow the stop line it prints last; when no `started` came, it says not to restart, because a restart would stop again at once. |
 | 9 | `watch --to-codex`: `codex queue` failed 4 times in a row. Nothing wakes the Codex chat until the watcher is started again. |
 | 10 | `status`: no watcher runs for the name, and it is not asleep. |
@@ -468,6 +501,7 @@ CQ_ROOT/
   idle/<name>.turn-end       the last turn end, written by cq turn-end and removed by the name's watcher
   idle/<name>.turn-end.lock  locked while the turn end is written, checked or removed
   PAUSE                      while it exists, watchers print nothing and cq send refuses
+  bridge/                    shared with cq-bridge: aliases, holds, stop flags and messages of remote computers (see Remote computers; no folder without a bridge)
   watch-exits.log            one line per watcher exit (see Watcher status and exit log)
   watch-exits.log.lock       locked while a watcher appends its line or renames the log
   watch-exits.log.old        the previous log, once it passed 1 MiB
@@ -486,11 +520,11 @@ Moves into and between these folders never replace an existing file. See [Messag
 
 Message format: [`schema/message.v1.json`](../schema/message.v1.json). One file per message, `<id>.json`, UTF-8 without BOM. IDs are `<UTC yyyymmddThhmmssZ>-<from>-<4 hex>`. Readers ignore unknown fields.
 
-To stop all queue traffic at once, create a file named `PAUSE` in the queue root (for example `touch "$CQ_ROOT/PAUSE"`). While it exists, watchers announce nothing, and every `cq send` and `cq lock take` is refused (exit 5). Release, break, status, list and wait still work. Remove the file to resume; waiting messages are then announced. `cq list`, `cq list --overdue` and `cq-top` still work under `PAUSE`, because they only read.
+To stop all queue traffic at once, create a file named `PAUSE` in the queue root (for example `touch "$CQ_ROOT/PAUSE"`). While it exists, watchers announce nothing, and every `cq send` and `cq lock take` is refused (exit 5). Release, break, status, list and wait still work. Remove the file to resume; waiting messages are then announced. `cq list`, `cq list --overdue` and `cq-top` still work under `PAUSE`, because they only read. A hold of a [remote computer](#remote-computers) does the same as `PAUSE`; end it with `cq remote lift`.
 
 ## Codex dispatch
 
-`dispatch` requires an explicit executable, workspace, trusted scope file and sender allowlist. Paths must be absolute. It holds the same lock as `watch`; it has no takeover option. It scans every second, observes PAUSE, and handles the current inbox once with --once. Each task starts `codex exec` with stdin data, structured output, no interactive approvals and an explicit read-only (default) or workspace-write sandbox. Hooks and user configuration are disabled for that invocation. Info/result messages finish without starting Codex. Disallowed senders are rejected. If the hop or rate limit refuses that rejection reply, the job is still recorded `completed` and the dispatcher continues.
+`dispatch` requires an explicit executable, workspace, trusted scope file and sender allowlist. Paths must be absolute. It holds the same lock as `watch`; it has no takeover option. It scans every second, observes PAUSE and the holds of [remote computers](#remote-computers), and handles the current inbox once with --once. Each task starts `codex exec` with stdin data, structured output, no interactive approvals and an explicit read-only (default) or workspace-write sandbox. Hooks and user configuration are disabled for that invocation. Info/result messages finish without starting Codex. Disallowed senders are rejected. If the hop or rate limit refuses that rejection reply, the job is still recorded `completed` and the dispatcher continues.
 
 Agent failures become failed results; a successfully delivered failed result leaves dispatch running (exit 0 with --once). Timeout/interruption leaves work claimed and exits 70. Completion failures preserve their existing cq exit code. Claimed tasks and unresolved dispatch records refuse restart with exit 5. A job folder whose `state.json` is missing or not valid JSON counts as unresolved. See [recovery](agents/CODEX-DISPATCH.md#failure-handling-and-recovery) before restarting. No automatic retry occurs.
 

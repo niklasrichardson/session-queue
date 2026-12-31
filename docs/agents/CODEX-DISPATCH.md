@@ -124,7 +124,7 @@ Logs are retained under `CQ_ROOT/dispatch/NAME/ID/`: prompt, schema, JSONL event
 
 - A non-zero Codex exit, invalid/empty answer or answer over 20,480 UTF-8 bytes produces a concise failed result. The full output stays in the logs. HTTP 429 is a task failure; there is no automatic retry.
 - A timeout or Ctrl+C during an agent run stops its process tree and leaves the task claimed. The worker exits 70. Review possible side effects before deciding how to finish it.
-- If PAUSE appears while a task is running, its answer and intended completion are retained while the dispatcher waits. It continues heartbeats and only calls done after PAUSE clears. Interrupting that wait leaves the task claimed for review.
+- If PAUSE appears while a task is running, its answer and intended completion are retained while the dispatcher waits. It continues heartbeats and only calls done after PAUSE clears. A pause by a [remote computer](../COMMANDS.md#remote-computers) works in the same way. Interrupting that wait leaves the task claimed for review.
 - Exit 4 means completion moved the task to done/rejected, but the reply was not sent. Do not run the task again. Inspect `completion.json` and the sender's queue before sending a missing result.
 - Other completion errors may leave the task claimed. Inspect both the queue and `state.json`.
 - On Windows, Codex starts suspended, joins a non-inheritable Job Object with KILL_ON_JOB_CLOSE, then resumes. Closing or forcibly killing the dispatcher kills Codex and its descendants. On Unix, SIGHUP, SIGTERM and SIGINT stop the agent process group. SIGKILL cannot be handled on Unix; verify no agent survived before recovery. There is no exactly-once guarantee for task side effects.

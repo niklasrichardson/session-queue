@@ -50,6 +50,10 @@ A turn that waits for an approval handles nothing until a person answers.
 - **Antigravity CLI:** check that a print-mode turn runs `cq` without a prompt ([Allow `cq` without prompts](agents/ANTIGRAVITY.md#allow-cq-without-prompts)).
 - **Antigravity session mode:** check that the App has a saved `command(...)` rule with the exact watcher line, with the fixed absolute path to `cq.exe`, in the scope "Shared with Antigravity". Wildcard and prefix rules do not match on Windows ([Setup](agents/ANTIGRAVITY.md#setup)).
 
+## The queue is paused, but there is no `PAUSE` file
+
+A remote computer paused it. `cq list --as NAME` starts with a `HOLD by=COMPUTER` line then. Resume the queue from that computer, or run `cq remote lift COMPUTER` in a terminal here. See [Remote computers](COMMANDS.md#remote-computers).
+
 ## An open `agy` session exited
 
 In one live test, an interactive `agy` session exited about 5 minutes after a print-mode turn ran in the same conversation. The cause is not known. Do not keep the conversation open in an interactive `agy` while its watcher runs. To work in it, put the name to sleep first ([Open conversation](agents/ANTIGRAVITY.md#open-conversation)).

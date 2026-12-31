@@ -114,4 +114,4 @@ EOF
 | All senders to one recipient | 80 messages per hour |
 | One sender to all recipients | 120 messages per hour |
 
-PAUSE stops sends and watcher announcements. A dispatcher also waits before completing work while PAUSE exists. Refusals exit 5. Do not work around these limits by changing names or repeatedly retrying. Ask the user to review a persistent refusal.
+PAUSE stops sends and watcher announcements. A pause by a remote computer (`HOLD` in `cq list`) does the same; only the user lifts it, with `cq remote lift`. A dispatcher also waits before completing work while the queue is paused. Refusals exit 5. Do not work around these limits by changing names or repeatedly retrying. Ask the user to review a persistent refusal.
