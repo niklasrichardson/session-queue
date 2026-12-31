@@ -19,11 +19,12 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 2 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the formats of the files in `bridge/`, registrations, the locks and their order, `durable_dir`, and test fixtures, all in the library. No command uses them yet, and a queue gets no `bridge/` folder.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (685 tests with cq-top, 0 failed, 1 ignored). Clippy and the tests also ran with `--features cq/faults` (686 tests, 0 failed, 1 ignored). CI does not run them with that feature yet.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (692 tests with cq-top, 0 failed, 1 ignored). Clippy and the tests also ran with `--features cq/faults` (693 tests, 0 failed, 1 ignored). CI has a step for clippy and the library tests with that feature. It has not run yet.
 
-- `src/bridge/tests.rs`: for each format, a file that is written and read back, an unknown field, a `null` that the format does not write, a missing field, a file that is cut short, and values that break a rule. For the alias list also another format number: it is told apart from a damaged file, and the reserved names can still be read.
+- `src/bridge/tests.rs`: for each format, a file that is written and read back, an unknown field, a `null` that the format does not write, a missing field, a file that is cut short, and values that break a rule. For the alias list also a name that is there twice, a computer that was removed before it was ever accepted, and another format number: it is told apart from a damaged file, and the reserved names can still be read. For the final record, which outcome and code can follow which prepared record. For an entry, which code fits which state.
+- `src/bridge/values.rs`: computer names, also those of Windows devices, and random IDs, also when the system gives no random numbers.
 - `src/bridge/locks.rs`: every pair of locks in both orders, a second computer at the same time, release out of turn, a wait for another thread, and a second bridge.
-- `src/fsutil.rs` and `src/bridge/tests.rs`: the pretend disk (`src/faults.rs`) also undoes new folders. The tests cover a new folder whose flush fails, a folder that exists but was never flushed, a folder in a new folder, and the folders that a program makes at its start.
+- `src/fsutil.rs` and `src/bridge/tests.rs`: the pretend disk (`src/faults.rs`) also undoes new folders. The tests cover a new folder whose flush fails, a folder that exists but was never flushed, a folder in a new folder, and the folders that a program makes at its start. After a crash, the temporary file of a write is in `bridge/tmp/`.
 - `src/faults.rs`: code that ends after a named step, and, with the feature, a program that ends there because of `CQ_CRASH_AFTER`.
 - `src/bridge/fixtures.rs` has a case for each row of the state table and the recovery table of the bridge. The tests check only that these files are valid. No code carries out the rows yet.
 - `cargo check --release -p cq --features faults` fails, as it must.
@@ -32,7 +33,6 @@ Not verified:
 
 - macOS and Linux: the code was not compiled or run there locally.
 - A real power cut. That Windows saves a new folder no later than a write-through move into it is an assumption. Windows does not document it.
-- The digests of the four fixtures that are not in the bridge's specification. A separate script made them. It gives the two digests that are in the specification.
 
 ## Durable file moves on Windows, 31 December 2026
 
