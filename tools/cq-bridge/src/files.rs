@@ -10,7 +10,7 @@ use cq::root::Root;
 use cq::{fsutil, members, settings_dir};
 
 use crate::force;
-use crate::rules::{File, MAX_BYTES, Problem, Rules, parse};
+use crate::rules::{File, MAX_BYTES, NETWORK_PATH, Problem, Rules, looks_local, parse};
 
 pub const EDITED: &str = "bridge.toml";
 
@@ -40,7 +40,7 @@ impl Files {
     pub fn read(settings: &Path) -> Self {
         let edited_path = settings.join(EDITED);
         let accepted_path = settings.join("state").join("bridge").join("accepted.toml");
-        let edited = match read(&edited_path) {
+        let mut edited = match read(&edited_path) {
             Ok(Some(bytes)) => parse(&bytes, File::Edited).and_then(|rules| {
                 let problems = place_problems(&rules, settings);
                 if problems.is_empty() {
@@ -52,7 +52,7 @@ impl Files {
             Ok(None) => Err(vec![Problem::file("does not exist")]),
             Err(p) => Err(vec![p]),
         };
-        let accepted = match read(&accepted_path) {
+        let mut accepted = match read(&accepted_path) {
             Ok(Some(bytes)) => match parse(&bytes, File::Accepted) {
                 Ok(rules) => Accepted::Copy(Box::new(rules)),
                 Err(problems) => Accepted::Unusable(problems),
@@ -60,6 +60,31 @@ impl Files {
             Ok(None) => Accepted::Missing,
             Err(p) => Accepted::Unusable(vec![p]),
         };
+        // Each file must be outside both queue roots, by its own path: a
+        // link below the settings folder can lead into one.
+        let mut roots = Vec::new();
+        if let Ok(rules) = &edited {
+            roots.push(rules.queue_root.path.clone());
+        }
+        if let Accepted::Copy(rules) = &accepted {
+            roots.push(rules.queue_root.path.clone());
+        }
+        let inside = |path: &Path| {
+            let found = roots.iter().find_map(|r| outside(path, r).err())?;
+            Some(vec![Problem::file(format!("cannot be used: {found}"))])
+        };
+        if edited.is_ok()
+            && let Some(problems) = inside(&edited_path)
+        {
+            edited = Err(problems);
+        }
+        // Also when there is no copy, because a link to nothing is no
+        // absent file.
+        if !matches!(accepted, Accepted::Unusable(_))
+            && let Some(problems) = inside(&accepted_path)
+        {
+            accepted = Accepted::Unusable(problems);
+        }
         let mut accepted_root = Vec::new();
         let mut in_force = None;
         if let (Ok(edited), Accepted::Copy(accepted)) = (&edited, &accepted) {
@@ -82,25 +107,24 @@ impl Files {
     }
 }
 
+/// Refuse a file that is really in the queue root, or in a folder that is,
+/// because every session can write there. A link that leads out of the root
+/// again is resolved in one step, so it is not seen.
+fn outside(file: &Path, root: &Path) -> Result<(), String> {
+    file.ancestors()
+        .try_for_each(|part| settings_dir::check_outside(part, root))
+}
+
 /// `None` when the file does not exist.
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Problem> {
-    let failed = |e: io::Error| Problem::file(format!("cannot be read: {e}"));
-    match std::fs::metadata(path) {
-        // The parser refuses it too, but a huge file is not read first.
-        Ok(m) if m.len() > MAX_BYTES as u64 => {
-            return Err(Problem::file(format!(
-                "must be at most {} KiB",
-                MAX_BYTES / 1024
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(failed(e)),
-    }
-    match fsutil::read_with_retry(path) {
+    match fsutil::read_regular(path, MAX_BYTES) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(failed(e)),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Err(Problem::file(format!(
+            "must be at most {} KiB",
+            MAX_BYTES / 1024
+        ))),
+        Err(e) => Err(Problem::file(format!("cannot be read: {e}"))),
     }
 }
 
@@ -117,21 +141,39 @@ fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
     if !root.ready() {
         return vec![at_root("must be the folder of a queue".to_owned())];
     }
+    // A link, or the letter of a network drive, can lead to a share. A
+    // volume that is mounted under a local path is not noticed.
+    match root.path().canonicalize() {
+        Ok(real) if looks_local(&real) => {}
+        Ok(_) => return vec![at_root(NETWORK_PATH.to_owned())],
+        Err(e) => return vec![at_root(format!("cannot be used: {e}"))],
+    }
     let mut out = Vec::new();
     if let Err(e) = settings_dir::check_outside(settings, root.path()) {
         out.push(at_root(format!("cannot be used: {e}")));
     }
-    let members = members::members(&root);
+    // A look that fails does not show that there is no session.
+    let names = match members::all_names(&root) {
+        Ok(names) => names,
+        Err(e) => {
+            out.push(at_root(format!("cannot be used: {e}")));
+            return out;
+        }
+    };
     for (alias, session) in &rules.sessions {
-        // A look that fails counts as a session: it does not show that there
-        // is none.
-        let has_inbox = root.inbox(alias).try_exists().unwrap_or(true);
-        if has_inbox || members.iter().any(|(_, name)| name == alias) {
+        let mut add = |rule: String| {
             out.push(Problem {
                 line: Some(session.line),
                 field: format!("sessions.{alias}"),
-                rule: "is the name of a session on this computer".to_owned(),
+                rule,
             });
+        };
+        let local = "is the name of a session on this computer";
+        match std::fs::symlink_metadata(root.inbox(alias)) {
+            _ if names.contains(alias) => add(local.to_owned()),
+            Ok(_) => add(local.to_owned()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => add(format!("may be a session on this computer: {e}")),
         }
     }
     out
@@ -289,5 +331,177 @@ mod tests {
         ));
         let rules = t.read().in_force.unwrap();
         assert_eq!(rules.allow[0].types, [cq::message::MsgType::Result]);
+    }
+
+    #[test]
+    fn a_member_record_that_cannot_be_read_leaves_nothing_in_force() {
+        let refused = |t: &Setup| {
+            let files = t.read();
+            assert!(files.in_force.is_none());
+            edited_problems(&files).concat()
+        };
+        for damaged in [&b"\xff\n"[..], b"", b"Not A Name\n"] {
+            let t = Setup::accepted();
+            std::fs::write(t.root().join("members/key"), damaged).unwrap();
+            let p = refused(&t);
+            assert!(p.ends_with("has no queue name"), "{p}");
+        }
+        // A link to nothing.
+        let t = Setup::accepted();
+        if link(&t.root().join("gone"), &t.root().join("members/key"), false) {
+            let p = refused(&t);
+            assert!(p.contains("cannot be used: read "), "{p}");
+        }
+        // Not a folder, and a link to nothing in its place.
+        let t = Setup::accepted();
+        let members = t.root().join("members");
+        std::fs::remove_dir(&members).unwrap();
+        std::fs::write(&members, "").unwrap();
+        assert!(refused(&t).starts_with("line 3: queue_root "));
+        std::fs::remove_file(&members).unwrap();
+        if link(&t.root().join("gone"), &members, true) {
+            assert!(refused(&t).starts_with("line 3: queue_root "));
+        }
+
+        // No records: another file that a desktop program left, and a folder.
+        let t = Setup::accepted();
+        std::fs::write(t.root().join("members/.DS_Store"), b"\xff").unwrap();
+        std::fs::create_dir(t.root().join("members/folder")).unwrap();
+        assert!(t.read().in_force.is_some());
+    }
+
+    /// Make a link. False where that needs rights the test does not have.
+    fn link(target: &Path, link: &Path, dir: bool) -> bool {
+        #[cfg(unix)]
+        let made = {
+            let _ = dir;
+            std::os::unix::fs::symlink(target, link)
+        };
+        #[cfg(windows)]
+        let made = if dir {
+            std::os::windows::fs::symlink_dir(target, link)
+        } else {
+            std::os::windows::fs::symlink_file(target, link)
+        };
+        if made.is_err() {
+            eprintln!("skipped: this account cannot make a link");
+        }
+        made.is_ok()
+    }
+
+    fn accepted_problems(files: &Files) -> String {
+        assert!(files.in_force.is_none());
+        match &files.accepted {
+            Accepted::Unusable(problems) => {
+                problems.iter().map(Problem::to_string).collect::<String>()
+            }
+            _ => panic!("the accepted copy counts as usable or missing"),
+        }
+    }
+
+    #[test]
+    fn an_accepted_copy_that_is_really_in_a_queue_root_is_not_trusted() {
+        // The folder is a link, or only the file is.
+        for linked in ["state/bridge", "state/bridge/accepted.toml"] {
+            let t = Setup::accepted();
+            let path = t.settings().join(linked);
+            let moved = t.root().join("moved");
+            std::fs::rename(&path, &moved).unwrap();
+            if !link(&moved, &path, moved.is_dir()) {
+                return;
+            }
+            let p = accepted_problems(&t.read());
+            assert!(p.contains("is inside the queue root"), "{linked}: {p}");
+            // The queue root that bridge.toml names counts as well, also
+            // when the copy names another one.
+            let other = Setup::new();
+            t.write_accepted(&other.pc());
+            let p = accepted_problems(&t.read());
+            assert!(p.contains("is inside the queue root"), "{linked}: {p}");
+        }
+    }
+
+    #[test]
+    fn a_settings_folder_named_through_the_queue_root_is_not_trusted() {
+        let t = Setup::accepted();
+        let hop = t.root().join("hop");
+        if link(&t.settings(), &hop, true) {
+            let files = Files::read(&hop);
+            let problems = edited_problems(&files);
+            assert!(
+                problems[0].contains("is inside the queue root"),
+                "{problems:?}"
+            );
+            assert!(files.in_force.is_none());
+        }
+    }
+
+    #[test]
+    fn an_edited_file_that_is_really_in_a_queue_root_is_not_trusted() {
+        let t = Setup::accepted();
+        let path = t.settings().join(EDITED);
+        let moved = t.root().join(EDITED);
+        std::fs::rename(&path, &moved).unwrap();
+        if !link(&moved, &path, false) {
+            return;
+        }
+        let problems = edited_problems(&t.read());
+        assert!(
+            problems[0].contains("is inside the queue root"),
+            "{problems:?}"
+        );
+        // It is in the accepted root, and names another one.
+        let other = Setup::new();
+        std::fs::write(&moved, other.pc()).unwrap();
+        let files = t.read();
+        let problems = edited_problems(&files);
+        assert!(
+            problems[0].contains("is inside the queue root"),
+            "{problems:?}"
+        );
+        assert!(files.in_force.is_none());
+    }
+
+    #[test]
+    fn a_link_to_nothing_is_no_missing_accepted_copy() {
+        let t = Setup::new();
+        t.write_edited(&t.pc());
+        let path = t.settings().join("state/bridge/accepted.toml");
+        if link(&t.root().join("later"), &path, false) {
+            let p = accepted_problems(&t.read());
+            assert!(p.contains("is a link to something"), "{p}");
+        }
+    }
+
+    /// Read in time, because the test for a FIFO would else wait for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_a_file_is_refused_without_waiting() {
+        for place in ["bridge.toml", "state/bridge/accepted.toml", "members/key"] {
+            let t = Setup::accepted();
+            let path = match place {
+                "members/key" => t.root().join(place),
+                _ => t.settings().join(place),
+            };
+            let _ = std::fs::remove_file(&path);
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let files = t.read();
+                let problems = match (&files.edited, &files.accepted) {
+                    (Err(p), _) | (_, Accepted::Unusable(p)) => p.iter(),
+                    _ => [].iter(),
+                };
+                let text: String = problems.map(Problem::to_string).collect();
+                let _ = send.send((text, files.in_force.is_none()));
+            });
+            let limit = std::time::Duration::from_secs(20);
+            let (text, nothing) = receive.recv_timeout(limit).expect(place);
+            assert!(
+                nothing && text.contains("not a regular file"),
+                "{place}: {text}"
+            );
+        }
     }
 }

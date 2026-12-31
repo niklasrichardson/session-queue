@@ -1,11 +1,12 @@
 //! `cq-bridge can`: is this allowed, and why.
 
 use cq::bridge::aliases::Command;
+use cq::bridge::values::ComputerName;
 use cq::message::MsgType;
 
 use crate::files::{Accepted, EDITED, Files};
-use crate::force::{control_in_force, same_control};
-use crate::rules::{Allow, Control, Rules, command_name};
+use crate::force::same_control;
+use crate::rules::{Allow, Computer, Control, Rules, command_name};
 
 pub enum Question {
     Send {
@@ -29,6 +30,8 @@ pub struct Answer {
     pub line: Option<usize>,
     /// The other computer, when it is allowed. It has rules of its own.
     pub other: Option<String>,
+    /// Why it is allowed and still cannot happen now.
+    pub note: Option<String>,
 }
 
 fn no(reason: impl Into<String>) -> Answer {
@@ -37,82 +40,171 @@ fn no(reason: impl Into<String>) -> Answer {
         reason: reason.into(),
         line: None,
         other: None,
+        note: None,
     }
 }
 
+/// Only a rule in force gives a yes. What a name looks like only explains a
+/// no, because a local session can have the name `mac-build` or `mac` too.
 pub fn answer(files: &Files, question: &Question) -> Answer {
     let Ok(edited) = &files.edited else {
         return no(format!("{EDITED} has an error, so nothing is in force"));
     };
     let in_force = files.in_force.as_ref();
-    let (a, b) = match question {
-        Question::Send { from, to, .. } => (from, to),
-        Question::Control { from, target, .. } => (from, target),
-    };
-    if let Some(name) = [a, b].into_iter().find(|n| unregistered(n, edited)) {
-        return no(format!("{name} is not registered"));
+    if let Some(yes) = in_force.and_then(|rules| allowed(rules, question)) {
+        return yes;
     }
-    let remote = |n: &str| edited.is_alias(n) || has_computer(edited, n);
-    match (remote(a), remote(b)) {
-        // The own name is a target of incoming control commands only.
-        (false, false) => return no("both names are local, the bridge has no part in this"),
-        (true, true) => return no("both names are remote, the bridge has no part in this"),
-        _ => {}
-    }
-    let reason = match question {
+    no(why_not(edited, question).unwrap_or_else(|| waits(files)))
+}
+
+/// The yes of the rule in force for this question.
+fn allowed(rules: &Rules, question: &Question) -> Option<Answer> {
+    let (reason, line, computer) = match question {
         Question::Send { from, to, kind } => {
-            let find = |rules: &Rules| -> Option<Allow> {
-                let mut all = rules.allow.iter();
-                all.find(|r| r.from == *from && r.to == *to).cloned()
-            };
-            let rule = in_force.and_then(find);
-            if let Some(rule) = &rule
-                && rule.types.contains(kind)
-            {
-                let types: Vec<&str> = rule.types.iter().map(|t| t.as_str()).collect();
-                return Answer {
-                    allowed: true,
-                    reason: format!("rule from {from} to {to}: {}", types.join(", ")),
-                    line: Some(rule.line),
-                    other: other(edited, from, to),
-                };
+            let rule = message_rule(rules, from, to)?;
+            if !rule.types.contains(kind) {
+                return None;
             }
-            match find(edited) {
-                Some(rule) if rule.types.contains(kind) => None,
-                Some(_) => Some(format!(
-                    "the rule from {from} to {to} does not have the type {}",
-                    kind.as_str()
-                )),
-                None => Some(format!("no rule from {from} to {to}")),
-            }
+            let types: Vec<&str> = rule.types.iter().map(|t| t.as_str()).collect();
+            let reason = format!("rule from {from} to {to}: {}", types.join(", "));
+            (reason, rule.line, session_computer(rules, from, to))
         }
         Question::Control {
             from,
             command,
             target,
         } => {
-            let asked = Control {
-                from: from.clone(),
-                command: *command,
-                target: target.clone(),
-                line: 0,
-            };
-            let name = command_name(*command);
-            match edited.control.iter().find(|r| same_control(r, &asked)) {
-                Some(rule) if control_in_force(rule, in_force) => {
-                    return Answer {
-                        allowed: true,
-                        reason: format!("rule from {from}: {name} {target}"),
-                        line: Some(rule.line),
-                        other: other(edited, from, target),
-                    };
-                }
-                Some(_) => None,
-                None => Some(format!("no rule from {from} for {name} {target}")),
-            }
+            let rule = control_rule(rules, question)?;
+            let reason = format!("rule from {from}: {} {target}", command_name(*command));
+            let computer = session_computer(rules, from, target);
+            // An outgoing `pause` or `resume` names the computer itself.
+            let computer = computer.or_else(|| find_computer(rules, target));
+            (reason, rule.line, computer)
         }
     };
-    no(reason.unwrap_or_else(|| waits(files)))
+    Some(Answer {
+        allowed: true,
+        reason,
+        line: Some(line),
+        other: computer.map(|(name, _)| name.to_string()),
+        note: computer.and_then(|(name, c)| no_connection(name, c)),
+    })
+}
+
+fn message_rule<'r>(rules: &'r Rules, from: &str, to: &str) -> Option<&'r Allow> {
+    rules.allow.iter().find(|r| r.from == from && r.to == to)
+}
+
+fn control_rule<'r>(rules: &'r Rules, question: &Question) -> Option<&'r Control> {
+    let Question::Control {
+        from,
+        command,
+        target,
+    } = question
+    else {
+        return None;
+    };
+    let asked = Control {
+        from: from.clone(),
+        command: *command,
+        target: target.clone(),
+        line: 0,
+    };
+    rules.control.iter().find(|r| same_control(r, &asked))
+}
+
+fn find_computer<'r>(rules: &'r Rules, name: &str) -> Option<(&'r ComputerName, &'r Computer)> {
+    rules.computers.iter().find(|(c, _)| c.as_str() == name)
+}
+
+/// The computer of the remote session that one of the two names is.
+fn session_computer<'r>(
+    rules: &'r Rules,
+    a: &str,
+    b: &str,
+) -> Option<(&'r ComputerName, &'r Computer)> {
+    let session = rules.sessions.get(a).or_else(|| rules.sessions.get(b))?;
+    rules.computers.get_key_value(&session.computer)
+}
+
+/// The rule allows it, and this computer and the other cannot connect.
+fn no_connection(name: &ComputerName, computer: &Computer) -> Option<String> {
+    if computer.fingerprints.is_empty() {
+        Some(format!(
+            "{name} has no fingerprint in force, so it cannot connect yet"
+        ))
+    } else if !computer.addresses.is_empty() {
+        None
+    } else if computer.allow_from.is_empty() {
+        Some(format!(
+            "{name} has no address in force, so it cannot connect yet"
+        ))
+    } else {
+        Some(format!(
+            "{name} has no address in force, so this computer cannot open a connection to it yet"
+        ))
+    }
+}
+
+/// Why `bridge.toml` does not allow it. `None` when it does, so the rule
+/// waits.
+fn why_not(edited: &Rules, question: &Question) -> Option<String> {
+    let (from, to, to_computer) = match question {
+        Question::Send { from, to, kind } => {
+            if let Some(rule) = message_rule(edited, from, to) {
+                return (!rule.types.contains(kind)).then(|| {
+                    format!(
+                        "the rule from {from} to {to} does not have the type {}",
+                        kind.as_str()
+                    )
+                });
+            }
+            (from, to, false)
+        }
+        Question::Control {
+            from,
+            command,
+            target,
+        } => {
+            if control_rule(edited, question).is_some() {
+                return None;
+            }
+            (from, target, !command.for_session())
+        }
+    };
+    for (name, is_computer) in [(from, false), (to, to_computer)] {
+        if is_computer || edited.is_alias(name) || is_local(edited, name) {
+            continue;
+        }
+        if find_computer(edited, name).is_some() {
+            return Some(format!("{name} is a computer, and this needs a session"));
+        }
+        if edited.computers.keys().any(|c| c.has_alias(name)) {
+            return Some(format!("{name} is not registered"));
+        }
+    }
+    let to_is_remote = edited.is_alias(to) || to_computer && find_computer(edited, to).is_some();
+    Some(match (edited.is_alias(from), to_is_remote) {
+        // The own name is a target of incoming control commands only.
+        (false, false) => "both names are local, the bridge has no part in this".to_owned(),
+        (true, true) => "both names are remote, the bridge has no part in this".to_owned(),
+        _ => match question {
+            Question::Send { .. } => format!("no rule from {from} to {to}"),
+            Question::Control { command, .. } => {
+                format!("no rule from {from} for {} {to}", command_name(*command))
+            }
+        },
+    })
+}
+
+/// A rule has the name as a session of this computer.
+fn is_local(rules: &Rules, name: &str) -> bool {
+    let sessions = rules.allow.iter().flat_map(|a| [&a.from, &a.to]);
+    let control = rules.control.iter().flat_map(|c| {
+        let target = c.command.for_session().then_some(&c.target);
+        [Some(&c.from), target].into_iter().flatten()
+    });
+    !rules.is_alias(name) && sessions.chain(control).any(|n| n == name)
 }
 
 /// Why a rule of `bridge.toml` is not in force.
@@ -128,29 +220,19 @@ fn waits(files: &Files) -> String {
     .to_owned()
 }
 
-fn has_computer(rules: &Rules, name: &str) -> bool {
-    rules.computers.keys().any(|c| c.as_str() == name)
-}
-
-/// The name looks like a session on a remote computer, and is none.
-fn unregistered(name: &str, rules: &Rules) -> bool {
-    !rules.is_alias(name) && rules.computers.keys().any(|c| c.has_alias(name))
-}
-
-/// The remote computer of a rule.
-fn other(rules: &Rules, a: &str, b: &str) -> Option<String> {
-    let session = rules.sessions.get(a).or_else(|| rules.sessions.get(b));
-    let computer = session.map(|s| s.computer.to_string());
-    computer.or_else(|| has_computer(rules, b).then(|| b.to_owned()))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::fixtures::{Setup, edit};
 
     /// The question as on the command line, and the answer in one line.
     fn ask(t: &Setup, words: &str) -> String {
+        ask_files(&t.read(), words)
+    }
+
+    fn ask_files(files: &Files, words: &str) -> String {
         let w: Vec<String> = words.split(' ').map(str::to_owned).collect();
         let question = match w[1].as_str() {
             "to" => Question::Send {
@@ -170,7 +252,7 @@ mod tests {
                 target: w[3].clone(),
             },
         };
-        let a = answer(&t.read(), &question);
+        let a = answer(files, &question);
         assert_eq!(a.allowed, a.line.is_some());
         assert_eq!(a.allowed, a.other.is_some());
         match a.line {
@@ -302,5 +384,181 @@ mod tests {
                 "no: bridge.toml has an error, so nothing is in force"
             );
         }
+    }
+
+    /// Rules for local sessions whose names look remote: `mac-build`, and
+    /// `mac` itself, next to the computer `mac`.
+    const LOOKALIKES: &str = "[[allow]]\nfrom = \"mac-admin\"\nto = \"mac-build\"\ntypes = [\"task\"]\n\
+        [[allow]]\nfrom = \"mac\"\nto = \"mac-admin\"\ntypes = [\"info\", \"result\"]\n\
+        [[control]]\nfrom = \"mac-admin\"\ncommand = \"stop\"\ntarget = \"mac-build\"\n\
+        [[control]]\nfrom = \"mac-build\"\ncommand = \"pause\"\ntarget = \"mac\"\n\
+        [[control]]\nfrom = \"mac-builder\"\ncommand = \"wake\"\ntarget = \"mac\"\n";
+
+    fn lookalikes(t: &Setup) -> String {
+        edit(&t.pc(), "[scopes]", &format!("{LOOKALIKES}[scopes]"))
+    }
+
+    #[test]
+    fn a_local_name_that_looks_remote_is_judged_by_its_rules() {
+        let t = Setup::new();
+        t.write_edited(&lookalikes(&t));
+        t.write_accepted(&lookalikes(&t));
+        for (question, expected) in [
+            ("mac-admin to mac-build task", "yes: "),
+            ("mac to mac-admin info", "yes: "),
+            ("mac-admin control stop mac-build", "yes: "),
+            ("mac-build control pause mac", "yes: "),
+            ("mac-builder control wake mac", "yes: "),
+            (
+                "mac-admin to mac-build info",
+                "no: the rule from mac-admin to mac-build does not have the type info",
+            ),
+            (
+                "mac-build to mac-admin task",
+                "no: no rule from mac-build to mac-admin",
+            ),
+            (
+                "mac-build to queue-admin task",
+                "no: both names are local, the bridge has no part in this",
+            ),
+        ] {
+            let a = ask(&t, question);
+            assert!(a.starts_with(expected), "{question}: {a}");
+        }
+        // Without such a rule, a name is explained by what it looks like.
+        let t = Setup::accepted();
+        for question in ["queue-admin to mac task", "queue-admin control stop mac"] {
+            assert_eq!(
+                ask(&t, question),
+                "no: mac is a computer, and this needs a session"
+            );
+        }
+    }
+
+    #[test]
+    fn a_yes_says_when_the_computer_cannot_connect() {
+        let question = Question::Send {
+            from: "queue-admin".to_owned(),
+            to: "mac-admin".to_owned(),
+            kind: MsgType::Task,
+        };
+        let note = |change: &dyn Fn(&str) -> String| {
+            let t = Setup::accepted();
+            t.write_accepted(&change(&t.pc()));
+            let a = answer(&t.read(), &question);
+            assert!(a.allowed);
+            a.note
+        };
+        assert_eq!(note(&|text| text.to_owned()), None);
+        let other_key = "0333A93252A5DAC820A4B8F3D13BE337E9DE4891636FE00C570F2316CFE9AA34";
+        let fingerprint = |text: &str| {
+            let old = text
+                .lines()
+                .find(|l| l.starts_with("fingerprints"))
+                .unwrap();
+            edit(
+                text,
+                old,
+                &format!("fingerprints = [\"SHA256:{other_key}\"]"),
+            )
+        };
+        assert_eq!(
+            note(&fingerprint).unwrap(),
+            "mac has no fingerprint in force, so it cannot connect yet"
+        );
+        let address = |text: &str| edit(text, "\"192.168.1.20\"", "\"192.168.1.21\"");
+        assert_eq!(
+            note(&address).unwrap(),
+            "mac has no address in force, so it cannot connect yet"
+        );
+    }
+
+    /// Every question that a rule in force of `check` answers with yes.
+    fn yes_by_check(files: &Files) -> BTreeSet<String> {
+        let report = crate::check::report(files);
+        let mut out = BTreeSet::new();
+        for c in report.checks().iter().filter(|c| c.id == "rule.in-force") {
+            let words = c.detail.strip_prefix("in force: ").unwrap_or(&c.detail);
+            let words = words.rsplit_once(" (line ").unwrap().0;
+            let (from, rest) = words.split_once(" may ").unwrap();
+            if let Some(rest) = rest.strip_prefix("send ") {
+                let (types, to) = rest.rsplit_once(" to ").unwrap();
+                for (word, kind) in [("tasks", "task"), ("results", "result"), ("info", "info")] {
+                    if types.contains(word) {
+                        out.insert(format!("{from} to {to} {kind}"));
+                    }
+                }
+                continue;
+            }
+            for (start, end, command) in [
+                ("pause the queue of ", "", "pause"),
+                ("resume the queue of ", "", "resume"),
+                ("put ", " to sleep", "stop"),
+                ("wake ", "", "wake"),
+            ] {
+                let target = rest.strip_prefix(start).and_then(|r| r.strip_suffix(end));
+                if let Some(target) = target {
+                    out.insert(format!("{from} control {command} {target}"));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn can_and_check_never_disagree() {
+        let names = [
+            "queue-admin",
+            "mac-admin",
+            "mac-builder",
+            "mac-build",
+            "mac-other",
+            "mac",
+            "pc",
+            "pc-x",
+            "worker",
+        ];
+        let base = Setup::new();
+        let full = lookalikes(&base);
+        // Variants of the rules: with each table left out, with one type
+        // less, and with another remote session behind an alias.
+        let mut variants = vec![full.clone(), base.pc()];
+        let starts: Vec<usize> = full.match_indices("[[").map(|(i, _)| i).collect();
+        for (i, start) in starts.iter().enumerate() {
+            let end = starts.get(i + 1).copied();
+            let end = end.unwrap_or_else(|| full.find("[scopes]").unwrap());
+            variants.push(format!("{}{}", &full[..*start], &full[end..]));
+        }
+        variants.push(full.replace("[\"task\", \"result\"]", "[\"result\"]"));
+        variants.push(full.replace("remote_name = \"admin\"", "remote_name = \"boss\""));
+
+        let mut seen = 0;
+        for (i, edited) in variants.iter().enumerate() {
+            // All of them with the full rules and with themselves; every
+            // pair would take 20 seconds.
+            let pairs = variants.iter().enumerate();
+            for (_, accepted) in pairs.filter(|(j, _)| i == 0 || *j == 0 || i == *j) {
+                base.write_edited(edited);
+                base.write_accepted(accepted);
+                let files = base.read();
+                let mut yes = BTreeSet::new();
+                for from in names {
+                    for to in names {
+                        let types = ["task", "result", "info"];
+                        let messages = types.map(|t| format!("{from} to {to} {t}"));
+                        let commands = crate::rules::COMMANDS
+                            .map(|c| format!("{from} control {} {to}", command_name(c)));
+                        for question in messages.into_iter().chain(commands) {
+                            if ask_files(&files, &question).starts_with("yes") {
+                                yes.insert(question);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(yes, yes_by_check(&files), "{edited}\n---\n{accepted}");
+                seen += yes.len();
+            }
+        }
+        assert!(seen > 400, "{seen}");
     }
 }

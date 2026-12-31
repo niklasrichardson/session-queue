@@ -6,7 +6,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
@@ -204,11 +204,53 @@ pub fn remove_durable(path: &Path, tmp_dir: &Path) -> io::Result<()> {
 
 /// Read a whole file, retrying errors other than "not found".
 pub fn read_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    with_retry(|| fs::read(path))
+}
+
+/// Read a file that another program may have put there: it never waits, and
+/// never reads more than `max` bytes. Links are followed. `InvalidData` when
+/// it is no regular file, for example a FIFO, and `FileTooLarge` when it has
+/// more.
+pub fn read_regular(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    with_retry(|| {
+        // Opening a device can do something, so look first.
+        check_regular(&fs::metadata(path)?)?;
+        read_open(platform::open_without_waiting(path)?, max)
+    })
+}
+
+/// Another file may have taken the place of the one that was looked at.
+fn read_open(file: File, max: usize) -> io::Result<Vec<u8>> {
+    check_regular(&file.metadata()?)?;
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        let e = format!("it has more than {max} bytes");
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, e));
+    }
+    Ok(bytes)
+}
+
+fn check_regular(meta: &fs::Metadata) -> io::Result<()> {
+    if meta.is_file() {
+        return Ok(());
+    }
+    let e = "it is not a regular file";
+    Err(io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn with_retry(read: impl Fn() -> io::Result<Vec<u8>>) -> io::Result<Vec<u8>> {
+    use io::ErrorKind::{FileTooLarge, InvalidData, NotFound};
     let mut attempt = 0;
     loop {
-        match fs::read(path) {
+        match read() {
             Ok(b) => return Ok(b),
-            Err(e) if e.kind() == io::ErrorKind::NotFound || attempt >= RETRIES => return Err(e),
+            Err(e)
+                if matches!(e.kind(), NotFound | InvalidData | FileTooLarge)
+                    || attempt >= RETRIES =>
+            {
+                return Err(e);
+            }
             Err(_) => {
                 attempt += 1;
                 sleep(RETRY_DELAY);
@@ -566,15 +608,25 @@ pub fn random_u16() -> u16 {
     (v ^ (v >> 16) ^ (v >> 32) ^ (v >> 48)) as u16
 }
 
+#[cfg(all(test, unix))]
+pub fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a NUL-terminated C string that lives for the call.
+    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(made, 0, "{}", io::Error::last_os_error());
+}
+
 #[cfg(test)]
 mod tests {
     use super::DurableMoveError::{NotDurable, NotMoved, Unknown};
     use super::{
         MoveError, durable_dir, entries_where, flush_found, modified, move_durable,
-        move_with_retry, remove_durable, rewrite_durable, set_modified, try_json_stems,
-        write_atomic, write_durable, write_durable_via, write_tmp,
+        move_with_retry, read_open, read_regular, remove_durable, rewrite_durable, set_modified,
+        try_json_stems, write_atomic, write_durable, write_durable_via, write_tmp,
     };
     use crate::faults::{Disk, Step};
+    use crate::platform;
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
@@ -1065,5 +1117,42 @@ mod tests {
         let m = Moving::new();
         assert!(durable_dir(&m.src).is_err());
         assert!(m.still_there());
+    }
+
+    #[test]
+    fn a_regular_file_is_read_up_to_its_limit() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("a");
+        let kind = |max| read_regular(&path, max).unwrap_err().kind();
+        assert_eq!(kind(4), io::ErrorKind::NotFound);
+        fs::write(&path, "1234").unwrap();
+        assert_eq!(read_regular(&path, 4).unwrap(), b"1234");
+        assert_eq!(kind(3), io::ErrorKind::FileTooLarge);
+        let e = read_regular(t.path(), 4).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        // A device: endless on Unix, and always empty on Windows.
+        let device = if cfg!(windows) {
+            r"\\.\NUL"
+        } else {
+            "/dev/zero"
+        };
+        read_regular(Path::new(device), 4).unwrap_err();
+        let opened = platform::open_without_waiting(Path::new(device)).unwrap();
+        read_open(opened, 4).unwrap_err();
+    }
+
+    /// The second half is a FIFO that takes the place of a file after the
+    /// first look.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_waiting() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("fifo");
+        super::make_fifo(&path);
+        let e = read_regular(&path, 4).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let opened = platform::open_without_waiting(&path).unwrap();
+        let e = read_open(opened, 4).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
     }
 }

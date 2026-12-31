@@ -1,9 +1,8 @@
 //! The results of a command that checks an install, and how they print.
-//! `cq doctor` uses it; nothing here knows about the queue, so another
-//! program of this project (the planned `cq-bridge`, issue #157) can give
-//! its checks the same look, JSON and rule for failure.
+//! `cq doctor` and `cq-bridge check` use it, so both have the same look,
+//! JSON and rule for failure. Nothing here knows about the queue.
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
 use crate::message::line_text;
 
@@ -236,6 +235,13 @@ impl Report {
 
     /// The same results as one JSON object, with a line break at the end.
     pub fn json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("a report always serialises") + "\n"
+    }
+}
+
+/// The object of `json`, for a program that adds a field of its own.
+impl Serialize for Report {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Out<'a> {
             program: &'a str,
@@ -243,13 +249,13 @@ impl Report {
             summary: Summary,
             checks: &'a [Check],
         }
-        let out = Out {
+        Out {
             program: self.program,
             version: self.version,
             summary: self.summary(),
             checks: &self.checks,
-        };
-        serde_json::to_string_pretty(&out).expect("a report always serialises") + "\n"
+        }
+        .serialize(serializer)
     }
 }
 

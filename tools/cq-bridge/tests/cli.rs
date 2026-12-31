@@ -154,7 +154,7 @@ fn can_as_json() {
     let v: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(
         v,
-        json!({"schema": 1, "allowed": false, "line": null,
+        json!({"schema": 1, "allowed": false, "line": null, "note": null,
                "reason": "prepared, but nothing is accepted yet"})
     );
     t.write_accepted("\"task\"");
@@ -163,9 +163,32 @@ fn can_as_json() {
     let v: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(
         v,
-        json!({"schema": 1, "allowed": true, "line": 13,
+        json!({"schema": 1, "allowed": true, "line": 13, "note": null,
                "reason": "rule from mac-admin to queue-admin: task"})
     );
+}
+
+#[test]
+fn a_yes_without_a_connection_has_a_note() {
+    let t = Setup::new();
+    t.write_accepted("\"task\"");
+    let text = t.rules("\"task\"", ["", ""]);
+    std::fs::write(
+        t.path("settings/bridge.toml"),
+        text.replace("192.168.1.20", "192.168.1.21"),
+    )
+    .unwrap();
+    let note = "mac has no address in force, so it cannot connect yet";
+    let r = t.run(&TASK);
+    assert_eq!(r.code, 0);
+    assert!(
+        r.stdout.ends_with(&format!("Note: {note}.\n")),
+        "{}",
+        r.stdout
+    );
+    let r = t.run(&with_json(&TASK));
+    let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!((r.code, &v["note"]), (0, &json!(note)));
 }
 
 #[test]
@@ -189,6 +212,25 @@ fn a_wrong_question_is_a_usage_error_and_not_a_no() {
         assert_eq!((r.code, r.stdout.as_str()), (64, ""), "{args:?}");
         assert!(!r.stderr.is_empty());
     }
+    // The same for a word that the argument parser refuses.
+    for (args, error) in [
+        (
+            &["can", "mac-admin", "from", "queue-admin", "task", "--json"][..],
+            "invalid value 'from' for '<KIND>' [possible values: to, control]",
+        ),
+        (&["--json", "check"], "unexpected argument '--json' found"),
+        (
+            &["can", "--json", "mac-admin", "to"],
+            "the following required arguments were not provided: <TO|COMMAND> <TYPE|TARGET>",
+        ),
+        (&["accept", "--json"], "unrecognized subcommand 'accept'"),
+    ] {
+        let r = t.run(args);
+        assert_eq!((r.code, r.stderr.as_str()), (64, ""), "{args:?}");
+        let v: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(v, json!({"schema": 1, "code": 64, "error": error}));
+    }
+    assert_eq!(t.run(&["check", "--json", "--help"]).code, 0);
     let r = t.run(&["can", "mac-admin", "to", "queue-admin", "tasks", "--json"]);
     assert_eq!(r.code, 64);
     let v: Value = serde_json::from_str(&r.stdout).unwrap();
@@ -238,6 +280,11 @@ fn check_exits_0_with_warnings_and_3_with_errors() {
     let r = t.run(&["check", "--json"]);
     assert_eq!(r.code, 3);
     let v: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert!(
+        r.stdout
+            .starts_with("{\"schema\":1,\"program\":\"cq-bridge\",")
+    );
+    assert_eq!(v["schema"], 1);
     assert_eq!(v["program"], "cq-bridge");
     assert_eq!(v["summary"]["fail"], 1);
     assert_eq!(v["checks"][0]["id"], "rules.valid");

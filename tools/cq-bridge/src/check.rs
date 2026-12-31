@@ -8,6 +8,7 @@ use cq::message::MsgType;
 use crate::files::{Accepted, EDITED, Files};
 use crate::force::{
     allow_in_words, control_in_force, control_in_words, not_in_force, prepared_settings,
+    same_control,
 };
 use crate::rules::{Control, Problem, Rules};
 
@@ -66,7 +67,7 @@ pub fn report(files: &Files) -> Report {
             let detail = format!("{what} prepared and not in force");
             r.warn("rules.waiting", None, detail, ACCEPT);
         }
-        warn(&mut r, rules);
+        warn(&mut r, rules, files.in_force.as_ref());
     }
     r
 }
@@ -118,8 +119,8 @@ fn list(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) -> usize {
     count
 }
 
-fn warn(r: &mut Report, rules: &Rules) {
-    answers(r, rules);
+fn warn(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) {
+    answers(r, rules, in_force);
     without_rules(r, rules);
 
     let mut local: Vec<&str> = rules
@@ -148,18 +149,28 @@ fn warn(r: &mut Report, rules: &Rules) {
     }
 
     for stop in rules.control.iter().filter(|c| c.command == Command::Stop) {
-        let wakes = |c: &Control| {
-            c.command == Command::Wake && c.from == stop.from && c.target == stop.target
+        let wake = Control {
+            command: Command::Wake,
+            ..stop.clone()
         };
-        if !rules.control.iter().any(wakes) {
+        let (from, target) = (&stop.from, &stop.target);
+        if !rules.control.iter().any(|c| same_control(c, &wake)) {
             r.warn(
                 "control.wake",
-                Some(&stop.from),
-                format!("may stop {0} and may not wake {0}", stop.target),
+                Some(from),
+                format!("may stop {target} and may not wake {target}"),
                 format!(
-                    "add a control rule from {} with the command wake for {}, if it should end the sleep",
-                    stop.from, stop.target
+                    "add a control rule from {from} with the command wake for {target}, if it should end the sleep"
                 ),
+            );
+        } else if control_in_force(stop, in_force) && !control_in_force(&wake, in_force) {
+            r.warn(
+                "control.wake",
+                Some(from),
+                format!(
+                    "may stop {target} and may not wake {target} yet: that rule waits for accept"
+                ),
+                ACCEPT,
             );
         }
     }
@@ -177,9 +188,10 @@ fn warn(r: &mut Report, rules: &Rules) {
     }
 }
 
-/// A task and its result need a rule in each direction.
-fn answers(r: &mut Report, rules: &Rules) {
-    let has = |from: &str, to: &str, t: MsgType| {
+/// A task and its result need a rule in each direction. When one is in
+/// force, the other must be too.
+fn answers(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) {
+    let has = |rules: &Rules, from: &str, to: &str, t: MsgType| {
         rules
             .allow
             .iter()
@@ -187,21 +199,43 @@ fn answers(r: &mut Report, rules: &Rules) {
     };
     for a in &rules.allow {
         let (from, to) = (&a.from, &a.to);
-        if a.types.contains(&MsgType::Task) && !has(to, from, MsgType::Result) {
-            r.warn(
-                "rule.answer",
-                Some(to),
-                format!("may not send results to {from}, so it cannot answer its tasks"),
-                format!("add the type result to a rule from {to} to {from}"),
-            );
+        // This half is in force, and the other one is prepared only.
+        let other_waits = |own: MsgType, other: MsgType| {
+            in_force.is_some_and(|f| has(f, from, to, own) && !has(f, to, from, other))
+        };
+        if a.types.contains(&MsgType::Task) {
+            if !has(rules, to, from, MsgType::Result) {
+                r.warn(
+                    "rule.answer",
+                    Some(to),
+                    format!("may not send results to {from}, so it cannot answer its tasks"),
+                    format!("add the type result to a rule from {to} to {from}"),
+                );
+            } else if other_waits(MsgType::Task, MsgType::Result) {
+                r.warn(
+                    "rule.answer",
+                    Some(to),
+                    format!("may not send results to {from} yet, so it cannot answer its tasks: that rule waits for accept"),
+                    ACCEPT,
+                );
+            }
         }
-        if a.types.contains(&MsgType::Result) && !has(to, from, MsgType::Task) {
-            r.warn(
-                "rule.answer",
-                Some(from),
-                format!("may send results to {to}, which may not send it tasks"),
-                format!("add the type task to a rule from {to} to {from}, or take result out"),
-            );
+        if a.types.contains(&MsgType::Result) {
+            if !has(rules, to, from, MsgType::Task) {
+                r.warn(
+                    "rule.answer",
+                    Some(from),
+                    format!("may send results to {to}, which may not send it tasks"),
+                    format!("add the type task to a rule from {to} to {from}, or take result out"),
+                );
+            } else if other_waits(MsgType::Result, MsgType::Task) {
+                r.warn(
+                    "rule.answer",
+                    Some(from),
+                    format!("may send results to {to}, which may not send it tasks yet: that rule waits for accept"),
+                    ACCEPT,
+                );
+            }
         }
     }
 }
@@ -319,7 +353,10 @@ mod tests {
         );
         assert_eq!(
             lines(&t, Status::Warn),
-            ["rules.waiting -: 1 change is prepared and not in force"]
+            [
+                "rules.waiting -: 1 change is prepared and not in force",
+                "rule.answer queue-admin: may send results to mac-admin, which may not send it tasks yet: that rule waits for accept",
+            ]
         );
     }
 
@@ -390,6 +427,47 @@ mod tests {
             warnings(result_only),
             ["rule.answer queue-admin: may send results to mac-admin, which may not send it tasks"]
         );
+    }
+
+    /// Both halves are in `bridge.toml`, and only one is in force.
+    #[test]
+    fn a_half_that_waits_is_a_warning_while_the_other_is_in_force() {
+        let after = |change: &dyn Fn(&str) -> String| {
+            let t = Setup::accepted();
+            t.write_accepted(&change(&t.pc()));
+            let mut found = lines(&t, Status::Warn);
+            assert!(found.remove(0).starts_with("rules.waiting "));
+            found
+        };
+        let outgoing = "to = \"mac-admin\"\ntypes = [\"task\", \"result\"]";
+        assert_eq!(
+            after(&|text| edit(text, outgoing, "to = \"mac-admin\"\ntypes = [\"task\"]")),
+            [
+                "rule.answer queue-admin: may not send results to mac-admin yet, so it cannot answer its tasks: that rule waits for accept"
+            ]
+        );
+        assert_eq!(
+            after(&|text| edit(text, outgoing, "to = \"mac-admin\"\ntypes = [\"result\"]")),
+            [
+                "rule.answer mac-admin: may send results to queue-admin, which may not send it tasks yet: that rule waits for accept"
+            ]
+        );
+        let wake = "command = \"wake\"\ntarget = \"mac-builder\"";
+        assert_eq!(
+            after(&|text| edit(text, wake, "command = \"wake\"\ntarget = \"mac-admin\"")),
+            [
+                "control.wake queue-admin: may stop mac-builder and may not wake mac-builder yet: that rule waits for accept"
+            ]
+        );
+        // Both halves wait, which `rules.waiting` says already.
+        let no_messages = |text: &str| {
+            let (start, end) = (
+                text.find("[[allow]]").unwrap(),
+                text.find("[[control]]").unwrap(),
+            );
+            format!("{}{}", &text[..start], &text[end..])
+        };
+        assert_eq!(after(&no_messages), Vec::<String>::new());
     }
 
     #[test]
