@@ -750,16 +750,20 @@ fn a_read_goes_on_after_a_time_out() {
     assert_eq!(found, [Frame::Message(task()), Frame::Ping]);
 }
 
-/// A clock that only the test moves.
-struct Clock(Cell<Instant>);
+/// A clock that only the test moves. It panics after an hour, so that a
+/// read or a write without an end fails the test.
+struct Clock(Cell<Instant>, Instant);
 
 impl Clock {
     fn new() -> Self {
-        Self(Cell::new(Instant::now()))
+        let now = Instant::now();
+        Self(Cell::new(now), now)
     }
 
     fn pass(&self, time: Duration) {
         self.0.set(self.0.get() + time);
+        let passed = self.0.get() - self.1;
+        assert!(passed < Duration::from_secs(3600), "it goes on for ever");
     }
 }
 
