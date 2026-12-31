@@ -11,7 +11,8 @@ use std::time::Duration;
 use crate::error::{CqError, Result};
 
 pub use imp::{
-    InboxConn, file_id, open_inbox, process_alive, rename_no_replace, stdin_has_input, terminate,
+    InboxConn, can_add_files, file_id, open_inbox, process_alive, rename_no_replace,
+    stdin_has_input, terminate,
 };
 
 /// How long `stdin_has_input` waits for the first byte on an open, empty
@@ -92,6 +93,21 @@ mod imp {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// Whether the access rights let this process add files to the folder
+    /// `dir`. Opens the folder with that right and closes it: nothing is
+    /// written. A sandbox or antivirus filter can still refuse a write.
+    pub fn can_add_files(dir: &Path) -> std::io::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        };
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .map(drop)
     }
 
     /// The volume serial number and file index of an open file. NTFS gives
@@ -543,6 +559,21 @@ mod imp {
             io::ErrorKind::Unsupported,
             format!("no rename that refuses to replace a file ({why}); the queue root needs one"),
         )
+    }
+
+    /// Whether the access rights let this process add files to the folder
+    /// `dir`. Asks the system (`access`): nothing is written. A sandbox can
+    /// still refuse a write.
+    pub fn can_add_files(dir: &Path) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: a NUL-terminated C string that lives for the call.
+        if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 
     /// The device and inode of an open file. A removed file's inode can be

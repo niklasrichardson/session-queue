@@ -60,8 +60,8 @@ pub fn from_system_time(t: SystemTime) -> Option<Timestamp> {
 
 pub const ENV_TZ: &str = "CQ_TZ";
 pub const ENV_TZ_LABEL: &str = "CQ_TZ_LABEL";
-const BUILD_TZ: Option<&str> = option_env!("CQ_DEFAULT_TZ");
-const BUILD_TZ_LABEL: Option<&str> = option_env!("CQ_DEFAULT_TZ_LABEL");
+pub(crate) const BUILD_TZ: Option<&str> = option_env!("CQ_DEFAULT_TZ");
+pub(crate) const BUILD_TZ_LABEL: Option<&str> = option_env!("CQ_DEFAULT_TZ_LABEL");
 
 /// The zone and label for the local time, read once per process.
 struct Local {

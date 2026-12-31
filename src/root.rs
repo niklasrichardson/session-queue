@@ -29,6 +29,7 @@
 //! heartbeat/<name>.lock-alerts locks a coordinator's watcher reported
 //! ```
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,18 +59,52 @@ pub struct Root {
     path: PathBuf,
 }
 
+/// Where the queue root's path comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `CQ_ROOT`.
+    Env,
+    /// The build's `CQ_DEFAULT_ROOT`.
+    Build,
+    /// `cq` in the per-user data folder.
+    User,
+}
+
+/// The queue root's path before any check, and where it comes from. No path
+/// when `CQ_ROOT` is unset and the per-user data folder is unknown.
+pub fn locate() -> (Option<PathBuf>, Source) {
+    locate_in(
+        std::env::var_os(ENV_ROOT),
+        BUILD_DEFAULT_ROOT,
+        user_data_dir(),
+    )
+}
+
+/// `locate` with the environment's value, the build's value and the
+/// per-user data folder passed in.
+fn locate_in(
+    env: Option<OsString>,
+    build: Option<&str>,
+    user: Option<PathBuf>,
+) -> (Option<PathBuf>, Source) {
+    if let Some(v) = env.filter(|v| !v.is_empty()) {
+        return (Some(PathBuf::from(v)), Source::Env);
+    }
+    match build.filter(|p| !p.is_empty()) {
+        Some(p) => (Some(PathBuf::from(p)), Source::Build),
+        None => (user.map(|d| d.join("cq")), Source::User),
+    }
+}
+
 impl Root {
     /// Read `CQ_ROOT` (or the default). The path must be absolute so that
     /// sessions in worktrees share one queue.
     pub fn from_env() -> Result<Self> {
-        let raw = match std::env::var_os(ENV_ROOT).filter(|v| !v.is_empty()) {
-            Some(v) => PathBuf::from(v),
-            None => default_root().ok_or_else(|| {
-                CqError::error(
-                    "CQ_ROOT is not set and the per-user data folder is unknown; set CQ_ROOT",
-                )
-            })?,
-        };
+        let raw = locate().0.ok_or_else(|| {
+            CqError::error(
+                "CQ_ROOT is not set and the per-user data folder is unknown; set CQ_ROOT",
+            )
+        })?;
         if !raw.is_absolute() {
             return Err(CqError::error(format!(
                 "queue root {raw:?} is not an absolute path; use a full path such as {ABSOLUTE_EXAMPLE}"
@@ -88,8 +123,8 @@ impl Root {
             .map(|path| Self { path })
     }
 
-    /// A root at `path`, for unit tests.
-    #[cfg(test)]
+    /// A root at `path`, which need not exist: for `cq doctor` and unit
+    /// tests.
     pub(crate) fn at(path: PathBuf) -> Self {
         Self { path }
     }
@@ -115,7 +150,30 @@ impl Root {
 
     /// `cq init` has created the layout.
     pub fn ready(&self) -> bool {
-        TOP_DIRS.iter().all(|d| self.path.join(d).is_dir())
+        self.missing_dirs().is_empty()
+    }
+
+    /// The folders of the layout that do not exist and that no command but
+    /// `cq init` creates.
+    pub fn missing_dirs(&self) -> Vec<&'static str> {
+        TOP_DIRS
+            .into_iter()
+            .filter(|d| !self.path.join(d).is_dir())
+            .collect()
+    }
+
+    /// Every folder of the layout that exists, with the root itself.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        [self.path.clone()]
+            .into_iter()
+            .chain(
+                TOP_DIRS
+                    .into_iter()
+                    .chain([MEMBERS_DIR, SLEEP_DIR, LOCKS_DIR])
+                    .map(|d| self.path.join(d)),
+            )
+            .filter(|p| p.is_dir())
+            .collect()
     }
 
     /// Create the layout. Safe to run more than once.
@@ -294,10 +352,7 @@ impl Root {
 /// `~/Library/Application Support` on macOS, `$XDG_DATA_HOME` or
 /// `~/.local/share` elsewhere). `None` when that folder is unknown.
 pub fn default_root() -> Option<PathBuf> {
-    if let Some(p) = BUILD_DEFAULT_ROOT.filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
-    }
-    user_data_dir().map(|d| d.join("cq"))
+    locate_in(None, BUILD_DEFAULT_ROOT, user_data_dir()).0
 }
 
 /// An absolute path from an environment variable, or `None`.
@@ -330,4 +385,27 @@ pub fn message_file(dir: &Path, id: &str) -> PathBuf {
 /// `<dir>/<id>.reason.json`
 pub fn reason_file(dir: &Path, id: &str) -> PathBuf {
     dir.join(format!("{id}.reason.json"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_root_comes_from_cq_root_then_the_build_then_the_user() {
+        let user = || Some(PathBuf::from("data"));
+        let at = |p: &str| Some(PathBuf::from(p));
+        let of = |env: &str, build, user| locate_in(Some(env.into()), build, user);
+        assert_eq!(of("env", Some("build"), user()), (at("env"), Source::Env));
+        // An empty value counts as not set.
+        assert_eq!(of("", Some("build"), user()), (at("build"), Source::Build));
+        assert_eq!(
+            locate_in(None, Some("build"), None),
+            (at("build"), Source::Build)
+        );
+        let per_user = Some(Path::new("data").join("cq"));
+        assert_eq!(of("", Some(""), user()), (per_user.clone(), Source::User));
+        assert_eq!(locate_in(None, None, user()), (per_user, Source::User));
+        assert_eq!(locate_in(None, None, None), (None, Source::User));
+    }
 }

@@ -65,9 +65,17 @@ What has been tested with each, and its limits, is in the [support table](OVERVI
 
    The queue lives in a per-user folder by default (see [Configuration](#configuration)). Keep that default unless you need another drive ([why](#configuration)), or an agent's sandbox does not write it for real ([check](#check-that-agents-write-the-root-for-real)). Every session must use the same absolute queue root. If you set `CQ_ROOT`, use the same value for every `cq` command: in each session, for each watcher and for each sender.
 
+4. Check the install:
+
+   ```bash
+   cq doctor
+   ```
+
+   Expected result: the last line says `0 FAIL`. Each `WARN` and `FAIL` has a `fix:` line below it. With the default root on Windows, a `WARN` about `AppData` is normal: do the [marker test](#check-that-agents-write-the-root-for-real) once for each agent. Run `cq doctor` from each agent's own shell too, because an agent can have another `PATH` or `CQ_ROOT`. Details: [Check an install](COMMANDS.md#check-an-install).
+
 ### Setup script (macOS and Linux)
 
-[`tools/setup.sh`](../tools/setup.sh) does the three steps above, and the Claude Code setup, in one go. It prints a plan and changes nothing until you add `--apply`:
+[`tools/setup.sh`](../tools/setup.sh) does steps 1 to 3 above, and the Claude Code setup, in one go. It prints a plan and changes nothing until you add `--apply`:
 
 ```bash
 tools/setup.sh --root "$HOME/cq-data"           # show the plan
@@ -313,7 +321,8 @@ On Windows, a running `cq.exe` is locked, but it can be renamed. To upgrade with
    | Antigravity session mode | In the conversation, run `/cq-stop` before steps 2 and 3, and `/cq-start` after them. Never use `--takeover`. Not tested. See [Session mode](agents/ANTIGRAVITY.md#session-mode). |
    | Antigravity CLI (`--to-agy`) | Each watcher, outside the conversation, with `--takeover`. See [After a restart](agents/ANTIGRAVITY.md#after-a-restart). |
 
-5. Delete the old file once no process uses it.
+5. Run `cq doctor`. It warns about each running watcher that still has another version.
+6. Delete the old file once no process uses it.
 
 On macOS, `cargo install --path .` replaces the binary while watchers run. Step 4 still applies.
 
