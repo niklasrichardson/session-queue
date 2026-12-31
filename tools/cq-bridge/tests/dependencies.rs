@@ -33,54 +33,131 @@ fn crates(args: &[&str]) -> BTreeMap<String, Vec<String>> {
     all
 }
 
-/// A crate for TLS, for its cryptography or for a network protocol.
-/// `mio` is not one: `notify`, which watches the queue, uses it on macOS.
-fn is_network(name: &str) -> bool {
-    [
-        "tls", "webpki", "aws-lc", "openssl", "schannel", "quic", "quinn", "x509",
-    ]
-    .iter()
-    .any(|part| name.contains(part))
-        || [
-            "ring",
-            "rcgen",
-            "security-framework",
-            "security-framework-sys",
-            "tokio",
-            "async-std",
-            "smol",
-            "hyper",
-            "reqwest",
-            "ureq",
-            "curl",
-            "h2",
-            "socket2",
-        ]
-        .contains(&name)
+/// Every crate that a build of `cq` uses, on any system and with every
+/// feature. `cq` has no network code and no TLS library (section 1), so
+/// look at what a new crate does before you add it here.
+const CQ: &[&str] = &[
+    "anstream",
+    "anstyle",
+    "anstyle-parse",
+    "anstyle-query",
+    "anstyle-wincon",
+    "bitflags",
+    "block-buffer",
+    "cc",
+    "cfg-if",
+    "clap",
+    "clap_builder",
+    "clap_derive",
+    "clap_lex",
+    "colorchoice",
+    "cpufeatures",
+    "cq",
+    "crypto-common",
+    "digest",
+    "fallible-iterator",
+    "fallible-streaming-iterator",
+    "find-msvc-tools",
+    "fsevent-sys",
+    "generic-array",
+    "getrandom",
+    "heck",
+    "inotify",
+    "inotify-sys",
+    "is_terminal_polyfill",
+    "itoa",
+    "jiff",
+    "jiff-core",
+    "jiff-static",
+    "jiff-tzdb",
+    "jiff-tzdb-platform",
+    "kqueue",
+    "kqueue-sys",
+    "libc",
+    "libsqlite3-sys",
+    "log",
+    "memchr",
+    "mio",
+    "notify",
+    "notify-types",
+    "once_cell_polyfill",
+    "pkg-config",
+    "portable-atomic",
+    "portable-atomic-util",
+    "proc-macro2",
+    "quote",
+    "r-efi",
+    "rusqlite",
+    "same-file",
+    "serde",
+    "serde_core",
+    "serde_derive",
+    "serde_json",
+    "serde_spanned",
+    "sha2",
+    "shlex",
+    "smallvec",
+    "strsim",
+    "syn",
+    "toml",
+    "toml_datetime",
+    "toml_parser",
+    "typenum",
+    "unicode-ident",
+    "utf8parse",
+    "vcpkg",
+    "version_check",
+    "walkdir",
+    "wasi",
+    "winapi-util",
+    "windows-link",
+    "windows-sys",
+    "windows-targets",
+    "windows_aarch64_gnullvm",
+    "windows_aarch64_msvc",
+    "windows_i686_gnu",
+    "windows_i686_gnullvm",
+    "windows_i686_msvc",
+    "windows_x86_64_gnu",
+    "windows_x86_64_gnullvm",
+    "windows_x86_64_msvc",
+    "winnow",
+    "zmij",
+];
+
+/// The crates that `args` lists, without those of `CQ`.
+fn others(args: &[&str]) -> Vec<String> {
+    let all = crates(&[args, &["--target", "all", "--edges", "normal,build"]].concat());
+    let new = all.into_keys().filter(|n| !CQ.contains(&n.as_str()));
+    new.collect()
 }
 
 #[test]
-fn cq_and_the_default_build_have_no_tls_or_network_library() {
-    for args in [&["-p", "cq"][..], &["-p", "cq", "--all-features"], &[]] {
-        let all = crates(args);
-        assert!(all.contains_key("cq") && all.contains_key("notify"));
-        let network: Vec<&String> = all.keys().filter(|n| is_network(n)).collect();
-        assert!(network.is_empty(), "{args:?}: {network:?}");
+fn cq_has_only_the_crates_of_this_list() {
+    let nothing: [&str; 0] = [];
+    assert_eq!(others(&["-p", "cq", "--all-features"]), nothing);
+    // The list has nothing that is gone.
+    let all = crates(&["-p", "cq", "--all-features", "--target", "all"]);
+    for name in CQ {
+        assert!(all.contains_key(*name), "{name}");
     }
-    // The list finds them where they are.
-    let all = crates(&["-p", "cq-bridge"]);
-    for name in ["rustls", "aws-lc-rs", "rcgen"] {
-        assert!(all.contains_key(name) && is_network(name), "{name}");
+}
+
+/// A plain `cargo build` or `cargo test` makes cq-top too, and tests.
+#[test]
+fn the_default_build_has_no_tls_library() {
+    let all = crates(&["--target", "all"]);
+    assert!(all.contains_key("cq-top"));
+    for name in ["rustls", "rcgen", "aws-lc-rs", "aws-lc-sys", "ring"] {
+        assert!(!all.contains_key(name), "{name}");
     }
 }
 
 /// `cq-bridge` has no network code before slice 9. When it gets it, this
 /// test goes, and the libraries move to `[dependencies]`.
 #[test]
-fn the_program_itself_has_no_tls_library_yet() {
-    let all = crates(&["-p", "cq-bridge", "--edges", "normal,build"]);
-    let network: Vec<&String> = all.keys().filter(|n| is_network(n)).collect();
-    assert!(network.is_empty(), "{network:?}");
+fn the_program_itself_has_no_crate_that_cq_has_not() {
+    assert_eq!(others(&["-p", "cq-bridge"]), ["cq-bridge"]);
 }
 
 #[test]
