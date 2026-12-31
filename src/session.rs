@@ -500,6 +500,7 @@ impl Address {
 
     /// Why `listeners` show the address is not `pid`'s: another process
     /// listens where a connect could land, or nothing does.
+    #[cfg(test)]
     #[cfg_attr(not(windows), allow(dead_code))]
     fn problem(&self, listeners: &[(SocketAddr, u32)], pid: u32) -> Option<&'static str> {
         self.problem_with_probe(listeners, pid, |_| true)
