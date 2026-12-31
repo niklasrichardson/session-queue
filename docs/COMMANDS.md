@@ -379,12 +379,12 @@ The example is shortened. When several names have the same problem and the same 
 | `root.private_copy` | Windows only. Warns when the root is under `AppData`, where Windows can give an app a private copy ([marker test](SETUP.md#check-that-agents-write-the-root-for-real)), or when `LOCALAPPDATA` or `APPDATA` is not an absolute path, so that it cannot tell. |
 | `config.file`, `config.setting` | Whether `config.toml` is valid, and where each setting comes from. A value is never printed. Warns when the rules path is relative or names no file. |
 | `config.send_limits` | The send limits in use. They are fixed, so this is always `OK`. |
-| `watcher.state`, `watcher.version` | For each name: running, stopped, ended without a clean stop, asleep or a stale heartbeat, and whether a running watcher has an older or newer version than this `cq`. |
+| `watcher.state`, `watcher.version` | For each name: running, stopped, ended without a clean stop, asleep or a stale heartbeat, with the count of unclaimed and claimed messages when nothing runs and there are any, and whether a running watcher has an older or newer version than this `cq`. |
 | `messages.unclaimed`, `messages.claimed` | Tasks that wait longer than the [overdue limits](#overdue-tasks). |
-| `messages.unread` | Info and result messages that wait unclaimed for 24 hours or more. |
+| `messages.unread` | Info and result messages, and messages whose type cannot be read, that wait unclaimed for 24 hours or more. |
 | `messages.dead`, `messages.tmp`, `messages.readable` | Dead letters, files left in `tmp/` for an hour or more, and message folders that cannot be read. The last one is listed only when it fails. |
 | `queue.pause`, `locks.state` | Whether `PAUSE` exists, and each held, stale or orphaned [lock](#locks). |
-| `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. The command can be part of a longer shell line. When there are hooks but none names the command, for example because a script runs it, the check says that it cannot tell. Project settings are not read. |
+| `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. The command can be part of a longer shell line. When there are hooks but none names the command, for example because a script runs it, the check says that it cannot tell. It says the same, with the reason, when `disableAllHooks` is `true` or when the SessionStart matcher may leave out `startup`. Project settings are not read. |
 | `agents.skills` | Whether the installed `cq-start` and `cq-stop` skills are the same as in this `cq`. |
 | `agents.home` | Listed only when the home folder is unknown, so the hooks and skills were not checked. |
 

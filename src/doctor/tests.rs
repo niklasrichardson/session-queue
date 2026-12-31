@@ -137,9 +137,35 @@ impl Other {
     }
 }
 
-/// The ID of a process that has ended.
-fn dead_pid() -> u32 {
-    Other::start().0.id()
+/// A process that has ended. No other process gets its ID before this is
+/// dropped.
+struct Ended {
+    /// Windows keeps the ID while this holds the handle.
+    #[cfg(windows)]
+    _process: Other,
+    pid: u32,
+}
+
+impl Ended {
+    #[cfg(windows)]
+    fn new() -> Self {
+        let mut process = Other::start();
+        process.0.kill().unwrap();
+        process.0.wait().unwrap();
+        Self {
+            pid: process.0.id(),
+            _process: process,
+        }
+    }
+
+    /// The ID of a child is free again after the wait. This one is above
+    /// the highest that macOS and Linux give out.
+    #[cfg(not(windows))]
+    fn new() -> Self {
+        Self {
+            pid: i32::MAX.unsigned_abs(),
+        }
+    }
 }
 
 impl Drop for Other {
@@ -584,7 +610,7 @@ fn watcher_states() {
     let c = |name, s, part| assert_check(&r, "watcher.state", Some(name), s, part);
     c("runs", Status::Ok, "running");
     c("stale", Status::Warn, "stale heartbeat");
-    c("retired", Status::Ok, "nothing waits");
+    c("retired", Status::Ok, "no message waits or is claimed");
     c("waiting", Status::Warn, "waiting: 1");
     c("owned", Status::Warn, "stopped");
     c("rests", Status::Ok, "asleep");
@@ -592,7 +618,7 @@ fn watcher_states() {
     c(
         "rests-with-mail",
         Status::Ok,
-        "asleep; unclaimed messages waiting: 2",
+        "asleep; unclaimed messages waiting: 2, claimed: 0",
     );
     c("just-ended", Status::Ok, "less than 90s");
     if platform::start_token(pid).is_some() {
@@ -614,7 +640,9 @@ fn watcher_states() {
 #[test]
 fn a_pid_file_with_a_dead_process_warns_at_once() {
     let fx = Fx::new();
-    let pid = dead_pid();
+    let ended = Ended::new();
+    let pid = ended.pid;
+    assert_eq!(platform::process_alive(pid), Some(false));
     // As `cq dispatch` leaves it: no member record, and an empty inbox.
     fx.watcher("dispatcher", pid, Some(VERSION), Duration::ZERO);
     fx.watcher("long-ago", pid, Some(VERSION), HOUR * 24);
@@ -631,17 +659,63 @@ fn a_pid_file_with_a_dead_process_warns_at_once() {
             Status::Warn,
             "without a clean stop",
         );
-        assert!(fix(&r, "watcher.state", Some(name)).contains(&format!("cq sleep --as {name}")));
+        let text = fix(&r, "watcher.state", Some(name));
+        let own = format!("the owner puts it to sleep with `cq sleep --as {name} {name}`");
+        assert!(text.contains(&own), "{text}");
     }
     assert_check(&r, "watcher.state", Some("rests"), Status::Ok, "asleep");
     assert!(!r.checks().iter().any(|c| c.id == "watcher.version"));
+}
+
+/// `cq dispatch` removes its pid file also after an error that leaves the
+/// task claimed, and it has no member record.
+#[test]
+fn a_claimed_message_without_a_watcher_warns() {
+    let fx = Fx::new();
+    let ended = Ended::new();
+    for name in ["failed", "retired", "owned", "rests"] {
+        fx.write(&format!("root/heartbeat/{name}"), "2026-12-01T10:00:00Z");
+        fs::create_dir_all(job::records(&fx.root(), name)).unwrap();
+    }
+    fx.watcher("killed", ended.pid, Some(VERSION), HOUR);
+    fx.member("key-a", "owned");
+    fx.write("root/sleep/rests", "");
+    // Long before the limit of `messages.claimed`.
+    for (n, name) in (1..).zip(["failed", "owned", "rests", "killed"]) {
+        fx.message(
+            &format!("inbox/{name}/.processing"),
+            n,
+            "task",
+            Duration::from_secs(120),
+        );
+    }
+    fx.message("inbox/failed", 9, "task", Duration::ZERO);
+    let r = fx.run();
+    let c = |name, s, part| assert_check(&r, "watcher.state", Some(name), s, part);
+    c("failed", Status::Warn, "waiting: 1, claimed: 1");
+    c("owned", Status::Warn, "waiting: 0, claimed: 1");
+    c("killed", Status::Warn, "waiting: 0, claimed: 1");
+    c(
+        "rests",
+        Status::Ok,
+        "asleep; unclaimed messages waiting: 0, claimed: 1",
+    );
+    // Its job records stay for ever, so they are no reason to warn.
+    c("retired", Status::Ok, "no message waits or is claimed");
+    for name in ["failed", "owned", "killed"] {
+        let text = fix(&r, "watcher.state", Some(name));
+        assert!(text.starts_with("first, its session finishes"), "{text}");
+        assert!(text.contains("CODEX-DISPATCH.md"), "{text}");
+    }
+    assert_eq!(one(&r, "messages.claimed", None).status, Status::Ok);
 }
 
 #[test]
 fn names_with_the_same_fix_print_once() {
     let fx = Fx::new();
     let other = Other::start();
-    let (pid, dead) = (other.0.id(), dead_pid());
+    let ended = Ended::new();
+    let (pid, dead) = (other.0.id(), ended.pid);
     for name in ["old-a", "old-b", "old-c"] {
         fx.watcher(name, pid, Some("1.2.3"), Duration::ZERO);
         fx.member(name, name);
@@ -664,7 +738,7 @@ fn names_with_the_same_fix_print_once() {
         "  WARN  stop-a, stop-b: stopped; no messages wait\n",
         "fix: for each name: the session or terminal that ran it",
         "fix: for each name: its own session or terminal",
-        "`cq leave --as NAME`",
+        "the owner or a coordinator runs `cq leave --as NAME`",
     ] {
         assert_eq!(text.matches(line).count(), 1, "{line:?} in\n{text}");
     }
@@ -800,6 +874,14 @@ fn info_and_results_that_wait_for_a_day() {
     fx.message("inbox/worker-a", 3, "info", HOUR * 23);
     fx.message("inbox/worker-a", 4, "task", HOUR * 30);
     fx.message("inbox/worker-b", 5, "result", HOUR * 23);
+    // Without a type that can be read.
+    fx.old(
+        "root/inbox/worker-a/20261231T100000Z-lead-0007.json",
+        "{ SECRET",
+        HOUR * 26,
+    );
+    fx.message("inbox/worker-a", 8, "SECRET-TYPE", HOUR * 26);
+    fx.message("inbox/worker-a", 9, "SECRET-TYPE", HOUR * 23);
     // Claimed ones are not counted.
     fx.message("inbox/worker-b/.processing", 6, "info", HOUR * 30);
     // The limit for tasks does not change the one for the rest.
@@ -811,8 +893,9 @@ fn info_and_results_that_wait_for_a_day() {
             "messages.unread",
             None,
             Status::Warn,
-            "2 info or result messages unclaimed for 24 hours or more, the oldest for 30 hours",
+            "4 info, result or unreadable messages unclaimed for 24 hours or more, the oldest for 30 hours",
         );
+        assert!(!r.json().contains("SECRET"));
         assert_eq!(
             one(&r, "messages.unread", None).subject.as_deref(),
             Some("worker-a")
@@ -1002,6 +1085,88 @@ fn the_session_start_hook() {
     let r = fx.run();
     assert_check(&r, id, None, Status::Warn, "not valid JSON");
     assert!(!r.json().contains("SECRET"));
+}
+
+#[test]
+fn a_hook_that_may_not_run_is_not_ok() {
+    let fx = Fx::new();
+    let id = "agents.claude_hook";
+    fx.member("key-a", "worker-a");
+    let group = |matcher: Value, command: &str| {
+        json!({"matcher": matcher,
+               "hooks": [{"type": "command", "command": command}]})
+    };
+    let run = |groups: Value, off: bool| {
+        let settings = json!({"disableAllHooks": off, "hooks": {"SessionStart": groups}});
+        fx.write("home/.claude/settings.json", &settings.to_string());
+        fx.run()
+    };
+    let ours = |matcher: Value| group(matcher, "cq session-start");
+    for matcher in [
+        "",
+        "*",
+        "startup",
+        "startup|clear|compact|resume",
+        "clear, startup",
+    ] {
+        let r = run(json!([ours(json!(matcher))]), false);
+        assert_check(&r, id, None, Status::Ok, "runs `cq session-start`");
+    }
+    for (matcher, part, owner) in [
+        (
+            json!("clear|compact"),
+            "leaves out `startup`",
+            "the owner adds `startup`",
+        ),
+        (
+            json!("startups"),
+            "leaves out `startup`",
+            "the owner adds `startup`",
+        ),
+        (json!("^start.*"), "not a plain list", "else the owner uses"),
+        (
+            json!(["startup"]),
+            "not a plain list",
+            "else the owner uses",
+        ),
+    ] {
+        let r = run(json!([ours(matcher)]), false);
+        assert_check(&r, id, None, Status::Warn, "cannot tell");
+        assert_check(&r, id, None, Status::Warn, part);
+        assert!(fix(&r, id, None).contains(owner), "{}", fix(&r, id, None));
+    }
+    // One group that covers it is enough, but only with the command.
+    let both = json!([ours(json!("clear")), ours(json!("startup"))]);
+    assert_check(&run(both.clone(), false), id, None, Status::Ok, "runs");
+    let other = json!([ours(json!("clear")), group(json!("startup"), "bash x.sh")]);
+    let r = run(other, false);
+    assert_check(&r, id, None, Status::Warn, "leaves out `startup`");
+    let r = run(both, true);
+    assert_check(&r, id, None, Status::Warn, "`disableAllHooks` is true");
+    assert!(fix(&r, id, None).starts_with("the owner removes"));
+    assert_check(
+        &run(json!([]), true),
+        id,
+        None,
+        Status::Warn,
+        "no SessionStart hook",
+    );
+    let r = fx.run();
+    let text = fix(&r, id, None);
+    assert!(text.starts_with("the owner adds the hook"), "{text}");
+
+    // The Stop hook has no matcher, but can be off.
+    let id = "agents.claude_idle_hook";
+    fx.write("root/idle-alerts", "worker-a lead\n");
+    for (off, status, part) in [
+        (false, Status::Ok, "turn-end"),
+        (true, Status::Warn, "`disableAllHooks` is true"),
+    ] {
+        let settings = json!({"disableAllHooks": off,
+                              "hooks": {"Stop": [group(json!("clear"), "cq turn-end")]}});
+        fx.write("home/.claude/settings.json", &settings.to_string());
+        assert_check(&fx.run(), id, None, status, part);
+    }
 }
 
 #[test]

@@ -733,19 +733,15 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
         );
         return true;
     }
-    // `None` when the inbox cannot be listed, which `messages` reports.
-    let waiting = fsutil::try_json_stems(&root.inbox(name), is_valid_id)
-        .ok()
-        .map(|ids| ids.len());
-    let shown = waiting.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+    let mail = Mail::read(root, name);
     if asleep {
         r.ok(
             ID,
             Some(name),
-            if waiting == Some(0) {
+            if mail.none() {
                 "asleep".to_owned()
             } else {
-                format!("asleep; unclaimed messages waiting: {shown}")
+                format!("asleep; {}", mail.shown())
             },
         );
         return false;
@@ -761,12 +757,13 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
         stopped(
             r,
             name,
-            waiting,
-            format!("ended without a clean stop ({why}); unclaimed messages waiting: {shown}"),
+            &mail,
+            format!("ended without a clean stop ({why}); {}", mail.shown()),
             "ended without a clean stop; no messages wait",
             |name| {
                 format!(
-                    "the session or terminal that ran it starts it again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if the name rests or is no longer used"
+                    "the session or terminal that ran it starts it again ({WATCHER_HELP}); or, if the name rests or is no longer used, {}",
+                    put_to_sleep(name)
                 )
             },
         );
@@ -784,23 +781,29 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
         );
         return false;
     }
+    // `cq dispatch` has no member record. Its job records are no sign of an
+    // owner, as they stay when it is retired. The task that a failed run
+    // leaves behind stays claimed, and `mail` counts it.
     let owned = members::mode_of_name(root, name).is_some();
-    if waiting == Some(0) && !owned {
+    if mail.none() && !owned {
         r.ok(
             ID,
             Some(name),
-            format!("stopped ({why}); no session owns the name and nothing waits"),
+            format!(
+                "stopped ({why}); no session owns the name, and no message waits or is claimed"
+            ),
         );
     } else {
         stopped(
             r,
             name,
-            waiting,
-            format!("stopped ({why}); unclaimed messages waiting: {shown}"),
+            &mail,
+            format!("stopped ({why}); {}", mail.shown()),
             "stopped; no messages wait",
             |name| {
                 format!(
-                    "its own session or terminal starts the watcher again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if it rests, or `cq leave --as {name}` if no session uses the name"
+                    "its own session or terminal starts the watcher again ({WATCHER_HELP}); or, if the name rests, {}; or, if no session uses the name, the owner or a coordinator runs `cq leave --as {name}`",
+                    put_to_sleep(name)
                 )
             },
         );
@@ -808,23 +811,74 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
     false
 }
 
-/// Warn about the stopped watcher of `name`. Names for which no message
-/// waits print as one, with `shared` and the fix for `NAME`.
+/// The messages of a name whose watcher does not run. `None` when the
+/// folder cannot be listed, which `messages` reports.
+struct Mail {
+    unclaimed: Option<usize>,
+    claimed: Option<usize>,
+}
+
+impl Mail {
+    fn read(root: &Root, name: &str) -> Self {
+        let count = |dir: &Path| {
+            fsutil::try_json_stems(dir, is_valid_id)
+                .ok()
+                .map(|ids| ids.len())
+        };
+        // In this order, a claim in between is counted twice, not missed.
+        Self {
+            unclaimed: count(&root.inbox(name)),
+            claimed: count(&root.processing(name)),
+        }
+    }
+
+    fn none(&self) -> bool {
+        self.unclaimed == Some(0) && self.claimed == Some(0)
+    }
+
+    fn shown(&self) -> String {
+        let n = |n: Option<usize>| n.map_or_else(|| "unknown".to_owned(), |n| n.to_string());
+        format!(
+            "unclaimed messages waiting: {}, claimed: {}",
+            n(self.unclaimed),
+            n(self.claimed)
+        )
+    }
+}
+
+fn put_to_sleep(name: &str) -> String {
+    format!(
+        "the owner puts it to sleep with `cq sleep --as {name} {name}`, or a coordinator does with its own name after --as"
+    )
+}
+
+/// Warn about the stopped watcher of `name`. Names without messages print
+/// as one, with `shared` and the fix for `NAME`.
 fn stopped(
     r: &mut Report,
     name: &str,
-    waiting: Option<usize>,
+    mail: &Mail,
     detail: String,
     shared: &str,
     fix: impl Fn(&str) -> String,
 ) {
     const ID: &str = "watcher.state";
-    if waiting == Some(0) {
+    if mail.none() {
         r.warn_shared(
             ID,
             name,
             (detail, fix(name)),
             (shared, &format!("for each name: {}", fix("NAME"))),
+        );
+    } else if mail.claimed.is_some_and(|n| n > 0) {
+        r.warn(
+            ID,
+            Some(name),
+            detail,
+            format!(
+                "first, its session finishes or rejects the claimed messages (`cq list --as {name}` shows them); if `cq dispatch` claimed them, the owner does the steps under \"Failure handling and recovery\" in docs/agents/CODEX-DISPATCH.md, as it does not start while a message is claimed. Then {}",
+                fix(name)
+            ),
         );
     } else {
         r.warn(ID, Some(name), detail, fix(name));
@@ -859,7 +913,8 @@ fn ago(secs: i64) -> String {
 struct Late {
     path: PathBuf,
     age: Duration,
-    /// A task, else an info or result message.
+    /// A task, else an info or result message, or one whose type cannot be
+    /// read.
     task: bool,
 }
 
@@ -945,7 +1000,7 @@ fn waiting(r: &mut Report, root: &Root, limits: &Limits, only: Option<&str>) {
     report_late(
         r,
         "messages.unread",
-        "info or result message",
+        "info, result or unreadable message",
         &format!("unclaimed for {} hours", UNREAD_AFTER.as_secs() / 3600),
         &unread,
         |name| {
@@ -1019,9 +1074,9 @@ fn age(path: &Path, now: SystemTime) -> Option<Duration> {
     fsutil::modified(path).map(|t| now.duration_since(t).unwrap_or_default())
 }
 
-/// The overdue tasks in `dir`, and the unclaimed info and result messages
-/// older than `UNREAD_AFTER`. Unlike `overdue::scan`, this takes no claim
-/// lock.
+/// The overdue tasks in `dir`, and the other unclaimed messages older than
+/// `UNREAD_AFTER`, also those whose type cannot be read. Unlike
+/// `overdue::scan`, this takes no claim lock.
 fn late(dir: &Path, limits: &Limits, state: State) -> io::Result<Vec<Late>> {
     let now = SystemTime::now();
     let mut out = Vec::new();
@@ -1038,9 +1093,7 @@ fn late(dir: &Path, limits: &Limits, state: State) -> io::Result<Vec<Late>> {
             Err(e) => return Err(e),
         };
         let task = limits.is_overdue(&kind, state, age);
-        let unread = matches!(kind.as_str(), "info" | "result")
-            && state == State::Unclaimed
-            && age >= UNREAD_AFTER;
+        let unread = kind != "task" && state == State::Unclaimed && age >= UNREAD_AFTER;
         if task || unread {
             out.push(Late { path, age, task });
         }
@@ -1313,7 +1366,7 @@ fn claude_hooks(r: &mut Report, claude: &Path, root: Option<&Root>) {
                         ID,
                         None,
                         "the user's Claude Code settings.json is not valid JSON, so its hooks were not checked",
-                        "correct the file",
+                        "the owner corrects the file",
                     );
                     return;
                 }
@@ -1339,19 +1392,22 @@ fn claude_hooks(r: &mut Report, claude: &Path, root: Option<&Root>) {
         _ if !used => r.ok(
             ID,
             None,
-            "no SessionStart hook for cq was found, and no Claude Code session uses this root",
-        ),
-        Hook::Unclear => r.warn(
-            ID,
-            None,
-            "cannot tell whether a SessionStart hook in the user's Claude Code settings runs `cq session-start`: there are hooks, but none names that command. Without it, a session forgets its queue name after /clear",
-            format!("nothing to do if one of them runs it, for example in a script; else add the hook ({SEE}), unless each project's settings have it"),
+            "found no SessionStart hook that is sure to run `cq session-start`, but no Claude Code session uses this root",
         ),
         Hook::Missing => r.warn(
             ID,
             None,
             "the user's Claude Code settings have no SessionStart hook, so a session forgets its queue name after /clear",
-            format!("add the hook ({SEE}), unless each project's settings have it"),
+            format!("the owner adds the hook ({SEE}), unless each project's settings have it"),
+        ),
+        Hook::Unclear(doubt) => r.warn(
+            ID,
+            None,
+            format!(
+                "cannot tell whether a SessionStart hook in the user's Claude Code settings runs `cq session-start`: {}. Without it, a session forgets its queue name after /clear",
+                doubt.why()
+            ),
+            doubt.fix(SEE),
         ),
     }
 
@@ -1364,20 +1420,23 @@ fn claude_hooks(r: &mut Report, claude: &Path, root: Option<&Root>) {
         });
     if alerts {
         const ID: &str = "agents.claude_idle_hook";
-        const ADD: &str = "add the hook (\"Tell a lead when a worker is idle\" in docs/agents/CLAUDE-CODE.md), unless each project's settings have it";
+        const SEE: &str = "\"Tell a lead when a worker is idle\" in docs/agents/CLAUDE-CODE.md";
         match find_hook(&settings, "Stop", "turn-end") {
             Hook::Runs => r.ok(ID, None, "Claude Code runs `cq turn-end` at Stop"),
-            Hook::Unclear => r.warn(
-                ID,
-                None,
-                "idle-alerts lists workers, and cannot tell whether a Stop hook in the user's Claude Code settings runs `cq turn-end`: there are hooks, but none names that command",
-                format!("nothing to do if one of them runs it, for example in a script; else {ADD}"),
-            ),
             Hook::Missing => r.warn(
                 ID,
                 None,
                 "idle-alerts lists workers, but the user's Claude Code settings have no Stop hook",
-                ADD,
+                format!("the owner adds the hook ({SEE}), unless each project's settings have it"),
+            ),
+            Hook::Unclear(doubt) => r.warn(
+                ID,
+                None,
+                format!(
+                    "idle-alerts lists workers, and cannot tell whether a Stop hook in the user's Claude Code settings runs `cq turn-end`: {}",
+                    doubt.why()
+                ),
+                doubt.fix(SEE),
             ),
         }
     }
@@ -1386,13 +1445,59 @@ fn claude_hooks(r: &mut Report, claude: &Path, root: Option<&Root>) {
 /// What the settings say about a hook that runs a `cq` command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Hook {
-    /// A hook names the command.
+    /// A hook names the command, and nothing in the settings stops it.
     Runs,
-    /// There are hooks for the event, and one can run it in a way that its
-    /// text does not show, such as a script.
-    Unclear,
+    /// There are hooks for the event, but it is not sure that one runs it.
+    Unclear(Doubt),
     /// There is no hook for the event.
     Missing,
+}
+
+/// Why it is not sure that a hook runs a `cq` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Doubt {
+    /// `disableAllHooks` is true. Other settings files can overrule it.
+    Disabled,
+    /// The matcher of the hook that names it does not list `startup`.
+    NoStartup,
+    /// That matcher is a regular expression, or not a text.
+    Matcher,
+    /// None names it. One can run it in a way that its text does not show,
+    /// such as a script.
+    Unnamed,
+}
+
+impl Doubt {
+    fn why(self) -> &'static str {
+        match self {
+            Self::Disabled => {
+                "`disableAllHooks` is true there, so hooks run only if a project's settings set it to false"
+            }
+            Self::NoStartup => {
+                "the matcher of the hook that names it leaves out `startup`, the source of a new session and of /clear in the desktop app"
+            }
+            Self::Matcher => {
+                "the matcher of the hook that names it is not a plain list, so it may leave out `startup`"
+            }
+            Self::Unnamed => "there are hooks, but none names that command",
+        }
+    }
+
+    /// `see` is where the docs show the hook.
+    fn fix(self, see: &str) -> String {
+        match self {
+            Self::Disabled => {
+                "the owner removes `disableAllHooks` from the settings, unless it is there on purpose".to_owned()
+            }
+            Self::NoStartup => format!("the owner adds `startup` to the matcher ({see})"),
+            Self::Matcher => format!(
+                "nothing to do if the matcher covers `startup`; else the owner uses the matcher from the docs ({see})"
+            ),
+            Self::Unnamed => format!(
+                "nothing to do if one of them runs it, for example in a script; else the owner adds the hook ({see}), unless each project's settings have it"
+            ),
+        }
+    }
 }
 
 /// Look for a hook for `event` that runs `cq` with the subcommand `sub`.
@@ -1401,45 +1506,87 @@ enum Hook {
 /// counts too.
 fn find_hook(settings: &Value, event: &str, sub: &str) -> Hook {
     let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned();
-    let commands: Vec<String> = settings
+    let groups = settings
         .get("hooks")
         .and_then(|h| list(h, event))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|group| list(group, "hooks"))
-        .flatten()
-        .filter_map(|hook| {
-            let command = hook.get("command")?.as_str()?.to_owned();
+        .unwrap_or_default();
+    let mut any = false;
+    // The matcher of each group that names the command: `None` when it
+    // covers `startup`.
+    let mut named: Vec<Option<Doubt>> = Vec::new();
+    for group in &groups {
+        for hook in list(group, "hooks").unwrap_or_default() {
+            let Some(command) = hook.get("command").and_then(Value::as_str) else {
+                continue;
+            };
+            any = true;
             let args = list(&hook, "args").unwrap_or_default();
             let args = args.iter().filter_map(Value::as_str);
-            Some(args.fold(command, |all, arg| all + " " + arg))
-        })
-        .collect();
-    let names_it = |command: &String| {
-        let words: Vec<String> = command
-            .split(|c: char| c.is_whitespace() || ";&|(){}<>`".contains(c))
-            .map(|w| w.replace(['"', '\''], "").replace('\\', "/"))
-            .filter(|w| !w.is_empty())
-            .collect();
-        words.windows(2).any(|pair| {
-            let file = pair[0].rsplit('/').next().unwrap_or_default();
-            (file == "cq" || file.eq_ignore_ascii_case("cq.exe")) && pair[1] == sub
-        })
-    };
-    if commands.iter().any(names_it) {
-        Hook::Runs
-    } else if commands.is_empty() {
+            if names_cq(
+                &args.fold(command.to_owned(), |all, arg| all + " " + arg),
+                sub,
+            ) {
+                // Claude Code ignores a matcher for Stop.
+                named.push(match event {
+                    "SessionStart" => startup_doubt(group.get("matcher")),
+                    _ => None,
+                });
+            }
+        }
+    }
+    if !any {
         Hook::Missing
+    } else if settings.get("disableAllHooks") == Some(&Value::Bool(true)) {
+        Hook::Unclear(Doubt::Disabled)
+    } else if named.contains(&None) {
+        Hook::Runs
+    } else if named.contains(&Some(Doubt::Matcher)) {
+        Hook::Unclear(Doubt::Matcher)
+    } else if named.is_empty() {
+        Hook::Unclear(Doubt::Unnamed)
     } else {
-        Hook::Unclear
+        Hook::Unclear(Doubt::NoStartup)
+    }
+}
+
+/// True when the shell line has `cq` and `sub` next to each other.
+fn names_cq(command: &str, sub: &str) -> bool {
+    let words: Vec<String> = command
+        .split(|c: char| c.is_whitespace() || ";&|(){}<>`".contains(c))
+        .map(|w| w.replace(['"', '\''], "").replace('\\', "/"))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.windows(2).any(|pair| {
+        let file = pair[0].rsplit('/').next().unwrap_or_default();
+        (file == "cq" || file.eq_ignore_ascii_case("cq.exe")) && pair[1] == sub
+    })
+}
+
+/// Why a SessionStart matcher may not cover `startup`. As in Claude Code,
+/// none, an empty one and `*` cover all, one with only letters, digits, `_`,
+/// `-`, spaces, `,` and `|` is a list, and any other is a regular expression.
+fn startup_doubt(matcher: Option<&Value>) -> Option<Doubt> {
+    let matcher = match matcher {
+        None => return None,
+        Some(Value::String(m)) => m,
+        Some(_) => return Some(Doubt::Matcher),
+    };
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_- ,|".contains(c);
+    if matcher.is_empty() || matcher == "*" {
+        None
+    } else if !matcher.chars().all(plain) {
+        Some(Doubt::Matcher)
+    } else if matcher.split([',', '|']).any(|m| m.trim() == "startup") {
+        None
+    } else {
+        Some(Doubt::NoStartup)
     }
 }
 
 /// Compare the installed skills in `dir` with the ones of this `cq`.
 fn skills(r: &mut Report, agent: &str, dir: &Path) {
     const ID: &str = "agents.skills";
-    const COPY: &str =
-        "copy skills/cq-start and skills/cq-stop again (\"Install the skills\" in docs/SETUP.md)";
+    const COPY: &str = "the owner copies skills/cq-start and skills/cq-stop again (\"Install the skills\" in docs/SETUP.md)";
     let mut missing = Vec::new();
     let mut differ = Vec::new();
     for (name, ours) in SKILLS {
