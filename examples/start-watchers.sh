@@ -441,13 +441,15 @@ stop_all() {
         fi
     done
 }
-trap 'stop_all; exit 0' INT TERM HUP
+trap 'stop_all; exit 130' INT
+trap 'stop_all; exit 143' TERM
+trap 'stop_all; exit 129' HUP
 trap stop_all EXIT
 
 run_one_watcher() {
     local name="$1"
     shift
-    local tmpdir fifo logger_pid cq_pid rc
+    local tmpdir fifo logger_pid cq_pid stop_requested rc
     tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/cq-watcher.XXXXXX")"
     chmod 700 "$tmpdir"
     fifo="$tmpdir/out"
@@ -461,7 +463,9 @@ run_one_watcher() {
     logger_pid=$!
 
     cq_pid=""
+    stop_requested=0
     forward_stop() {
+        stop_requested=1
         if [ -n "$cq_pid" ] && kill -0 "$cq_pid" 2>/dev/null; then
             kill -TERM "$cq_pid" 2>/dev/null || true
         fi
@@ -471,6 +475,9 @@ run_one_watcher() {
 
     "$CQ" watch --as "$name" "$@" --takeover >"$fifo" 2>&1 &
     cq_pid=$!
+    if [ "$stop_requested" -eq 1 ] && kill -0 "$cq_pid" 2>/dev/null; then
+        kill -TERM "$cq_pid" 2>/dev/null || true
+    fi
 
     rc=0
     while true; do

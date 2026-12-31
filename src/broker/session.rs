@@ -248,14 +248,19 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
     /// stops it, and the deadlines then work as after sleep. Before each
     /// try, the address must still belong to the session's process, and
     /// the agentapi path must still open the checked file (exit 8: the next
-    /// start checks the program again).
-    fn post(&mut self, text: &str) -> Result<bool> {
+    /// start checks the program again), and the job folder must still pass
+    /// `folder_trusted` (held on failure, exit 11).
+    fn post(&mut self, job: &mut Job, text: &str) -> Result<bool> {
         let mut wait = RETRY_FIRST;
         let mut last = String::new();
         for tries in 1..=POST_TRIES {
             if self.held() {
                 self.launcher.slept = true;
                 return Ok(false);
+            }
+            let folder = job.folder.as_ref().expect("prepared");
+            if let Err(why) = self.folder_trusted(folder) {
+                return Err(self.hold(job, why));
             }
             if !self.launcher.link.owned() {
                 return Err(gone(
@@ -414,7 +419,7 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
             // Durable before the call: a restart counts this wake as sent.
             self.write_state(job)?;
             let text = new_work(&self.cfg.name, &dir);
-            if !self.post(&text)? {
+            if !self.post(job, &text)? {
                 // Not counted: it goes out again once the name is free.
                 if let Some(w) = job.state.wake.as_mut() {
                     w.wakes.pop();
@@ -452,7 +457,7 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
                 // Durable before the call: it is never sent again.
                 self.write_state(job)?;
                 let text = resume(&self.cfg.name, &job.state.id, &dir);
-                if !self.post(&text)? {
+                if !self.post(job, &text)? {
                     // Still due: it goes out once the name is free.
                     if let Some(w) = job.state.wake.as_mut() {
                         w.reminder = None;

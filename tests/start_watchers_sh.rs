@@ -250,6 +250,7 @@ fn sigterm_stops_child_cq_and_cleans_up_fifo_dir() {
         0
     );
     let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(143));
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("[w1] exited with code"), "{stdout}");
 
