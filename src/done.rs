@@ -40,6 +40,9 @@ pub struct DoneRequest {
     /// Send `input.reply` to a task's sender. Refused for a result or info.
     pub reply: bool,
     pub reject: bool,
+    /// Only with `reject`: the sender is not told. For a worker whose own
+    /// rejection could not be answered (`job::reject_unlisted`).
+    pub no_answer: bool,
     /// Read only with `reply` or `reject`; empty otherwise.
     pub input: DoneInput,
 }
@@ -239,7 +242,7 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         } else {
             ("Re: ", req.status.unwrap_or(Status::Ok), reply.clone()?)
         };
-        (task.kind == MsgType::Task).then(|| Outgoing {
+        (task.kind == MsgType::Task && !req.no_answer).then(|| Outgoing {
             from: name.to_owned(),
             to: task.from.clone(),
             kind: MsgType::Result,
@@ -250,7 +253,7 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
             status: Some(status),
         })
     });
-    let answers = req.reply || req.reject;
+    let answers = req.reply || req.reject && !req.no_answer;
     let origin = bytes.as_deref().map_or(Origin::Local, Origin::of);
     let remote = answers && is_remote(root, id, original.as_ref(), &origin);
     // Everything that can stop an answer to a remote task comes before the
@@ -358,6 +361,9 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     if let Some(queued) = queued {
         return queued.map(|()| report);
     }
+    if req.no_answer {
+        return Ok(report);
+    }
     let Some(original) = original else {
         // The sender and the type are unknown, so nothing can be sent. A
         // session that asked for a reply or a rejection must not see exit 0.
@@ -442,7 +448,7 @@ fn is_remote(root: &Root, id: &str, original: Option<&Message>, origin: &Origin)
 }
 
 /// The last line of every refusal of an answer to a remote message.
-const CLAIMED: &str = "Nothing was moved; the message is still claimed.";
+pub(crate) const CLAIMED: &str = "Nothing was moved; the message is still claimed.";
 
 /// `e`, for a message that stays claimed.
 fn still_claimed(e: CqError) -> CqError {

@@ -12,9 +12,9 @@ use serde_json::json;
 
 use crate::bridge::names::check_owned;
 use crate::done;
-use crate::error::{CqError, Result, exit};
+use crate::error::{CqError, Result};
 use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
-use crate::job::{self, Finish};
+use crate::job::{self, Finish, Rejected};
 use crate::message::{MAX_BODY_BYTES, Message, MsgType, Status};
 use crate::names::{check_name, is_valid_id};
 use crate::{Root, fsutil, members, pause, platform, watch};
@@ -277,37 +277,51 @@ fn handle(
             text: a.reply.clone(),
         },
     };
-    let request = job::done_request(&opts.name, id, &finish);
-    while pause::is_paused(root) {
-        heartbeat.tick();
-        if platform::interrupted() {
-            let by = pause::holders(root);
-            state(
-                root,
-                &job,
-                "needs-review",
-                &format!("Interrupted while {by} held completion; task remains claimed"),
-            )?;
-            return Err(CqError::error(format!(
-                "dispatch interrupted while waiting for {by}; task remains claimed"
-            )));
+    let finished = loop {
+        while pause::is_paused(root) {
+            heartbeat.tick();
+            if platform::interrupted() {
+                let by = pause::holders(root);
+                state(
+                    root,
+                    &job,
+                    "needs-review",
+                    &format!("Interrupted while {by} held completion; task remains claimed"),
+                )?;
+                return Err(CqError::error(format!(
+                    "dispatch interrupted while waiting for {by}; task remains claimed"
+                )));
+            }
+            sleep(Duration::from_millis(100));
         }
-        sleep(Duration::from_millis(100));
-    }
-    if let Err(e) = done::done(root, request) {
-        // An unlisted sender's task is in rejected/ and Codex never ran, so a
-        // refused rejection reply (hop or rate limit) leaves nothing to
-        // review. Stopping here would let any session halt the dispatcher.
-        if unlisted && e.code == exit::REPLY_NOT_SENT {
-            state(
-                root,
-                &job,
-                "completed",
-                &format!("Rejected unlisted sender; reply not sent: {e}"),
-            )?;
-            println!("CQ-DISPATCH id={id} status=rejected reply=not-sent");
-            return Ok(());
+        // Codex never ran for an unlisted sender, so a rejection that cannot
+        // be answered leaves nothing to review. Stopping here would let any
+        // session halt the dispatcher.
+        match &finish {
+            Finish::Reject { text } if unlisted => {
+                match job::reject_unlisted(root, &opts.name, id, text) {
+                    Ok(Rejected::Told) => break Ok(()),
+                    Ok(Rejected::NotTold(why)) => {
+                        state(
+                            root,
+                            &job,
+                            "completed",
+                            &format!("Rejected unlisted sender; reply not sent: {why}"),
+                        )?;
+                        println!("CQ-DISPATCH id={id} status=rejected reply=not-sent");
+                        return Ok(());
+                    }
+                    Ok(Rejected::Paused) => {}
+                    Err(e) => break Err(e),
+                }
+            }
+            _ => {
+                let request = job::done_request(&opts.name, id, &finish);
+                break done::done(root, request).map(drop);
+            }
         }
+    };
+    if let Err(e) = finished {
         state(
             root,
             &job,

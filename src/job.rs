@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::done::DoneRequest;
 use crate::error::{CqError, Result, exit};
 use crate::message::{DoneInput, MAX_BODY_BYTES, Message, Status};
-use crate::{Root, claim};
+use crate::root::message_file;
+use crate::{Root, claim, done, pause};
 
 /// How a claimed message is finished.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -94,8 +95,56 @@ pub fn done_request(name: &str, id: &str, finish: &Finish) -> DoneRequest {
         status,
         reply,
         reject,
+        no_answer: false,
         input,
     }
+}
+
+/// What became of a rejection that a worker made itself.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Rejected {
+    Told,
+    /// The message is in `rejected/`, but its sender was not told, and why.
+    NotTold(String),
+    /// The queue was paused in between. The message is still claimed, and
+    /// the same call can run again.
+    Paused,
+}
+
+/// Reject the claimed message `id` because of its sender, before any agent
+/// ran. No agent did anything, so there is nothing to review, and a sender
+/// that a worker does not work for must not be able to stop it. So when the
+/// answer is refused before the message moves, the message is finished
+/// without one. An error means that the message could not be moved.
+pub fn reject_unlisted(root: &Root, name: &str, id: &str, reason: &str) -> Result<Rejected> {
+    let text = reason.to_owned();
+    let request = || done_request(name, id, &Finish::Reject { text: text.clone() });
+    let claimed = || message_file(&root.processing(name), id).is_file();
+    let Err(e) = done::done(root, request()) else {
+        return Ok(Rejected::Told);
+    };
+    if e.code != exit::REPLY_NOT_SENT {
+        if !claimed() {
+            return Err(e);
+        }
+        if pause::is_paused(root) {
+            return Ok(Rejected::Paused);
+        }
+        let silent = DoneRequest {
+            no_answer: true,
+            ..request()
+        };
+        if let Err(e) = done::done(root, silent) {
+            if claimed() && pause::is_paused(root) {
+                return Ok(Rejected::Paused);
+            }
+            return Err(e);
+        }
+    }
+    // The message has moved by now, so the last line of the refusal is over.
+    let why = e.to_string();
+    let why = why.trim_end_matches(done::CLAIMED).trim_end();
+    Ok(Rejected::NotTold(why.to_owned()))
 }
 
 /// `reply` cut to fit a message body, with a note that it was cut.
@@ -115,6 +164,8 @@ pub fn fit_reply(reply: impl Into<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge::fixtures::unanswerable;
+    use crate::root::reason_file;
 
     #[test]
     fn each_finish_gives_its_done_request() {
@@ -143,6 +194,53 @@ mod tests {
         assert!(cut.len() <= MAX_BODY_BYTES, "{}", cut.len());
         assert!(cut.ends_with("[truncated; see dispatch logs]"));
         assert_eq!(fit_reply("short"), "short");
+    }
+
+    /// Refused before the move, with the queue as it is.
+    #[test]
+    fn an_unlisted_sender_that_nobody_may_answer_is_rejected_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let id = unanswerable(&root, "w");
+        claim::claim(&root, "w", &id).unwrap();
+        let reject = || reject_unlisted(&root, "w", &id, "not for you");
+        let claimed = message_file(&root.processing("w"), &id);
+
+        // A pause comes first: the answer may be possible after it.
+        std::fs::write(root.path().join("PAUSE"), "").unwrap();
+        assert_eq!(reject().unwrap(), Rejected::Paused);
+        assert!(claimed.exists());
+        std::fs::remove_file(root.path().join("PAUSE")).unwrap();
+
+        let Rejected::NotTold(why) = reject().unwrap() else {
+            panic!("it was told")
+        };
+        assert!(why.contains("no rule lets w send a result"), "{why}");
+        assert!(!why.contains("still claimed"), "{why}");
+        assert!(!claimed.exists());
+        let rejected = root.rejected("w");
+        assert!(message_file(&rejected, &id).exists());
+        let reason = std::fs::read_to_string(reason_file(&rejected, &id)).unwrap();
+        assert!(reason.contains("not for you"), "{reason}");
+        assert!(!root.path().join("bridge/outbox/mac").exists());
+        assert_eq!(reject().unwrap_err().code, exit::NOT_FOUND);
+    }
+
+    /// The outbox cannot be used. That is no reason to stop either.
+    #[test]
+    fn an_unlisted_sender_is_rejected_when_the_outbox_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let id = unanswerable(&root, "queue-admin");
+        claim::claim(&root, "queue-admin", &id).unwrap();
+        let outbox = root.path().join("bridge/outbox");
+        std::fs::remove_dir(&outbox).unwrap();
+        std::fs::write(&outbox, "").unwrap();
+        let rejected = reject_unlisted(&root, "queue-admin", &id, "no").unwrap();
+        assert!(matches!(rejected, Rejected::NotTold(_)), "{rejected:?}");
+        assert!(message_file(&root.rejected("queue-admin"), &id).exists());
     }
 
     #[test]

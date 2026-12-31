@@ -261,6 +261,21 @@ pub fn redirect(link: &Path, target: &Path) {
     std::os::unix::fs::symlink(target, link).unwrap();
 }
 
+/// Put a task from `mac-admin` into the inbox of the local session `name`,
+/// which no rule allows to answer it. Returns its ID.
+pub fn unanswerable(root: &Root, name: &str) -> String {
+    let bridge = super::Bridge::of(root);
+    bridge.make_durable(&super::Folder::ALL).unwrap();
+    bridge.write(&bridge.remotes(), &alias_list()).unwrap();
+    root.ensure_session_dirs(name).unwrap();
+    let mut task = task_in();
+    task.message.to = name.to_owned();
+    let id = task.message.id.clone();
+    let path = crate::root::message_file(&root.inbox(name), &id);
+    std::fs::write(path, super::file_bytes(&task)).unwrap();
+    id
+}
+
 /// A valid receipt for `entry`, with the digest of that entry.
 pub fn receipt_for(entry: &Entry, outcome: Outcome, code: Option<Code>) -> Receipt {
     let digest = match entry.transfer_id.as_str() {

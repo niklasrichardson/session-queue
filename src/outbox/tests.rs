@@ -167,6 +167,7 @@ pub fn reply() -> DoneRequest {
         status: None,
         reply: true,
         reject: false,
+        no_answer: false,
         input: DoneInput {
             reply: Some(SECRET.into()),
             reason: None,

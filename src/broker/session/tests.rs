@@ -7,7 +7,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::bridge::fixtures::{PAUSES, no_look_for_stops};
+use crate::bridge::fixtures::{PAUSES, no_look_for_stops, unanswerable};
 use crate::broker::{JobState, NO_REPLY, default_exchange, read_record};
 use crate::fsutil;
 use crate::inbox::fake_clock::FakeClock;
@@ -1108,6 +1108,21 @@ fn a_sender_outside_allow_from_gets_no_wake() {
     let mut b = env.broker();
     b.tick().unwrap();
     assert_eq!(env.state(&id).phase, Phase::Completed);
+    assert!(env.session.posts().is_empty());
+}
+
+/// A sender on another computer that nobody here may answer.
+#[test]
+fn a_rejection_that_cannot_be_answered_does_not_stop_the_session_watcher() {
+    let env = Env::new();
+    let id = unanswerable(&env.root, NAME);
+    let mut b = env.broker();
+    b.tick().unwrap();
+    let state = env.state(&id);
+    assert_eq!(state.phase, Phase::Completed);
+    assert!(state.reason.unwrap().contains("reply not sent"));
+    assert!(message_file(&env.root.rejected(NAME), &id).exists());
+    b.tick().unwrap();
     assert!(env.session.posts().is_empty());
 }
 
