@@ -192,7 +192,7 @@ Windows (cq 1.17.0, issue #104) and macOS (issue #149). `cq watch --to-agy-sessi
 - **Nothing private in the output.** People paste it into issues. So it holds no message text, session key, lock purpose or value from a settings file. It does show paths and queue names.
 - **Skills are compared as text** with the copies built into `cq`, because the skills have no version number. Line endings and a `disable-model-invocation` line do not count. `cq doctor` cannot tell an old copy from one that the user edited, and says so.
 - **Reuse.** `src/check.rs` holds the result type, the text and the JSON. It knows nothing about the queue, so the planned `cq-bridge` can use it.
-- **Not checked:** the tables under `agy-session` in `config.toml`, project-level Claude Code settings, Codex and Antigravity hooks, the version of another `cq` on `PATH` (it would have to be run), and two watchers for one name (the watcher lock prevents them).
+- **Not checked:** the tables under `agy-session` in `config.toml`, project-level Claude Code settings, Codex and Antigravity hooks, the version of another `cq` on `PATH` (it would have to be run), two watchers for one name (the watcher lock prevents them), and a job record that a stopped `cq dispatch` left unfinished without a claimed message, for example after exit 4: the name reads as OK, although `cq dispatch` refuses to start until the record is dealt with.
 
 ## Sleep
 
