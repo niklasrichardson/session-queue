@@ -80,7 +80,7 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | Field | Type | Rule | Default |
 | --- | --- | --- | --- |
 | `format` | integer | Must be 1. | required |
-| `name` | string | This computer's name: `^[a-z0-9]{1,15}$`, no hyphen. | required |
+| `name` | string | This computer's name: `^[a-z0-9]{1,15}$`, no hyphen. On every system, not a Windows device name: `con`, `nul`, `aux`, `prn`, `com1` to `com9`, `lpt1` to `lpt9`. | required |
 | `queue_root` | string | Absolute path of the queue root. It must hold a queue. The settings folder must not be inside it. | required |
 | `listen.addresses` | array of strings | 1 to 8 single addresses of this computer, see [5.1](#51-addresses). | required |
 | `listen.port` | integer | 1024 to 65535. | 47810 |
@@ -469,7 +469,7 @@ The running bridge updates it after each change. The commands that change rules,
 
 - `state` is `active` (in force), `prepared` (waits for `accept`) or `removed`. `outgoing` and `outgoing_control` hold only what is in force.
 - All three states are in `reserved`. So a `cq send` to a prepared or removed alias is refused, and does not create a local inbox with that name.
-- `registration` is a copy from the accepted copy. A `prepared` computer or alias has none. A `removed` one keeps its last one.
+- `registration` is a copy from the accepted copy. A `prepared` computer or alias has none. A `removed` one keeps its last one, or has none if it was never accepted.
 - If `remotes.json` says `removed` for a registration that the accepted copy still has, `cq remote clean` ran without the bridge. Then `cq-bridge` takes that computer out of the accepted copy ([2.5](#25-the-accepted-copy-and-what-is-in-force), step 2). It comes back only with `accept`.
 - Both programs read and replace the file under `remotes.lock`. `cq-bridge` never turns `removed` back into `active` for the same registration; if it finds one, it starts again at step 1 of 2.5.
 - `cq-bridge` is always reserved as a name. The bridge uses it as the sender of its own notices ([15.3](#153-notices-to-a-session)).
@@ -482,6 +482,7 @@ The running bridge updates it after each change. The commands that change rules,
 - `cq` checks it before it writes in `bridge/` or finishes a remote message ([10.8](#108-version-mismatch)).
 - `cq-bridge` checks it before it changes anything in the queue root, and exits 5 on a number it does not support.
 - Within one format, no field is added. An unknown field makes a file in `bridge/` damaged, because a program would lose it when it writes the file again. Only `state.json` is free of this: it is for display, and a reader ignores what it does not know.
+- That covers the message inside an outbox entry too, and the message files in `staging/` and `held/`. If a later `cq` adds a field to its own messages, both programs leave it out of these files, or the format gets a new number. Such a field would not cross anyway, because the frame has its own list of fields ([6.3](#63-fields)).
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
 - When the file exists but cannot be read, `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
 
@@ -937,7 +938,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 | `result` | For a task: the transfer ID, local ID and time of its result, and `unclear` while nobody knows whether that result was published |
 | `noticed` | `true` after the notice of [15.3](#153-notices-to-a-session) |
 
-`expires_at` is fixed when the entry is made, so `cq` can show it without the bridge:
+`expires_at` is fixed when the entry is made, so `cq` can show it without the bridge. It has passed when the clock is later than `expires_at`, not at that time itself.
 
 | Entry | Expires after | Reason |
 | --- | --- | --- |
@@ -947,15 +948,18 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 
 ### 7.2 States
 
-| State | Meaning | Folder |
-| --- | --- | --- |
-| `waiting` | Not sent, or the receiver said that it stored nothing. | `outbox/` |
-| `tried` | Sending was started. The receiver may have it. | `outbox/` |
-| `unclear` | Expired after a try, with no receipt. Only queries are sent now. | `outbox/` |
-| `stored`, `applied` | The receipt arrived. | `sent/` |
-| `held` | The other computer kept the result but did not deliver it. | `sent/` |
-| `refused` | The other computer refused it. `code` says why. | `sent/` |
-| `expired` | Not delivered. This is certain. | `sent/` |
+| State | Meaning | Folder | `code` |
+| --- | --- | --- | --- |
+| `waiting` | Not sent, or the receiver said that it stored nothing. | `outbox/` | `no-rule`, `removed`, that of a `later` receipt, or none |
+| `tried` | Sending was started. The receiver may have it. | `outbox/` | none |
+| `unclear` | Expired after a try, with no receipt. Only queries are sent now. | `outbox/` | That of an `unclear` receipt, `id-reused`, or none |
+| `stored` | The receipt arrived. | `sent/` | none |
+| `applied` | The receipt arrived. | `sent/` | That of the receipt, or none |
+| `held` | The other computer kept the result but did not deliver it. | `sent/` | That of the receipt; none after `settle` |
+| `refused` | The other computer refused it. `code` says why. | `sent/` | That of the receipt, always |
+| `expired` | Not delivered. This is certain. | `sent/` | The one that it had as `waiting`, or none |
+
+`code` belongs to the state. Every change to another state sets the new one or clears the old one. Only from `waiting` to `expired` it stays, because it says why the entry had to wait.
 
 | From | Event | To |
 | --- | --- | --- |
@@ -986,7 +990,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 
 1. Take the rules lock and the computer lock. Read the entry, the rules in force, `PAUSE` and the holds again.
 2. Stop here if the entry's registration is not in force, no outgoing rule allows it, the entry expired, or (for a message) the queue is paused. A control command passes during a pause.
-3. Set `tried`, raise `tries`, set `last_try`. Write it durably, in every attempt, also when the entry already says `tried`. **If the write is not durable, stop: nothing is sent**, and the next attempt writes again. From the durable write on, the message counts as sent (R15). A rule that is removed later stops a new attempt, but cannot call this one back.
+3. Set `tried`, clear `code`, raise `tries`, set `last_try`. Write it durably, in every attempt, also when the entry already says `tried`. **If the write is not durable, stop: nothing is sent**, and the next attempt writes again. From the durable write on, the message counts as sent (R15). A rule that is removed later stops a new attempt, but cannot call this one back.
 4. Release the locks. Send the frame. Wait up to 30 seconds for the receipt. With no receipt, close the connection and leave the entry as it is.
 5. Take the computer lock. Read the entry again. If it is gone or final, change nothing. Else write the new state of [7.2](#72-states) durably. If the entry became `unclear` while the receipt was on its way, the receipt counts as a query answer, and `later` changes nothing.
 6. For a final state, move the entry to `sent/` with `move_durable`.
@@ -1107,7 +1111,7 @@ All computers share one `receipts/` folder and one `replay.json`. The lookup als
 | Outgoing `unclear` with an `unclear` answer or no answer, or the computer is gone | `cq list --outgoing`, `cq remote show`, a notice | Ask the other computer's session, then `cq remote settle` |
 | Incoming `unclear` after a crash | `cq remote show`, `doctor` | Look for the message, then `cq remote settle` |
 | A result that was `held` | `cq remote show` on the receiving side; state `held` on the sending side | Read it with `cq remote show`, then `cq remote settle` |
-| A broken file in `bridge/` | `doctor`, the log | The bridge skips that file and never deletes it. A broken receipt record or `replay.json` means that a lookup fails, so the bridge closes without an answer. |
+| A broken file in `bridge/` | `doctor`, the log | The bridge skips that file and never deletes it, with these exceptions. Recovery deletes a broken staging file ([8.3](#83-recovery)). A broken prepared record makes recovery fail, and a broken receipt record or `replay.json` makes a lookup fail. Then the bridge closes without an answer. |
 
 ## 9. Results and replies
 
@@ -1287,7 +1291,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 | Held result | `drop` | The held file is deleted, the record stays |
 
 - Any other outcome for a case is refused (exit 64), and the error lists the ones that fit. So a query always gets an answer that [6.5](#65-receipt-outcomes-and-codes) allows for its kind.
-- The record has all fields that the receipt needs. `stored_at` is the time of settling. For `held`, `code` becomes the `held_code` of the record.
+- The record has all fields that the receipt needs. `stored_at` is the time of settling. For `held`, `code` becomes the `held_code` of the record. An outgoing entry gets no `code`, because no receipt gave one.
 - `settle` makes its decision in one durable write: the receipt record, or for an outgoing case the entry. For an outgoing case it then moves the entry to `sent/`. If a crash prevents that, the bridge does it at its next start.
 - It never changes the note in a task entry. For an incoming result with an inbox as target, [9.2](#92-accepting-a-result) reads the outcome from the record. Settling a result for `held/` has no effect on the task.
 - A settled case keeps its outcome. The same command again only makes it durable and exits 0. Another outcome is refused with exit 5. So after a crash or exit 70, the owner runs the same command again, whatever happened in between.
@@ -1359,7 +1363,7 @@ Control is a frame type of its own. Message text can never become a control comm
 
 1. Live check, recovery and lookup, as in steps 1 to 3 of [8.1](#81-steps-for-a-message).
 2. `queued_at`: at most 1 hour old and 1 hour in the future, else `refused`, `time`. The control rule in force for this `from`, `command` and target. The limits. `PAUSE` and holds are **not** checked.
-3. Write the record to `prepared/`, durably. It has the kind, the digest, `queued_at` and the registration as in step 7 of 8.1, and `command`, `from` and `target` as in the frame.
+3. Write the record to `prepared/`, durably. It has the kind, the digest, `queued_at` and the registration as in step 7 of 8.1, and `command` and `from` as in the frame. For `stop` and `wake` it also has `target`. For `pause` and `resume` it has none, like the frame.
 4. Carry out the command. Its file change is durable before step 5, also for `already` ([3.5](#35-writing-safely)): a hold that exists is written again as it is, a stop flag that exists is only flushed, and for one that is gone the folder is flushed. If the flag is gone when `stop` opens it to flush it, a local `cq wake` came in between. That counts as the later decision: the flag is not made again, and the answer is still `applied`, `already`.
 5. Write the final record, durably: `applied`, or `refused`, `not-yours` for a `wake` that [11.4](#114-wake) refuses. Delete the prepared one, and send the receipt.
 
@@ -1637,7 +1641,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 
 ### 15.2 State of the running bridge
 
-`bridge/state.json` is replaced (`write_atomic`) every 10 seconds and on every change. It is the only way that `status`, `doctor`, `cq remote list` and cq-top learn about the running process. It holds: `pid`, process start time, `version`, `updated`; whether `bridge.toml` and the accepted copy are valid (with the error) and the number of prepared changes; whether a removal waits to be saved; the time in `replay.json`; each listen address with its state and last error; and per remote computer: open connections, last contact, last dial with its result, the key exchange group and ALPN name of the last connection, clock difference and the program version of the other side. It holds no message data.
+`bridge/state.json` is replaced (`write_atomic`) every 10 seconds and on every change. `status` and `doctor` read it. `cq remote list` does not: it shows only whether a bridge runs, and for that it tests `bridge.lock`. The file holds: `pid`, process start time, `version`, `updated`; whether `bridge.toml` and the accepted copy are valid (with the error) and the number of prepared changes; whether a removal waits to be saved; the time in `replay.json`; each listen address with its state and last error; and per remote computer: open connections, last contact, last dial with its result, the key exchange group and ALPN name of the last connection, clock difference and the program version of the other side. It holds no message data.
 
 A reader trusts it only while `bridge.lock` is held.
 
@@ -1653,7 +1657,7 @@ mac       connected, X25519MLKEM768, last contact 12 seconds ago, clock +1 s, wa
 
 An idle session does not poll its outbox. So the bridge publishes a local `info` message to the sender of an entry when the entry becomes `refused`, `expired`, `unclear` or `held`:
 
-- From the reserved name `cq-bridge`, subject `Not delivered: <subject>` or `Delivery unclear: <subject>`, with the ID, the alias, the state, the code and the command that shows more.
+- From the reserved name `cq-bridge`, subject `Not delivered: <subject>` or `Delivery unclear: <subject>`, with the ID, the alias, the state, the code if there is one, and the command that shows more.
 - The usual limits and the pause apply. If it cannot be published, the bridge tries again until it can.
 - The notice comes only after the new state is durable. `noticed` is written after the notice is published and durable. After a crash between the two, the notice can appear twice. A crash does not lose it, apart from the limits in [3.5](#35-writing-safely).
 - For `unclear` it says plainly: the other session may have the message. Do not send it again without asking.
@@ -1757,7 +1761,7 @@ More tests that this page needs:
 | Broken, missing and half-saved `bridge.toml`; a removal while it is broken; an old line put back at once, and by a command with the bridge stopped; empty lists in the accepted copy; a subnet inside a larger one | 2.5 | U, P |
 | First start without an accepted copy | 2.5, 12.3 | P |
 | Comments kept by each command | 12.2 | U |
-| Every row of the state and recovery tables | 7.2, 8.3 | U |
+| Every row of the state and recovery tables, with the `code` after each change of state; an entry at `expires_at` itself, and just after it | 7.1, 7.2, 8.3 | U |
 | No `later`, `refused` or `unknown` for a message that was stored or can still be, also with broken rules and failed writes | 6.5, 8.1 | U |
 | An alias that now stands for another session: waiting message, old task, late result | 7.3, 9.2, 10.4 | U, P |
 | Subject of 1024 bytes with `Re: `, cut inside a character; the resend command for a rejected task | 9.1, 10.3 | U |
@@ -1803,7 +1807,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
 | 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
-| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The formats of `state.json` and `limits/` come with the slices that first use them | Both programs are written against one tested base | 1 |
+| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` comes with slice 9, and that of `limits/` with slice 10. Nothing reads them before | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
