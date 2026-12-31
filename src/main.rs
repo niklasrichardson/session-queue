@@ -23,6 +23,7 @@ use cq::message::{
     DoneInput, EVENT_SUBJECT_MAX, MAX_BODY_BYTES, MAX_HOPS, MsgType, RATE_LIMIT, RATE_WINDOW,
     RECIPIENT_LIMIT, SENDER_LIMIT, SendInput, Status, event_text,
 };
+use cq::remote::Settled;
 use cq::send::{self, Hops, Outgoing};
 use cq::watch::{
     self, DEFAULT_MAX_SECONDS, DEFAULT_RESCAN_SECONDS, Ended, Lines, Sink, WatchOptions,
@@ -628,6 +629,23 @@ enum RemoteCmd {
     Lift {
         /// The name of the remote computer.
         computer: String,
+    },
+
+    /// For the owner: say what became of a transfer that is unclear, or drop
+    /// a held result. Look for the message first. It shows the case and asks
+    /// you to type the computer's name. It changes only the record, and sends
+    /// nothing. It needs a terminal; without one it exits 5 and changes
+    /// nothing. After exit 70, run the same command again.
+    #[command(after_help = exit_help())]
+    Settle {
+        /// The name of the remote computer.
+        computer: String,
+        /// The ID after "transfer=".
+        #[arg(value_name = "TRANSFER_ID")]
+        transfer: String,
+        /// What became of it. Another one than fits is refused (exit 64).
+        #[arg(long, value_enum)]
+        outcome: Settled,
     },
 }
 
@@ -1556,6 +1574,18 @@ fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
         } => {
             let (text, notes) = remote::ask(&root, command, &target, &name, json)?;
             for note in notes {
+                eprintln!("cq: {note}");
+            }
+            text
+        }
+        RemoteCmd::Settle {
+            computer,
+            transfer,
+            outcome,
+        } => {
+            let (text, note) =
+                remote::settle(&root, &mut ask::Console, &computer, &transfer, outcome)?;
+            if let Some(note) = note {
                 eprintln!("cq: {note}");
             }
             text

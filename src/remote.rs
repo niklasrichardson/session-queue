@@ -1,8 +1,9 @@
 //! `cq remote`: what the queue holds of remote computers. `list` and `show`
 //! only read `bridge/`, without a lock, because they only say what is there
 //! at this moment, and so does `cq list --outgoing`. `lift` removes the holds
-//! of one computer, after the owner has confirmed it in a terminal. `ask`
-//! queues a control command. None of them needs `cq-bridge`.
+//! of one computer, after the owner has confirmed it in a terminal, and
+//! `settle` closes a case that no program can. `ask` queues a control command.
+//! None of them needs `cq-bridge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,8 +30,10 @@ use crate::root::{Root, message_file};
 use crate::timefmt;
 
 mod control;
+mod settle;
 
 pub use control::ask;
+pub use settle::{Settled, settle};
 
 /// How long `cq list --outgoing` shows an entry after its end.
 const FINISHED_FOR: Duration = Duration::from_secs(24 * 3600);
@@ -545,6 +548,17 @@ fn unknown(what: &str, name: &str) -> CqError {
     )
 }
 
+/// Exit 6: there is no transfer `id` to or from `computer`.
+fn no_transfer(computer: &ComputerName, id: &str) -> CqError {
+    CqError::new(
+        exit::NOT_FOUND,
+        format!(
+            "no transfer {} to or from {computer} is known",
+            event_text(id, EVENT_SUBJECT_MAX)
+        ),
+    )
+}
+
 /// Everything about one computer, without the text of any message.
 pub fn show(root: &Root, name: &str, as_json: bool) -> Result<String> {
     let view = view_to_show(root)?;
@@ -599,15 +613,7 @@ pub fn show(root: &Root, name: &str, as_json: bool) -> Result<String> {
 pub fn show_transfer(root: &Root, name: &str, id: &str, as_json: bool) -> Result<String> {
     let view = view_to_show(root)?;
     let computer = known(&view, name)?;
-    let not_found = || {
-        CqError::new(
-            exit::NOT_FOUND,
-            format!(
-                "no transfer {} to or from {computer} is known",
-                event_text(id, EVENT_SUBJECT_MAX)
-            ),
-        )
-    };
+    let not_found = || no_transfer(&computer, id);
     let id = TransferId::try_from(id.to_owned()).map_err(|_| not_found())?;
     let path = |folder| view.bridge.transfer(folder, &computer, &id);
 

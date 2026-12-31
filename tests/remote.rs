@@ -144,6 +144,7 @@ fn a_queue_without_the_bridge_gets_no_bridge_folder() {
         &["list", "--as", "a", "--outgoing"],
         &["list", "--as", "a", "--outgoing", "--all"],
         &["remote", "ask", "pause", "mac", "--as", "a"],
+        &["remote", "settle", "mac", TRANSFER, "--outcome", "stored"],
     ] {
         env.run(args, None);
     }
@@ -660,15 +661,23 @@ fn remote_ask_queues_a_command_that_list_shows() {
 
 /// The input is a pipe here, with the right answer in it.
 #[test]
-fn remote_lift_without_a_terminal_is_refused() {
+fn what_the_owner_must_confirm_is_refused_without_a_terminal() {
     let env = with(&alias_list());
     hold(&env);
-    let out = env.run(&["remote", "lift", "mac"], Some("mac\n"));
-    assert_eq!(code(&out), 5);
-    assert!(
-        stderr(&out).contains("needs a terminal"),
-        "{}",
-        stderr(&out)
-    );
+    let settle = ["remote", "settle", "mac", TRANSFER, "--outcome", "stored"];
+    for args in [&["remote", "lift", "mac"][..], &settle] {
+        let out = env.run(args, Some("mac\n"));
+        assert_eq!(code(&out), 5, "{args:?}");
+        assert!(
+            stderr(&out).contains("needs a terminal"),
+            "{}",
+            stderr(&out)
+        );
+    }
     assert!(env.path(&format!("bridge/holds/{MAC}.json")).exists());
+    let out = env.run(
+        &["remote", "settle", "mac", TRANSFER, "--outcome", "lost"],
+        None,
+    );
+    assert_eq!(code(&out), 64);
 }

@@ -4,6 +4,7 @@
 //! indexer, a reader) holds the file open, so moves retry 3 times over about
 //! 1 second before they fail.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
@@ -71,6 +72,17 @@ pub enum DurableMoveError {
     NotDurable(io::Error),
     /// Nobody can tell whether the file was moved.
     Unknown(io::Error),
+}
+
+impl fmt::Display for DurableMoveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use DurableMoveError::{NotDurable, NotMoved, Unknown};
+        match self {
+            NotMoved(MoveError::Gone) => f.write_str("the file is gone"),
+            NotMoved(MoveError::Exists) => f.write_str("the target exists already"),
+            NotMoved(MoveError::Failed(e)) | NotDurable(e) | Unknown(e) => e.fmt(f),
+        }
+    }
 }
 
 /// `move_with_retry`, for a move that survives a power cut once this returns

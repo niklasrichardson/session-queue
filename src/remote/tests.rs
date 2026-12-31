@@ -11,14 +11,14 @@ use crate::faults::Disk;
 /// The registration of an earlier stay of `mac`.
 const OLD: &str = "000102030405060708090a0b0c0d0e0f";
 
-struct Fx {
+pub(super) struct Fx {
     _dir: tempfile::TempDir,
-    root: Root,
-    bridge: Bridge,
+    pub root: Root,
+    pub bridge: Bridge,
 }
 
 /// A queue with the alias list of the fixtures.
-fn fx() -> Fx {
+pub(super) fn fx() -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let root = Root::at(dir.path().to_owned());
     root.init().unwrap();
@@ -34,7 +34,7 @@ fn fx() -> Fx {
 
 impl Fx {
     /// A hold of `computer` under `registration`. Returns its file.
-    fn hold(&self, registration: &str, computer: &str, time: &str) -> PathBuf {
+    pub fn hold(&self, registration: &str, computer: &str, time: &str) -> PathBuf {
         let path = self.bridge.hold(&value(registration));
         let hold = Hold {
             computer: value(computer),
@@ -46,19 +46,19 @@ impl Fx {
         path
     }
 
-    fn outbox(&self, entry: &Entry) {
+    pub fn outbox(&self, entry: &Entry) {
         let path = self
             .bridge
             .transfer(Folder::Outbox, &entry.computer, &entry.transfer_id);
         self.bridge.write(&path, entry).unwrap();
     }
 
-    fn receipt(&self, record: &Finished) {
+    pub fn receipt(&self, record: &Finished) {
         let path = self.bridge.receipt(&record.transfer.transfer_id);
         self.bridge.write(&path, record).unwrap();
     }
 
-    fn held(&self) {
+    pub fn held(&self) {
         let received = result_in();
         let id = &received.remote.transfer_id;
         let path = self.bridge.transfer(Folder::Held, &value("mac"), id);
