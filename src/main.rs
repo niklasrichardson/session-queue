@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
 
 use cq::agy::AgyTurn;
+use cq::bridge::aliases::Command;
 use cq::bridge::names::check_local;
 use cq::codex::{CHECK_AFTER, CodexQueue};
 use cq::config::{self, Config};
@@ -412,6 +413,14 @@ enum Cmd {
         /// too long. Read only; works while PAUSE exists.
         #[arg(long, conflicts_with = "name")]
         overdue: bool,
+        /// List what you sent to sessions on other computers instead: one
+        /// OUTGOING line per message or control command, oldest first, then
+        /// the counts. With those that finished in the last 24 hours.
+        #[arg(long, conflicts_with_all = ["stale_minutes", "rejected", "overdue"])]
+        outgoing: bool,
+        /// With --outgoing: everything that finished and is still stored.
+        #[arg(long, requires = "outgoing")]
+        all: bool,
         /// With --overdue: an unclaimed task is overdue after this many
         /// minutes. Default: CQ_OVERDUE_UNCLAIMED_MINUTES, else 30.
         #[arg(long, value_name = "N",
@@ -514,8 +523,8 @@ enum Cmd {
     },
 
     /// Show what the queue holds of remote computers, which cq-bridge
-    /// connects, and end a pause that one of them set. Works without
-    /// cq-bridge.
+    /// connects, ask one of them to pause or to stop a session, and end a
+    /// pause that one of them set. Works without cq-bridge.
     #[command(after_help = exit_help())]
     Remote {
         #[command(subcommand)]
@@ -587,6 +596,25 @@ enum RemoteCmd {
         /// The ID after "transfer=".
         #[arg(value_name = "TRANSFER_ID")]
         transfer: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Ask a remote computer to do COMMAND: pause or resume its queue
+    /// (TARGET is the computer), or stop or wake one of its sessions (TARGET
+    /// is the session). Prints the transfer ID; cq list --outgoing shows what
+    /// became of it. It waits at most 10 minutes for the bridge, also works
+    /// during a PAUSE, and needs a rule of the owner on both computers.
+    #[command(after_help = exit_help())]
+    Ask {
+        #[arg(value_enum)]
+        command: Command,
+        /// A remote computer or session, as cq remote list and show name it.
+        target: String,
+        /// Your session name.
+        #[arg(long = "as", value_name = "NAME")]
+        name: String,
         /// Print the result as JSON.
         #[arg(long)]
         json: bool,
@@ -1313,6 +1341,8 @@ fn run(cmd: Cmd) -> Result<i32> {
             stale_minutes,
             rejected,
             overdue: show_overdue,
+            outgoing,
+            all,
             unclaimed_minutes,
             claimed_minutes,
         } => {
@@ -1329,6 +1359,8 @@ fn run(cmd: Cmd) -> Result<i32> {
                 let name = name.ok_or_else(|| CqError::usage("--as is required"))?;
                 if rejected {
                     list::rejected(&Root::open()?, &name)?
+                } else if outgoing {
+                    remote::outgoing(&Root::open()?, &name, all)?
                 } else {
                     list::list(&Root::open()?, &name, stale_minutes)?
                 }
@@ -1516,6 +1548,18 @@ fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
             transfer: Some(id),
             json,
         } => remote::show_transfer(&root, &computer, &id, json)?,
+        RemoteCmd::Ask {
+            command,
+            target,
+            name,
+            json,
+        } => {
+            let (text, notes) = remote::ask(&root, command, &target, &name, json)?;
+            for note in notes {
+                eprintln!("cq: {note}");
+            }
+            text
+        }
         RemoteCmd::Lift { computer } => remote::lift(&root, &mut ask::Console, &computer)?,
     };
     print!("{text}");

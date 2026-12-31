@@ -137,8 +137,9 @@ pub fn check_flagged(root: &Root, command: &str, name: &str) -> Result<()> {
     if name == BRIDGE_NAME {
         return Err(reserved_for("NAME", name));
     }
+    let ask = if command == "wake" { "wake" } else { "stop" };
     Err(CqError::refused(format!(
-        "{name} is a session on another computer; run cq {command} for it on that computer"
+        "{name} is a session on another computer; use cq remote ask {ask} {name} --as YOUR-NAME"
     )))
 }
 
@@ -206,11 +207,11 @@ mod tests {
             );
         }
         check_owned(&root, "--as", "queue-admin").unwrap();
-        let e = check_flagged(&root, "sleep", "mac-admin").unwrap_err();
-        assert!(
-            e.message.contains("run cq sleep for it on that computer"),
-            "{e}"
-        );
+        for (command, ask) in [("sleep", "stop"), ("wake", "wake")] {
+            let e = check_flagged(&root, command, "mac-admin").unwrap_err();
+            let ask = format!("use cq remote ask {ask} mac-admin --as");
+            assert!(e.message.contains(&ask), "{e}");
+        }
     }
 
     #[test]

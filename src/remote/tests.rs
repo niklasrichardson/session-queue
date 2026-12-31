@@ -178,7 +178,7 @@ fn show_has_everything_but_the_texts() {
         "HOLD by=mac since=2026-12-31T12:00:00Z\n",
         "STOP name=queue-admin by=mac-admin since=2026-12-31T12:00:00Z\n",
         "to=mac-admin type=task state=",
-        "OUTGOING id=- to=mac-builder type=stop state=",
+        "OUTGOING id=- to=mac-builder type=control state=",
         "UNCLEAR id=- from=admin to=queue-admin type=stop outcome=unclear code=crash",
         "type=result code=second-result",
         r#"subject="Review the diff""#,
@@ -195,6 +195,85 @@ fn show_has_everything_but_the_texts() {
         assert!(!text.contains("Please review"), "{text}");
         assert!(!text.contains("Two findings."), "{text}");
     }
+}
+
+#[test]
+fn outgoing_has_what_a_session_sent() {
+    let fx = fx();
+    let hours_ago = |hours: u64| Time::from(timefmt::now() - Duration::from_secs(hours * 3600));
+    let sent = |entry: &Entry| {
+        let path = fx
+            .bridge
+            .transfer(Folder::Sent, &entry.computer, &entry.transfer_id);
+        fx.bridge.write(&path, entry).unwrap();
+    };
+    let of = |fx: &Fx, all| outgoing(&fx.root, "queue-admin", all).unwrap().join("\n");
+    let none = "TOTAL outgoing=0 waiting=0 tried=0 unclear=0 finished=0";
+    assert_eq!(of(&fx, true), none);
+
+    let mut task = in_state(task_out(), State::Tried);
+    task.expires_at = value("2099-01-01T00:00:00Z");
+    task.next_try = Some(value("2026-12-31T10:17:05Z"));
+    fx.outbox(&task);
+    // Its time is over.
+    let mut control = control_out();
+    (control.queued_at, control.expires_at) = (hours_ago(2), hours_ago(1));
+    fx.outbox(&control);
+    let mut result = in_state(result_out(), State::Held);
+    result.finished_at = Some(hours_ago(25));
+    sent(&result);
+    let line = |e: &Entry| outgoing_line(e, timefmt::now().into());
+    let task_line = format!(
+        "OUTGOING id={TASK_OUT_ID} to=mac-admin type=task state=tried tries=1 last_try={} next_try=2026-12-31T10:17:05Z expires=2099-01-01T00:00:00Z code=- transfer={TASK_OUT} subject=\"Review the diff\"",
+        word(task.last_try)
+    );
+    assert_eq!(line(&task), task_line);
+    let out = of(&fx, false);
+    assert!(out.contains(&task_line), "{out}");
+    assert!(
+        out.contains("id=- to=mac-builder type=control state=expired tries=0"),
+        "{out}"
+    );
+    assert!(out.contains(r#"subject="stop""#), "{out}");
+    assert!(!out.contains(RESULT_OUT), "{out}");
+    let total = "\nTOTAL outgoing=2 waiting=0 tried=1 unclear=0 finished=1";
+    assert!(out.ends_with(total), "{out}");
+
+    let out = of(&fx, true);
+    assert!(out.contains(&line(&result)), "{out}");
+    assert!(
+        out.ends_with("\nTOTAL outgoing=3 waiting=0 tried=1 unclear=0 finished=2"),
+        "{out}"
+    );
+    for text in ["Please review", "All tests pass."] {
+        assert!(!out.contains(text), "{out}");
+    }
+    let mut times: Vec<Time> = [&task, &control, &result].map(|e| e.queued_at).to_vec();
+    times.sort_by_key(|t| t.get());
+    let first = out.lines().next().unwrap();
+    let oldest = [&task, &control, &result]
+        .into_iter()
+        .find(|e| e.queued_at == times[0] && first.contains(e.transfer_id.as_str()));
+    assert!(oldest.is_some(), "{out}");
+
+    // The same entry in both folders: it was moved meanwhile.
+    sent(&in_state(task_out(), State::Stored));
+    let out = of(&fx, true);
+    assert!(
+        out.ends_with("\nTOTAL outgoing=3 waiting=0 tried=0 unclear=0 finished=3"),
+        "{out}"
+    );
+    // Another session sent nothing, and an alias cannot look.
+    assert_eq!(outgoing(&fx.root, "a", true).unwrap(), [none]);
+    let e = outgoing(&fx.root, "mac-admin", true).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
+    fs::write(
+        fx.bridge.remotes(),
+        r#"{"format":2,"written_by":"x","reserved":[]}"#,
+    )
+    .unwrap();
+    let e = outgoing(&fx.root, "queue-admin", true).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
 }
 
 #[test]

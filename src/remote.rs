@@ -1,11 +1,12 @@
 //! `cq remote`: what the queue holds of remote computers. `list` and `show`
 //! only read `bridge/`, without a lock, because they only say what is there
-//! at this moment. `lift` removes the holds of one computer, after the owner
-//! has confirmed it in a terminal. None of them needs `cq-bridge`.
+//! at this moment, and so does `cq list --outgoing`. `lift` removes the holds
+//! of one computer, after the owner has confirmed it in a terminal. `ask`
+//! queues a control command. None of them needs `cq-bridge`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -14,7 +15,7 @@ use crate::ask::{self, Terminal};
 use crate::bridge::aliases::{Alias, AliasList, State as InForce};
 use crate::bridge::flags::Stop;
 use crate::bridge::incoming::{self, Finished, Received};
-use crate::bridge::names::{Aliases, format_problem};
+use crate::bridge::names::{Aliases, check_local, format_problem};
 use crate::bridge::outgoing::{Content, Entry, State};
 use crate::bridge::receipt::Outcome;
 use crate::bridge::values::{ComputerName, Registration, Time, TransferId};
@@ -26,6 +27,13 @@ use crate::names::{id_parts, is_valid_name};
 use crate::pause::{self, Held};
 use crate::root::{Root, message_file};
 use crate::timefmt;
+
+mod control;
+
+pub use control::ask;
+
+/// How long `cq list --outgoing` shows an entry after its end.
+const FINISHED_FOR: Duration = Duration::from_secs(24 * 3600);
 
 /// The text of an error in one line, in characters.
 const PROBLEM_MAX: usize = 200;
@@ -339,10 +347,15 @@ fn outgoing_line(entry: &Entry, now: Time) -> String {
         Content::Message { message, .. } => (
             message.id.as_str(),
             message.to.as_str(),
-            message.kind.as_str().to_owned(),
-            message.subject.as_str(),
+            message.kind.as_str(),
+            message.subject.clone(),
         ),
-        Content::Control { control } => ("-", control.target.as_str(), word(control.command), ""),
+        Content::Control { control } => (
+            "-",
+            control.target.as_str(),
+            "control",
+            word(control.command),
+        ),
     };
     format!(
         "OUTGOING id={id} to={to} type={kind} state={} tries={} last_try={} next_try={} expires={} code={} transfer={} subject={}",
@@ -353,7 +366,7 @@ fn outgoing_line(entry: &Entry, now: Time) -> String {
         word(entry.expires_at),
         or_dash(entry.code),
         entry.transfer_id,
-        subject(text)
+        subject(&text)
     )
 }
 
@@ -464,20 +477,72 @@ pub fn list(root: &Root, as_json: bool) -> String {
     lines(out)
 }
 
+/// `cq list --outgoing`: one line per entry that `name` sent, oldest first,
+/// then the counts. What finished more than `FINISHED_FOR` ago is only there
+/// with `all`. Nothing but the counts without a bridge.
+pub fn outgoing(root: &Root, name: &str, all: bool) -> Result<Vec<String>> {
+    check_local(root, "--as", name)?;
+    let view = view_to_show(root)?;
+    let sent_by_name = |entry: &Entry| match &entry.content {
+        Content::Message { message, .. } => message.from == name,
+        Content::Control { control } => control.from == name,
+    };
+    let recent = |entry: &Entry| {
+        let end = entry.finished_at.map(Time::get);
+        all || end.is_none_or(|end| end >= view.now.get() - FINISHED_FOR)
+    };
+    // An entry moves from `outbox/` to `sent/`, never back. So one that moves
+    // meanwhile is found in both, and the later state counts.
+    let mut entries = BTreeMap::new();
+    for folder in [Folder::Outbox, Folder::Sent] {
+        let top = view.bridge.folder(folder);
+        for computer in fsutil::folders(&top) {
+            let (found, broken) = read_all::<Entry>(&top.join(computer));
+            // Nobody can tell whose a broken one is.
+            for broken in &broken {
+                eprintln!("cq: warning: {}", broken_line(broken));
+            }
+            let found = found
+                .into_iter()
+                .filter(|(_, e)| sent_by_name(e) && (folder == Folder::Outbox || recent(e)));
+            entries.extend(found);
+        }
+    }
+    let mut entries: Vec<Entry> = entries.into_values().collect();
+    entries.sort_by_key(|e| e.queued_at.get());
+    let mut out: Vec<String> = entries.iter().map(|e| outgoing_line(e, view.now)).collect();
+    let count = |of: fn(State) -> bool| {
+        let states = entries.iter().map(|e| shown_state(e, view.now));
+        states.filter(|state| of(*state)).count()
+    };
+    out.push(format!(
+        "TOTAL outgoing={} waiting={} tried={} unclear={} finished={}",
+        entries.len(),
+        count(|s| s == State::Waiting),
+        count(|s| s == State::Tried),
+        count(|s| s == State::Unclear),
+        count(State::is_final)
+    ));
+    Ok(out)
+}
+
 /// The computer `name`, or exit 6.
 fn known(view: &View, name: &str) -> Result<ComputerName> {
     view.computers()
         .into_iter()
         .find(|c| c.as_str() == name)
-        .ok_or_else(|| {
-            CqError::new(
-                exit::NOT_FOUND,
-                format!(
-                    "no remote computer {} is known in this queue; see cq remote list",
-                    event_text(name, EVENT_SUBJECT_MAX)
-                ),
-            )
-        })
+        .ok_or_else(|| unknown("computer", name))
+}
+
+/// Exit 6: there is no remote `what` with this name.
+fn unknown(what: &str, name: &str) -> CqError {
+    CqError::new(
+        exit::NOT_FOUND,
+        format!(
+            "no remote {what} {} is known in this queue; see cq remote list",
+            event_text(name, EVENT_SUBJECT_MAX)
+        ),
+    )
 }
 
 /// Everything about one computer, without the text of any message.

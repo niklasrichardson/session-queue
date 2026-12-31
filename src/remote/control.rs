@@ -1,0 +1,278 @@
+//! `cq remote ask`: queue a control command for a remote computer
+//! (docs/BRIDGE.md, 11.1). It needs no terminal, but a rule. `PAUSE` and
+//! holds do not stop it, because it can be what ends them.
+
+use serde_json::json;
+
+use super::{pretty, unknown, word};
+use crate::bridge::aliases::{AliasList, Command, ControlRule};
+use crate::bridge::names::{Aliases, check_local};
+use crate::bridge::outgoing::{Content, Control, Entry};
+use crate::error::{CqError, Result};
+use crate::fsutil;
+use crate::outbox::{self, NotQueued, Outbox, Route};
+use crate::root::Root;
+use crate::timefmt;
+
+/// `pause` and `resume` are for a computer, `stop` and `wake` for a session.
+fn route(list: &AliasList, command: Command, target: &str) -> Result<Route> {
+    let is_session = list.aliases.contains_key(target);
+    let is_computer = list.computers.keys().any(|c| c.as_str() == target);
+    let (right, wrong, needs, is) = if command.for_session() {
+        (is_session, is_computer, "session", "computer")
+    } else {
+        (is_computer, is_session, "computer", "session")
+    };
+    match (right, wrong) {
+        (true, _) if command.for_session() => Route::to_session(list, target),
+        (true, _) => Route::to_computer(list, target),
+        (false, true) => Err(CqError::usage(format!(
+            "{} needs the name of a remote {needs}, and {target} is a {is}",
+            word(command)
+        ))),
+        (false, false) => Err(unknown(needs, target)),
+    }
+}
+
+/// Refuse (exit 5) a command that no rule in force allows.
+fn check_rule(list: &AliasList, from: &str, command: Command, target: &str) -> Result<()> {
+    let allowed = |r: &ControlRule| r.from == from && r.command == command && r.target == target;
+    if list.outgoing_control.iter().any(allowed) {
+        return Ok(());
+    }
+    let command = word(command);
+    Err(CqError::refused(format!(
+        "no rule lets {from} ask for {command} of {target}, nothing was sent. \
+         To prepare one: cq-bridge allow {from} control {command} {target}. The owner then runs cq-bridge accept"
+    )))
+}
+
+/// Every check of `cq remote ask` that needs no lock. The registration of the
+/// target is taken here, once.
+fn check(root: &Root, control: &Control) -> Result<Route> {
+    let Control {
+        command,
+        from,
+        target,
+    } = control;
+    check_local(root, "--as", from)?;
+    let aliases = Aliases::of(root);
+    let Some(list) = aliases.usable(root)? else {
+        return Err(unknown("computer or session", target));
+    };
+    let route = route(list, *command, target)?;
+    check_rule(list, from, *command, target)?;
+    Ok(route)
+}
+
+/// Put `control` into the outbox. What `check` found is checked again under
+/// the lock. Returns the entry, and the notes for the session that asked.
+fn queue(root: &Root, route: Route, control: Control) -> Result<(Entry, Vec<String>)> {
+    let from = control.from.clone();
+    let outbox = Outbox::open(root, route)?;
+    check_rule(outbox.list(), &from, control.command, &control.target)?;
+    let entry = outbox.entry(Content::Control { control }, timefmt::now())?;
+    outbox.check_room(&entry)?;
+    let staged = outbox.stage(&entry)?;
+    fsutil::step_done("ask.staged");
+    let queued = staged.queue();
+    fsutil::step_done("ask.queued");
+    let mut notes = vec![outbox::queued_note(&entry.computer, &from)];
+    match queued {
+        Ok(warning) => notes.extend(warning),
+        Err(NotQueued {
+            unknown: false,
+            why,
+        }) => {
+            return Err(CqError::error(format!("the command was not queued: {why}")));
+        }
+        Err(NotQueued { unknown: true, why }) => {
+            return Err(CqError::error(format!(
+                "could not tell whether the command is queued (transfer {}): {why}. \
+                 Look for it before you ask again: cq list --as {from} --outgoing",
+                entry.transfer_id
+            )));
+        }
+    }
+    Ok((entry, notes))
+}
+
+/// Queue `command` for `target`, asked by the local session `from`. Returns
+/// what to print, and notes for stderr. Exit 6 when `target` is not known,
+/// exit 5 when it is not active, no rule allows the command, or the outbox is
+/// full.
+pub fn ask(
+    root: &Root,
+    command: Command,
+    target: &str,
+    from: &str,
+    as_json: bool,
+) -> Result<(String, Vec<String>)> {
+    let control = Control {
+        command,
+        from: from.to_owned(),
+        target: target.to_owned(),
+    };
+    let route = check(root, &control)?;
+    let (entry, notes) = queue(root, route, control)?;
+    let text = if as_json {
+        pretty(&json!({
+            "transfer_id": entry.transfer_id,
+            "computer": entry.computer,
+            "command": command,
+            "target": target,
+            "state": entry.state,
+            "expires_at": entry.expires_at,
+        }))
+    } else {
+        format!("{}\n", entry.transfer_id)
+    };
+    Ok((text, notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::bridge::aliases::State as InForce;
+    use crate::bridge::fixtures::*;
+    use crate::error::exit;
+    use crate::faults::Disk;
+    use crate::outbox::tests::{Fx, fx};
+
+    fn control(command: Command, target: &str) -> Control {
+        Control {
+            command,
+            from: "queue-admin".to_owned(),
+            target: target.to_owned(),
+        }
+    }
+
+    fn ask_for(fx: &Fx, command: Command, target: &str) -> Result<(String, Vec<String>)> {
+        ask(&fx.root, command, target, "queue-admin", false)
+    }
+
+    #[test]
+    fn a_command_waits_for_ten_minutes() {
+        let fx = fx();
+        // It can be what ends a pause.
+        fs::write(fx.root.pause(), "").unwrap();
+        for (command, target, registration) in [
+            (Command::Pause, "mac", MAC),
+            (Command::Stop, "mac-builder", MAC_BUILDER),
+        ] {
+            let (text, notes) = ask_for(&fx, command, target).unwrap();
+            let entry = fx
+                .queued()
+                .into_iter()
+                .find(|e| text == format!("{}\n", e.transfer_id))
+                .unwrap();
+            assert_eq!(entry.registration, value(registration));
+            let Content::Control { control: queued } = &entry.content else {
+                panic!("a message");
+            };
+            assert_eq!(*queued, control(command, target));
+            let life = entry.expires_at.get().duration_since(entry.queued_at.get());
+            assert_eq!(life.as_mins(), 10);
+            assert_eq!(notes.len(), 1);
+            assert!(notes[0].contains("cq list --as queue-admin --outgoing"));
+        }
+        let (text, _) = ask(&fx.root, Command::Pause, "mac", "queue-admin", true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["command"], "pause");
+        assert_eq!(json["target"], "mac");
+        assert_eq!(json["state"], "waiting");
+    }
+
+    #[test]
+    fn a_command_needs_a_known_and_active_target_and_a_rule() {
+        let fx = fx();
+        for (command, target, code, text) in [
+            (Command::Stop, "mac-pc", exit::NOT_FOUND, "remote session"),
+            (Command::Pause, "pc", exit::NOT_FOUND, "remote computer"),
+            (Command::Pause, "mac-builder", exit::USAGE, "is a session"),
+            (Command::Wake, "mac", exit::USAGE, "is a computer"),
+            (
+                Command::Stop,
+                "mac-writer",
+                exit::REFUSED,
+                "cq-bridge accept",
+            ),
+            (Command::Stop, "mac-old", exit::REFUSED, "not registered"),
+            (Command::Pause, "lab", exit::REFUSED, "not registered"),
+            (
+                Command::Stop,
+                "mac-admin",
+                exit::REFUSED,
+                "cq-bridge allow queue-admin control stop mac-admin",
+            ),
+            (
+                Command::Resume,
+                "mac",
+                exit::REFUSED,
+                "cq-bridge allow queue-admin control resume mac",
+            ),
+        ] {
+            let e = ask_for(&fx, command, target).unwrap_err();
+            assert_eq!(e.code, code, "{e}");
+            assert!(e.message.contains(text), "{e}");
+        }
+        let e = ask(&fx.root, Command::Stop, "mac-builder", "mac-admin", false).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED, "{e}");
+        assert!(fx.queued().is_empty());
+        fx.change(|list| list.computers.get_mut(&value("mac")).unwrap().max_waiting = 1);
+        ask_for(&fx, Command::Pause, "mac").unwrap();
+        let e = ask_for(&fx, Command::Pause, "mac").unwrap_err();
+        assert_eq!(e.code, exit::REFUSED, "{e}");
+        assert!(e.message.contains("is full"), "{e}");
+    }
+
+    /// Between the first look and the lock, the name got another session, the
+    /// computer was removed, or the rule went.
+    #[test]
+    fn a_change_before_the_lock_queues_nothing() {
+        type Change = fn(&mut AliasList);
+        let changes: [(Change, &str); 3] = [
+            (
+                |list| {
+                    let other = format!("{MAC}-000000000000000000000000000000ff");
+                    list.aliases.get_mut("mac-builder").unwrap().registration = Some(value(&other));
+                },
+                "changed in the meantime",
+            ),
+            (
+                |list| {
+                    list.aliases.get_mut("mac-builder").unwrap().state = InForce::Removed;
+                    list.outgoing_control.clear();
+                },
+                "changed in the meantime",
+            ),
+            (
+                |list| list.outgoing_control.clear(),
+                "cq-bridge allow queue-admin control stop mac-builder",
+            ),
+        ];
+        for (change, text) in changes {
+            let fx = fx();
+            let control = control(Command::Stop, "mac-builder");
+            let route = check(&fx.root, &control).unwrap();
+            fx.change(change);
+            let e = queue(&fx.root, route, control).unwrap_err();
+            assert_eq!(e.code, exit::REFUSED, "{e}");
+            assert!(e.message.contains(text), "{e}");
+            assert!(fx.queued().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_crash_queues_the_command_once_or_not_at_all() {
+        for (step, queued) in [("ask.staged", 0), ("ask.queued", 1)] {
+            let fx = fx();
+            let disk = Disk::watch();
+            let done = disk.crash_after(step, || ask_for(&fx, Command::Pause, "mac"));
+            assert!(done.is_none());
+            assert_eq!(fx.queued().len(), queued, "{step}");
+        }
+    }
+}

@@ -141,6 +141,9 @@ fn a_queue_without_the_bridge_gets_no_bridge_folder() {
         &["remote", "list"],
         &["remote", "show", "mac"],
         &["remote", "lift", "mac"],
+        &["list", "--as", "a", "--outgoing"],
+        &["list", "--as", "a", "--outgoing", "--all"],
+        &["remote", "ask", "pause", "mac", "--as", "a"],
     ] {
         env.run(args, None);
     }
@@ -175,7 +178,7 @@ fn a_reserved_name_cannot_act_as_a_local_session() {
     }
     let out = env.run(&["sleep", "--as", "b", "mac-admin"], None);
     assert!(
-        stderr(&out).contains("run cq sleep for it on that computer"),
+        stderr(&out).contains("use cq remote ask stop mac-admin --as"),
         "{}",
         stderr(&out)
     );
@@ -617,6 +620,42 @@ fn remote_list_and_show_read_only() {
         .collect();
     left.sort();
     assert_eq!(left, ["holds", "remotes.json", "stops"]);
+}
+
+#[test]
+fn remote_ask_queues_a_command_that_list_shows() {
+    let mut list = alias_list();
+    list["outgoing_control"] = json!([{"from": "b", "command": "pause", "target": "mac"}]);
+    let env = with(&list);
+    fs::write(env.path("PAUSE"), "").unwrap();
+    let out = env.run(&["remote", "ask", "pause", "mac", "--as", "b"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let id = stdout(&out).trim().to_owned();
+    assert_eq!(env.ids("bridge/outbox/mac"), [id.as_str()]);
+    assert!(stderr(&out).contains("queued for mac"), "{}", stderr(&out));
+    let out = env.run(&["list", "--as", "b", "--outgoing"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "OUTGOING id=- to=mac type=control state=waiting tries=0 last_try=- next_try=- expires="
+        ),
+        "{text}"
+    );
+    assert!(text.contains(&format!(" transfer={id} subject=\"pause\"\n")));
+    assert!(text.ends_with("TOTAL outgoing=1 waiting=1 tried=0 unclear=0 finished=0\n"));
+
+    for (args, exit) in [
+        (&["remote", "ask", "resume", "mac", "--as", "b"][..], 5),
+        (&["remote", "ask", "pause", "pc", "--as", "b"], 6),
+        (&["remote", "ask", "pause", "mac-admin", "--as", "b"], 64),
+        (&["remote", "ask", "restart", "mac", "--as", "b"], 64),
+        (&["list", "--as", "b", "--all"], 64),
+        (&["list", "--as", "b", "--outgoing", "--rejected"], 64),
+    ] {
+        let out = env.run(args, None);
+        assert_eq!(code(&out), exit, "{args:?}: {}", stderr(&out));
+    }
 }
 
 /// The input is a pipe here, with the right answer in it.
