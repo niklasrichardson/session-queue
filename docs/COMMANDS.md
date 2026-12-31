@@ -369,22 +369,22 @@ Messages
 Summary: 2 OK, 1 WARN, 0 FAIL
 ```
 
-The example is shortened. `FAIL` means that something is broken. `WARN` means that something needs a look, but `cq` works.
+The example is shortened. When several names have the same problem and the same fix, the text prints them on one line, `worker-a, worker-b: ...`, with the fix once. The summary still counts each name. `FAIL` means that something is broken. `WARN` means that something needs a look, but `cq` works.
 
 | Check ID | What it checks |
 | --- | --- |
-| `cq.version`, `cq.path` | The version and path of this `cq`, and whether `cq` on `PATH` is the same file. |
+| `cq.version`, `cq.path` | The version and path of this `cq`, and whether `cq` on `PATH` is the same file. When you run a new build by its path, a `WARN` here is normal. |
 | `root.path`, `root.exists`, `root.layout` | Which queue root is used and why, and whether it is an absolute path to a folder with the full layout. |
 | `root.readable`, `root.writable` | Whether the access rights let you read the root's folders and add files to them. |
 | `root.private_copy` | Windows only. Warns when the root is under `AppData`, where Windows can give an app a private copy ([marker test](SETUP.md#check-that-agents-write-the-root-for-real)), or when `LOCALAPPDATA` or `APPDATA` is not an absolute path, so that it cannot tell. |
 | `config.file`, `config.setting` | Whether `config.toml` is valid, and where each setting comes from. A value is never printed. Warns when the rules path is relative or names no file. |
 | `config.send_limits` | The send limits in use. They are fixed, so this is always `OK`. |
-| `watcher.state`, `watcher.version` | For each name: running, stopped, ended without a clean stop, asleep or a stale heartbeat, and whether a running watcher has another version than this `cq`. |
+| `watcher.state`, `watcher.version` | For each name: running, stopped, ended without a clean stop, asleep or a stale heartbeat, and whether a running watcher has an older or newer version than this `cq`. |
 | `messages.unclaimed`, `messages.claimed` | Tasks that wait longer than the [overdue limits](#overdue-tasks). |
 | `messages.unread` | Info and result messages that wait unclaimed for 24 hours or more. |
 | `messages.dead`, `messages.tmp`, `messages.readable` | Dead letters, files left in `tmp/` for an hour or more, and message folders that cannot be read. The last one is listed only when it fails. |
 | `queue.pause`, `locks.state` | Whether `PAUSE` exists, and each held, stale or orphaned [lock](#locks). |
-| `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. Project settings are not read. |
+| `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. The command can be part of a longer shell line. When there are hooks but none names the command, for example because a script runs it, the check says that it cannot tell. Project settings are not read. |
 | `agents.skills` | Whether the installed `cq-start` and `cq-stop` skills are the same as in this `cq`. |
 | `agents.home` | Listed only when the home folder is unknown, so the hooks and skills were not checked. |
 
@@ -394,7 +394,7 @@ The example is shortened. `FAIL` means that something is broken. `WARN` means th
 - **What it never prints.** Message subjects and bodies, session keys, tokens, the `--for` text of a lock, and values from settings files.
 - **Limits.** `root.writable` looks at access rights only. A sandbox or antivirus software can still refuse a write or redirect it. An `OK` for `root.private_copy` says where the root is, not that every agent writes it for real.
 
-`--json` prints one object with the same results. The field names and check IDs are stable, and every field is always there. New checks can be added. A check that runs for several names has the same ID for each, with the name in `subject`:
+`--json` prints one object with the same results. The field names and check IDs are stable, and every field is always there. New checks can be added. A check that runs for several names has the same ID for each, with the name in `subject`. The JSON never puts several names in one entry:
 
 ```json
 {

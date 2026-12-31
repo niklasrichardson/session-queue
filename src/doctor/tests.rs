@@ -339,8 +339,13 @@ fn messages_of_one_name_that_cannot_be_listed() {
         .map(|c| c.detail.as_str())
         .collect();
     assert_eq!(failed.len(), 2, "{}", r.text());
-    assert!(failed[0].contains("unclaimed") && failed[1].contains("dead"));
-    for id in ["messages.unclaimed", "messages.unread", "messages.dead"] {
+    assert!(failed[0].contains("unclaimed and claimed") && failed[1].contains("dead"));
+    for id in [
+        "messages.unclaimed",
+        "messages.unread",
+        "messages.claimed",
+        "messages.dead",
+    ] {
         assert!(!r.checks().iter().any(|c| c.id == id), "{}", r.text());
     }
 }
@@ -555,6 +560,7 @@ fn watcher_states() {
     fx.watcher("stale", pid, Some(VERSION), HOUR);
     fx.watcher("old-version", pid, Some("1.2.3"), Duration::ZERO);
     fx.watcher("new-version", pid, Some("999.0.0"), Duration::ZERO);
+    fx.watcher("odd-version", pid, Some("1.x"), Duration::ZERO);
     fx.watcher("no-version", pid, None, Duration::ZERO);
     fx.write("root/heartbeat/retired", "2026-12-01T10:00:00Z");
     fx.write("root/heartbeat/waiting", "2026-12-01T10:00:00Z");
@@ -593,8 +599,13 @@ fn watcher_states() {
         c("reused", Status::Warn, "another program");
     }
     let v = |name, part| assert_check(&r, "watcher.version", Some(name), Status::Warn, part);
-    v("old-version", "1.2.3");
-    v("new-version", "newer");
+    v("old-version", "1.2.3, which is older than this cq");
+    v("new-version", "999.0.0; this cq ");
+    v("new-version", " is the older one");
+    let text = fix(&r, "watcher.version", Some("new-version"));
+    assert!(text.starts_with("upgrade this cq"), "{text}");
+    assert!(!text.contains("--takeover"), "{text}");
+    v("odd-version", "cannot tell which");
     v("no-version", "no version");
     assert!(!r.text().contains("SECRET-KEY") && !r.json().contains("SECRET-KEY"));
 }
@@ -624,6 +635,64 @@ fn a_pid_file_with_a_dead_process_warns_at_once() {
     }
     assert_check(&r, "watcher.state", Some("rests"), Status::Ok, "asleep");
     assert!(!r.checks().iter().any(|c| c.id == "watcher.version"));
+}
+
+#[test]
+fn names_with_the_same_fix_print_once() {
+    let fx = Fx::new();
+    let other = Other::start();
+    let (pid, dead) = (other.0.id(), dead_pid());
+    for name in ["old-a", "old-b", "old-c"] {
+        fx.watcher(name, pid, Some("1.2.3"), Duration::ZERO);
+        fx.member(name, name);
+    }
+    fx.watcher("older", pid, Some("1.2.2"), Duration::ZERO);
+    fx.member("older", "older");
+    fx.watcher("crash-a", dead, Some(VERSION), Duration::ZERO);
+    fx.watcher("crash-b", dead, Some(VERSION), HOUR * 24 * 49);
+    fx.watcher("crash-mail", dead, Some(VERSION), HOUR);
+    fx.message("inbox/crash-mail", 1, "info", Duration::ZERO);
+    fx.member("stop-a", "stop-a");
+    fx.member("stop-b", "stop-b");
+    let r = fx.run();
+    let text = r.text();
+    for line in [
+        "  WARN  old-a, old-b, old-c: running on cq 1.2.3",
+        "  WARN  older: running on cq 1.2.2",
+        "  WARN  crash-a, crash-b: ended without a clean stop; no messages wait\n",
+        "  WARN  crash-mail: ended without a clean stop (",
+        "  WARN  stop-a, stop-b: stopped; no messages wait\n",
+        "fix: for each name: the session or terminal that ran it",
+        "fix: for each name: its own session or terminal",
+        "`cq leave --as NAME`",
+    ] {
+        assert_eq!(text.matches(line).count(), 1, "{line:?} in\n{text}");
+    }
+    // The JSON has each name, with its own text.
+    for name in ["old-a", "old-b", "old-c", "older"] {
+        assert!(fix(&r, "watcher.version", Some(name)).contains("--takeover"));
+    }
+    for name in ["crash-a", "crash-b", "crash-mail", "stop-a", "stop-b"] {
+        let own = format!("`cq sleep --as {name} {name}`");
+        assert!(fix(&r, "watcher.state", Some(name)).contains(&own));
+    }
+    assert!(!r.json().contains("NAME"));
+    assert_check(
+        &r,
+        "watcher.state",
+        Some("crash-b"),
+        Status::Warn,
+        "last heartbeat 49 days ago",
+    );
+}
+
+#[test]
+fn ages_are_short() {
+    assert_eq!(ago(119), "119s");
+    assert_eq!(ago(120), "2 minutes");
+    assert_eq!(ago(2 * 3600), "2 hours");
+    assert_eq!(ago(48 * 3600 - 1), "47 hours");
+    assert_eq!(ago(4_311_273), "49 days");
 }
 
 #[test]
@@ -861,7 +930,11 @@ fn cq_on_path() {
         "PATH",
         std::env::join_paths([other.clone(), PathBuf::from(&mine)]).unwrap(),
     );
-    assert_check(&fx.run(), "cq.path", None, Status::Warn, "another file");
+    let r = fx.run();
+    assert_check(&r, "cq.path", None, Status::Warn, "another file");
+    let text = fix(&r, "cq.path", None);
+    assert!(text.starts_with("nothing to do if you ran this copy on purpose"));
+    assert!(!text.contains("remove"), "{text}");
     fx.facts.vars.insert(
         "PATH",
         std::env::join_paths([PathBuf::from(&mine), other]).unwrap(),
@@ -887,20 +960,44 @@ fn the_session_start_hook() {
         "cq session-start",
         r#""C:\Program Files\cq\cq.exe" session-start"#,
         "/Users/me/.cargo/bin/cq session-start --debug",
+        "if command -v cq >/dev/null 2>&1; then cq session-start; fi",
+        r#"if [ -x "$HOME/.cargo/bin/cq" ]; then "$HOME/.cargo/bin/cq" session-start; fi"#,
+        r"C:\Tools\cq\cq.exe session-start",
+        "'/opt/my tools/cq' session-start||true",
+        "(cq session-start)",
+        r#"bash -c "cq session-start""#,
+        r#"& "C:\Program Files (x86)\cq\CQ.EXE" session-start; exit 0"#,
+        "echo cq session-start",
     ] {
         fx.write("home/.claude/settings.json", &hook("SessionStart", command));
         let r = fx.run();
         assert_check(&r, id, None, Status::Ok, "session-start");
         assert!(!r.json().contains("SECRET"));
     }
-    for (event, command) in [
-        ("SessionStart", "other session-start"),
-        ("SessionStart", "cq list"),
-        ("Stop", "cq session-start"),
+    // The program and its arguments apart.
+    let args = json!({"hooks": {"SessionStart": [{"hooks": [
+        {"type": "command", "command": "cq", "args": ["session-start"]}]}]}});
+    fx.write("home/.claude/settings.json", &args.to_string());
+    assert_check(&fx.run(), id, None, Status::Ok, "session-start");
+    for command in [
+        "other session-start",
+        "cq list",
+        "cq-top session-start",
+        "bash ~/SECRET-SCRIPT.sh",
+        "$CQ session-start",
+        "cq session-started",
     ] {
-        fx.write("home/.claude/settings.json", &hook(event, command));
-        assert_check(&fx.run(), id, None, Status::Warn, "no SessionStart hook");
+        fx.write("home/.claude/settings.json", &hook("SessionStart", command));
+        let r = fx.run();
+        assert_check(&r, id, None, Status::Warn, "cannot tell");
+        assert!(fix(&r, id, None).starts_with("nothing to do if one of them runs it"));
+        assert!(!r.json().contains("SECRET"));
     }
+    fx.write(
+        "home/.claude/settings.json",
+        &hook("Stop", "cq session-start"),
+    );
+    assert_check(&fx.run(), id, None, Status::Warn, "no SessionStart hook");
     fx.write("home/.claude/settings.json", "{ SECRET");
     let r = fx.run();
     assert_check(&r, id, None, Status::Warn, "not valid JSON");
@@ -915,8 +1012,15 @@ fn the_idle_hook_counts_only_with_idle_alerts() {
     assert!(!fx.run().checks().iter().any(|c| c.id == id));
     fx.write("root/idle-alerts", "worker-a lead\n");
     assert_check(&fx.run(), id, None, Status::Warn, "no Stop hook");
-    fx.write("home/.claude/settings.json", &hook("Stop", "cq turn-end"));
-    assert_check(&fx.run(), id, None, Status::Ok, "turn-end");
+    for command in [
+        "cq turn-end",
+        "if command -v cq >/dev/null 2>&1; then cq turn-end; fi",
+    ] {
+        fx.write("home/.claude/settings.json", &hook("Stop", command));
+        assert_check(&fx.run(), id, None, Status::Ok, "turn-end");
+    }
+    fx.write("home/.claude/settings.json", &hook("Stop", "bash x.sh"));
+    assert_check(&fx.run(), id, None, Status::Warn, "cannot tell");
 }
 
 #[test]

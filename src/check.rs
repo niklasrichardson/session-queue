@@ -47,6 +47,30 @@ pub struct Check {
     pub detail: String,
     /// The command or step that fixes it. `None` for `Ok`.
     pub fix: Option<String>,
+    /// The detail and fix that the text prints once for every check of this
+    /// kind, when `detail` and `fix` are about this subject only. The JSON
+    /// does not have it.
+    #[serde(skip)]
+    shared: Option<(String, String)>,
+}
+
+impl Check {
+    /// The detail and fix to print once, with every subject they are for.
+    /// `None` for a check that always has its own line.
+    fn shared(&self) -> Option<(&str, &str)> {
+        self.subject.as_ref()?;
+        match &self.shared {
+            Some((detail, fix)) => Some((detail, fix)),
+            None => Some((&self.detail, self.fix.as_deref()?)),
+        }
+    }
+
+    /// The text prints both checks as one.
+    fn prints_with(&self, other: &Self) -> bool {
+        (self.id, self.group, self.status) == (other.id, other.group, other.status)
+            && self.shared().is_some()
+            && self.shared() == other.shared()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -100,6 +124,23 @@ impl Report {
         );
     }
 
+    /// As `warn`, for a detail and fix that name the subject. When several
+    /// checks have the same `shared` detail and fix, the text prints those
+    /// once, with every subject.
+    pub fn warn_shared(
+        &mut self,
+        id: &'static str,
+        subject: &str,
+        own: (String, String),
+        shared: (&str, &str),
+    ) {
+        self.warn(id, Some(subject), own.0, own.1);
+        if let Some(c) = self.checks.last_mut() {
+            let clean = |s: &str| line_text(s, TEXT_MAX);
+            c.shared = Some((clean(shared.0), clean(shared.1)));
+        }
+    }
+
     pub fn fail(
         &mut self,
         id: &'static str,
@@ -134,6 +175,7 @@ impl Report {
             status,
             detail: clean(detail),
             fix: fix.map(clean),
+            shared: None,
         });
     }
 
@@ -156,25 +198,31 @@ impl Report {
     }
 
     /// One line per check under its heading, the fix on an indented line,
-    /// then a summary line.
+    /// then a summary line. Checks that differ only in their subject print
+    /// as one, with every subject; the summary counts each.
     pub fn text(&self) -> String {
         let mut out = format!("{} {}\n", self.program, self.version);
         let mut group = "";
-        for c in &self.checks {
+        for (i, c) in self.checks.iter().enumerate() {
+            if self.checks[..i].iter().any(|p| p.prints_with(c)) {
+                continue;
+            }
+            let same: Vec<&str> = self.checks[i..]
+                .iter()
+                .filter(|o| o.prints_with(c))
+                .filter_map(|o| o.subject.as_deref())
+                .collect();
+            let (subject, detail, fix) = match c.shared() {
+                Some((detail, fix)) if same.len() > 1 => (Some(same.join(", ")), detail, Some(fix)),
+                _ => (c.subject.clone(), c.detail.as_str(), c.fix.as_deref()),
+            };
             if c.group != group {
                 group = c.group;
                 out.push_str(&format!("\n{group}\n"));
             }
-            let subject = c
-                .subject
-                .as_ref()
-                .map_or_else(String::new, |s| format!("{s}: "));
-            out.push_str(&format!(
-                "  {:<4}  {subject}{}\n",
-                c.status.as_str(),
-                c.detail
-            ));
-            if let Some(fix) = &c.fix {
+            let subject = subject.map_or_else(String::new, |s| format!("{s}: "));
+            out.push_str(&format!("  {:<4}  {subject}{detail}\n", c.status.as_str()));
+            if let Some(fix) = fix {
                 out.push_str(&format!("        fix: {fix}\n"));
             }
         }
@@ -226,6 +274,35 @@ mod tests {
         assert_eq!(
             report().text(),
             "demo 1.2.3\n\nFirst\n  OK    fine\n  WARN  x: oddSummary: forged\n        fix: do this\n\nSecond\n  FAIL  broken\n        fix: do that\n\nSummary: 1 OK, 1 WARN, 1 FAIL\n"
+        );
+    }
+
+    #[test]
+    fn checks_that_differ_only_in_the_subject_print_as_one() {
+        let mut r = Report::new("demo", "1");
+        r.group("First");
+        r.warn("a", Some("x"), "old", "restart");
+        r.ok("b", Some("x"), "fine");
+        r.ok("b", Some("y"), "fine");
+        r.warn("a", Some("y"), "old", "restart");
+        r.warn("a", Some("z"), "old", "another fix");
+        let own = |n: &str| (format!("ended, process {n}"), format!("run {n}"));
+        r.warn_shared("c", "p", own("p"), ("ended", "run each"));
+        r.warn_shared("c", "q", own("q"), ("ended", "run each"));
+        r.warn_shared("d", "p", own("p"), ("ended", "run each"));
+        r.warn("e", None, "same", "f");
+        r.warn("e", None, "same", "f");
+        assert_eq!(
+            r.text(),
+            "demo 1\n\nFirst\n  WARN  x, y: old\n        fix: restart\n  OK    x: fine\n  OK    y: fine\n  WARN  z: old\n        fix: another fix\n  WARN  p, q: ended\n        fix: run each\n  WARN  p: ended, process p\n        fix: run p\n  WARN  same\n        fix: f\n  WARN  same\n        fix: f\n\nSummary: 2 OK, 8 WARN, 0 FAIL\n"
+        );
+        // The JSON keeps one entry for each, with its own text.
+        let v: Value = serde_json::from_str(&r.json()).unwrap();
+        assert_eq!(v["checks"].as_array().unwrap().len(), 10);
+        assert_eq!(
+            v["checks"][6],
+            json!({"id": "c", "group": "First", "subject": "q", "status": "warn",
+                   "detail": "ended, process q", "fix": "run q"})
         );
     }
 

@@ -10,6 +10,7 @@
 //! No result holds a message's subject or body, a session key, a lock's
 //! purpose or a value from a settings file.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -167,11 +168,15 @@ fn program(r: &mut Report, facts: &Facts) {
         Some(first) if same_file(&first, exe) => {
             r.ok("cq.path", None, "`cq` on PATH is this program");
         }
+        // Sessions may run the other copy, so no fix says to remove one.
         Some(first) => r.warn(
             "cq.path",
             None,
-            format!("`cq` on PATH is another file: {}", first.display()),
-            "remove the copy you do not want, or put the folder of the right one first on PATH",
+            format!(
+                "`cq` on PATH is another file, which sessions use: {}",
+                first.display()
+            ),
+            "nothing to do if you ran this copy on purpose, such as a new build; else run `cq doctor` with the one on PATH, or put the folder of this one first on PATH. Do not delete the one on PATH: watchers and sessions may use it",
         ),
     }
 }
@@ -602,33 +607,44 @@ fn watchers(r: &mut Report, root: &Root, only: Option<&str>) {
         r.ok("watcher.state", None, "no watcher has run in this root");
     }
     let mut current = 0;
+    let mut others = Vec::new();
     for name in &names {
         let live = Liveness::read(root, name);
         if !watcher(r, root, name, &live) {
             continue;
         }
         let restart = restart(root, name);
-        match live.version() {
-            Some(VERSION) => current += 1,
-            Some(v) if is_newer(v) => r.warn(
-                "watcher.version",
-                Some(name),
-                format!("its watcher runs cq {v}, which is newer than this cq {VERSION}"),
-                "use the newer cq everywhere; check which cq comes first on PATH",
+        let (detail, fix) = match live.version() {
+            Some(VERSION) => {
+                current += 1;
+                continue;
+            }
+            Some(v) => match compare(v) {
+                Some(Ordering::Less) => (
+                    format!("running on cq {v}, which is older than this cq {VERSION}"),
+                    format!("after cq is upgraded, {restart}"),
+                ),
+                Some(Ordering::Greater) => (
+                    format!("running on cq {v}; this cq {VERSION} is the older one"),
+                    "upgrade this cq, or run `cq doctor` with the newer one; do not start the watcher again with this one".to_owned(),
+                ),
+                _ => (
+                    format!(
+                        "running on cq {v}, not {VERSION}; cannot tell which of them is newer"
+                    ),
+                    format!("if this cq is the newer one, {restart}"),
+                ),
+            },
+            None => (
+                "running, but it recorded no version, so it is probably older than cq 1.11.0"
+                    .to_owned(),
+                format!("after cq is upgraded, {restart}"),
             ),
-            Some(v) => r.warn(
-                "watcher.version",
-                Some(name),
-                format!("its watcher runs cq {v}, not {VERSION}"),
-                restart,
-            ),
-            None => r.warn(
-                "watcher.version",
-                Some(name),
-                "its watcher recorded no version, so it is probably older than cq 1.11.0",
-                restart,
-            ),
-        }
+        };
+        others.push((name, detail, fix));
+    }
+    for (name, detail, fix) in others {
+        r.warn("watcher.version", Some(name), detail, fix);
     }
     if current > 0 {
         r.ok(
@@ -665,10 +681,14 @@ fn restart(root: &Root, name: &str) -> String {
     )
 }
 
-/// `v` is a later release than this `cq`.
-fn is_newer(v: &str) -> bool {
-    let parts = |v: &str| -> Option<Vec<u64>> { v.split('.').map(|p| p.parse().ok()).collect() };
-    matches!((parts(v), parts(VERSION)), (Some(a), Some(b)) if a > b)
+/// How the version `v` compares with this `cq`. `None` when one of them is
+/// not three numbers, or when they are the same numbers.
+fn compare(v: &str) -> Option<Ordering> {
+    let parts = |v: &str| -> Option<[u64; 3]> {
+        let parts: Option<Vec<u64>> = v.split('.').map(|p| p.parse().ok()).collect();
+        parts?.try_into().ok()
+    };
+    Some(parts(v)?.cmp(&parts(VERSION)?)).filter(|o| o.is_ne())
 }
 
 /// Report the state of `name`'s watcher. True when its process runs.
@@ -733,18 +753,22 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
     let why = if reused {
         "another program now has its process ID".to_owned()
     } else {
-        live.why_stopped().unwrap_or_else(|| "unknown".to_owned())
+        why_stopped(live)
     };
     // A watcher or dispatcher that ends by itself removes its pid file. It
     // may have no member record, so this does not depend on an owner.
     if live.pid_file {
-        r.warn(
-            ID,
-            Some(name),
+        stopped(
+            r,
+            name,
+            waiting,
             format!("ended without a clean stop ({why}); unclaimed messages waiting: {shown}"),
-            format!(
-                "the session or terminal that ran it starts it again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if the name rests or is no longer used"
-            ),
+            "ended without a clean stop; no messages wait",
+            |name| {
+                format!(
+                    "the session or terminal that ran it starts it again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if the name rests or is no longer used"
+                )
+            },
         );
         return false;
     }
@@ -768,24 +792,64 @@ fn watcher(r: &mut Report, root: &Root, name: &str, live: &Liveness) -> bool {
             format!("stopped ({why}); no session owns the name and nothing waits"),
         );
     } else {
-        r.warn(
-            ID,
-            Some(name),
+        stopped(
+            r,
+            name,
+            waiting,
             format!("stopped ({why}); unclaimed messages waiting: {shown}"),
-            format!(
-                "its own session or terminal starts the watcher again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if it rests, or `cq leave --as {name}` if no session uses the name"
-            ),
+            "stopped; no messages wait",
+            |name| {
+                format!(
+                    "its own session or terminal starts the watcher again ({WATCHER_HELP}); or `cq sleep --as {name} {name}` if it rests, or `cq leave --as {name}` if no session uses the name"
+                )
+            },
         );
     }
     false
 }
 
-/// `45s`, `12 minutes` or `3 hours`.
+/// Warn about the stopped watcher of `name`. Names for which no message
+/// waits print as one, with `shared` and the fix for `NAME`.
+fn stopped(
+    r: &mut Report,
+    name: &str,
+    waiting: Option<usize>,
+    detail: String,
+    shared: &str,
+    fix: impl Fn(&str) -> String,
+) {
+    const ID: &str = "watcher.state";
+    if waiting == Some(0) {
+        r.warn_shared(
+            ID,
+            name,
+            (detail, fix(name)),
+            (shared, &format!("for each name: {}", fix("NAME"))),
+        );
+    } else {
+        r.warn(ID, Some(name), detail, fix(name));
+    }
+}
+
+/// `Liveness::why_stopped`, with the age of the heartbeat as in the other
+/// checks. `cq status` prints it in seconds, which its docs give as the
+/// format.
+fn why_stopped(live: &Liveness) -> String {
+    match live.beat_age() {
+        Some(age) if live.pid_file && age >= ALIVE_SECS => {
+            format!("last heartbeat {} ago", ago(age))
+        }
+        _ => live.why_stopped().unwrap_or_else(|| "unknown".to_owned()),
+    }
+}
+
+/// `45s`, `12 minutes`, `30 hours` or `3 days`.
 fn ago(secs: i64) -> String {
     match secs {
         s if s < 120 => format!("{s}s"),
         s if s < 120 * 60 => format!("{} minutes", s / 60),
-        s => format!("{} hours", s / 3600),
+        s if s < 48 * 3600 => format!("{} hours", s / 3600),
+        s => format!("{} days", s / (24 * 3600)),
     }
 }
 
@@ -833,6 +897,16 @@ fn waiting(r: &mut Report, root: &Root, limits: &Limits, only: Option<&str>) {
     let mut unclaimed = Found::default();
     let mut claimed = Found::default();
     for name in &names {
+        // `.processing` is in this folder. Without it, what a system says
+        // about `.processing` differs, so report the name once.
+        if let Err(e) = fs::read_dir(root.inbox(name))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            unclaimed.partial = true;
+            claimed.partial = true;
+            unlisted(r, Some(name), "unclaimed and claimed", &e);
+            continue;
+        }
         for (state, dir, out) in [
             (State::Unclaimed, root.inbox(name), &mut unclaimed),
             (State::Claimed, root.processing(name), &mut claimed),
@@ -1141,6 +1215,7 @@ fn locks(r: &mut Report, root: &Root, stale_after: Duration, only: Option<&str>)
             continue;
         }
         any = true;
+        let why = why.map(|_| why_stopped(&Liveness::read(root, &holder)));
         let held = format!(
             "held by {holder} for {}",
             ago(i64::try_from(held.as_secs()).unwrap_or(i64::MAX))
@@ -1255,25 +1330,29 @@ fn claude_hooks(r: &mut Report, claude: &Path, root: Option<&Root>) {
             return;
         }
     };
-    if has_hook(&settings, "SessionStart", "session-start") {
-        r.ok(
+    match find_hook(&settings, "SessionStart", "session-start") {
+        Hook::Runs => r.ok(
             ID,
             None,
             "Claude Code runs `cq session-start` at SessionStart",
-        );
-    } else if used {
-        r.warn(
+        ),
+        _ if !used => r.ok(
             ID,
             None,
-            "the user's Claude Code settings have no SessionStart hook that runs `cq session-start`, so a session forgets its queue name after /clear",
+            "no SessionStart hook for cq was found, and no Claude Code session uses this root",
+        ),
+        Hook::Unclear => r.warn(
+            ID,
+            None,
+            "cannot tell whether a SessionStart hook in the user's Claude Code settings runs `cq session-start`: there are hooks, but none names that command. Without it, a session forgets its queue name after /clear",
+            format!("nothing to do if one of them runs it, for example in a script; else add the hook ({SEE}), unless each project's settings have it"),
+        ),
+        Hook::Missing => r.warn(
+            ID,
+            None,
+            "the user's Claude Code settings have no SessionStart hook, so a session forgets its queue name after /clear",
             format!("add the hook ({SEE}), unless each project's settings have it"),
-        );
-    } else {
-        r.ok(
-            ID,
-            None,
-            "no SessionStart hook for cq, and no Claude Code session uses this root",
-        );
+        ),
     }
 
     // The Stop hook is optional: only idle alerts need it.
@@ -1285,44 +1364,75 @@ fn claude_hooks(r: &mut Report, claude: &Path, root: Option<&Root>) {
         });
     if alerts {
         const ID: &str = "agents.claude_idle_hook";
-        if has_hook(&settings, "Stop", "turn-end") {
-            r.ok(ID, None, "Claude Code runs `cq turn-end` at Stop");
-        } else {
-            r.warn(
+        const ADD: &str = "add the hook (\"Tell a lead when a worker is idle\" in docs/agents/CLAUDE-CODE.md), unless each project's settings have it";
+        match find_hook(&settings, "Stop", "turn-end") {
+            Hook::Runs => r.ok(ID, None, "Claude Code runs `cq turn-end` at Stop"),
+            Hook::Unclear => r.warn(
                 ID,
                 None,
-                "idle-alerts lists workers, but the user's Claude Code settings have no Stop hook that runs `cq turn-end`",
-                "add the hook (\"Tell a lead when a worker is idle\" in docs/agents/CLAUDE-CODE.md), unless each project's settings have it",
-            );
+                "idle-alerts lists workers, and cannot tell whether a Stop hook in the user's Claude Code settings runs `cq turn-end`: there are hooks, but none names that command",
+                format!("nothing to do if one of them runs it, for example in a script; else {ADD}"),
+            ),
+            Hook::Missing => r.warn(
+                ID,
+                None,
+                "idle-alerts lists workers, but the user's Claude Code settings have no Stop hook",
+                ADD,
+            ),
         }
     }
 }
 
-/// Whether a hook for `event` runs `cq` with the subcommand `sub`.
-fn has_hook(settings: &Value, event: &str, sub: &str) -> bool {
+/// What the settings say about a hook that runs a `cq` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hook {
+    /// A hook names the command.
+    Runs,
+    /// There are hooks for the event, and one can run it in a way that its
+    /// text does not show, such as a script.
+    Unclear,
+    /// There is no hook for the event.
+    Missing,
+}
+
+/// Look for a hook for `event` that runs `cq` with the subcommand `sub`.
+/// The command can be part of a longer shell line. It is not parsed as a
+/// shell does, so one that only names it, such as `echo cq session-start`,
+/// counts too.
+fn find_hook(settings: &Value, event: &str, sub: &str) -> Hook {
     let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned();
-    settings
+    let commands: Vec<String> = settings
         .get("hooks")
         .and_then(|h| list(h, event))
         .unwrap_or_default()
         .iter()
         .filter_map(|group| list(group, "hooks"))
         .flatten()
-        .any(|hook| {
-            let command = hook.get("command").and_then(Value::as_str).unwrap_or("");
+        .filter_map(|hook| {
+            let command = hook.get("command")?.as_str()?.to_owned();
             let args = list(&hook, "args").unwrap_or_default();
-            let words: Vec<String> = [command]
-                .into_iter()
-                .chain(args.iter().filter_map(Value::as_str))
-                .flat_map(str::split_whitespace)
-                .map(|w| w.replace(['"', '\''], "").replace('\\', "/"))
-                .collect();
-            let is_cq = |w: &String| {
-                let file = w.rsplit('/').next().unwrap_or(w);
-                file == "cq" || file.eq_ignore_ascii_case("cq.exe")
-            };
-            words.iter().any(is_cq) && words.iter().any(|w| w == sub)
+            let args = args.iter().filter_map(Value::as_str);
+            Some(args.fold(command, |all, arg| all + " " + arg))
         })
+        .collect();
+    let names_it = |command: &String| {
+        let words: Vec<String> = command
+            .split(|c: char| c.is_whitespace() || ";&|(){}<>`".contains(c))
+            .map(|w| w.replace(['"', '\''], "").replace('\\', "/"))
+            .filter(|w| !w.is_empty())
+            .collect();
+        words.windows(2).any(|pair| {
+            let file = pair[0].rsplit('/').next().unwrap_or_default();
+            (file == "cq" || file.eq_ignore_ascii_case("cq.exe")) && pair[1] == sub
+        })
+    };
+    if commands.iter().any(names_it) {
+        Hook::Runs
+    } else if commands.is_empty() {
+        Hook::Missing
+    } else {
+        Hook::Unclear
+    }
 }
 
 /// Compare the installed skills in `dir` with the ones of this `cq`.
