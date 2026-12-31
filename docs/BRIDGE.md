@@ -508,7 +508,7 @@ The present functions in `src/fsutil.rs` cover most steps:
 **Finding it in place is not enough.** A repeat can find the work done by a run whose flush failed. So before a program relies on a state that it finds for one of these three things, it makes that state durable:
 
 - **A file in the settings folder or in `bridge/`:** write the same content again with `write_durable`, under its lock.
-- **A message in `inbox/` or another local message folder:** flush the file and its folder. Never write it again, because a session may be moving it. On Windows this is `FlushFileBuffers` on the file. Its documentation does not say that this covers an earlier move.
+- **A message in `inbox/` or another local message folder:** flush the file and its folder. Never write it again, because a session may be moving it. On Windows this is `FlushFileBuffers` on the file. Its documentation does not say that this covers an earlier move. So on Windows one gap stays: if the move fails with an error although the file is in its place, and the power is cut soon after the retry, a message that was reported as `stored` can be lost.
 - **A deletion of a hold or a stop flag,** by the bridge or by `cq remote lift`: `move_durable` into `bridge/tmp/`, then delete it there. If the file is gone already, flush the folder that it was in. Windows has no documented way to do that. So there, a hold or flag whose deletion failed once can come back after a power cut. That is the safe side: the queue stays paused or the session asleep, and `cq` shows it.
 
 | Operation | This must be durable | Before | If it is not |
