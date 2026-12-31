@@ -1,6 +1,6 @@
 //! Remote sessions as `cq` sees them (issue #157, docs/BRIDGE.md): reserved
 //! names, answers to a remote message, holds and stop flags of a remote
-//! computer. The bridge files are written by hand here.
+//! computer, and `cq remote`. The bridge files are written by hand here.
 
 mod common;
 
@@ -138,6 +138,9 @@ fn a_queue_without_the_bridge_gets_no_bridge_folder() {
         &["status", "--as", "a"],
         &["wake", "--as", "a", "a"],
         &["lock", "take", "gui", "--as", "a", "--for", "t"],
+        &["remote", "list"],
+        &["remote", "show", "mac"],
+        &["remote", "lift", "mac"],
     ] {
         env.run(args, None);
     }
@@ -417,4 +420,64 @@ fn a_stop_flag_is_a_sleep_next_to_the_local_one() {
     assert_eq!(code(&env.run(&["wake", "--as", "b", "b"], None)), 0);
     assert!(list().starts_with("TOTAL"), "{}", list());
     assert!(!env.path(&format!("bridge/stops/{MAC}/b.json")).exists());
+}
+
+#[test]
+fn remote_list_names_another_format_and_the_reserved_names() {
+    let mut list = alias_list();
+    list["format"] = json!(2);
+    let env = with(&list);
+    hold(&env);
+    let out = env.run(&["remote", "list"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("have format 2"), "{text}");
+    assert!(
+        text.contains("RESERVED cq-bridge mac-admin mac-old mac-writer"),
+        "{text}"
+    );
+    for args in [["remote", "show", "mac"], ["remote", "lift", "mac"]] {
+        assert_eq!(code(&env.run(&args, None)), 5);
+    }
+}
+
+#[test]
+fn remote_list_and_show_read_only() {
+    let env = with(&alias_list());
+    hold(&env);
+    stop(&env, "b");
+    let out = env.run(&["remote", "list"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "COMPUTER name=mac state=active waiting=0 unclear=0 held=0 hold=2026-12-31T10:15:00Z bridge=stopped\n"
+    );
+    let out = env.run(&["remote", "show", "mac"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stdout(&out).contains("STOP name=b by=mac-admin"));
+    let out = env.run(&["remote", "show", "lab"], None);
+    assert_eq!(code(&out), 6);
+    let out = env.run(&["remote", "show", "mac", TRANSFER], None);
+    assert_eq!(code(&out), 6);
+    let mut left: Vec<_> = fs::read_dir(env.path("bridge"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["holds", "remotes.json", "stops"]);
+}
+
+/// The input is a pipe here, with the right answer in it.
+#[test]
+fn remote_lift_without_a_terminal_is_refused() {
+    let env = with(&alias_list());
+    hold(&env);
+    let out = env.run(&["remote", "lift", "mac"], Some("mac\n"));
+    assert_eq!(code(&out), 5);
+    assert!(
+        stderr(&out).contains("needs a terminal"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(env.path(&format!("bridge/holds/{MAC}.json")).exists());
 }

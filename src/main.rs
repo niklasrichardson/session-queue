@@ -27,8 +27,8 @@ use cq::watch::{
     self, DEFAULT_MAX_SECONDS, DEFAULT_RESCAN_SECONDS, Ended, Lines, Sink, WatchOptions,
 };
 use cq::{
-    Root, claim, doctor, idle, list, lock, members, overdue, pause, platform, record, sleep,
-    timefmt,
+    Root, ask, claim, doctor, idle, list, lock, members, overdue, pause, platform, record, remote,
+    sleep, timefmt,
 };
 
 const EXIT_CODES: &str = "\
@@ -513,6 +513,15 @@ enum Cmd {
         cmd: LockCmd,
     },
 
+    /// Show what the queue holds of remote computers, which cq-bridge
+    /// connects, and end a pause that one of them set. Works without
+    /// cq-bridge.
+    #[command(after_help = exit_help())]
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+
     /// For a Claude Code SessionStart hook (startup|clear|compact|resume). If this
     /// session owns a queue name, print a reminder to rejoin as it; else
     /// print nothing. Always exits 0.
@@ -552,6 +561,45 @@ enum Cmd {
         /// Print the session key, the name and the result to stderr.
         #[arg(long)]
         debug: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// One line per remote computer: its state, how many messages wait, are
+    /// unclear or were held, since when it pauses the queue, and whether a
+    /// bridge runs. Reads only.
+    #[command(after_help = exit_help())]
+    List {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Everything about COMPUTER: aliases, holds, stop flags, waiting
+    /// messages, unclear records and held results, without their text. With
+    /// TRANSFER_ID, that one with its text. Reads only. Exit 6 when the
+    /// computer or the transfer is not known.
+    #[command(after_help = exit_help())]
+    Show {
+        /// The name of the remote computer.
+        computer: String,
+        /// The ID after "transfer=".
+        #[arg(value_name = "TRANSFER_ID")]
+        transfer: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// For the owner: end the pause of the queue by COMPUTER. It shows the
+    /// holds and asks you to type the computer's name. It needs a terminal;
+    /// without one it exits 5 and changes nothing. It does not wake the
+    /// sessions that COMPUTER stopped: use cq wake.
+    #[command(after_help = exit_help())]
+    Lift {
+        /// The name of the remote computer.
+        computer: String,
     },
 }
 
@@ -1359,6 +1407,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             }
         }
         Cmd::Lock { cmd } => return lock_cmd(cmd),
+        Cmd::Remote { cmd } => remote_cmd(cmd)?,
         Cmd::SessionStart { debug } => session_start(debug),
         Cmd::IdleAlert {
             every,
@@ -1446,6 +1495,27 @@ fn status(name: &str) -> Result<i32> {
     };
     println!("{line}");
     Ok(code)
+}
+
+/// `cq remote`: what it found, on stdout.
+fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
+    let root = Root::open()?;
+    let text = match cmd {
+        RemoteCmd::List { json } => remote::list(&root, json),
+        RemoteCmd::Show {
+            computer,
+            transfer: None,
+            json,
+        } => remote::show(&root, &computer, json)?,
+        RemoteCmd::Show {
+            computer,
+            transfer: Some(id),
+            json,
+        } => remote::show_transfer(&root, &computer, &id, json)?,
+        RemoteCmd::Lift { computer } => remote::lift(&root, &mut ask::Console, &computer)?,
+    };
+    print!("{text}");
+    Ok(())
 }
 
 /// `cq lock`: one line on stdout, and the exit code `lock_help` lists.
