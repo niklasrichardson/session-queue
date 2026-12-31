@@ -1,6 +1,7 @@
 //! Process helpers: stop an old watcher, check whether a process still
 //! runs, check stdin for input without blocking, and connect to a Claude
-//! Code session's inbox. Also the rename that never replaces a file.
+//! Code session's inbox. Also the rename that never replaces a file, and
+//! this computer's own network addresses.
 //!
 //! Windows and macOS are the targets; the Unix version also works on Linux.
 
@@ -11,8 +12,8 @@ use std::time::Duration;
 use crate::error::{CqError, Result};
 
 pub use imp::{
-    InboxConn, can_add_files, file_id, open_inbox, process_alive, rename_no_replace,
-    stdin_has_input, terminate,
+    InboxConn, can_add_files, file_id, local_addresses, open_inbox, process_alive,
+    rename_no_replace, stdin_has_input, terminate,
 };
 
 /// How long `stdin_has_input` waits for the first byte on an open, empty
@@ -121,6 +122,83 @@ mod imp {
         }
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         Some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+
+    /// The addresses of the network interfaces that are up, each with its
+    /// interface: the number that Windows puts after the `%` of a link-local
+    /// address. Asks only this computer.
+    pub fn local_addresses() -> std::io::Result<Vec<(std::net::IpAddr, String)>> {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA};
+        use windows_sys::Win32::NetworkManagement::IpHelper::{
+            GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+            GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_UNICAST_ADDRESS_LH,
+        };
+        use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+        use windows_sys::Win32::Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6,
+        };
+        const FLAGS: u32 =
+            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+        // The size that Microsoft advises to start with. It can grow between
+        // two calls.
+        let mut len = 15 * 1024;
+        let mut buf: Vec<u64> = Vec::new();
+        let mut err = ERROR_BUFFER_OVERFLOW;
+        for _ in 0..4 {
+            buf = vec![0; (len as usize).div_ceil(8)];
+            len = (buf.len() * 8) as u32;
+            // SAFETY: `buf` is `len` bytes, aligned for the structures.
+            err = unsafe {
+                GetAdaptersAddresses(
+                    u32::from(AF_UNSPEC),
+                    FLAGS,
+                    std::ptr::null(),
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            };
+            if err != ERROR_BUFFER_OVERFLOW {
+                break;
+            }
+        }
+        match err {
+            0 => {}
+            ERROR_NO_DATA => return Ok(Vec::new()),
+            _ => return Err(std::io::Error::from_raw_os_error(err as i32)),
+        }
+        let mut out = Vec::new();
+        let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        // SAFETY: the call made two linked lists in `buf`, which is alive.
+        // Each address has the structure of its family.
+        while let Some(a) = unsafe { adapter.as_ref() } {
+            adapter = a.Next;
+            if a.OperStatus != IfOperStatusUp {
+                continue;
+            }
+            let mut entry = a.FirstUnicastAddress as *const IP_ADAPTER_UNICAST_ADDRESS_LH;
+            // SAFETY: as above.
+            while let Some(e) = unsafe { entry.as_ref() } {
+                entry = e.Next;
+                let address = e.Address.lpSockaddr;
+                // SAFETY: as above.
+                let ip = unsafe {
+                    match (*address).sa_family {
+                        AF_INET => {
+                            let v4 = (*(address as *const SOCKADDR_IN)).sin_addr.S_un.S_addr;
+                            Ipv4Addr::from(v4.to_ne_bytes()).into()
+                        }
+                        AF_INET6 => {
+                            Ipv6Addr::from((*(address as *const SOCKADDR_IN6)).sin6_addr.u.Byte)
+                                .into()
+                        }
+                        _ => continue,
+                    }
+                };
+                out.push((ip, a.Ipv6IfIndex.to_string()));
+            }
+        }
+        Ok(out)
     }
 
     mod inbox_pipe {
@@ -582,6 +660,54 @@ mod imp {
         use std::os::unix::fs::MetadataExt;
         let m = f.metadata().ok()?;
         Some((m.dev(), m.ino()))
+    }
+
+    /// The addresses of the network interfaces that are up, each with its
+    /// interface: the name after the `%` of a link-local address. Asks only
+    /// this computer.
+    pub fn local_addresses() -> io::Result<Vec<(std::net::IpAddr, String)>> {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `list` receives a list that is freed below.
+        if unsafe { libc::getifaddrs(&mut list) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut out = Vec::new();
+        let mut entry = list as *const libc::ifaddrs;
+        // SAFETY: every entry of the list is valid until it is freed.
+        while let Some(e) = unsafe { entry.as_ref() } {
+            entry = e.ifa_next;
+            if e.ifa_addr.is_null() || e.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
+                continue;
+            }
+            // SAFETY: an address has the structure of its family.
+            let ip = unsafe {
+                match i32::from((*e.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let v4 = (*(e.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr;
+                        Ipv4Addr::from(v4.to_ne_bytes()).into()
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = (*(e.ifa_addr as *const libc::sockaddr_in6))
+                            .sin6_addr
+                            .s6_addr;
+                        let mut v6 = Ipv6Addr::from(v6).segments();
+                        // macOS can keep the number of the interface here.
+                        if v6[0] & 0xffc0 == 0xfe80 {
+                            v6[1] = 0;
+                        }
+                        Ipv6Addr::from(v6).into()
+                    }
+                    _ => continue,
+                }
+            };
+            // SAFETY: the name is NUL-terminated.
+            let name = unsafe { std::ffi::CStr::from_ptr(e.ifa_name) };
+            out.push((ip, name.to_string_lossy().into_owned()));
+        }
+        // SAFETY: the list of `getifaddrs`, freed once.
+        unsafe { libc::freeifaddrs(list) };
+        Ok(out)
     }
 
     /// Connect to a session's inbox Unix socket.
@@ -1133,8 +1259,16 @@ fn install_console_handler() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cq_name, is_other_start, process_alive, start_token};
+    use super::{is_cq_name, is_other_start, local_addresses, process_alive, start_token};
     use std::ffi::OsStr;
+
+    /// Every system has a loopback interface.
+    #[test]
+    fn this_computer_has_its_loopback_address() {
+        let all = local_addresses().unwrap();
+        let loopback = all.iter().find(|(ip, _)| ip.is_loopback());
+        assert!(!loopback.expect("a loopback address").1.is_empty());
+    }
 
     /// This process has a start token, and it does not change.
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
