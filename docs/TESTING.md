@@ -40,6 +40,13 @@ Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build 
 
 Not verified: a volume mounted with `MNT_IGNORE_OWNERSHIP` was not mounted during tests; a full live `cq watch --to-agy --agy-broker` run with real `agy` on macOS is still to be checked.
 
+## cq-top macOS session matching, 26 December 2026
+
+cq-top 0.7.1, Phase 1 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#17](https://github.com/niklasrichardson/session-queue/issues/17)): updated `tools/cq-top/src/sessions.rs` for macOS app bundles, Homebrew's `agy` binary (`antigravity` outside `Antigravity.app`), and APFS case-insensitive / `/private/var` / `/private/tmp` folder matching. Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` (541 tests with cq-top, 0 failed).
+
+- Unit tests in `tools/cq-top/src/sessions.rs` (all run on every OS): `Claude.app` helper ownership (and non-bundle path rejected); `session_agent` excludes `/Applications/Claude.app/Contents/MacOS/Claude` and `Antigravity.app` / Windows `Antigravity.exe` while matching Claude Desktop's bundled `claude-code/<version>/[<hash>/]claude.app/Contents/MacOS/claude` sessions and Homebrew macOS `antigravity` CLI (skipping `-p` turns); `key_for` folds case on Windows/macOS and normalises `/private/tmp` and `/private/var` on macOS without touching `/private/variable`.
+- Smoke-checked live on macOS: confirmed the real Claude Desktop session bundle path (`~/Library/Application Support/Claude/claude-code/2.1.358/2e91923ba1d1/claude.app/Contents/MacOS/claude`); `cq-top --html-screens` against an empty temporary queue root wrote all four screens cleanly; standard database paths (`~/.claude/projects`, `~/.codex/state_5.sqlite`, `~/.codex/queue_1.sqlite`, `~/.gemini/antigravity/conversation_summaries.db`) exist as expected; `tools/setup.sh` dry-run ran cleanly under macOS bash 3.2; core `cq` (`init`, `send`, `list`, `claim`, `done --reply`, `lock`) passed in a temporary root with spaces. Not checked live: interactive terminal UI by eye in Terminal.app / iTerm2, and CPU/memory on an active Claude Desktop session row.
+
 ## Dispatch test fixture on macOS, 26 December 2026
 
 Phase 0 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `tests/dispatch.rs` builds and runs `fake-codex` once per test binary (`OnceLock`), and keeps `--timeout-seconds 1` only for the explicit timeout test (`15` for the other tests).

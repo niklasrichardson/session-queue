@@ -440,13 +440,32 @@ pub fn folder_key(path: &Path) -> String {
     key(&encode(path))
 }
 
-/// Windows folders are not case-sensitive, so `d:\` and `D:\` are the same folder there.
-fn key(encoded: &str) -> String {
-    if cfg!(windows) {
+/// Windows and macOS folders are normally not case-sensitive, so `d:\` and `D:\`, or
+/// `/Users/Me/Code` and `/Users/me/code`, are the same folder. On macOS, `/var` and `/tmp`
+/// link to `/private/var` and `/private/tmp`, so strip a leading `-private` before `-var` or
+/// `-tmp` to match a process's canonical working folder with a transcript path.
+fn key_for(encoded: &str, windows: bool, macos: bool) -> String {
+    if windows {
         encoded.to_ascii_lowercase()
+    } else if macos {
+        let lower = encoded.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("-private")
+            && (rest == "-var"
+                || rest == "-tmp"
+                || rest.starts_with("-var-")
+                || rest.starts_with("-tmp-"))
+        {
+            rest.to_string()
+        } else {
+            lower
+        }
     } else {
         encoded.to_string()
     }
+}
+
+fn key(encoded: &str) -> String {
+    key_for(encoded, cfg!(windows), cfg!(target_os = "macos"))
 }
 
 fn same_key(a: &str, b: &str) -> bool {
@@ -1078,17 +1097,84 @@ enum Owner {
     Codex,
 }
 
+/// True when `exe` lives inside a macOS application bundle named `bundle` (lower case), such
+/// as `/Applications/Claude.app/Contents/...`.
+fn in_macos_app(exe: Option<&Path>, bundle: &str) -> bool {
+    let parts: Vec<String> = exe
+        .into_iter()
+        .flat_map(Path::components)
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    parts
+        .windows(2)
+        .any(|w| w[0] == bundle && w[1] == "contents")
+}
+
+/// True when `exe` is the macOS Claude desktop app's Electron host
+/// (`.../Claude.app/Contents/MacOS/Claude`), and not a Claude Code session binary bundled
+/// under `.../claude-code/<version>/[<hash>/]claude.app/Contents/MacOS/claude`.
+fn is_claude_desktop_host(exe: Option<&Path>) -> bool {
+    let parts: Vec<String> = exe
+        .into_iter()
+        .flat_map(Path::components)
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let n = parts.len();
+    n >= 4
+        && parts[n - 4..] == ["claude.app", "contents", "macos", "claude"]
+        && !parts.iter().any(|p| p == "claude-code")
+}
+
+/// Which agent session `stem` (lower case, without `.exe`) represents, if any.
+/// `args` is called only for matching agent process names.
+fn session_agent(
+    stem: &str,
+    exe: Option<&Path>,
+    args: impl FnOnce() -> Vec<String>,
+    macos: bool,
+) -> Option<Agent> {
+    let is_electron_helper = |a: &[String]| a.iter().any(|arg| arg.starts_with("--type="));
+    match stem {
+        // Electron helpers (`--type=renderer` and so on) and the macOS desktop app shell
+        // (`Claude.app/Contents/MacOS/Claude`) are not sessions. Desktop sessions bundled under
+        // `claude-code/.../claude.app/Contents/MacOS/claude` are sessions.
+        "claude" => {
+            if is_claude_desktop_host(exe) {
+                return None;
+            }
+            let a = args();
+            (!is_electron_helper(&a)).then_some(Agent::Claude)
+        }
+        "codex" => codex_chat(&args()).then_some(Agent::Codex),
+        "agy" => agy_chat(&args()).then_some(Agent::Gemini),
+        // Homebrew's `antigravity-cli` cask wraps a binary named `antigravity` on macOS.
+        // Keep this macOS-only so Windows `Antigravity.exe` (the desktop app) is not matched.
+        "antigravity" if macos => {
+            if in_macos_app(exe, "antigravity.app") {
+                return None;
+            }
+            let a = args();
+            (!is_electron_helper(&a) && agy_chat(&a)).then_some(Agent::Gemini)
+        }
+        _ => None,
+    }
+}
+
 /// Claude or Codex, by a process's own name (lower case, without `.exe`) and executable,
-/// before its parents are looked at. Claude is a process named `claude`. Codex is a process
-/// named `codex` or `codex-…`, or one whose executable is in a folder named `OpenAI.Codex_…`
-/// (the Codex app on Windows, whose main process is `ChatGPT.exe`), `OpenAI/Codex` (the
-/// programs the app installs), `.codex` (Codex's home folder) or `Codex.app`.
+/// before its parents are looked at. Claude is a process named `claude` or inside
+/// `Claude.app/Contents`. Codex is a process named `codex` or `codex-…`, or one whose
+/// executable is in a folder named `OpenAI.Codex_…` (the Codex app on Windows, whose main
+/// process is `ChatGPT.exe`), `OpenAI/Codex` (the programs the app installs), `.codex`
+/// (Codex's home folder) or `Codex.app`.
 fn own_owner(stem: &str, exe: Option<&Path>) -> Option<Owner> {
     if stem == "claude" {
         return Some(Owner::Claude);
     }
     if stem == "codex" || stem.starts_with("codex-") {
         return Some(Owner::Codex);
+    }
+    if in_macos_app(exe, "claude.app") {
+        return Some(Owner::Claude);
     }
     let parts: Vec<String> = exe
         .into_iter()
@@ -1206,30 +1292,24 @@ fn read_processes(sys: &mut sysinfo::System, heartbeat: &Path) -> Option<Procs> 
         if let Some(o) = own_owner(&stem(p), p.exe()) {
             own.insert(*pid, o);
         }
-        let agent = match stem(p).as_str() {
-            // Electron helpers (`--type=renderer` and so on) are not sessions.
-            "claude" => {
-                (!args(p).iter().any(|a| a.starts_with("--type="))).then_some(Agent::Claude)
-            }
-            "codex" => codex_chat(&args(p)).then_some(Agent::Codex),
-            "agy" => agy_chat(&args(p)).then_some(Agent::Gemini),
-            "cq" => {
-                let a = args(p);
-                if let Some(name) = watch_name(&a) {
-                    out.modes.entry(name.clone()).or_insert(watch_mode(&a));
-                    // A `--to-codex` or `--to-agy` watcher names its thread or
-                    // conversation, so it is matched by that.
-                    if let Some(thread) = codex_thread(&a) {
-                        out.codex_threads.entry(thread).or_insert(name);
-                    } else if let Some(id) = agy_conversation(&a) {
-                        out.agy_conversations.entry(id).or_insert(name);
-                    } else {
-                        watchers.push((*pid, name));
-                    }
+        let name = stem(p);
+        let agent = if name == "cq" {
+            let a = args(p);
+            if let Some(name) = watch_name(&a) {
+                out.modes.entry(name.clone()).or_insert(watch_mode(&a));
+                // A `--to-codex` or `--to-agy` watcher names its thread or
+                // conversation, so it is matched by that.
+                if let Some(thread) = codex_thread(&a) {
+                    out.codex_threads.entry(thread).or_insert(name);
+                } else if let Some(id) = agy_conversation(&a) {
+                    out.agy_conversations.entry(id).or_insert(name);
+                } else {
+                    watchers.push((*pid, name));
                 }
-                None
             }
-            _ => None,
+            None
+        } else {
+            session_agent(&name, p.exe(), || args(p), cfg!(target_os = "macos"))
         };
         if let Some(agent) = agent
             && let Some(dir) = cwd(p)
@@ -2027,8 +2107,46 @@ mod tests {
         );
         assert!(same_key(
             "D--Code",
-            if cfg!(windows) { "d--code" } else { "D--Code" }
+            if cfg!(any(windows, target_os = "macos")) {
+                "d--code"
+            } else {
+                "D--Code"
+            }
         ));
+    }
+
+    #[test]
+    fn key_normalisation_follows_platform_rules() {
+        // Windows folds case only.
+        assert_eq!(key_for("D--Code", true, false), "d--code");
+        assert_eq!(
+            key_for("-private-tmp-demo", true, false),
+            "-private-tmp-demo"
+        );
+        // Linux preserves case and path prefixes.
+        assert_eq!(key_for("-Home-Me-Code", false, false), "-Home-Me-Code");
+        assert_eq!(
+            key_for("-private-tmp-demo", false, false),
+            "-private-tmp-demo"
+        );
+        // macOS folds case and strips leading `-private` before `-tmp` or `-var`.
+        assert_eq!(key_for("-Users-Me-Code", false, true), "-users-me-code");
+        assert_eq!(
+            key_for(&encode(Path::new("/private/tmp/demo")), false, true),
+            key_for(&encode(Path::new("/tmp/demo")), false, true)
+        );
+        assert_eq!(
+            key_for(&encode(Path::new("/private/var/folders/x")), false, true),
+            key_for(&encode(Path::new("/var/folders/x")), false, true)
+        );
+        assert_eq!(
+            key_for(&encode(Path::new("/private/tmp")), false, true),
+            key_for(&encode(Path::new("/tmp")), false, true)
+        );
+        assert_ne!(
+            key_for(&encode(Path::new("/private/variable/x")), false, true),
+            key_for(&encode(Path::new("/variable/x")), false, true)
+        );
     }
 
     #[test]
@@ -2223,6 +2341,15 @@ mod tests {
             own("claude", "C:/Apps/Claude/claude.exe"),
             Some(Owner::Claude)
         );
+        // The Claude desktop app and its helpers on macOS.
+        assert_eq!(
+            own(
+                "claude helper (renderer)",
+                "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)"
+            ),
+            Some(Owner::Claude)
+        );
+        assert_eq!(own("helper", "/Users/me/claude.app/helper"), None);
         // The Codex CLI, its helpers and the macOS app, by name.
         assert_eq!(own("codex", "/usr/local/bin/codex"), Some(Owner::Codex));
         assert_eq!(own("codex-code-mode-host", ""), Some(Owner::Codex));
@@ -2254,6 +2381,121 @@ mod tests {
         assert_eq!(own("codexer", "D:/Code/my-project/codexer.exe"), None);
         assert_eq!(own("node", "D:/Code/my-project/codex/node.exe"), None);
         assert_eq!(own_owner("bash", None), None);
+    }
+
+    #[test]
+    fn session_agent_distinguishes_macos_apps_and_homebrew_agy() {
+        let a = |s: &[&str]| {
+            let v: Vec<String> = s.iter().map(|x| (*x).to_string()).collect();
+            move || v
+        };
+        // Claude Code CLI and desktop-bundled session binaries (with or without `<hash>`) match;
+        // the macOS Electron host shell and its helpers do not.
+        assert_eq!(
+            session_agent(
+                "claude",
+                Some(Path::new(
+                    "/opt/homebrew/Caskroom/claude-code/2.1.330/claude"
+                )),
+                a(&["claude"]),
+                true,
+            ),
+            Some(Agent::Claude)
+        );
+        assert_eq!(
+            session_agent(
+                "claude",
+                Some(Path::new(
+                    "/Users/me/Library/Application Support/Claude/claude-code/2.1.358/claude.app/Contents/MacOS/claude"
+                )),
+                a(&["claude"]),
+                true,
+            ),
+            Some(Agent::Claude)
+        );
+        assert_eq!(
+            session_agent(
+                "claude",
+                Some(Path::new(
+                    "/Users/me/Library/Application Support/Claude/claude-code/2.1.358/2e91923ba1d1/claude.app/Contents/MacOS/claude"
+                )),
+                a(&["claude"]),
+                true,
+            ),
+            Some(Agent::Claude)
+        );
+        assert_eq!(
+            session_agent(
+                "claude",
+                Some(Path::new("/Applications/Claude.app/Contents/MacOS/Claude")),
+                a(&["Claude"]),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            session_agent(
+                "claude",
+                Some(Path::new("/opt/homebrew/bin/claude")),
+                a(&["claude", "--type=renderer"]),
+                true,
+            ),
+            None
+        );
+        // Homebrew's `agy` wrapper execs a binary named `antigravity` on macOS.
+        let brew_agy =
+            Path::new("/opt/homebrew/Caskroom/antigravity-cli/1.5.25,4542227695927296/antigravity");
+        assert_eq!(
+            session_agent(
+                "antigravity",
+                Some(brew_agy),
+                a(&["antigravity", "--conversation", "c1"]),
+                true,
+            ),
+            Some(Agent::Gemini)
+        );
+        assert_eq!(
+            session_agent(
+                "antigravity",
+                Some(brew_agy),
+                a(&["antigravity", "--conversation", "c1", "-p", "hi"]),
+                true,
+            ),
+            None
+        );
+        // Antigravity desktop app on macOS and Windows is not a CLI session.
+        assert_eq!(
+            session_agent(
+                "antigravity",
+                Some(Path::new(
+                    "/Applications/Antigravity.app/Contents/MacOS/Antigravity"
+                )),
+                a(&["Antigravity"]),
+                true,
+            ),
+            None
+        );
+        assert_eq!(
+            session_agent(
+                "antigravity",
+                Some(Path::new(
+                    r"C:\Users\me\AppData\Local\Programs\Antigravity\Antigravity.exe"
+                )),
+                a(&["Antigravity.exe"]),
+                false,
+            ),
+            None
+        );
+        // Non-agent processes do not call the args closure.
+        assert_eq!(
+            session_agent(
+                "zsh",
+                Some(Path::new("/bin/zsh")),
+                || panic!("args closure should not run for non-agent processes"),
+                true,
+            ),
+            None
+        );
     }
 
     #[test]
