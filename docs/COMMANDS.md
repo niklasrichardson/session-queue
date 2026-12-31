@@ -110,7 +110,7 @@ cq wake --as lead worker-a
   ```
 
   stderr: `cq watch: exiting: asleep`.
-- A remote computer puts a name to sleep with a stop flag of its own, `bridge/stops/<registration>/<name>.json` (see [Remote computers](#remote-computers)). It counts like `sleep/<name>` everywhere. `cq wake` removes both. A flag that cannot be read counts too.
+- A remote computer puts a name to sleep with a stop flag of its own, `bridge/stops/<registration>/<name>.json` (see [Remote computers](#remote-computers)). It counts like `sleep/<name>` everywhere. `cq wake` removes both. A flag that cannot be read counts too. When a watcher cannot look for these flags at all, for example because the folder cannot be listed, it says so once on stderr, prints no event line, keeps running and looks again every 250 ms. Other commands, such as `cq status`, count the name as asleep then.
 - `cq send` to a sleeping name still delivers the message (exit 0) and prints `cq: <name> is asleep; wake it with /cq-start <name>` on stderr.
 - A coordinator's watcher prints one `CQ-WAKE` line for each message that has been in a sleeping name's inbox for at least 2 minutes (`WAKE_AFTER` in `src/watch.rs`, by the file's modified time). It is a backup for when the sender did not wake the name. It prints each message at most once per watcher run, reports messages that have already waited 2 minutes when it starts, and checks every second. It never claims or moves the message. Under `PAUSE` it prints nothing, like `CQ-NEW`.
 
@@ -324,12 +324,12 @@ Windows (cq 1.17.0) and macOS (exit 64 on Linux). `cq watch --as B --to-agy-sess
 [Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The planned program `cq-bridge` will pass messages between computers. It is not built yet, but `cq` already reads the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
 
 - **Aliases.** `bridge/remotes.json` lists the remote computers and an alias for each remote session: `mac-admin` is the session `admin` on the computer `mac`.
-- **Reserved names.** An alias, also a removed one, and `cq-bridge` are reserved. No session here can use such a name: `watch`, `claim`, `done`, `sleep`, `dispatch`, `lock`, `requeue`, `leave`, `status`, `list --as` and `send --from` refuse it with exit 5.
+- **Reserved names.** An alias, also a removed one, and `cq-bridge` are reserved while `bridge/remotes.json` exists. No session here can use such a name: `watch`, `claim`, `done`, `sleep`, `wake`, `dispatch`, `lock`, `requeue`, `leave`, `status`, `list --as`, `doctor --as` and `send --from` refuse it with exit 5.
 - **No sending yet.** `cq send` to an alias is refused with exit 5, and nothing is written. A later version stores the message for the bridge.
 - **Tasks from a remote session.** A message that came through the bridge has a `remote` field. `done` without a flag works as always. `done --reply`, and `done --reject` of a task, are refused with exit 5 before the message moves, because the answer cannot be sent yet. The message stays claimed. `done --reject` of an info or result works, and tells nobody.
-- **Holds.** A remote computer pauses the queue with a hold, `bridge/holds/<registration>.json`. A hold does all that `PAUSE` does. It never touches `PAUSE`, and removing `PAUSE` does not end it. The refusal names the computer: `queue paused by mac: the owner can run cq remote lift mac, or resume it from mac`. A hold that cannot be read still pauses the queue and shows as `by=? since=-`.
-- **Another format.** `remotes.json` has a `format` number. With a number that this `cq` does not support, commands for remote sessions exit 5 and say which versions fit. Local messages still work. The reserved names, holds and stop flags still count, and `cq remote list` still works.
-- **A damaged `remotes.json`.** The names that can still be read stay reserved. A command that would make the first folder of a new name is refused, because the name could be an alias.
+- **Holds.** A remote computer pauses the queue with a hold, `bridge/holds/<registration>.json`. A hold does all that `PAUSE` does. It never touches `PAUSE`, and removing `PAUSE` does not end it. The refusal names the computer: `queue paused by mac: the owner can run cq remote lift mac, or resume it from mac`. A hold that cannot be read still pauses the queue and shows as `by=? since=-`. When something must come before `lift`, such as an update of `cq` or a start of `cq-bridge`, the refusal says so.
+- **Another format.** `remotes.json` has a `format` number. With a number that this `cq` does not support, commands for remote sessions, `cq remote show` and `cq remote lift` exit 5 and say which versions fit. Local messages still work. The reserved names, holds and stop flags still count, and `cq remote list` still works.
+- **A damaged `remotes.json`.** The names that can still be read stay reserved. A command that would make the first folder of a new name (`send`, `watch`, `claim`, `done`, `requeue`, `dispatch`) is refused, because the name could be an alias. `cq remote lift` is refused too. `cq-bridge` writes the file again when it starts.
 
 `cq remote list` prints one line per computer:
 
@@ -343,9 +343,9 @@ COMPUTER name=mac state=active waiting=2 unclear=0 held=0 hold=2026-12-31T10:15:
 
 `cq remote show COMPUTER` starts with the same line. Then come lines that start with `ALIAS`, `HOLD`, `STOP`, `OUTGOING`, `UNCLEAR`, `HELD` and `UNREADABLE`. They show subjects, but no message text. Give the ID after `transfer=` as `TRANSFER_ID` to see one transfer with its text. A message past its `expires` time shows as `expired`, or as `unclear` when it was tried, also while no bridge runs.
 
-`cq remote lift COMPUTER` shows the holds and asks the owner to type the computer's name. It removes every hold of that computer and every hold that cannot be read. It leaves `PAUSE`, the holds of other computers and all stop flags. When a hold changed while the owner was reading, it changes nothing and exits 5. When it cannot be sure that the removal lasts, it exits 70 and says to run it again.
+`cq remote lift COMPUTER` shows the holds and asks the owner to type the computer's name. It removes every hold of that computer and every hold that cannot be read. It leaves `PAUSE`, the holds of other computers and all stop flags. When a hold changed while the owner was reading, it changes nothing and exits 5. It compares each file again directly before it removes it. It leaves one that changed since, removes the others, and exits 5. When it cannot be sure that the removal lasts, it exits 70 and says to run it again. When the computer has no hold, it says so and exits 0. Without a `remotes.json` that holds for every valid computer name. When something else still pauses the queue, the last line names it.
 
-`--json` prints the same as one object. Neither `list` nor `show` takes a computer's lock or creates a file.
+`--json` prints the same as one object. Neither `list` nor `show` takes a computer's lock or creates a file. Both try the bridge's own lock for a moment, to see whether a bridge runs.
 
 ## Watcher status and exit log
 

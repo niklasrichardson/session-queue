@@ -52,7 +52,7 @@ A turn that waits for an approval handles nothing until a person answers.
 
 ## The queue is paused, but there is no `PAUSE` file
 
-A remote computer paused it. `cq list --as NAME` starts with a `HOLD by=COMPUTER` line then. Resume the queue from that computer, or run `cq remote lift COMPUTER` in a terminal here. See [Remote computers](COMMANDS.md#remote-computers).
+A remote computer paused it. `cq list --as NAME` starts with a `HOLD by=COMPUTER` line then. Resume the queue from that computer, or run `cq remote lift COMPUTER` in a terminal here. If the refusal names something to do first, do that before. See [Remote computers](COMMANDS.md#remote-computers).
 
 ## An open `agy` session exited
 

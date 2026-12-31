@@ -236,10 +236,10 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 - **Prepare and accept.** AI sessions may run every `cq-bridge` command. A change that widens access waits until the owner accepts it in a terminal. A change that narrows access works at once. This guards against mistakes; it is not a security boundary.
 - **Registrations.** Each stay of a remote computer or session has an ID that is never used again. Outbox entries, remote tasks, holds and stop flags store it. So nothing old can reach another session that gets the same alias later.
 - **Holds next to `PAUSE`, stop flags next to sleep.** A remote computer pauses the queue or stops a session with a file of its own. It can never lift the owner's `PAUSE` or end a sleep that it did not start. A remote `wake` only removes that file: it starts no session, because `/cq-start` would end every other sleep too.
-- **A failed read counts as a pause.** A hold or a stop flag that cannot be read, or a folder that cannot be listed, counts as set, by `?`. The other way round, a queue could run while a computer believes that it is paused.
+- **A failed read counts as a pause.** A hold or a stop flag that cannot be read, or a folder that cannot be listed, counts as set, by `?`. The other way round, a queue could run while a computer believes that it is paused. A watcher that cannot look for stop flags delivers nothing, but keeps running and looks again. Exit 7 means "do not start again", so one failed look must not cause it.
 - **Only the owner lifts a hold here.** `cq remote lift` needs a terminal and a typed name. It takes the locks only after the answer, and compares the holds with what it showed. So a hold set while the owner reads stays.
 - **Refuse before the move.** Until `cq` can store an answer for a remote computer, `cq done` refuses it while the message is still claimed. Nothing is lost, and the same command works later.
-- **`cq remote list` and `show` take no computer lock.** They say what is there at one moment and create nothing. `list` tries the bridge's own lock for a moment to see whether a bridge runs.
+- **`cq remote list` and `show` take no computer lock.** They say what is there at one moment and create nothing. Both try the bridge's own lock for a moment to see whether a bridge runs.
 
 ## Dependencies
 
