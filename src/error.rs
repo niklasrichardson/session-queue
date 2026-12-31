@@ -16,13 +16,17 @@ pub mod exit {
     /// `cq done`: the message is finished, but the reply was not sent.
     pub const REPLY_NOT_SENT: i32 = 4;
     /// A queue rule refused the request (name, size, hop limit, pair,
-    /// recipient or sender limit, `PAUSE`, missing parent, watcher already
-    /// running, sleeping another name without being a coordinator).
+    /// recipient or sender limit, `PAUSE`, a hold of a remote computer,
+    /// missing parent, watcher already running, sleeping another name without
+    /// being a coordinator, a name reserved for the bridge, bridge files in
+    /// another format). `cq remote lift`: also without a terminal, for a
+    /// wrong answer, or when a hold changed meanwhile.
     pub const REFUSED: i32 = 5;
     /// `cq done`: the message is not claimed by this session. `cq requeue`:
-    /// the message is not in this session's `rejected/`.
+    /// the message is not in this session's `rejected/`. `cq remote`: the
+    /// computer or the transfer is not known.
     pub const NOT_FOUND: i32 = 6;
-    /// `cq watch`: the name is asleep (`sleep/<name>` exists). The session
+    /// `cq watch`: the name is asleep (see `sleep`). The session
     /// does not re-arm. `cq status`: the name is asleep.
     pub const ASLEEP: i32 = 7;
     /// `cq watch --to-inbox`: the session's inbox could not be reached

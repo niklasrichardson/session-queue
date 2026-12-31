@@ -27,8 +27,9 @@
 //! locks.log                 one line per lock take, release, break and alert
 //! locks.log.lock            held while a line is appended or the log renamed
 //! heartbeat/<name>.lock-alerts locks a coordinator's watcher reported
-//! bridge/                   the files of `cq-bridge` (see `bridge`); never
-//!                           made by a queue without it
+//! bridge/                   the files of `cq-bridge` (see `bridge`), with the
+//!                           holds and stop flags of remote computers; never
+//!                           made in a queue without it
 //! ```
 
 use std::ffi::OsString;

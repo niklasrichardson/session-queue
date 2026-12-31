@@ -178,12 +178,11 @@ fn header(
     screen: Screen,
     t: &Theme,
 ) {
-    let (state, style) = if s.paused {
-        ("PAUSED", t.bad)
-    } else {
-        ("running", t.ok)
+    let (state, style) = match s.paused_label() {
+        Some(paused) => (paused, t.bad),
+        None => ("running".to_owned(), t.ok),
     };
-    // Overdue tasks are counted while PAUSE exists too: the count only reads.
+    // Overdue tasks are counted while the queue is paused too: the count only reads.
     let overdue = match s.overdue() {
         0 => Span::styled("0 overdue", t.dim),
         n => Span::styled(format!("{OVERDUE_MARK} {n} overdue"), t.warn),

@@ -325,7 +325,7 @@ fn check_owner(root: &Root, actor: &str, owner: bool) -> Result<()> {
 }
 
 /// Take `lock` as `actor`, or for the user with `owner`. Refused (exit 5)
-/// under `PAUSE`, for a bad name, an over-long `--for`, or `--owner` from a
+/// while the queue is paused, for a bad name, an over-long `--for`, or `--owner` from a
 /// name that is not a coordinator.
 pub fn take(root: &Root, lock: &str, actor: &str, owner: bool, purpose: &str) -> Result<Taken> {
     take_with(root, lock, actor, owner, purpose, &write_synced)

@@ -258,10 +258,9 @@ pub fn dashboard(root: &Path, s: &Snapshot) -> String {
     );
 
     // Header.
-    let state = if s.paused {
-        chip(Tone::Critical, "■", "PAUSED")
-    } else {
-        chip(Tone::Good, "●", "running")
+    let state = match s.paused_label() {
+        Some(paused) => chip(Tone::Critical, "■", &paused),
+        None => chip(Tone::Good, "●", "running"),
     };
     let _ = write!(
         b,
@@ -279,12 +278,15 @@ pub fn dashboard(root: &Path, s: &Snapshot) -> String {
         .map(|w| w.name.as_str())
         .collect();
     let mut notes = Vec::new();
-    if s.paused {
+    if s.paused.contains(&PausedBy::Owner) {
         notes.push(chip(
             Tone::Critical,
             "■",
             "The queue is paused: watchers deliver nothing until PAUSE is removed.",
         ));
+    }
+    for held in s.holds() {
+        notes.push(chip(Tone::Critical, "■", &pause::how_to_lift(&held)));
     }
     if !stale.is_empty() {
         notes.push(chip(

@@ -86,7 +86,7 @@ pub const ALIVE_SECS: i64 = 90;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// Rescan interval when file-system events are not available.
 const FALLBACK_RESCAN: Duration = Duration::from_secs(5);
-/// How often the loop checks the clock and `PAUSE`.
+/// How often the loop checks the clock and for a pause.
 const TICK: Duration = Duration::from_millis(250);
 /// How long `--takeover` waits for the old watcher to release the lock.
 const TAKEOVER_WAIT: Duration = Duration::from_secs(5);

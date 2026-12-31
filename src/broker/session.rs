@@ -15,8 +15,8 @@
 //! exited, 3 TCP connects in a row to its language server failed, or
 //! agentapi failed 4 times in a row. It probes on every tick, also with no
 //! job, while asleep and while paused. A job stays in its phase then, and
-//! the next start goes on with it. While the name is asleep or PAUSE
-//! exists, nothing is claimed and nothing is sent, and no deadline ends a
+//! the next start goes on with it. While the name is asleep or the queue
+//! is paused, nothing is claimed and nothing is sent, and no deadline ends a
 //! job; the reply and `started` are still read. Only such a hold starts a
 //! deadline that ran out again; a plain restart keeps the record's
 //! deadlines.
@@ -238,7 +238,7 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
         }
     }
 
-    /// No wake may go out: the name is asleep or PAUSE exists.
+    /// No wake may go out: the name is asleep or the queue is paused.
     fn held(&self) -> bool {
         self.asleep() || pause::is_paused(&self.root)
     }
@@ -368,7 +368,7 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
         self.write_state(job)
     }
 
-    /// No deadline runs while the name is held (asleep or PAUSE): one that
+    /// No deadline runs while the name is held (asleep or paused): one that
     /// ran out by the time the hold ends starts again now. Only a hold does
     /// this; a plain restart keeps the record's deadlines. A due RESUME goes
     /// out at once.
@@ -534,7 +534,7 @@ impl<W: Wake, K: Link> Launcher for SessionWake<W, K> {
             }
             _ => {}
         }
-        // PAUSE holds every wake as sleep does, and its deadlines too.
+        // A pause holds every wake as sleep does, and its deadlines too.
         if b.held() {
             b.launcher.slept = true;
             return Ok(Step::Wait);
