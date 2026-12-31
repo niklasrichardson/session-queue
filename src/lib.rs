@@ -14,6 +14,8 @@ pub mod done;
 pub mod error;
 pub mod exchange;
 pub mod exitlog;
+#[cfg(test)]
+mod faults;
 pub mod fsutil;
 pub mod idle;
 pub mod inbox;
