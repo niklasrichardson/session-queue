@@ -660,6 +660,25 @@ fn remote_ask_queues_a_command_that_list_shows() {
     }
 }
 
+/// The command is queued before anything is printed. An error then would
+/// invite a second one.
+#[test]
+fn remote_ask_is_successful_when_nobody_reads_its_output() {
+    let mut list = alias_list();
+    list["outgoing_control"] = json!([{"from": "b", "command": "pause", "target": "mac"}]);
+    let env = with(&list);
+    let (_, out) = std::io::pipe().unwrap();
+    let (_, err) = std::io::pipe().unwrap();
+    let status = env
+        .cmd(&["remote", "ask", "pause", "mac", "--as", "b"])
+        .stdout(out)
+        .stderr(err)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(env.ids("bridge/outbox/mac").len(), 1);
+}
+
 /// The input is a pipe here, with the right answer in it.
 #[test]
 fn what_the_owner_must_confirm_is_refused_without_a_terminal() {

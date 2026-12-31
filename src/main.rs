@@ -1368,6 +1368,7 @@ fn run(cmd: Cmd) -> Result<i32> {
                 status,
                 reply,
                 reject,
+                no_answer: false,
                 input,
             };
             let report = done::done(&root, req)?;
@@ -1603,7 +1604,7 @@ fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
         } => {
             let (text, notes) = remote::ask(&root, command, &target, &name, json)?;
             for note in notes {
-                eprintln!("cq: {note}");
+                let _ = writeln!(io::stderr(), "cq: {note}");
             }
             text
         }
@@ -1615,14 +1616,16 @@ fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
             let (text, note) =
                 remote::settle(&root, &mut ask::Console, &computer, &transfer, outcome)?;
             if let Some(note) = note {
-                eprintln!("cq: {note}");
+                let _ = writeln!(io::stderr(), "cq: {note}");
             }
             text
         }
         RemoteCmd::Clean { computer } => remote::clean(&root, &mut ask::Console, &computer)?,
         RemoteCmd::Lift { computer } => remote::lift(&root, &mut ask::Console, &computer)?,
     };
-    print!("{text}");
+    // The change is made. Ignore a failed write, as `send` does: a panic
+    // would invite a second command.
+    let _ = write!(io::stdout(), "{text}");
     Ok(())
 }
 
