@@ -735,7 +735,7 @@ A field that the table does not name for an outcome is an error with that outcom
 
 - Only `ping`, `pong` and `close` may follow. Another frame closes it with `bad-order`.
 - It does not replace the live connection, and does not count as "last contact".
-- It does not count against the message limits, and the log line says `test`, not a refusal. It has its own limit of 6 a minute per computer.
+- It does not count against the message limits, and the log line says `test`, not a refusal. It has its own limit of 16 a minute per computer.
 
 A test that fails **before** login cannot be marked, because the listener does not know who is calling. It looks like any failed connection. It leads to no ban, only to the rate limit of 5.3.
 
@@ -977,7 +977,7 @@ The receiver of a result is the computer that sent the task. It looks for the ta
 
 If all checks pass:
 
-1. After step 5 of [8.1](#81-steps-for-a-message), write this result's transfer ID into the task entry, durably. If the task was `tried` or `unclear`, it becomes `stored`: a valid result proves that the message arrived.
+1. After step 5 of [8.1](#81-steps-for-a-message), write this result's transfer ID into the task entry, durably. If the task was `tried` or `unclear`, it becomes `stored`, and the entry moves to `sent/` with `move_durable` if it is still in `outbox/`, as after a receipt: a valid result proves that the message arrived.
 2. Go on with step 6 of 8.1. The local message gets `reply_to` = the ID that `cq send` printed.
 
 If one fails, and after step 5 of 8.1: write the result with its text to `held/`, durably, then a receipt record in state `held`, durably, and answer `held`. A held result is never delivered. The owner can read it with `cq remote show`.
@@ -1422,7 +1422,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Time to read a frame | 10 seconds from its first byte | 160 KiB on a slow VPN |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
-| Test connections per computer | 6 a minute | `doctor` needs one per address |
+| Test connections per computer | 16 a minute | `doctor` needs one per address, and there can be 8 addresses; this allows two runs in a minute |
 | Log | 1 MiB and one old file | As the other logs of `cq` |
 
 - Incoming counters use 12 blocks of 5 minutes. They are kept per computer, not per connection, and are written to `limits/<computer>.json` before each answer. So they survive a reconnect and a restart.
