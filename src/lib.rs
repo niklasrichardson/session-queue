@@ -4,7 +4,11 @@
 //! `done`, `list`, `requeue`, `leave`, `members`, `sleep`, `wake`, `status`, `doctor`, `lock`, `session-start`, `turn-end` and `idle-alert`. The library holds all queue logic so the integration tests can
 //! check the message validator directly.
 
+#[cfg(all(feature = "faults", not(debug_assertions)))]
+compile_error!("the feature `faults` is only for tests: it must not be in a release build");
+
 pub mod agy;
+pub mod bridge;
 pub mod broker;
 pub mod check;
 pub mod claim;
@@ -16,8 +20,8 @@ pub mod done;
 pub mod error;
 pub mod exchange;
 pub mod exitlog;
-#[cfg(test)]
-mod faults;
+#[cfg(any(test, feature = "faults"))]
+pub mod faults;
 pub mod fsutil;
 pub mod idle;
 pub mod inbox;

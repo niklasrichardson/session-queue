@@ -1,7 +1,13 @@
-//! A pretend disk for unit tests, under the file functions of `fsutil`. It
-//! can fail a chosen flush, act at a chosen step, and cut the power, which
-//! undoes every change that was not durable. It exists only in unit test
-//! builds, and does nothing until a test calls `Disk::watch`.
+//! A pretend disk for tests, under the file functions of `fsutil`. It can
+//! fail a chosen flush, act at a chosen step, and cut the power, which undoes
+//! every change that was not durable. It can also end the program after a
+//! named durable step (`fsutil::step_done`).
+//!
+//! It exists only in the unit tests of this crate and with the Cargo feature
+//! `faults`, for the tests of another crate. That feature does not build
+//! without debug assertions, so no release build has any of this. It does
+//! nothing until a test calls `Disk::watch`, or, with the feature, sets
+//! `CQ_CRASH_AFTER`.
 //!
 //! What it assumes:
 //!
@@ -11,15 +17,28 @@
 //!   changes in its folders durable. A plain rename is not durable there.
 //! - On Windows, the flush of a file found in place counts as a flush of its
 //!   folder. That is more than Windows documents.
-//! - Only renames and new files made by `fsutil`, on the thread of the test,
-//!   can be undone. Any other change counts as durable.
+//! - A new folder is lost with everything in it, also with files that are
+//!   durable themselves, until its parent folder is flushed. On Windows it is
+//!   durable once a write-through move into it is, or one into a folder below
+//!   it.
+//! - Only renames, new files and new folders made by `fsutil`, on the thread
+//!   of the test, can be undone. Any other change counts as durable.
 //!
 //! A temporary file goes by its name without `.PID.RANDOM.tmp`.
 
 use std::cell::RefCell;
 use std::fs;
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
+
+/// Names the durable step after which the program ends, for a test that
+/// starts a program built with the feature `faults`.
+#[cfg(feature = "faults")]
+pub const ENV_CRASH_AFTER: &str = "CQ_CRASH_AFTER";
+/// The exit code of a program that ended there.
+#[cfg(feature = "faults")]
+pub const CRASHED: i32 = 99;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -42,6 +61,8 @@ struct Change {
     before: Files,
     /// Made by a write-through move.
     through: bool,
+    /// The change is a new folder, the only path in `before`.
+    new_folder: bool,
 }
 
 #[derive(Default)]
@@ -51,7 +72,12 @@ struct State {
     changes: Vec<Change>,
     /// The change that `changed` is about to add is a write-through move.
     through: bool,
+    /// The named step at which `Disk::crash_after` ends the code it runs.
+    crash_after: Option<String>,
 }
+
+/// What `step_done` unwinds with, instead of a panic.
+struct Crash;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -86,9 +112,25 @@ impl Disk {
         for (path, before) in changes.into_iter().rev().flat_map(|c| c.before) {
             match before {
                 Some(bytes) => fs::write(path, bytes).unwrap(),
+                None if path.is_dir() => fs::remove_dir_all(path).unwrap(),
                 None if path.exists() => fs::remove_file(path).unwrap(),
                 None => {}
             }
+        }
+    }
+
+    /// Run `f` as a program that ends after the durable step `name`. `None`
+    /// when it ended there, else what `f` returned. Unlike a real end, this
+    /// drops the values of `f`, so its locks are released here.
+    pub fn crash_after<T>(&self, name: &str, f: impl FnOnce() -> T) -> Option<T> {
+        let set = |name| STATE.with_borrow_mut(|s| s.as_mut().unwrap().crash_after = name);
+        set(Some(name.to_owned()));
+        let ended = catch_unwind(AssertUnwindSafe(f));
+        set(None);
+        match ended {
+            Ok(value) => Some(value),
+            Err(panic) if panic.is::<Crash>() => None,
+            Err(panic) => resume_unwind(panic),
         }
     }
 }
@@ -96,6 +138,18 @@ impl Disk {
 impl Drop for Disk {
     fn drop(&mut self) {
         STATE.set(None);
+    }
+}
+
+/// The durable step `name` is done: the end of the program, if a test wants
+/// that.
+pub fn step_done(name: &str) {
+    if STATE.with_borrow(|s| s.as_ref()?.crash_after.as_deref().map(|n| n == name)) == Some(true) {
+        resume_unwind(Box::new(Crash));
+    }
+    #[cfg(feature = "faults")]
+    if std::env::var_os(ENV_CRASH_AFTER).is_some_and(|n| n == name) {
+        std::process::exit(CRASHED);
     }
 }
 
@@ -137,6 +191,20 @@ pub fn changed(before: Option<Files>) {
             folders,
             before,
             through,
+            new_folder: false,
+        });
+    });
+}
+
+/// The folder `dir` is new, and its parent folder is not flushed yet.
+pub fn made_folder(dir: &Path) {
+    STATE.with_borrow_mut(|s| {
+        let Some(s) = s else { return };
+        s.changes.push(Change {
+            folders: vec![dir.parent().expect("a folder").to_owned()],
+            before: vec![(dir.to_owned(), None)],
+            through: false,
+            new_folder: true,
         });
     });
 }
@@ -154,7 +222,10 @@ pub fn moved_through() {
 /// `folder` was flushed: its changes can no longer be undone. With
 /// `through_only`, that holds only up to its latest write-through move.
 pub fn flushed(folder: &Path, through_only: bool) {
-    let inside = |c: &Change| c.folders.iter().any(|f| f == folder);
+    let inside = |c: &Change| {
+        c.folders.iter().any(|f| f == folder)
+            || (cfg!(windows) && c.new_folder && folder.starts_with(&c.before[0].0))
+    };
     STATE.with_borrow_mut(|s| {
         let Some(s) = s else { return };
         let durable = |c: &Change| inside(c) && (c.through || !through_only);
@@ -165,4 +236,58 @@ pub fn flushed(folder: &Path, through_only: bool) {
         s.changes.retain(|c| !inside(c));
         s.changes.extend(later);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsutil::{step_done, write_durable};
+
+    /// A step that is not durable is lost with the crash and the power.
+    #[test]
+    fn a_crash_ends_the_code_after_the_named_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let run = || {
+            write_durable(&file("a"), b"a").unwrap();
+            step_done("test.a");
+            write_durable(&file("b"), b"b").unwrap();
+            step_done("test.b");
+        };
+        let disk = Disk::watch();
+        assert_eq!(disk.crash_after("test.a", run), None);
+        disk.power_cut();
+        assert!(file("a").exists() && !file("b").exists());
+        // Only the named step, and only while it is set.
+        assert_eq!(disk.crash_after("test.c", run), Some(()));
+        run();
+        assert!(file("b").exists());
+    }
+
+    #[test]
+    #[should_panic(expected = "a real one")]
+    fn a_panic_is_not_a_crash() {
+        Disk::watch().crash_after("test.a", || panic!("a real one"));
+    }
+
+    /// Runs this test again as a program of its own, which ends early.
+    #[cfg(feature = "faults")]
+    #[test]
+    fn the_environment_names_the_step_that_ends_a_program() {
+        const CHILD: &str = "CQ_TEST_CRASH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            step_done("test.a");
+            step_done("test.b");
+            return;
+        }
+        let run = |step: &str| {
+            let name = "faults::tests::the_environment_names_the_step_that_ends_a_program";
+            let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+            program.args([name, "--exact"]).env(CHILD, "1");
+            program.env(ENV_CRASH_AFTER, step);
+            program.output().unwrap().status.code()
+        };
+        assert_eq!(run("test.b"), Some(CRASHED));
+        assert_eq!(run("test.c"), Some(0));
+    }
 }

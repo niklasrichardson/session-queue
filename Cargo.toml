@@ -11,8 +11,16 @@ members = ["tools/cq-top"]
 # A plain `cargo build`, `cargo test` and `cargo clippy` cover cq-top too.
 default-members = [".", "tools/cq-top"]
 
+[features]
+# The pretend disk and the crash hook of `src/faults.rs`, and the fixtures of
+# `src/bridge/fixtures.rs`, for the tests of another crate. Never in a release
+# build: the library refuses to compile with it there.
+faults = []
+
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
+# The random numbers of the bridge, which must never repeat.
+getrandom = "0.4.3"
 jiff = "0.2.38"
 notify = "8.2.0"
 # Reads Codex's queue database read-only (`cq watch --to-codex`). Bundled, so no

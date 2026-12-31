@@ -239,7 +239,7 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 
 ## Dependencies
 
-- clap, serde, serde_json, jiff (time zones; the bundled database on Windows), notify, sha2 (the token hash in the watcher record), windows-sys (Windows), libc (macOS and Linux). Tests: jsonschema (without default features, to avoid a network client build) and tempfile.
+- clap, serde, serde_json, jiff (time zones; the bundled database on Windows), notify, sha2 (the token hash in the watcher record), getrandom (random IDs for the bridge from the system's random source, which returns an error when that source fails), windows-sys (Windows), libc (macOS and Linux). Tests: jsonschema (without default features, to avoid a network client build) and tempfile.
 
 ## Codex dispatcher
 
