@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use super::super::tests::{Fx, fx};
+use super::super::tests::{Fx, LAB, fx};
 use super::*;
 use crate::ask::Pretend;
 use crate::bridge;
@@ -278,6 +278,125 @@ fn dropping_a_held_result_keeps_its_record() {
     assert_error(result, exit::USAGE, "it can be drop");
     fx.settle(RESULT_IN, Settled::Drop).unwrap();
     assert!(!path.exists());
+}
+
+/// Exit 70, and then the record was pruned. The next run cannot know that
+/// there was a result, so it does not say that it dropped one.
+#[test]
+fn a_drop_runs_again_after_its_record_was_pruned() {
+    let fx = fx();
+    fx.held();
+    let path = fx.at(Folder::Held, RESULT_IN);
+    let disk = Disk::watch();
+    let folder = path.parent().unwrap().to_owned();
+    disk.fail_flush(&if cfg!(windows) {
+        fx.bridge.folder(Folder::Tmp)
+    } else {
+        folder.clone()
+    });
+    let e = fx.settle(RESULT_IN, Settled::Drop).unwrap_err();
+    assert_eq!(e.code, exit::ERROR, "{e}");
+    fs::remove_file(fx.bridge.receipt(&value(RESULT_IN))).unwrap();
+    if cfg!(not(windows)) {
+        disk.fail_flush(&folder);
+        let e = fx.settle(RESULT_IN, Settled::Drop).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+    }
+    let mut t = Pretend::typing("mac");
+    let (text, _) = fx.settle_with(&mut t, RESULT_IN, Settled::Drop).unwrap();
+    assert_eq!(
+        text,
+        format!("nothing is held under the transfer ID {RESULT_IN}\n")
+    );
+    assert_eq!(t.shown, "");
+    disk.power_cut();
+    assert_eq!(path.exists(), cfg!(windows));
+    for id in [RESULT_IN_ID, "../x", ""] {
+        let result = fx.settle(id, Settled::Drop);
+        assert_error(result, exit::NOT_FOUND, "no transfer");
+    }
+}
+
+/// The registration of a control command is all that names its computer. When
+/// it is gone from the alias list, any computer could claim the record.
+#[test]
+fn a_record_of_nobody_is_not_settled() {
+    let fx = fx();
+    let mut prepared = control_in_prepared();
+    prepared.registration = value(&format!("{}-{}", "d".repeat(32), "1".repeat(32)));
+    fx.receipt(&unclear(prepared));
+    let files = fx.files();
+    for name in ["mac", "lab"] {
+        for outcome in [Settled::Applied, Settled::Drop] {
+            let mut t = Pretend::typing(name);
+            let result = settle(&fx.root, &mut t, name, CONTROL_IN, outcome);
+            assert_error(result, exit::REFUSED, "which computer the record");
+            assert_eq!(t.shown, "");
+        }
+    }
+    assert_eq!(fx.files(), files);
+}
+
+/// Its place or its alias says `mac`, and its registration `lab`.
+#[test]
+fn a_file_that_names_two_computers_is_not_settled() {
+    let fx = fx();
+    fx.register_lab();
+    let of_lab: Registration = value(&format!("{LAB}-{}", "1".repeat(32)));
+    let mut entry = in_state(task_out(), State::Unclear);
+    entry.registration = of_lab.clone();
+    fx.outbox(&entry);
+    let mut prepared = task_in_prepared();
+    prepared.registration = of_lab.clone();
+    fx.receipt(&unclear(prepared));
+    fx.held();
+    let mut received = result_in();
+    received.remote.registration = of_lab;
+    fx.bridge
+        .write(&fx.at(Folder::Held, RESULT_IN), &received)
+        .unwrap();
+    let files = fx.files();
+    for (id, outcome) in [
+        (TASK_OUT, Settled::Stored),
+        (TASK_IN, Settled::Stored),
+        (RESULT_IN, Settled::Drop),
+    ] {
+        let result = fx.settle(id, outcome);
+        assert_error(result, exit::REFUSED, "nobody can tell whose it is");
+    }
+    assert_eq!(fx.files(), files);
+}
+
+#[test]
+fn settle_refuses_a_redirected_folder() {
+    let fx = fx();
+    fx.held();
+    let held = fx.bridge.folder(Folder::Held);
+    let (mac, pc) = (held.join("mac"), held.join("pc"));
+    fs::rename(&mac, &pc).unwrap();
+    redirect(&mac, &pc);
+    let result = fx.settle(RESULT_IN, Settled::Drop);
+    assert_error(result, exit::REFUSED, "link or a junction");
+    assert_eq!(fs::read_dir(&pc).unwrap().count(), 1);
+}
+
+/// The run after exit 70 makes the folder of the entry durable too: `sent/`
+/// itself is flushed for that only.
+#[test]
+fn a_repeat_makes_the_folder_durable() {
+    let fx = fx();
+    let done = in_state(task_out(), State::Stored);
+    let path = fx.at(Folder::Sent, TASK_OUT);
+    let folder = path.parent().unwrap();
+    fsutil::durable_dir(folder).unwrap();
+    fs::write(&path, bridge::file_bytes(&done)).unwrap();
+    let disk = Disk::watch();
+    disk.fail_flush(&fx.bridge.folder(Folder::Sent));
+    let result = fx.settle(TASK_OUT, Settled::Stored);
+    assert_error(result, exit::ERROR, "run the same command again");
+    fx.settle(TASK_OUT, Settled::Stored).unwrap();
+    disk.power_cut();
+    assert_eq!(fx.sent(TASK_OUT), done);
 }
 
 #[test]

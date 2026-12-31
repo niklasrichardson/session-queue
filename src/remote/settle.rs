@@ -6,15 +6,15 @@
 use std::path::Path;
 
 use super::{
-    View, found, held_code, held_line, known, no_transfer, outgoing_line, record_line, shown_state,
-    word,
+    View, found, held_code, held_line, known, no_transfer, not_only_of, outgoing_line, record_line,
+    shown_state, word,
 };
 use crate::ask::{self, Terminal};
 use crate::bridge::incoming::{self, Finished, Prepared, Received, Target};
 use crate::bridge::names::Aliases;
 use crate::bridge::outgoing::{Content, Entry, State};
 use crate::bridge::receipt::{Code, Outcome};
-use crate::bridge::values::{ComputerName, Time, TransferId};
+use crate::bridge::values::{ComputerName, Registration, Time, TransferId};
 use crate::bridge::{Bridge, Folder, locks};
 use crate::error::{CqError, Result};
 use crate::fsutil;
@@ -47,7 +47,8 @@ enum Case {
     /// Sent from here: the entry, in `outbox/` or already in `sent/`.
     Outgoing { entry: Entry, moved: bool },
     /// Received here. The record of a held result can be pruned before the
-    /// result is dropped.
+    /// result is dropped. With neither, nothing is held, which is what `drop`
+    /// asks for.
     Incoming {
         record: Option<Finished>,
         /// Only looked at for `held` and `drop`.
@@ -65,16 +66,38 @@ impl Case {
         outcome: Settled,
     ) -> Result<Self> {
         let path = |folder| view.bridge.transfer(folder, computer, id);
+        // The lock of `computer` guards the files of `computer` only.
+        let check_owner =
+            |registration: &Registration, path: &Path| match view.registered(registration) {
+                Some(owner) if owner != *computer => Err(not_only_of(computer, path)),
+                _ => Ok(()),
+            };
         // An entry moves from `outbox/` to `sent/`. In both, the one in
         // `sent/` counts.
         let waiting = found::<Entry>(&path(Folder::Outbox))?;
         let sent = found::<Entry>(&path(Folder::Sent))?;
         let moved = sent.is_some();
         if let Some(entry) = sent.or(waiting) {
+            let folder = if moved { Folder::Sent } else { Folder::Outbox };
+            check_owner(&entry.registration, &path(folder))?;
             return Ok(Case::Outgoing { entry, moved });
         }
-        let record = found::<Finished>(&view.bridge.receipt(id))?
-            .filter(|r| view.computer_of(r).is_none_or(|c| c == *computer));
+        let receipt = view.bridge.receipt(id);
+        let record = found::<Finished>(&receipt)?;
+        if let Some(record) = &record {
+            match view.computer_of(record) {
+                Some(owner) if owner == *computer => {
+                    check_owner(&record.transfer.registration, &receipt)?;
+                }
+                Some(_) => return Err(no_transfer(computer, id.as_str())),
+                None => {
+                    return Err(CqError::refused(format!(
+                        "nobody can tell which computer the record {} belongs to, because its registration is not in the alias list any more. So it cannot be settled. Nothing was changed.",
+                        receipt.display()
+                    )));
+                }
+            }
+        }
         if record.is_none() && found::<Prepared>(&path(Folder::Prepared))?.is_some() {
             return Err(CqError::refused(format!(
                 "cq-bridge has not finished the transfer {id}. It closes it at its next start. Nothing was changed."
@@ -84,7 +107,10 @@ impl Case {
             Settled::Held | Settled::Drop => found::<Received>(&path(Folder::Held))?,
             _ => None,
         };
-        if record.is_none() && held.is_none() {
+        if let Some(held) = &held {
+            check_owner(&held.remote.registration, &path(Folder::Held))?;
+        }
+        if record.is_none() && held.is_none() && outcome != Settled::Drop {
             return Err(no_transfer(computer, id.as_str()));
         }
         Ok(Case::Incoming { record, held })
@@ -212,7 +238,7 @@ impl Case {
                 record: Some(record),
                 ..
             } => record_line("UNCLEAR", record),
-            Case::Incoming { .. } => unreachable!("`find` found one of them"),
+            Case::Incoming { .. } => unreachable!("nothing is asked when nothing is there"),
         }
     }
 }
@@ -294,7 +320,9 @@ fn effect(case: &Case, line: &str, outcome: Settled, computer: &ComputerName) ->
 /// A case that has this outcome already is only made durable, without a
 /// question. Exit 5 without a terminal, for another answer, for a case that
 /// is not open or has another outcome, or when it changed meanwhile. Exit 64
-/// for an outcome that does not fit. Exit 70 when it may not last.
+/// for an outcome that does not fit. Exit 70 when it may not last. `drop` can
+/// always run again, also when the record was pruned meanwhile. Then it says
+/// only that nothing is held.
 pub fn settle(
     root: &Root,
     terminal: &mut dyn Terminal,
@@ -308,6 +336,10 @@ pub fn settle(
         Aliases::of(root).usable(root)?;
         let view = View::of(root);
         let computer = known(&view, name)?;
+        let shared = [Folder::Tmp, Folder::Locks, Folder::Receipts].map(|f| bridge.folder(f));
+        let own = [Folder::Outbox, Folder::Sent, Folder::Prepared, Folder::Held]
+            .map(|f| bridge.folder(f).join(computer.as_str()));
+        bridge.check_not_redirected(shared.into_iter().chain(own))?;
         let id = TransferId::try_from(id.to_owned()).map_err(|_| no_transfer(&computer, id))?;
         let case = Case::find(&view, &computer, &id, outcome)?;
         let step = case.step(&id, outcome, view.now)?;
@@ -335,11 +367,20 @@ pub fn settle(
             "the transfer {id} changed while you were reading. Nothing was changed. Run the same command again."
         )));
     }
+    let nothing = matches!(
+        now_case,
+        Case::Incoming {
+            record: None,
+            held: None
+        }
+    );
     let note = write(&bridge, &computer, &id, now_case, now_step, outcome)?;
-    Ok((
-        format!("transfer {id} is settled as {}\n", word(outcome)),
-        note,
-    ))
+    let text = if nothing {
+        format!("nothing is held under the transfer ID {id}\n")
+    } else {
+        format!("transfer {id} is settled as {}\n", word(outcome))
+    };
+    Ok((text, note))
 }
 
 /// The one write that decides, then the move of an entry to `sent/`. The
@@ -359,6 +400,11 @@ fn write(
             "write {}: {e}. The outcome may not be recorded, or not survive a power cut; run the same command again",
             path.display()
         ))
+    };
+    // The folder too, as `bridge.write` does.
+    let again = |path: &Path| {
+        fsutil::durable_dir(path.parent().expect("a record is in a folder"))?;
+        fsutil::rewrite_durable(path, &tmp).map(drop)
     };
     let path = |folder| bridge.transfer(folder, computer, id);
     match case {
@@ -380,7 +426,7 @@ fn write(
             let path = bridge.receipt(id);
             let done = match step {
                 Step::Decide => bridge.write(&path, &settle_record(record, outcome, now)),
-                Step::Repeat => fsutil::rewrite_durable(&path, &tmp).map(drop),
+                Step::Repeat => again(&path),
             };
             done.map_err(|e| failed(&path, e))?;
             fsutil::step_done("settle.decided");
@@ -395,7 +441,7 @@ fn write(
             };
             let done = match step {
                 Step::Decide => bridge.write(&path, &settle_entry(entry, outcome, now)),
-                Step::Repeat => fsutil::rewrite_durable(&path, &tmp).map(drop),
+                Step::Repeat => again(&path),
             };
             done.map_err(|e| failed(&path, e))?;
             fsutil::step_done("settle.decided");

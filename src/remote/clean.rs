@@ -5,9 +5,11 @@
 //! received, stay.
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
+use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::bridge::aliases::Computer as Listed;
@@ -16,14 +18,20 @@ use crate::message::header;
 use crate::names::is_valid_id;
 use crate::overdue;
 
+type Sha = [u8; 32];
+
+fn digest(bytes: &[u8]) -> Sha {
+    Sha256::digest(bytes).into()
+}
+
 /// What the owner sees, and what must be the same afterwards.
 #[derive(Debug, PartialEq, Eq)]
 struct Left {
     /// `None` when the alias list does not have it.
     computer: Option<Listed>,
     aliases: Vec<(String, Alias)>,
-    /// The files to remove, with their contents.
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    /// The files to remove, with the digests of their contents.
+    files: BTreeMap<PathBuf, Sha>,
     /// The messages from that computer in the local folders, by session and
     /// ID. They stay.
     messages: BTreeMap<(String, String), Kept>,
@@ -32,7 +40,10 @@ struct Left {
 #[derive(Debug, PartialEq, Eq)]
 struct Kept {
     claimed: bool,
-    bytes: Vec<u8>,
+    digest: Sha,
+    from: String,
+    kind: String,
+    subject: String,
 }
 
 impl Left {
@@ -65,6 +76,29 @@ fn stems(dir: &Path) -> Result<Vec<String>> {
         .map_err(|e| CqError::io(format!("read {}", dir.display()), e))
 }
 
+fn stop_folders(bridge: &Bridge) -> Result<Vec<String>> {
+    let stops = bridge.folder(Folder::Stops);
+    fsutil::try_folders(&stops).map_err(|e| CqError::io(format!("read {}", stops.display()), e))
+}
+
+/// Refuse (exit 5) when a folder that `clean` uses leads somewhere else.
+fn check_folders(bridge: &Bridge, computer: &ComputerName) -> Result<()> {
+    let shared = [
+        Folder::Tmp,
+        Folder::Locks,
+        Folder::Holds,
+        Folder::Limits,
+        Folder::Stops,
+    ];
+    bridge.check_not_redirected(
+        own_folders(bridge, computer)
+            .into_iter()
+            .chain(shared.map(|folder| bridge.folder(folder))),
+    )?;
+    let stops = bridge.folder(Folder::Stops);
+    bridge.check_not_redirected(stop_folders(bridge)?.iter().map(|name| stops.join(name)))
+}
+
 /// The folders of `computer` in `bridge/`, in which each file is its own.
 fn own_folders(bridge: &Bridge, computer: &ComputerName) -> [PathBuf; 4] {
     [Folder::Outbox, Folder::Sent, Folder::Staging, Folder::Held]
@@ -76,52 +110,46 @@ fn limits(bridge: &Bridge, computer: &ComputerName) -> PathBuf {
 }
 
 /// Every file of `computer`. A hold or a stop flag that cannot be read is
-/// one of its files only when it has the registration in its path.
-fn files(view: &View, computer: &ComputerName) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+/// one of its files only when it has the registration in its path. The place
+/// alone is not enough: exit 5 for a file whose contents name another
+/// computer.
+fn files(view: &View, computer: &ComputerName) -> Result<BTreeMap<PathBuf, Sha>> {
     let bridge = &view.bridge;
+    check_folders(bridge, computer)?;
     let mut files = BTreeMap::new();
+    let mut add = |path: PathBuf, place: Option<&ComputerName>, valid: fn(&Path) -> bool| {
+        let Some(bytes) = contents(&path)? else {
+            return Ok(());
+        };
+        match view.whose(computer, place, &bytes, valid(&path)) {
+            Whose::Own => drop(files.insert(path, digest(&bytes))),
+            Whose::Another | Whose::Unknown => {}
+            Whose::Unclear => return Err(not_only_of(computer, &path)),
+        }
+        Ok(())
+    };
+    // Whether they are valid does not matter: their place names the computer.
     for dir in own_folders(bridge, computer) {
         for stem in stems(&dir)? {
-            let path = message_file(&dir, &stem);
-            if let Some(bytes) = contents(&path)? {
-                files.insert(path, bytes);
-            }
+            add(message_file(&dir, &stem), Some(computer), |_| false)?;
         }
     }
-    let path = limits(bridge, computer);
-    if let Some(bytes) = contents(&path)? {
-        files.insert(path, bytes);
-    }
-
-    let registered = |stem: &str| {
-        let registration = Registration::try_from(stem.to_owned()).ok();
-        registration.and_then(|r| view.registered(&r)).as_ref() == Some(computer)
-    };
+    add(limits(bridge, computer), Some(computer), |_| false)?;
     let holds = bridge.folder(Folder::Holds);
     for stem in stems(&holds)? {
-        let path = message_file(&holds, &stem);
-        let Some(bytes) = contents(&path)? else {
-            continue;
-        };
-        let own = bridge::read::<Hold>(&path)
-            .map_or_else(|_| registered(&stem), |hold| hold.computer == *computer);
-        if own {
-            files.insert(path, bytes);
-        }
+        let place = view.registered_name(&stem);
+        add(message_file(&holds, &stem), place.as_ref(), |path| {
+            bridge::read::<Hold>(path).is_ok()
+        })?;
     }
     let stops = bridge.folder(Folder::Stops);
-    for registration in fsutil::folders(&stops) {
+    for registration in stop_folders(bridge)? {
+        let place = view.registered_name(&registration);
         let dir = stops.join(&registration);
         for stem in stems(&dir)? {
-            let path = message_file(&dir, &stem);
-            let Some(bytes) = contents(&path)? else {
-                continue;
-            };
-            let own = bridge::read::<Stop>(&path)
-                .map_or_else(|_| registered(&registration), |s| computer.has_alias(&s.by));
-            if own {
-                files.insert(path, bytes);
-            }
+            add(message_file(&dir, &stem), place.as_ref(), |path| {
+                bridge::read::<Stop>(path).is_ok()
+            })?;
         }
     }
     Ok(files)
@@ -138,13 +166,21 @@ fn messages(root: &Root, computer: &ComputerName) -> Result<BTreeMap<(String, St
                 let Some(bytes) = contents(&message_file(&dir, &id))? else {
                     continue;
                 };
+                let header = header(&bytes);
                 let from_it = match Origin::of(&bytes) {
                     Origin::Local => false,
                     Origin::Remote(remote) => remote.computer == *computer,
-                    Origin::Unreadable => computer.has_alias(&header(&bytes).from),
+                    Origin::Unreadable => computer.has_alias(&header.from),
                 };
                 if from_it {
-                    found.insert((name.clone(), id), Kept { claimed, bytes });
+                    let kept = Kept {
+                        claimed,
+                        digest: digest(&bytes),
+                        from: header.from,
+                        kind: header.kind,
+                        subject: header.subject,
+                    };
+                    found.insert((name.clone(), id), kept);
                 }
             }
         }
@@ -259,7 +295,6 @@ fn effect(view: &View, computer: &ComputerName, left: &Left) -> String {
     if !left.messages.is_empty() {
         out.push(format!("Messages from {computer} in this queue:"));
         out.extend(left.messages.iter().map(|((name, id), kept)| {
-            let h = header(&kept.bytes);
             format!(
                 "  {}={name} from={} type={} age={}m id={id} subject={}",
                 if kept.claimed {
@@ -267,10 +302,10 @@ fn effect(view: &View, computer: &ComputerName, left: &Left) -> String {
                 } else {
                     "UNCLAIMED for"
                 },
-                h.from,
-                h.kind,
+                kept.from,
+                kept.kind,
                 minutes(created_of(id), now.get()),
-                subject(&h.subject)
+                subject(&kept.subject)
             )
         }));
         out.push(
@@ -337,17 +372,17 @@ fn changed(computer: &ComputerName) -> CqError {
 }
 
 /// Remove `files`, durably. One that fails does not stop the others.
-fn remove(
-    bridge: &Bridge,
-    computer: &ComputerName,
-    files: &BTreeMap<PathBuf, Vec<u8>>,
-) -> Result<()> {
+fn remove(bridge: &Bridge, computer: &ComputerName, files: &BTreeMap<PathBuf, Sha>) -> Result<()> {
     let tmp = bridge.folder(Folder::Tmp);
     let mut failed = Vec::new();
     // An earlier run may have removed a file and then failed to flush the
     // folder.
     let stops = bridge.folder(Folder::Stops);
-    let stops = fsutil::folders(&stops).into_iter().map(|f| stops.join(f));
+    let registrations = stop_folders(bridge).unwrap_or_else(|e| {
+        failed.push(e.message);
+        Vec::new()
+    });
+    let stops = registrations.into_iter().map(|f| stops.join(f));
     let single = [Folder::Holds, Folder::Limits].map(|f| bridge.folder(f));
     for dir in own_folders(bridge, computer)
         .into_iter()
@@ -373,10 +408,23 @@ fn remove(
     )))
 }
 
+/// `bridge.lock`, or `None` when a bridge runs. `cq remote list` and others
+/// take the lock for a moment to look, so one try is not enough.
+fn bridge_lock(bridge: &Bridge) -> Result<Option<File>> {
+    for _ in 0..fsutil::RETRIES {
+        if let Some(lock) = locks::bridge(bridge)? {
+            return Ok(Some(lock));
+        }
+        std::thread::sleep(fsutil::RETRY_DELAY);
+    }
+    locks::bridge(bridge)
+}
+
 /// Remove what is left of the computer `name`, after the owner has typed its
 /// name. Returns what to print. Exit 5, with nothing changed, without a
 /// terminal, for another answer, while the computer is active and a bridge
-/// runs, or when something changed meanwhile. Exit 70 when a step may not
+/// runs, when a file or a folder cannot be told apart from those of another
+/// computer, or when something changed meanwhile. Exit 70 when a step may not
 /// last: the same command does the rest, and does not ask when nothing is
 /// left to see.
 pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<String> {
@@ -389,7 +437,8 @@ pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Str
             "{computer} is active, and a bridge runs. Nothing was changed. Run cq-bridge computer remove {computer} first."
         ))
     };
-    if active && view.bridge_state() == "running" {
+    // Without the file, no bridge runs, and looking must not create it.
+    if active && bridge.bridge_lock().exists() && bridge_lock(&bridge)?.is_none() {
         return Err(running());
     }
     if !left.is_marked() || !left.files.is_empty() {
@@ -403,7 +452,7 @@ pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Str
     bridge.make_durable(&[Folder::Locks])?;
     // Held to the end, so that no bridge starts in between.
     let _bridge = if active {
-        Some(locks::bridge(&bridge)?.ok_or_else(running)?)
+        Some(bridge_lock(&bridge)?.ok_or_else(running)?)
     } else {
         None
     };

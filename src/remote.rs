@@ -122,6 +122,26 @@ pub(crate) fn shown_state(entry: &Entry, now: Time) -> State {
     }
 }
 
+/// Whose a file in `bridge/` is, seen from one computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Own,
+    Another,
+    /// Nothing names a computer.
+    Unknown,
+    /// Its place and its contents, or two of its fields, name different
+    /// computers, and this one is among them.
+    Unclear,
+}
+
+/// Exit 5: the file at `path` is `Whose::Unclear`.
+fn not_only_of(computer: &ComputerName, path: &Path) -> CqError {
+    CqError::refused(format!(
+        "one part of {} names {computer} and another part names another computer, so nobody can tell whose it is. Nothing was changed. Look at the file, and move it out of bridge/ by hand if it is in the wrong place, then run the same command again",
+        path.display()
+    ))
+}
+
 impl View {
     fn of(root: &Root) -> Self {
         let bridge = Bridge::of(root);
@@ -193,6 +213,47 @@ impl View {
             }
             incoming::Content::Control { .. } => self.registered(&record.transfer.registration),
         }
+    }
+
+    /// Whose the file with the contents `bytes` is. `place` is the computer
+    /// that its folder or its name stands for. `valid` is whether the file
+    /// could be read as a record: else its contents can show that it is of
+    /// another computer, but not that it is of this one.
+    fn whose(
+        &self,
+        computer: &ComputerName,
+        place: Option<&ComputerName>,
+        bytes: &[u8],
+        valid: bool,
+    ) -> Whose {
+        let value: Value = serde_json::from_slice(bytes).unwrap_or_default();
+        let text = |path: &str| value.pointer(path).and_then(Value::as_str);
+        let by = text("/by").and_then(|by| by.split_once('-')).map(|b| b.0);
+        let named = [text("/computer"), text("/remote/computer"), by];
+        let registered = [text("/registration"), text("/remote/registration")]
+            .into_iter()
+            .flatten()
+            .filter_map(|r| self.registered(&Registration::try_from(r.to_owned()).ok()?));
+        let says: Vec<ComputerName> = named
+            .into_iter()
+            .flatten()
+            .filter_map(|name| ComputerName::try_from(name.to_owned()).ok())
+            .chain(registered)
+            .collect();
+        let own = place == Some(computer) || valid && says.contains(computer);
+        let of_another = place.into_iter().chain(&says).any(|c| c != computer);
+        match (own, of_another) {
+            (true, true) => Whose::Unclear,
+            (true, false) => Whose::Own,
+            (false, true) => Whose::Another,
+            (false, false) => Whose::Unknown,
+        }
+    }
+
+    /// The computer that the registration `stem`, a name in `holds/` or
+    /// `stops/`, belongs to.
+    fn registered_name(&self, stem: &str) -> Option<ComputerName> {
+        self.registered(&Registration::try_from(stem.to_owned()).ok()?)
     }
 
     fn computer(&self, name: &ComputerName) -> Computer {
@@ -737,20 +798,30 @@ struct Seen {
 }
 
 /// The holds that `lift` removes: those of `computer`, also of an earlier
-/// registration, and those that cannot be read, because nobody can tell whose
-/// they are.
-fn to_lift(bridge: &Bridge, computer: &ComputerName) -> Result<Vec<Seen>> {
-    let dir = bridge.folder(Folder::Holds);
+/// registration, and those that cannot be read, when nobody can tell whose
+/// they are. Exit 5 for one whose registration and contents name different
+/// computers.
+fn to_lift(view: &View, computer: &ComputerName) -> Result<Vec<Seen>> {
+    let dir = view.bridge.folder(Folder::Holds);
+    view.bridge.check_not_redirected([dir.clone()])?;
     let stems = fsutil::try_json_stems(&dir, |_| true)
         .map_err(|e| CqError::io(format!("read {}", dir.display()), e))?;
-    Ok(stems
-        .iter()
-        .filter_map(|stem| see(message_file(&dir, stem)))
-        .filter(|seen| {
-            let hold = seen.held.hold.as_ref();
-            hold.is_none_or(|h| h.computer == *computer)
-        })
-        .collect())
+    let mut out = Vec::new();
+    for stem in stems {
+        let Some(seen) = see(message_file(&dir, &stem)) else {
+            continue;
+        };
+        let place = view.registered_name(&stem);
+        let bytes = seen.bytes.as_deref().unwrap_or_default();
+        let valid = seen.held.hold.is_some();
+        match view.whose(computer, place.as_ref(), bytes, valid) {
+            Whose::Own => out.push(seen),
+            Whose::Unknown if !valid => out.push(seen),
+            Whose::Unknown | Whose::Another => {}
+            Whose::Unclear => return Err(not_only_of(computer, &seen.held.path)),
+        }
+    }
+    Ok(out)
 }
 
 /// The hold file at `path`, or `None` when it is gone.
@@ -829,8 +900,10 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     // An earlier run may have removed a hold and then failed to flush the
     // folder. It asked for another run, which finds no hold to remove.
     let holds = bridge.folder(Folder::Holds);
+    let used = [Folder::Tmp, Folder::Locks].map(|folder| bridge.folder(folder));
+    bridge.check_not_redirected(used)?;
+    let seen = to_lift(&view, &computer)?;
     fsutil::flush_removals(&holds).map_err(|e| not_lasting(&holds, e))?;
-    let seen = to_lift(&bridge, &computer)?;
     if seen.is_empty() {
         return Ok(format!(
             "{computer} does not pause the queue\n{}",
@@ -857,7 +930,7 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     bridge.make_durable(&[Folder::Holds, Folder::Locks])?;
     let lock = locks::computer(&bridge, &computer)?;
     Aliases::of(root).usable(root)?;
-    if to_lift(&bridge, &computer)? != seen {
+    if to_lift(&View::of(root), &computer)? != seen {
         return Err(CqError::refused(format!(
             "the holds of {computer} changed while you were reading. Nothing was changed. Run cq remote lift {computer} again."
         )));

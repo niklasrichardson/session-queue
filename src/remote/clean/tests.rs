@@ -1,7 +1,7 @@
 use std::fs;
 use std::rc::Rc;
 
-use super::super::tests::{Fx, OLD, fx};
+use super::super::tests::{Fx, LAB, OLD, fx};
 use super::*;
 use crate::ask::Pretend;
 use crate::bridge::fixtures::*;
@@ -328,6 +328,222 @@ fn clean_changes_nothing_when_something_changed_meanwhile() {
         let mac = &full.list().computers[&value("mac")];
         assert_eq!(mac.state, InForce::Active, "{i}");
     }
+}
+
+/// Refused before anything is shown, marked or removed.
+#[track_caller]
+fn assert_refused(full: &Full, text: &str) {
+    let list = full.list();
+    let mut t = Pretend::typing("mac");
+    let e = full.clean_with(&mut t).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED, "{e}");
+    assert!(e.message.contains(text), "{e}");
+    assert_eq!(t.shown, "");
+    assert!(full.own.iter().chain(&full.others).all(|p| p.exists()));
+    assert_eq!(full.list(), list);
+}
+
+/// A folder that leads to that of another computer would give its files
+/// away.
+#[test]
+fn clean_refuses_a_redirected_folder() {
+    let mac =
+        |folder: Folder| move |full: &Full| (full.fx.bridge.folder(folder).join("mac"), folder);
+    let stop = |full: &Full| {
+        (
+            full.fx.bridge.folder(Folder::Stops).join(MAC),
+            Folder::Stops,
+        )
+    };
+    let whole = |folder: Folder| move |full: &Full| (full.fx.bridge.folder(folder), folder);
+    type Place<'a> = &'a dyn Fn(&Full) -> (PathBuf, Folder);
+    let places: [Place; 10] = [
+        &mac(Folder::Outbox),
+        &mac(Folder::Sent),
+        &mac(Folder::Staging),
+        &mac(Folder::Held),
+        &stop,
+        &whole(Folder::Holds),
+        &whole(Folder::Limits),
+        &whole(Folder::Stops),
+        &whole(Folder::Tmp),
+        &whole(Folder::Locks),
+    ];
+    for place in places {
+        let full = Full::new();
+        let (path, folder) = place(&full);
+        let place = tempfile::tempdir().unwrap();
+        // The folder of another computer, or one outside the queue.
+        let target = if path.file_name().unwrap() == "mac" {
+            full.fx.bridge.folder(folder).join("pc")
+        } else {
+            place.path().join("elsewhere")
+        };
+        fs::rename(&path, &target).unwrap();
+        redirect(&path, &target);
+        assert_refused(&full, &path.display().to_string());
+    }
+}
+
+/// The folder leads to that of another computer while the owner reads.
+#[test]
+fn clean_looks_for_a_redirected_folder_again() {
+    let full = Rc::new(Full::new());
+    let mut t = Pretend::typing("mac");
+    let inner = full.clone();
+    t.meanwhile = Box::new(move || {
+        let outbox = inner.fx.bridge.folder(Folder::Outbox);
+        fs::rename(outbox.join("mac"), outbox.join("pc")).unwrap();
+        redirect(&outbox.join("mac"), &outbox.join("pc"));
+    });
+    let e = full.clean_with(&mut t).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED, "{e}");
+    full.assert_untouched();
+}
+
+/// What an entry says about its computer and its registration counts, not
+/// only the folder that it is in, and also when it cannot be read.
+#[test]
+fn clean_refuses_a_file_that_names_another_computer() {
+    let of_lab = || value(&format!("{LAB}-{}", "1".repeat(32)));
+    let id = "a".repeat(32);
+    let entry = || {
+        let mut entry = task_out();
+        entry.transfer_id = value(&id);
+        entry
+    };
+    let mut misplaced = entry();
+    misplaced.computer = value("lab");
+    let mut registered = entry();
+    registered.registration = of_lab();
+    let mut received = result_in();
+    received.remote.computer = value("lab");
+    let mut held = result_in();
+    held.remote.registration = of_lab();
+    let hold = |computer: &str| Hold {
+        computer: value(computer),
+        by: format!("{computer}-admin"),
+        time: value(QUEUED),
+        transfer_id: value(CONTROL_IN),
+    };
+    let stop = |computer: &str| Stop {
+        by: format!("{computer}-admin"),
+        time: value(QUEUED),
+        transfer_id: value(CONTROL_IN),
+        reason: format!("asked by {computer}"),
+    };
+    let own = |folder: &str| format!("{folder}/mac/{id}.json");
+    for (path, bytes) in [
+        (own("outbox"), bridge::file_bytes(&misplaced)),
+        (own("outbox"), bridge::file_bytes(&registered)),
+        (own("outbox"), br#"{"computer":"lab"}"#.to_vec()),
+        (own("sent"), bridge::file_bytes(&misplaced)),
+        (own("staging"), bridge::file_bytes(&received)),
+        (own("held"), bridge::file_bytes(&held)),
+        (
+            format!("holds/{LAB}.json"),
+            bridge::file_bytes(&hold("mac")),
+        ),
+        (
+            format!("holds/{MAC}.json"),
+            bridge::file_bytes(&hold("lab")),
+        ),
+        (
+            format!("stops/{LAB}/worker.json"),
+            bridge::file_bytes(&stop("mac")),
+        ),
+        (
+            format!("stops/{MAC}/other.json"),
+            bridge::file_bytes(&stop("lab")),
+        ),
+    ] {
+        let full = Full::new();
+        full.fx.register_lab();
+        let file = full.fx.bridge.dir().join(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        // Without the separators, which differ by platform.
+        assert_refused(&full, file.file_name().unwrap().to_str().unwrap());
+        assert!(file.exists(), "{path}");
+    }
+}
+
+/// Files that name only another computer are none of its business.
+#[test]
+fn clean_leaves_what_the_registration_of_another_computer_has() {
+    let full = Full::new();
+    full.fx.register_lab();
+    let hold = full.fx.hold(LAB, "lab", "2026-12-31T10:00:00Z");
+    let broken = full.fx.bridge.stop(&value(LAB), "worker").unwrap();
+    fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    fs::write(&broken, "{").unwrap();
+    full.clean().unwrap();
+    assert!(hold.exists() && broken.exists());
+    assert!(full.own.iter().all(|p| !p.exists()));
+}
+
+/// Only a missing folder is empty. In one that cannot be listed, a stop can
+/// still be active.
+#[test]
+fn clean_fails_when_a_folder_cannot_be_listed() {
+    for folder in [Folder::Stops, Folder::Holds] {
+        let full = Full::new();
+        let dir = full.fx.bridge.folder(folder);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::write(&dir, "").unwrap();
+        let e = full.clean().unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+        assert!(e.message.contains(&dir.display().to_string()), "{e}");
+        assert_eq!(full.list(), alias_list());
+        fs::remove_file(&dir).unwrap();
+        full.clean().unwrap();
+    }
+}
+
+/// The folder can be listed when the owner sees the files, and not when the
+/// removals of an earlier run are made durable.
+#[test]
+fn a_folder_that_cannot_be_listed_at_the_end_is_named() {
+    let full = Full::new();
+    let stops = full.fx.bridge.folder(Folder::Stops);
+    let disk = Disk::watch();
+    let dir = stops.clone();
+    disk.at(Step::Renamed, &full.fx.bridge.remotes(), move || {
+        fs::remove_dir_all(&dir)?;
+        fs::write(&dir, "")
+    });
+    let e = full.clean().unwrap_err();
+    assert_eq!(e.code, exit::ERROR, "{e}");
+    assert!(e.message.contains(&stops.display().to_string()), "{e}");
+}
+
+/// `cq remote list` holds `bridge.lock` for a moment to see whether a bridge
+/// runs. That is not a bridge.
+#[test]
+fn clean_waits_for_a_lock_that_is_held_for_a_moment() {
+    let full = Full::new();
+    let look = || {
+        let lock = locks::bridge(&full.fx.bridge).unwrap().unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(lock);
+        })
+    };
+    let first = look();
+    let second = Rc::new(std::cell::RefCell::new(None));
+    let mut t = Pretend::typing("mac");
+    let (bridge, started) = (full.fx.bridge.clone(), second.clone());
+    t.meanwhile = Box::new(move || {
+        let lock = locks::bridge(&bridge).unwrap().unwrap();
+        *started.borrow_mut() = Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(lock);
+        }));
+    });
+    full.clean_with(&mut t).unwrap();
+    full.assert_cleaned();
+    first.join().unwrap();
+    second.borrow_mut().take().unwrap().join().unwrap();
 }
 
 /// What is about others may change.

@@ -531,7 +531,7 @@ fn lift_removes_no_hold_that_changed_in_the_last_moment() {
     let mine = fx.hold(MAC, "mac", NOON);
     let broken = fx.bridge.hold(&value("aa000000000000000000000000000001"));
     fs::write(&broken, "").unwrap();
-    let seen = to_lift(&fx.bridge, &value("mac")).unwrap();
+    let seen = to_lift(&View::of(&fx.root), &value("mac")).unwrap();
     assert_eq!(seen.len(), 2);
     fx.hold("aa000000000000000000000000000001", "lab", NOON);
     let e = remove(&seen, &fx.bridge.folder(Folder::Tmp)).unwrap_err();
@@ -549,7 +549,7 @@ fn lift_reports_a_changed_hold_and_a_removal_that_may_not_last() {
         let fx = fx();
         let changed = fx.hold(changes, "mac", NOON);
         let removed = fx.hold(stays, "mac", NOON);
-        let seen = to_lift(&fx.bridge, &value("mac")).unwrap();
+        let seen = to_lift(&View::of(&fx.root), &value("mac")).unwrap();
         assert_eq!(seen.len(), 2);
         fs::write(&changed, "").unwrap();
         let disk = Disk::watch();
@@ -566,6 +566,63 @@ fn lift_reports_a_changed_hold_and_a_removal_that_may_not_last() {
         assert!(says(&removed, "come back after a power cut"), "{e}");
         assert!(changed.exists());
     }
+}
+
+/// Give `lab` the registration that the holds and stops of these tests use.
+pub(super) const LAB: &str = "aa000000000000000000000000000001";
+
+impl Fx {
+    pub fn register_lab(&self) {
+        let mut list = alias_list();
+        let lab = list.computers.get_mut(&value("lab")).unwrap();
+        lab.registration = Some(value(LAB));
+        self.bridge.write(&self.bridge.remotes(), &list).unwrap();
+    }
+}
+
+/// The registration in the name of a hold counts next to what is in it.
+#[test]
+fn lift_removes_no_hold_that_another_registration_has() {
+    let fx = fx();
+    fx.register_lab();
+    let mine = fx.hold(MAC, "mac", NOON);
+    // Nobody can read it, but its registration is that of `lab`.
+    let of_lab = fx.bridge.hold(&value(LAB));
+    for text in ["", "{}", r#"{"computer":"lab"}"#] {
+        fs::write(&of_lab, text).unwrap();
+        fx.hold(MAC, "mac", NOON);
+        let mut t = Pretend::typing("mac");
+        fx.lift(&mut t).unwrap();
+        assert!(!t.shown.contains(LAB), "{}", t.shown);
+        assert!(!mine.exists() && of_lab.exists());
+    }
+
+    // Its contents say `mac`: nobody can tell, for both of them.
+    fx.hold(MAC, "mac", NOON);
+    fx.hold(LAB, "mac", NOON);
+    for name in ["mac", "lab"] {
+        let mut t = Pretend::typing(name);
+        let e = lift(&fx.root, &mut t, name).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED, "{e}");
+        assert!(e.message.contains(&of_lab.display().to_string()), "{e}");
+        assert_eq!(t.shown, "");
+        assert!(mine.exists() && of_lab.exists());
+    }
+}
+
+#[test]
+fn lift_refuses_a_redirected_folder() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let holds = fx.bridge.folder(Folder::Holds);
+    let place = tempfile::tempdir().unwrap();
+    let elsewhere = place.path().join("holds");
+    fs::rename(&holds, &elsewhere).unwrap();
+    redirect(&holds, &elsewhere);
+    let e = fx.lift(&mut Pretend::typing("mac")).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED, "{e}");
+    assert!(e.message.contains("link or a junction"), "{e}");
+    assert!(hold.exists());
 }
 
 /// `lift` removes holds only, and nothing before the owner has typed the
