@@ -216,30 +216,38 @@ fn timeout_kills_the_agent_tree_and_requires_manual_review() {
     );
 }
 
+/// The hold of the remote computer `mac`, as the fake agent writes it in mode
+/// `hold`.
+const HOLD: &str = "bridge/holds/9f3a61c27d0e4b58a1c6f2093be47d15.json";
+
 #[test]
 fn pause_during_agent_run_preserves_completion_until_resume() {
     use std::process::Stdio;
-    let env = Env::new();
-    let id = env.send("a", "b", "task", "review", "data");
-    let mut c = command(&env, "pause");
-    c.arg("--once")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut worker = Watcher::spawn(c);
-    assert!(wait_until(STARTUP_WAIT, || env.path("PAUSE").exists()));
-    assert!(wait_until(STARTUP_WAIT, || env
-        .path(&format!("dispatch/b/{id}/completion.json"))
-        .exists()));
-    assert!(env.path(&format!("inbox/b/.processing/{id}.json")).exists());
-    assert!(!env.path(&format!("done/b/{id}.json")).exists());
-    assert!(env.ids("inbox/a").is_empty());
-    assert!(worker.child.try_wait().unwrap().is_none());
-    fs::remove_file(env.path("PAUSE")).unwrap();
-    assert!(worker.line(Duration::from_secs(5)).unwrap().contains(&id));
-    assert_eq!(worker.child.wait().unwrap().code(), Some(0));
-    assert_eq!(result(&env, &id)["status"], "ok");
-    assert!(!env.path("heartbeat/b.pid").exists());
+    for (mode, file) in [("pause", "PAUSE"), ("hold", HOLD)] {
+        let env = Env::new();
+        let id = env.send("a", "b", "task", "review", "data");
+        let mut c = command(&env, mode);
+        c.arg("--once")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut worker = Watcher::spawn(c);
+        assert!(wait_until(STARTUP_WAIT, || env.path(file).exists()));
+        assert!(wait_until(STARTUP_WAIT, || env
+            .path(&format!("dispatch/b/{id}/completion.json"))
+            .exists()));
+        // Longer than the wait between two looks for a pause.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(env.path(&format!("inbox/b/.processing/{id}.json")).exists());
+        assert!(!env.path(&format!("done/b/{id}.json")).exists());
+        assert!(env.ids("inbox/a").is_empty());
+        assert!(worker.child.try_wait().unwrap().is_none(), "{mode}");
+        fs::remove_file(env.path(file)).unwrap();
+        assert!(worker.line(Duration::from_secs(5)).unwrap().contains(&id));
+        assert_eq!(worker.child.wait().unwrap().code(), Some(0));
+        assert_eq!(result(&env, &id)["status"], "ok");
+        assert!(!env.path("heartbeat/b.pid").exists());
+    }
 }
 
 #[test]
@@ -336,6 +344,17 @@ fn watcher_lock_pause_and_missing_scope_prevent_agent_start() {
     fs::write(env.path("PAUSE"), "test").unwrap();
     assert_eq!(code(&dispatch(&env, "ok")), 5);
     fs::remove_file(env.path("PAUSE")).unwrap();
+    fs::create_dir_all(env.path("bridge/holds")).unwrap();
+    fs::write(
+        env.path(HOLD),
+        r#"{"computer":"mac","by":"mac-admin","time":"2026-12-31T10:15:00Z","transfer_id":"5b0c1a52e4c94f0d8a6be3b1f9d2c847"}"#,
+    )
+    .unwrap();
+    let held = dispatch(&env, "ok");
+    assert_eq!(code(&held), 5);
+    let err = stderr(&held);
+    assert!(err.contains("dispatch paused by mac"), "{err}");
+    fs::remove_file(env.path(HOLD)).unwrap();
     let mut c = command(&env, "ok");
     fs::write(env.path("scope.md"), "").unwrap();
     assert_eq!(code(&c.output().unwrap()), 64);
