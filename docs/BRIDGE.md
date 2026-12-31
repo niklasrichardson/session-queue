@@ -1640,7 +1640,7 @@ An idle session does not poll its outbox. So the bridge publishes a local `info`
 
 - From the reserved name `cq-bridge`, subject `Not delivered: <subject>` or `Delivery unclear: <subject>`, with the ID, the alias, the state, the code and the command that shows more.
 - The usual limits and the pause apply. If it cannot be published, the bridge tries again until it can.
-- The notice comes only after the new state is durable. `noticed` is written after the notice is published and durable. After a crash between the two, the notice can appear twice. A crash does not lose it, apart from the gap on Windows in [3.5](#35-writing-safely).
+- The notice comes only after the new state is durable. `noticed` is written after the notice is published and durable. After a crash between the two, the notice can appear twice. A crash does not lose it, apart from the limits in [3.5](#35-writing-safely).
 - For `unclear` it says plainly: the other session may have the message. Do not send it again without asking.
 
 ### 15.4 What the owner sees
@@ -1759,7 +1759,7 @@ More tests that this page needs:
 | `settle` with a crash or a failed flush, then a different result, then `settle` again: the note of the different result stays, and a third result is held. Also for a result with the target `held` | 9.2, 10.6 | U with the power-cut layer |
 | Every row of the table of durable steps: the flush fails, the step runs again and finds the state in place, then a power cut | 3.5 | U with the power-cut layer |
 | Recovery with the message in `staging/` and in the queue, for each folder of the queue: nothing is published again. With the message in neither: `unclear` | 3.5, 8.3 | U |
-| Recovery with only the prepared record and the staging file, the local ID just under and just over 13 days old: published, and `unclear` with both files gone. The second also after the message was finished and pruned, for a result, and with a crash after each write | 8.3 | U |
+| Recovery with only the prepared record and the staging file, the local ID just under, exactly, and just over 13 days old: published for the first, and `unclear` with both files gone for the other two. The last also after the message was finished and pruned, for a result, and with a crash after each write | 8.3 | U |
 | A new folder for a recipient or a computer, and one that exists but was never flushed: the parent is flushed before the message counts as durable; the flush of the parent fails | 3.5 | U with the power-cut layer, which also undoes new folders |
 | A program ends after it made a fixed folder and before the flush of the parent; another process starts, uses the folder and confirms; then a power cut: the folder and the file are there. The flush fails in the second process: the folder is not used and nothing is confirmed | 3.5 | U with the power-cut layer |
 | A session claims the message between the move and the look after an error: not known, no answer, and recovery finds it | 3.5, 8.3 | U |
