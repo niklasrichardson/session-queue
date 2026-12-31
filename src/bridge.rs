@@ -1,5 +1,5 @@
-//! The files in `bridge/` in the queue root, which `cq` shares with the
-//! planned `cq-bridge` (issue #157, docs/BRIDGE.md). `cq` reads them, and
+//! The files in `bridge/` in the queue root, which `cq` shares with
+//! `cq-bridge` (issue #157, docs/BRIDGE.md). `cq` reads them, and
 //! removes a hold or a stop flag; it writes no entry yet. The folder exists
 //! only once the owner has accepted a remote computer.
 //!

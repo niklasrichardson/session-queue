@@ -1,0 +1,24 @@
+[package]
+name = "cq-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Bridge between the cq queues of two computers (in development, not ready for use)"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+cq = { path = "../.." }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Reads the rules files. Same version and features as cq.
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+
+# Only the tests use the TLS libraries until the program has network code
+# (docs/BRIDGE.md, section 18, row 9). Their features are fixed in section 5.7,
+# and tests/dependencies.rs checks what is built.
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+sha2 = "0.10.9"
+tempfile = "3.27.0"

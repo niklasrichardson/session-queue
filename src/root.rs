@@ -126,9 +126,9 @@ impl Root {
             .map(|path| Self { path })
     }
 
-    /// A root at `path`, which need not exist: for `cq doctor` and unit
-    /// tests.
-    pub(crate) fn at(path: PathBuf) -> Self {
+    /// A root at `path`, which need not exist: for `cq doctor`, for
+    /// `cq-bridge`, whose rules name the root, and for unit tests.
+    pub fn at(path: PathBuf) -> Self {
         Self { path }
     }
 

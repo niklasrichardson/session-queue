@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **Design, not built.** Nothing on this page exists yet. It is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1, 2, 3 and 5 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -81,12 +81,12 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | --- | --- | --- | --- |
 | `format` | integer | Must be 1. | required |
 | `name` | string | This computer's name: `^[a-z0-9]{1,15}$`, no hyphen. On every system, not a Windows device name: `con`, `nul`, `aux`, `prn`, `com1` to `com9`, `lpt1` to `lpt9`. | required |
-| `queue_root` | string | Absolute path of the queue root. It must hold a queue. The settings folder must not be inside it. | required |
+| `queue_root` | string | Absolute path of the queue root, on a local volume. A network path is an error (`\\host\share`, `//host/share`, `\\?\UNC\...`). It must hold a queue. The settings folder and both rules files must not be inside it. The limits of these checks are below the table. | required |
 | `listen.addresses` | array of strings | 1 to 8 single addresses of this computer, see [5.1](#51-addresses). | required |
 | `listen.port` | integer | 1024 to 65535. | 47810 |
 | `computers.NAME` | table | A remote computer. `NAME` follows the rule for `name` and must differ from it. At most 16. | none |
 | `computers.NAME.addresses` | array of strings | 1 to 8 single addresses. The bridge dials them in this order, and accepts connections from them. | required |
-| `computers.NAME.allow_from` | array of strings | Up to 8 small subnets that it also accepts connections from. IPv4 `/24` or smaller, IPv6 `/64` or smaller. Never dialled. | empty |
+| `computers.NAME.allow_from` | array of strings | Up to 8 small subnets that it also accepts connections from, see [5.1](#51-addresses). IPv4 `/24` or smaller, IPv6 `/64` or smaller. Never dialled. | empty |
 | `computers.NAME.port` | integer | The port to dial, 1024 to 65535. | 47810 |
 | `computers.NAME.fingerprints` | array of strings | 1 or 2 fingerprints ([4.2](#42-fingerprint)). Two only during a key change. No fingerprint may appear twice in the file or be this computer's own. | required |
 | `computers.NAME.limits.expire_hours` | integer | 1 to 168. How long a message may wait. | 24 |
@@ -99,7 +99,12 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | `control` | array of tables | Control rules, [2.3](#23-control-rules). At most 256. | none |
 | `scopes.SESSION` | string | A note on where the queue scope of this local session has its rules for remote senders. 1 to 200 characters. Not enforced ([section 16](#16-queue-scope-for-remote-senders)). | none |
 
-A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`.
+**Limits of the checks of `queue_root`:**
+
+- The check for a network path looks at the path as it is written and as the system resolves it. It does not look at the volume. So it does not notice a network volume that is mounted under a local path, for example SMB or NFS in a folder on macOS or Linux. The owner must make sure that the queue root is on a local volume.
+- The check that the settings folder and the rules files are outside the queue root follows links to their end. It does not notice a path that leads through the queue root and out again.
+
+A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`. When one of them cannot be read, nothing is in force, because it could hold the name.
 
 The file is UTF-8, at most 256 KiB.
 
@@ -255,7 +260,7 @@ The two files need not use the same names for the computers. The certificate say
 AI sessions may run all commands and edit the file. So the bridge does not work from `bridge.toml` alone (R19). There are two files:
 
 - **`bridge.toml`**, the edited file: what someone wants.
-- **`state/bridge/accepted.toml`** in the settings folder, the accepted copy: what the owner has accepted. Only programs write it. It has the same fields, without comments, plus a `registration` for each computer and session. Its lists may be empty: an empty list grants nothing.
+- **`state/bridge/accepted.toml`** in the settings folder, the accepted copy: what the owner has accepted. Only programs write it. It has the same fields, without comments, plus a `registration` for each computer and session. Its lists may be empty: an empty list grants nothing. The limit of 8 for `allow_from` does not apply to it, because the overlap of two lists can have more parts than each list.
 
 **What is in force is the overlap of both.** Something is in force only if the accepted copy has it **and** `bridge.toml` still has it. So:
 
@@ -292,7 +297,9 @@ More rules:
 2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
 3. Bring the alias list up to date. If it is damaged or lost, repair it as in [3.3](#33-alias-list-remotesjson), never from the rules alone.
 
-Only then does the command make its own change. So no command can bring back an access that somebody took out by hand before it.
+Commands that only read, such as `check`, `can`, `status` and `doctor`, work out the overlap and never save a removal.
+
+Only after these steps does a command make its own change. So no command can bring back an access that somebody took out by hand before it.
 
 - `deny`, `remove` and the other narrowing commands reduce the accepted copy first and then change `bridge.toml`. They touch only what the command names, so other prepared changes stay prepared. After a crash or an error between the two writes, the removed item shows as a prepared change and is not in force.
 - The running bridge does these steps as soon as it reads a changed file. A half-saved file that happens to be valid can therefore take away more than the editor meant. `accept` brings it back.
@@ -597,7 +604,7 @@ The fingerprint is the SHA-256 of the certificate in DER form. It is written as 
 SHA256:6342-E78E-BCBC-30A5-F9F7-AB86-91BE-C794-3069-4973-7177-B54F-BF93-27D0-0349-DE2F
 ```
 
-It has no spaces, so it can be copied as one word. The groups make it possible to compare by eye. Input may be in lowercase and without hyphens, but `SHA256:` and all 64 digits are required. A short form is never shown or accepted.
+It has no spaces, so it can be copied as one word. The groups make it possible to compare by eye. Input may be in lowercase. It has all 15 hyphens or none. `SHA256:` and all 64 digits are required. A short form is never shown or accepted.
 
 `cq-bridge fingerprint` prints it on two lines in a terminal, as `accept` does. With `--json`, or when stdout is not a terminal, it prints one line.
 
@@ -639,6 +646,8 @@ Addresses that `bridge.toml` accepts, for listening and for remote computers:
 
 - A host name is not accepted. No dynamic DNS.
 - A link-local IPv6 address needs its interface: `fe80::1%en0` on macOS, the number (`fe80::1%12`) on Windows. Without it the entry is an error. The interface is part of the comparison.
+- A subnet in `allow_from` needs its `/` and length, and starts at its first address: `192.168.1.0/28`, not `192.168.1.5/28`. One address is `/32` or `/128`. It must be in one of the accepted ranges above. A link-local subnet is refused, because it cannot name its interface.
+- The same address or subnet twice in one list is an error, also when it is written in another way.
 - A global IPv6 address is refused in this version, because a wrong firewall rule would then expose the port to the internet. From outside, use a VPN (R3).
 
 ### 5.2 Listening
@@ -1500,7 +1509,22 @@ no: the rule from mac-admin to queue-admin does not have the type info
 
 Other reasons: `prepared, but not accepted yet`, `bridge.toml has an error, so nothing is in force`, `no rule from ... to ...`, `mac-admin is not registered`, `both names are local, the bridge has no part in this`. Exit 0 for yes, 5 for no.
 
-**`check`** reads only the two rules files. It prints errors, or all rules in plain words with `in force` or `waits for accept` at each, and then warnings: prepared changes that wait, a `task` rule without its `result` rule, a session or computer without rules, a local session with incoming rules but no `[scopes]` note, `stop` without `wake`, a loopback address, two fingerprints for one computer. Exit 0 with or without warnings, 3 with errors.
+- Only a rule in force gives a yes. A name that looks remote, for example the local session `mac-build` next to the computer `mac`, only changes the reason of a no. So `can` and `check` never disagree.
+- When the answer is yes but the other computer has no fingerprint or no address in force, a note says so: `Note: mac has no address in force, so it cannot connect yet.` The exit code stays 0.
+- `--json` prints `{"schema":1,"allowed":true,"reason":"...","line":21,"note":null}`. `line` is `null` for a no.
+
+**`check`** and **`can`** read the two rules files. They also look at the queue root of each file: whether it holds a queue, and the names in `inbox/` and `members/` ([2.1](#21-fields)). They read nothing else.
+
+**`check`** prints errors, or all rules in plain words with `in force` or `waits for accept` at each, and then warnings: prepared changes that wait, a `task` rule without its `result` rule or the other way round, a session or computer without rules, a local session with incoming rules but no `[scopes]` note, `stop` without `wake`, a loopback address, two fingerprints for one computer. A pair of rules also gives a warning when one is in force and the other only waits for `accept`. Exit 0 with or without warnings, 3 with errors.
+
+With `--json` it prints the check results of `cq doctor`, with `schema` first:
+
+```json
+{ "schema": 1, "program": "cq-bridge", "version": "0.1.0", "summary": { "ok": 1, "warn": 1, "fail": 0 },
+  "checks": [{ "id": "rules.waiting", "group": "Warnings", "subject": null, "status": "warn", "detail": "1 change is prepared and not in force", "fix": "the owner runs cq-bridge accept in a terminal" }] }
+```
+
+`status` is `ok`, `warn` or `fail`. `subject` says what the check is about: a file, a session or a computer. `subject` and `fix` are `null` when they do not apply.
 
 **`status`** shows the running bridge and the number of prepared changes ([15.2](#152-state-of-the-running-bridge)). Exit 0 when it runs, 10 when it does not.
 
@@ -1511,7 +1535,7 @@ Other reasons: `prepared, but not accepted yet`, `bridge.toml has an error, so n
 | Code | Use in `cq-bridge` |
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
-| 3 | `bridge.toml` is invalid or missing, or the key file is |
+| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
 | 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered |
 | 10 | `status`: no bridge runs |
@@ -1526,7 +1550,7 @@ Other reasons: `prepared, but not accepted yet`, `bridge.toml has an error, so n
 | Part | Used by |
 | --- | --- |
 | The settings folder and its access rights (#159) | both, and the tray app |
-| Check results: level, check ID, text, fix; the text and JSON output; exit 12 | `cq-bridge doctor`, `check`; `cq doctor` |
+| Check results: `id`, `group`, `subject`, `status`, `detail`, `fix`; the text and JSON output ([12.3](#123-the-commands-in-detail)). `cq-bridge` adds `schema`; `cq doctor` does not have it | `cq-bridge doctor`, `check`; `cq doctor` |
 | Asking the owner in a terminal, and refusing without one | `cq-bridge accept`; `cq remote`; later others |
 | Changing a TOML file with comments kept (12.2) | `cq-bridge`; later `cq config set` |
 | Checks of the queue root, format, versions of `cq` and watchers, `PAUSE` and holds | both doctors |
@@ -1549,7 +1573,7 @@ FAIL  mac.accepts-us        mac closed the connection after our certificate
 1 failed, 2 warnings, 13 OK
 ```
 
-Exit 12 with any FAIL, else 0. `--json` prints `{"schema":1,"checks":[{"id":"...","level":"ok|warn|fail","computer":"mac","text":"...","fix":"..."}]}`. `computer` and `fix` are left out when they do not apply. `--computer NAME` limits the checks per computer to that one.
+Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3](#123-the-commands-in-detail)). For a check of one computer, `subject` is its name. `--computer NAME` limits the checks per computer to that one.
 
 **Is a bridge running?** `doctor` tests `bridge.lock`. A held lock means yes. It then reads `bridge/state.json` ([15.2](#152-state-of-the-running-bridge)). A state file older than 30 seconds is a FAIL `bridge.state`: the process hangs or cannot write.
 
@@ -1564,7 +1588,7 @@ Exit 12 with any FAIL, else 0. `--json` prints `{"schema":1,"checks":[{"id":"...
 | `key.match` | The key and certificate in `bridge.pem` do not belong together. WARN when a next key is waiting |
 | `listen.address` | An address in `listen.addresses` is not on this computer now |
 | `firewall` | A rule blocks the port, or allows it more widely than the listed addresses (WARN). "Could not read" is a WARN, never OK |
-| `queue.root` | The folder is missing, is no queue, or differs from the root that `cq` uses |
+| `queue.root` | The folder is missing, is no queue, is on a network volume where the system tells, or differs from the root that `cq` uses |
 | `queue.format` | The format in `remotes.json` is not supported by `cq-bridge` or by the `cq` on `PATH` |
 | `cq.version` | The `cq` on `PATH` or a running watcher is older than bridge support, or `inbox/<alias>/` exists |
 | `queue.paused` | `PAUSE` or a hold is active (WARN, with the holder and age) |
@@ -1822,15 +1846,15 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
-| 6 | Keys: `init`, `fingerprint`, `key new`, `use`, `protect` | Fingerprints can be compared | 5 |
-| 7 | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; registrations; writing the alias list; the history of reserved names and the repair of the list (3.3). To settle first: the file and format of the history, and how a repair keeps a registration out that only `cq remote clean` has marked as removed, and what `cq` reserves when the list is missing but a history exists (today it sees no list and reserves nothing) | No hand edits needed; `cq` refuses and allows by the real rules | 3, 5 |
+| 6 | Keys: `init`, `fingerprint`, `key new`, `use`, `protect`. `check` also refuses this computer's own fingerprint in `bridge.toml` (2.1). This must work before anything can be accepted (slice 7) | Fingerprints can be compared | 5 |
+| 7 | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; registrations; writing the alias list; the overlap also leaves out registrations that `cq remote clean` has marked as removed (2.5); the history of reserved names and the repair of the list (3.3). To settle first: the file and format of the history, and how a repair keeps a registration out that only `cq remote clean` has marked as removed, and what `cq` reserves when the list is missing but a history exists (today it sees no list and reserves nothing) | No hand edits needed; `cq` refuses and allows by the real rules | 3, 5 |
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
-| 9 | Network part (5.8): listen, dial, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`; `run`, `status`, log, `state.json` | Two computers connect and show it. No message is passed | 6, 7, 8 |
+| 9 | Network part (5.8): listen, dial, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`; `run`, `status`, log, `state.json`. The handshake test of slice 5 then uses the product's own functions for its TLS settings | Two computers connect and show it. No message is passed | 6, 7, 8 |
 | 10 | Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7, 9 |
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
-| 14 | `doctor` | Setup problems come with a fix | 4, 9 |
+| 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9 |
 | 15 | Setup page with firewall rules, travelling computers and start at login, `docs/TESTING.md`, a job that checks for security advisories, release packaging | Others can install it | 12, 13, 14 |
 | 16 | Live test on two computers, Windows with macOS | Allows use with real queues and the first release | 15 |
 
