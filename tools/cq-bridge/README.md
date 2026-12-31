@@ -22,8 +22,15 @@ The rules are in `bridge.toml` in the settings folder: `~/.cq`, or the folder in
 cargo test -p cq-bridge
 ```
 
+For a longer fuzz run, or to run one failed case again with the seed that it printed:
+
+```bash
+CQ_BRIDGE_FUZZ_SEED=7 CQ_BRIDGE_FUZZ_CASES=1000000 cargo test -p cq-bridge fuzz
+```
+
 A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 
+- `src/wire/` reads and writes the frames of [section 6](../../docs/BRIDGE.md#6-wire-format), and works out the digest. No command uses it yet. `src/wire/fuzz.rs` tries many valid and broken frames, the same ones each time.
 - `tests/cli.rs` runs the program with temporary folders.
 - `tests/handshake.rs` does TLS handshakes in memory, with the settings of the specification and keys that it makes itself.
 - `tests/dependencies.rs` checks what is really built: no TLS or network library in `cq`, and only the agreed features in `rustls`.
