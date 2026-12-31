@@ -32,6 +32,8 @@ cargo test
 
 `cargo test` takes about 70 seconds, because one test runs a watcher for 65 seconds.
 
+These commands leave out [`cq-bridge`](tools/cq-bridge/README.md), which is in development. If you change it, or library code that it uses, add `--workspace` to the build, clippy and test commands, and `--all` to `cargo fmt`. CI checks it in a step of its own.
+
 If your own sessions are using `cq` while you develop, build into a separate folder so you never replace or delete the binary they run: `CARGO_TARGET_DIR=../cq-build cargo test`. Never run `cargo clean` on the folder your sessions run `cq` from. Upgrading a live install is covered in [Setup](docs/SETUP.md#upgrading-while-watchers-run).
 
 ## Pull requests

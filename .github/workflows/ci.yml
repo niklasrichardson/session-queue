@@ -52,3 +52,9 @@ jobs:
       - name: Clippy and library tests with the feature `faults`
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets --features faults -- -D warnings && cargo test --locked --lib --features faults
+      # Not a part of the default build, because cq-bridge is in development.
+      # Its tests build the TLS libraries, do one handshake in memory, and
+      # check which features were built and that cq has no network library.
+      - name: Build, clippy and tests of cq-bridge
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -p cq-bridge && cargo clippy --locked -p cq-bridge --all-targets -- -D warnings && cargo test --locked -p cq-bridge

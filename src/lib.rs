@@ -43,6 +43,7 @@ pub mod root;
 pub mod send;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod session;
+pub mod settings_dir;
 pub mod sleep;
 pub mod timefmt;
 pub mod wake;

@@ -17,7 +17,7 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 ## Outbox, answers and owner commands for remote computers on Windows, 31 December 2026
 
-Slice 4 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq send` and `cq done` for remote sessions, `cq list --outgoing`, and `cq remote ask`, `settle` and `clean`. `cq-bridge` does not exist yet, so the tests write the states that a bridge leaves themselves.
+Slice 4 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq send` and `cq done` for remote sessions, `cq list --outgoing`, and `cq remote ask`, `settle` and `clean`. `cq-bridge` cannot connect yet, so the tests write the states that a bridge leaves themselves.
 
 Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (851 tests with cq-top, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
@@ -33,6 +33,24 @@ Not verified:
 - `settle` and `clean` in a real terminal. The tests use a pretend one, and a pipe for the refusal.
 - That a bridge delivers what is in the outbox, or that a different result arrives after `settle`: that code does not exist yet.
 - macOS and Linux: the code was not compiled or run there locally. That includes the refusal of a symlink.
+
+## Rules files of cq-bridge on Windows, 31 December 2026
+
+Slice 5 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the new program [`cq-bridge`](../tools/cq-bridge/README.md) with `check` and `can`. It has no network code and is not ready for use.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (854 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- Unit tests in `tools/cq-bridge/src/` (64): the two examples of the specification, each rule for a value, unknown fields in every table, and each row of the table in section 2.5: an addition waits, a removal works at once, also when one edit does both. Also a missing or damaged file, and the reasons that `can` gives. A test compares every yes of `can` with the rules in force that `check` lists, for many sets of rules, also with local names that look remote. Nothing is in force with a rules file that is a link into a queue root, a record in `members/` that cannot be read or is too large, or a network path as queue root.
+- `tests/cli.rs` (8) runs the real program with a temporary settings folder and queue: exit codes, text, JSON, also for a usage error, and that no file is added or removed.
+- `tests/handshake.rs` (9) does TLS handshakes in memory, with no socket and with keys made in the test. Both sides use TLS 1.3 with `X25519MLKEM768` and see the pinned certificate. These are refused: a wrong certificate, a certificate without its key, a pinned certificate that is not Ed25519 and an extra certificate, each on both sides; no certificate; and a side that offers only classic groups, before any certificate is sent.
+- `tests/dependencies.rs` (4): the crates of `cq` are those of a fixed list, no TLS library in the default build, and in `rustls` only the features of section 5.7.
+
+Not verified:
+
+- macOS and Linux: the code and the TLS libraries were not compiled or run there locally. The new CI step does that.
+- A mapped network drive or a link to a share as queue root. The tests cover only the forms of the path.
+- A FIFO in place of a rules file or a session record. The tests for it run on Unix only, so they run in CI and did not run here.
+- A connection between two computers. The settings of the handshake are in the test, because the program has no network code yet.
 
 ## Holds, stop flags and cq remote on Windows, 31 December 2026
 

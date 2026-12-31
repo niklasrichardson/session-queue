@@ -31,6 +31,8 @@ pub const ENV_GENERIC_SESSION: &str = "CQ_SESSION_ID";
 pub const ENV_HOST_SESSION: &str = "CLAUDE_CODE_HOST_SESSION_ID";
 pub const ENV_SESSION: &str = "CLAUDE_CODE_SESSION_ID";
 pub const MAX_KEY_LEN: usize = 64;
+/// A record has a name, a time, a folder and a mode, so it is far smaller.
+const MAX_RECORD_BYTES: usize = 256 * 1024;
 
 /// The session variables a started agent must not get: with them it would
 /// read as the session that started `cq`, to `cq` (`session_key`) and to its
@@ -224,8 +226,56 @@ pub fn members(root: &Root) -> Vec<(String, String)> {
     out
 }
 
+/// The names in `members/`, for a caller that must know that a name is not
+/// there: a record that `members` would skip is an error here. Only a
+/// `members/` that is really absent gives an empty list. A folder, and an
+/// entry whose name no key can have (a desktop program can leave one), are
+/// no records and are not opened. A link counts as what it leads to.
+pub fn all_names(root: &Root) -> Result<Vec<String>> {
+    let dir = root.members();
+    let failed = |path: &Path, e| CqError::io(format!("read {}", path.display()), e);
+    let gone = |path: &Path| {
+        let look = fs::symlink_metadata(path);
+        look.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) if gone(&dir) => return Ok(Vec::new()),
+        Err(e) => return Err(failed(&dir, e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| failed(&dir, e))?;
+        let path = entry.path();
+        let key = entry.file_name().into_string().ok();
+        let is_key = key.is_some_and(|k| sanitise_key(&k).as_deref() == Some(k.as_str()));
+        if !is_key || entry.file_type().map_err(|e| failed(&path, e))?.is_dir() {
+            continue;
+        }
+        match fsutil::read_regular(&path, MAX_RECORD_BYTES) {
+            Ok(bytes) => match std::str::from_utf8(&bytes).ok().and_then(first_name) {
+                Some(name) => names.push(name),
+                None => {
+                    return Err(CqError::error(format!(
+                        "{} has no queue name",
+                        path.display()
+                    )));
+                }
+            },
+            // A session left while this looked.
+            Err(_) if gone(&path) => {}
+            Err(e) => return Err(failed(&path, e)),
+        }
+    }
+    Ok(names)
+}
+
 fn read_name(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
+    first_name(&fs::read_to_string(path).ok()?)
+}
+
+/// The name on the first line of a record.
+fn first_name(text: &str) -> Option<String> {
     let name = text.lines().next()?.trim();
     is_valid_name(name).then(|| name.to_owned())
 }
@@ -244,6 +294,59 @@ mod tests {
         assert_eq!(sanitise_key(&"x".repeat(80)).map(|k| k.len()), Some(64));
         assert_eq!(sanitise_key(""), None);
         assert_eq!(sanitise_key("  "), None);
+    }
+
+    #[test]
+    fn all_names_fails_where_members_skips() {
+        let t = tempfile::tempdir().unwrap();
+        let root = Root::at(t.path().to_owned());
+        assert_eq!(all_names(&root).unwrap(), Vec::<String>::new());
+        let dir = root.members();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("key-a"), "worker\nmore\n").unwrap();
+        fs::write(dir.join("notes.txt"), b"\xff").unwrap();
+        fs::create_dir(dir.join("folder")).unwrap();
+        assert_eq!(all_names(&root).unwrap(), ["worker"]);
+
+        fs::write(dir.join("key-b"), b"\xff\n").unwrap();
+        let one = [("key-a".to_owned(), "worker".to_owned())];
+        assert_eq!(members(&root), one);
+        let e = all_names(&root).unwrap_err().to_string();
+        assert!(e.contains("key-b has no queue name"), "{e}");
+
+        // Too large, with a good name on the first line.
+        let mut large = b"worker\n".to_vec();
+        large.resize(MAX_RECORD_BYTES + 1, b'x');
+        fs::write(dir.join("key-b"), &large).unwrap();
+        let e = all_names(&root).unwrap_err().to_string();
+        assert!(e.contains("key-b") && e.contains("more than"), "{e}");
+        large.pop();
+        fs::write(dir.join("key-b"), &large).unwrap();
+        assert_eq!(all_names(&root).unwrap(), ["worker", "worker"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn all_names_does_not_wait_for_a_fifo() {
+        use crate::fsutil::make_fifo;
+        let t = tempfile::tempdir().unwrap();
+        let root = Root::at(t.path().to_owned());
+        let dir = root.members();
+        fs::create_dir(&dir).unwrap();
+        // No key has this name, so it is no record.
+        make_fifo(&dir.join("fifo.tmp"));
+        assert_eq!(all_names(&root).unwrap(), Vec::<String>::new());
+        let refused = || {
+            let e = all_names(&root).unwrap_err().to_string();
+            assert!(e.contains("key-a") && e.contains("regular file"), "{e}");
+            fs::remove_file(dir.join("key-a")).unwrap();
+        };
+        make_fifo(&dir.join("key-a"));
+        refused();
+        for target in [dir.join("fifo.tmp"), "/dev/zero".into()] {
+            std::os::unix::fs::symlink(target, dir.join("key-a")).unwrap();
+            refused();
+        }
     }
 
     #[test]
