@@ -295,7 +295,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
 }
 
 /// The home directory.
-fn home_dir() -> Option<PathBuf> {
+pub(crate) fn home_dir() -> Option<PathBuf> {
     env_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
