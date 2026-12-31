@@ -8,6 +8,8 @@
 //! finds it, and the answer is a receipt `refused` with `bad-value`.
 
 mod digest;
+#[cfg(test)]
+mod fuzz;
 pub mod stream;
 mod strict;
 #[cfg(test)]
