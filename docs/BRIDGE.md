@@ -472,7 +472,8 @@ The running bridge updates it after each change. The commands that change rules,
 - `registration` is a copy from the accepted copy. A `prepared` computer or alias has none. A `removed` one keeps its last one, or has none if it was never accepted.
 - If `remotes.json` says `removed` for a registration that the accepted copy still has, `cq remote clean` ran without the bridge. Then `cq-bridge` takes that computer out of the accepted copy ([2.5](#25-the-accepted-copy-and-what-is-in-force), step 2). It comes back only with `accept`.
 - Both programs read and replace the file under `remotes.lock`. `cq-bridge` never turns `removed` back into `active` for the same registration; if it finds one, it starts again at step 1 of 2.5.
-- `cq-bridge` is always reserved as a name. The bridge uses it as the sender of its own notices ([15.3](#153-notices-to-a-session)).
+- `cq-bridge` is always in `reserved`. The bridge uses it as the sender of its own notices ([15.3](#153-notices-to-a-session)).
+- Names, `cq-bridge` included, are reserved from the moment when this file exists. A `bridge/` folder without it counts as no bridge for names. Its holds and stop flags still count ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)).
 - **Fixed part.** `format`, `written_by` and `reserved` must keep their place and meaning in every later format. So any version of `cq` can say which names are reserved, even when it cannot use the rest.
 
 ### 3.4 Format version
@@ -485,6 +486,8 @@ The running bridge updates it after each change. The commands that change rules,
 - That covers the message inside an outbox entry too, and the message files in `staging/` and `held/`. If a later `cq` adds a field to its own messages, both programs leave it out of these files, or the format gets a new number. Such a field would not cross anyway, because the frame has its own list of fields ([6.3](#63-fields)).
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
 - When the file exists but cannot be read, `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
+- `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, all reserved names are known, so only those are refused.
+- In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` writes it again ([2.5](#25-the-accepted-copy-and-what-is-in-force), step 3). For another format, the owner updates the older program. The error that a hold causes names this step.
 
 ### 3.5 Writing safely
 
@@ -569,9 +572,10 @@ Locks, always taken in this order, and never held while waiting for the network 
    - To see whose record it is, both programs may read every file in `receipts/`. A record is replaced in one step, and its registration never changes.
    - The lookup of [8.1](#81-steps-for-a-message) also reads `prepared/` of other computers. Only the bridge writes there, always under the rules lock too, and the lookup holds that lock.
    - Pruning uses the rules lock instead ([8.4](#84-pruning-receipt-records)).
+   - `cq remote list`, `cq remote show`, and every check for a pause or a sleep only read, and do so without the lock. Each file is replaced in one step, so they see a whole file, but not one moment for all files. A command that changes something looks again under the lock.
 4. `bridge/remotes.lock`, for the alias list.
 
-`bridge.lock` is separate. A second `cq-bridge run` for the same root finds it locked and exits 5.
+`bridge.lock` is separate. A second `cq-bridge run` for the same root finds it locked and exits 5. `cq remote list` and `show` hold it for a moment too, to see whether a bridge runs. So `cq-bridge run` tries again for a short time before it exits 5.
 
 ## 4. Keys and pairing
 
@@ -1176,6 +1180,8 @@ Existing exit codes, the `CQ-NEW` line and the output for a queue without `bridg
 
 ### 10.1 Reserved names
 
+Names are reserved once the alias list exists ([3.3](#33-alias-list-remotesjson)).
+
 - `--as` and `--from` with a reserved name are refused (exit 5) in every command: `cq send --from`, `claim`, `done`, `watch`, `dispatch`, `lock`, `sleep` and the others. So a local session cannot act as an alias by mistake.
 - Session registration refuses a reserved name.
 - `cq sleep` and `cq wake` of an alias are refused. The error names `cq remote ask`.
@@ -1276,7 +1282,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 "Terminal needed": the plan leaves these three to the owner (R7, R10, D2b). Without a terminal they exit 5 at once, change nothing and do not wait for input. In a terminal they show the effect and ask the owner to type the computer's name. After the answer they take the locks and look again. If anything that they showed has changed, or anything new is there, they exit 5 and change nothing. So nobody removes something that the owner did not see. As in [2.6](#26-accepting), this is a guard and not a boundary.
 
-**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is. It does not touch stop flags: `cq wake NAME` ends those. It exits 0 only when each deletion is durable.
+**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is. Such a file can be of another computer, whose bridge writes under another lock. So `cq` compares each file again directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. When the computer has no hold, it says so and exits 0. Without an alias list that holds for every valid computer name, so that the same command can run again after exit 70. With a damaged list, or another format, it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
 
 **`settle`** changes records only. It never sends or publishes.
 
@@ -1310,10 +1316,11 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 ### 10.7 Holds next to PAUSE, stop flags next to sleep
 
-One library function answers "is the queue paused, and by whom": the `PAUSE` file, or any `.json` file in `bridge/holds/`. A hold file that cannot be read still counts. Every place that checks `PAUSE` today must use it: `send`, `watch`, `lock take`, `dispatch`, the Antigravity broker and session mode, and cq-top. Errors name the holder: `queue paused by mac: the owner can run cq remote lift mac, or resume it from mac`.
+One library function answers "is the queue paused, and by whom": the `PAUSE` file, or any `.json` file in `bridge/holds/`. A hold file that cannot be read still counts, and so does a `holds/` that cannot be listed. Every place that checks `PAUSE` today must use it: `send`, `watch`, `lock take`, `dispatch`, the Antigravity broker and session mode, and cq-top. Errors name the holder: `queue paused by mac: the owner can run cq remote lift mac, or resume it from mac`.
 
 **A stop flag is a file of its own**, `stops/<registration>/<name>.json`, as a hold is. The session's own flag `sleep/<name>` stays as it is today, written by `cq sleep` only. A session is asleep when it has either. So a remote `wake` can never remove a flag that the owner or a local session set, however close together they come, and `src/sleep.rs` needs no lock.
 
+- A stop flag that cannot be read counts as a stop flag. When `cq` cannot look for stop flags at all, a single check, such as `cq status`, counts the name as asleep. A watcher must not end for that, because exit 7 means "do not start again": it delivers nothing, says so once on stderr, keeps running, and looks again at its next check. It exits 7 only for a flag that is there.
 - `is_asleep`, `read` and `asleep` in `src/sleep.rs` look at both places. All callers use them: `watch`, the idle check, `list`, `status`, the `send` warning, the Antigravity session mode and cq-top.
 - A local `cq wake NAME` (also in `/cq-start`) removes both kinds, as today's `cq wake` ends every sleep. It works with every format number. That is a decision of this computer. The bridge never asks anyone to run it, also not for a remote `wake` ([11.4](#114-wake)). One path stays, as for every sender today: a message that waits for a sleeping session gives a coordinator's watcher a `CQ-WAKE` line, and that coordinator can decide to wake the session. It needs a message rule.
 
@@ -1329,7 +1336,7 @@ Update cq or cq-bridge so that both support the same format.
 Nothing was moved; the message is still claimed.
 ```
 
-It applies to `cq send` to a reserved name, to `cq done --reply` and `--reject` of a remote message, and to `cq remote ask`, `lift`, `settle` and `clean`. `cq remote list` prints the mismatch and the reserved names. Everything local keeps working, and so does plain `cq done`.
+It applies to `cq send` to a reserved name, to `cq done --reply` and `--reject` of a remote message, and to `cq remote ask`, `lift`, `settle` and `clean`. `cq remote show` exits 5 too, because it cannot say what the files hold. `cq remote list` prints the mismatch and the reserved names. Everything local keeps working, and so does plain `cq done`.
 
 **Limit:** a `cq` that is older than this feature does not know `bridge/` at all. It would send to an alias as a local name, and its running watchers would not see a hold or a stop flag. A format number cannot stop that. So `cq-bridge doctor` checks the version of the installed `cq` and of each running watcher (`heartbeat/<name>.watcher`), and looks for a folder `inbox/<alias>/`. The bridge logs the same finding at its start.
 
