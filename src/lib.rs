@@ -35,6 +35,7 @@ pub mod names;
 pub mod overdue;
 pub mod pause;
 pub mod platform;
+pub mod private;
 pub mod record;
 pub mod remote;
 pub mod requeue;

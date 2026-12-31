@@ -129,6 +129,35 @@ pub fn move_durable(src: &Path, dst: &Path) -> Result<(), DurableMoveError> {
     )))
 }
 
+/// `move_durable` that replaces `dst`, for a file in `keys/`: the file keeps
+/// the access rights that it was made with. After a crash, `dst` is the old
+/// file or the new one. The caller holds a lock, as for `move_durable`.
+pub fn replace_with(src: &Path, dst: &Path) -> Result<(), DurableMoveError> {
+    use DurableMoveError::{NotDurable, NotMoved, Unknown};
+    let mut attempt = 0;
+    loop {
+        match src.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Err(NotMoved(MoveError::Gone)),
+            Err(e) => return Err(NotMoved(MoveError::Failed(e))),
+        }
+        let e = match rename(src, dst, rename_over) {
+            Ok(()) => return flush_move(src, dst).map_err(NotDurable),
+            Err(e) => e,
+        };
+        match src.try_exists() {
+            Ok(true) if attempt >= RETRIES => return Err(NotMoved(MoveError::Failed(e))),
+            Ok(true) => {
+                attempt += 1;
+                sleep(RETRY_DELAY);
+            }
+            // Nobody else moves `src`, so this call did.
+            Ok(false) if dst.exists() => return Err(NotDurable(e)),
+            _ => return Err(Unknown(e)),
+        }
+    }
+}
+
 /// Make a file durable that was found in its place, without writing it: a
 /// message, which a session may be moving, or a stop flag, which `cq wake`
 /// may be removing. The file is never created; "not found" means that it is
@@ -229,13 +258,23 @@ fn tmp_file(tmp_dir: &Path, stem: &str) -> PathBuf {
 /// whose write or flush failed is deleted: a second flush can succeed
 /// although the content is lost.
 pub fn write_tmp(tmp_dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+    write_tmp_in(tmp_dir, stem, bytes, |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })
+}
+
+/// `write_tmp` with a file that `create` makes, for a file with access rights
+/// of its own (`private`). `create` refuses a path that exists.
+pub(crate) fn write_tmp_in(
+    tmp_dir: &Path,
+    stem: &str,
+    bytes: &[u8],
+    create: impl FnOnce(&Path) -> io::Result<File>,
+) -> io::Result<PathBuf> {
     let path = tmp_file(tmp_dir, stem);
     #[cfg(any(test, feature = "faults"))]
     let before = faults::files(&[&path]);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
+    let mut f = create(&path)?;
     #[cfg(any(test, feature = "faults"))]
     faults::changed(before);
     let written = f.write_all(bytes).and_then(|()| flush_file(&f, &path));
@@ -428,7 +467,16 @@ fn flush_dir(dir: &Path) -> io::Result<()> {
 /// only creates `dir`, and it is an assumption that NTFS saves the new folder
 /// no later than a write-through move into it.
 pub fn durable_dir(dir: &Path) -> io::Result<()> {
-    match fs::create_dir(dir) {
+    durable_dir_in(dir, |dir| fs::create_dir(dir))
+}
+
+/// `durable_dir` with a folder that `create` makes, for one with access
+/// rights of its own (`private`).
+pub(crate) fn durable_dir_in(
+    dir: &Path,
+    create: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match create(dir) {
         Ok(()) => {
             #[cfg(any(test, feature = "faults"))]
             faults::made_folder(dir);
