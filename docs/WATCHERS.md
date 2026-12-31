@@ -32,10 +32,16 @@ Tested with a fake `cq` only: `start-watchers.ps1` on Windows 11 with PowerShell
    pwsh -NoLogo -File "$env:LOCALAPPDATA\cq\start-watchers.ps1"
    ```
 
-   macOS / Linux:
+   macOS:
 
    ```sh
    "$HOME/Library/Application Support/cq/start-watchers.sh"
+   ```
+
+   Linux:
+
+   ```sh
+   "$HOME/.local/share/cq/start-watchers.sh"
    ```
 
    Expected result: `Starting watchers with cq X.Y.Z (PATH)`, then `Started N watcher(s).`, then each watcher's start line.

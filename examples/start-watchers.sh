@@ -54,12 +54,14 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+OS_NAME="$(uname -s)"
+
 default_queue_root() {
     if [ -n "${CQ_ROOT:-}" ]; then
         printf '%s\n' "$CQ_ROOT"
         return
     fi
-    case "$(uname -s)" in
+    case "$OS_NAME" in
         Darwin)
             printf '%s/Library/Application Support/cq\n' "$HOME"
             ;;
@@ -85,7 +87,7 @@ fi
 #   ARG\t<arg>
 #   END
 parse_config_jxa() {
-    /usr/bin/osascript -l JavaScript - "$1" <<'JXA'
+    /usr/bin/osascript -l JavaScript - "$1" "$OS_NAME" <<'JXA'
 ObjC.import('Foundation');
 
 function fail(msg) {
@@ -98,6 +100,7 @@ function isNonEmptyLine(v) {
 
 function run(argv) {
     var path = argv[0];
+    var osName = argv[1];
     var err = Ref();
     var text = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, err);
     if (!text || text.isNil()) {
@@ -122,11 +125,15 @@ function run(argv) {
     if (!Array.isArray(cfg.watchers)) {
         fail('"watchers" must be a list in ' + path);
     }
-    var allowed = {
-        name: 1, mode: 1, id: 1, prompt: 1, bin: 1,
-        enabled: 1, broker: 1, allow_from: 1, exchange: 1, sandbox_sid: 1
-    };
-    var seen = {};
+    var allowed = Object.create(null);
+    var allowedList = [
+        'name', 'mode', 'id', 'prompt', 'bin',
+        'enabled', 'broker', 'allow_from', 'exchange', 'sandbox_sid'
+    ];
+    for (var a = 0; a < allowedList.length; a++) {
+        allowed[allowedList[a]] = true;
+    }
+    var seen = Object.create(null);
     var lines = ['CQ\t' + cq];
     var enabledCount = 0;
 
@@ -190,12 +197,17 @@ function run(argv) {
                     fail(label + ': "exchange" must be an absolute path, or left out');
                 }
             }
-            if (w.sandbox_sid !== undefined && w.sandbox_sid !== null) {
-                fail(label + ': "sandbox_sid" is Windows only');
-            }
         }
         if (w.enabled === false) {
             continue;
+        }
+        if (broker) {
+            if (osName !== 'Darwin') {
+                fail(label + ': "broker" is not supported on Linux');
+            }
+            if (w.sandbox_sid !== undefined && w.sandbox_sid !== null) {
+                fail(label + ': "sandbox_sid" is Windows only');
+            }
         }
         if (seen[w.name]) {
             fail(label + ': the name is used twice; two watchers with --takeover would fight');
@@ -237,7 +249,7 @@ JXA
 }
 
 parse_config_python() {
-    python3 - "$1" <<'PY'
+    python3 - "$1" "$OS_NAME" <<'PY'
 import json
 import sys
 
@@ -249,6 +261,7 @@ def is_non_empty_line(v):
     return isinstance(v, str) and len(v.strip()) > 0 and "\n" not in v and "\r" not in v
 
 path = sys.argv[1]
+os_name = sys.argv[2]
 try:
     with open(path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -309,10 +322,13 @@ for i, w in enumerate(watchers, 1):
         ex = w.get("exchange")
         if ex is not None and (not is_non_empty_line(ex) or not ex.startswith("/")):
             fail(f'{label}: "exchange" must be an absolute path, or left out')
-        if w.get("sandbox_sid") is not None:
-            fail(f'{label}: "sandbox_sid" is Windows only')
     if w.get("enabled") is False:
         continue
+    if broker:
+        if os_name != "Darwin":
+            fail(f'{label}: "broker" is not supported on Linux')
+        if w.get("sandbox_sid") is not None:
+            fail(f'{label}: "sandbox_sid" is Windows only')
     if w["name"] in seen:
         fail(f"{label}: the name is used twice; two watchers with --takeover would fight")
     seen.add(w["name"])
@@ -345,7 +361,7 @@ print("\n".join(lines))
 PY
 }
 
-if [ "$(uname -s)" = "Darwin" ] && [ -x /usr/bin/osascript ]; then
+if [ "$OS_NAME" = "Darwin" ] && [ -x /usr/bin/osascript ]; then
     PARSED="$(parse_config_jxa "$CONFIG")" || exit 1
 elif command -v python3 >/dev/null 2>&1; then
     PARSED="$(parse_config_python "$CONFIG")" || exit 1
@@ -406,34 +422,69 @@ else
 fi
 
 PIDS=()
+STOPPING=0
 
-cleanup() {
+stop_all() {
+    if [ "$STOPPING" -eq 1 ]; then
+        return
+    fi
+    STOPPING=1
     local pid
     for pid in "${PIDS[@]:-}"; do
         if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            kill "$pid" 2>/dev/null || true
+            kill -TERM "$pid" 2>/dev/null || true
         fi
     done
-    wait 2>/dev/null || true
+    for pid in "${PIDS[@]:-}"; do
+        if [ -n "$pid" ]; then
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
 }
-trap cleanup INT TERM HUP EXIT
+trap 'stop_all; exit 0' INT TERM HUP
+trap stop_all EXIT
 
 run_one_watcher() {
     local name="$1"
     shift
-    local rc=0
-    local fifo
-    fifo="$(mktemp -u "${TMPDIR:-/tmp}/cq-watcher.XXXXXX")"
+    local tmpdir fifo logger_pid cq_pid rc
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/cq-watcher.XXXXXX")"
+    chmod 700 "$tmpdir"
+    fifo="$tmpdir/out"
     mkfifo "$fifo"
+
     (
         while IFS= read -r line; do
             printf '[%s] %s\n' "$name" "$line"
         done < "$fifo"
     ) &
-    local logger_pid=$!
-    "$CQ" watch --as "$name" "$@" --takeover >"$fifo" 2>&1 || rc=$?
+    logger_pid=$!
+
+    cq_pid=""
+    forward_stop() {
+        if [ -n "$cq_pid" ] && kill -0 "$cq_pid" 2>/dev/null; then
+            kill -TERM "$cq_pid" 2>/dev/null || true
+        fi
+    }
+    trap forward_stop INT TERM HUP
+    trap '' EXIT
+
+    "$CQ" watch --as "$name" "$@" --takeover >"$fifo" 2>&1 &
+    cq_pid=$!
+
+    rc=0
+    while true; do
+        set +e
+        wait "$cq_pid"
+        rc=$?
+        set -e
+        if ! kill -0 "$cq_pid" 2>/dev/null; then
+            break
+        fi
+    done
+
     wait "$logger_pid" 2>/dev/null || true
-    rm -f "$fifo"
+    rm -rf "$tmpdir"
     printf '[%s] exited with code %d\n' "$name" "$rc"
 }
 
