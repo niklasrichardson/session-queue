@@ -53,6 +53,12 @@ The words **must** and **must not** are requirements. Example names, addresses a
 | Settings folder | `.cq` in the owner's home folder, or `$CQ_CONFIG_DIR` ([#159](https://github.com/niklasrichardson/session-queue/issues/159)). |
 | Dialler, listener | The side that opens a connection, and the side that accepts it. |
 
+**Random numbers.** A transfer ID and each random part of a registration are 128 bits from the system's random source, for example with the crate `getrandom`. If that gives an error, nothing is written, and the command exits 70.
+
+- **Both must never repeat.** Nothing keeps a list of used ones. A repeated registration would give the rights of an earlier stay. A repeated transfer ID makes a new message `unclear`.
+- **Neither is a secret, and neither proves who sends.** The certificate does that. But all computers share `receipts/`, so a computer that could guess the next transfer ID of another one could make that message `unclear`.
+- **Not Rust's `RandomState`.** Its [documentation](https://doc.rust-lang.org/std/hash/struct.RandomState.html) says only that two of them are unlikely to give the same result. That is no promise for 128 bits.
+
 | Program | Does | Does not |
 | --- | --- | --- |
 | `cq` | Knows the reserved aliases. Writes outbox entries. Obeys holds and stop flags. Shows and cleans up what is left of a remote computer. | Use the network, link a TLS library, read `bridge.toml`, the accepted copy or a key. |
@@ -475,6 +481,7 @@ The running bridge updates it after each change. The commands that change rules,
 
 - `cq` checks it before it writes in `bridge/` or finishes a remote message ([10.8](#108-version-mismatch)).
 - `cq-bridge` checks it before it changes anything in the queue root, and exits 5 on a number it does not support.
+- Within one format, no field is added. An unknown field makes a file in `bridge/` damaged, because a program would lose it when it writes the file again. Only `state.json` is free of this: it is for display, and a reader ignores what it does not know.
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
 - When the file exists but cannot be read, `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
 
@@ -485,12 +492,14 @@ The present functions in `src/fsutil.rs` cover most steps:
 | Need | Function |
 | --- | --- |
 | New file, flushed | `write_tmp`, into `bridge/tmp/` |
-| Replace a file so that it survives a power cut | `write_durable` |
+| Write or replace a file so that it survives a power cut | `write_durable`. For a file in `bridge/`, **new:** with its temporary file in `bridge/tmp/` |
 | Move without replacing | `move_with_retry` |
 | Move without replacing, so that it survives a power cut | **new:** `move_durable` |
 | Folder that survives a power cut | **new:** `durable_dir` |
 
 `move_with_retry` does not flush the move. A receipt could then leave before the message is safely on the disk. `move_durable` is the same call with `MOVEFILE_WRITE_THROUGH` on Windows, and with a flush of both folders on Unix, the new one first. "Durable" on this page means that `write_durable` or `move_durable` has returned without an error, and that the folder is durable too.
+
+**Temporary files** can stay after a crash. Those for `bridge/` are all in `bridge/tmp/`, so there is one folder to clean. The settings folder can be on another volume, so there the temporary file is next to the file that it replaces. When they are 1 day old, the bridge deletes the files in `bridge/tmp/`, and the temporary files of `bridge.toml`, the accepted copy and the keys.
 
 **A new folder** can be lost in a power cut on Unix, with everything in it, until its parent folder is flushed. So one new function, `durable_dir`, creates the folder if it is missing and then **always** flushes the parent. It does that also when the folder exists, because a plain `cq send`, or a program that ended too early, may have made it without a flush. Windows documents no such call. There the function only creates the folder, and we assume that NTFS logs the new folder before the move into it.
 
@@ -554,7 +563,11 @@ Locks, always taken in this order, and never held while waiting for the network 
 
 1. The rules lock `state/bridge/rules.lock`. Only `cq-bridge` uses it.
 2. The claim lock of a local session (`heartbeat/<name>.claim.lock`), when `cq done` needs it.
-3. The computer lock `bridge/locks/<computer>.lock`. Every lookup and change in that computer's outbox, sent, staging, prepared, receipt, held, hold and stop files is made under it, by both programs. The one exception is `cq wake`, which only removes a stop flag.
+3. The computer lock `bridge/locks/<computer>.lock`. Every lookup and change in that computer's outbox, sent, staging, prepared, receipt, held, hold and stop files is made under it, by both programs, with these exceptions:
+   - `cq wake` only removes a stop flag.
+   - To see whose record it is, both programs may read every file in `receipts/`. A record is replaced in one step, and its registration never changes.
+   - The lookup of [8.1](#81-steps-for-a-message) also reads `prepared/` of other computers. Only the bridge writes there, always under the rules lock too, and the lookup holds that lock.
+   - Pruning uses the rules lock instead ([8.4](#84-pruning-receipt-records)).
 4. `bridge/remotes.lock`, for the alias list.
 
 `bridge.lock` is separate. A second `cq-bridge run` for the same root finds it locked and exits 5.
@@ -965,7 +978,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 - **"Not delivered" is shown only when it is certain** (R9, R17): sending was never tried, or the receiver said `refused`, `later` or `unknown`. A timeout or a clock alone never leads there.
 - **The first final state wins.** A later receipt is logged and changes nothing. A result for a task that is already `refused` or `expired` is held at the receiver of the result ([9.2](#92-accepting-a-result)).
 - `unknown` is certain, because the answer comes on the live connection, and after `tried` became `unclear` the message is never sent again.
-- A receipt whose digest differs from the entry's own digest changes the state to `unclear`.
+- A receipt whose digest differs from the entry's own digest changes the state to `unclear`, with `code` `id-reused`: the receiver has other content under this ID.
 
 ### 7.3 One attempt, and one query
 
@@ -986,7 +999,7 @@ Per computer, control commands go first, then messages. Each group goes in the o
 
 | Crash | What is on disk | What happens next |
 | --- | --- | --- |
-| Before the entry is moved into `outbox/` | A file in `bridge/tmp/` | `cq send` printed no ID. Nothing is sent. The bridge deletes temporary files after 1 day. |
+| Before the entry is moved into `outbox/` | A file in `bridge/tmp/` | `cq send` printed no ID. Nothing is sent. The bridge deletes temporary files after 1 day ([3.5](#35-writing-safely)). |
 | After that move, before the ID is printed | `waiting` | The bridge sends it. The session did not see the ID, as can happen with `cq send` today. |
 | In `cq done`, after its move and before the entry is in `outbox/` | The task in `done/`, a file in `bridge/tmp/` | No answer is sent, as after such a crash today. The session sends it with `cq send --type result --reply-to`. If the entry was in `outbox/` after all, that command is refused ([10.2](#102-cq-send-to-an-alias)). |
 | Before step 3 is durable, or its write gave an error | `waiting` or `tried` | Nothing was sent. The next attempt writes `tried` again and sends. If the entry has expired: `waiting` becomes `expired`, which is true, and `tried` becomes `unclear`, which a query clears up. |
@@ -1013,7 +1026,7 @@ All under the rules lock and the computer lock of the sending computer, from ste
 4. Read the rules in force. The `from` name must be a registered session of **this** computer, and a rule must allow this `from`, `to` and type. Check `queued_at` and, for a result, [9.2](#92-accepting-a-result). A failed check is `refused`; for a result, 9.2 can decide `held`.
 5. Check the rate limits, `PAUSE`, the holds, the local send limits of `cq` (with the alias as sender) and the storage. A failure here is `later`.
 6. Choose the local ID: this computer's time, the alias and 4 hex digits, as for every `cq` message. Write the message file to `staging/`, durably. **From here on, any failure closes the connection without an answer.**
-7. Write the record to `prepared/`, durably, with the kind, the digest, `queued_at`, `from`, `to`, the type, the alias's registration (it starts with the computer's), the target (the recipient's inbox, or `held`), the local ID and the code. The final record of step 10 has the same fields, the outcome and the time.
+7. Write the record to `prepared/`, durably, with the kind, the digest, `queued_at`, `from`, `to`, the type, the alias's registration (it starts with the computer's), the target (the recipient's inbox, or `held`) and the local ID. A result also has `reply_to_transfer`, the task's transfer ID from the frame, and with the target `held` also `held_code`, the code of [9.2](#92-accepting-a-result). The final record of step 10 has the same fields unchanged, and in addition the outcome, its `code` and the time.
 8. Move the file from `staging/` to `inbox/<to>/<local ID>.json`, or to `held/`, with `move_durable`. **This one rename publishes the message.**
 9. For a result in an inbox: mark the task as answered ([9.2](#92-accepting-a-result)).
 10. Write the final record, `stored` or `held`, to `receipts/`, durably. Then delete the one in `prepared/`.
@@ -1034,7 +1047,7 @@ The message in the inbox is a normal `cq` message:
 | `id`, `created` | Made here, with this computer's clock (R9) |
 | `from` | The alias, for example `mac-admin` |
 | `to` | The local session |
-| `reply_to` | For a result: the local ID of the task, as `cq send` printed it. Otherwise `null` |
+| `reply_to` | For a result: the local ID of the task, as `cq send` printed it. `null` for a result that is held with `no-task`, and for other types |
 | `parent`, `from_session_id`, `from_host_session_id` | `null` |
 | `subject`, `body`, `status`, `hops` | From the frame |
 | `remote` | **New, optional:** `computer`, `registration` (of the alias), `transfer_id`, `from`, `original_id`, `created` |
@@ -1053,7 +1066,7 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 | A staging file alone | Crash after step 6. Not published, no answer given. | Delete it. The sender's retry starts again. |
 | Prepared record and staging file, no such message as in the next row, and the local ID is **less than 13 days** old by this computer's clock | Crash after step 7. Not published. | If the target is `held`, or the record's registration and rule are still in force: go on from step 8. If not: write the final record `refused`, `no-rule`, durably; then delete the staging file, then the prepared record. |
 | Prepared record; a file with the local ID **that can be read and has this transfer ID** is in `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/` or `held/`; or the task entry already names this result, and not as `unclear` | Crash after step 8. Published. | Make the message durable. Delete the staging file if there is one. Go on from step 9. |
-| Prepared record, no staging file, and no such message | Cannot tell: published and then pruned or deleted, damaged, or the staging file was lost. | For a result with an inbox as target, note it in the task entry as `unclear` ([9.2](#92-accepting-a-result)). Then write the final record `unclear`, `crash`. **For a person.** |
+| Prepared record, no staging file, and no such message | Cannot tell: published and then pruned or deleted, damaged, or the staging file was lost. | For a result with an inbox as target, note it as `unclear` in the task entry that `reply_to_transfer` names ([9.2](#92-accepting-a-result)). Then write the final record `unclear`, `crash`. **For a person.** |
 | The same with a staging file, and the local ID is 13 days old or more | Almost surely not published, but `cq` may soon prune the proof from `done/` or `rejected/`, or has done so. | As in the row above. Then delete the staging file, then the prepared record. **For a person.** |
 | Prepared record of a control command | Cannot tell whether it was carried out. | Write the final record `unclear`, `crash`. |
 
@@ -1075,6 +1088,8 @@ A computer that breaks the protocol can always send the same text under a new tr
 ### 8.4 Pruning receipt records
 
 Once a day the bridge removes records that are more than 30 days old, except `unclear` ones. It compares its own clock with the time in the record, not with the file time, because a file can be written again as it is.
+
+`replay.json` has one field, `time`. A missing file means that nothing was pruned yet. Only the bridge uses it, under the rules lock. The bridge looks for old records without a lock, because a record that is not `unclear` never gets other content. It does both steps under the rules lock and takes no computer lock:
 
 1. It takes the latest `queued_at` of the records that it will delete. It writes the later one of that and the present time in `replay.json` to that file, durably, also when nothing changes. So the time never goes back.
 2. Only when that write is durable, it deletes the records. If `replay.json` cannot be read or written, it deletes nothing.
@@ -1272,7 +1287,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 | Held result | `drop` | The held file is deleted, the record stays |
 
 - Any other outcome for a case is refused (exit 64), and the error lists the ones that fit. So a query always gets an answer that [6.5](#65-receipt-outcomes-and-codes) allows for its kind.
-- The record has all fields that the receipt needs. `stored_at` is the time of settling.
+- The record has all fields that the receipt needs. `stored_at` is the time of settling. For `held`, `code` becomes the `held_code` of the record.
 - `settle` makes its decision in one durable write: the receipt record, or for an outgoing case the entry. For an outgoing case it then moves the entry to `sent/`. If a crash prevents that, the bridge does it at its next start.
 - It never changes the note in a task entry. For an incoming result with an inbox as target, [9.2](#92-accepting-a-result) reads the outcome from the record. Settling a result for `held/` has no effect on the task.
 - A settled case keeps its outcome. The same command again only makes it durable and exits 0. Another outcome is refused with exit 5. So after a crash or exit 70, the owner runs the same command again, whatever happened in between.
@@ -1344,9 +1359,9 @@ Control is a frame type of its own. Message text can never become a control comm
 
 1. Live check, recovery and lookup, as in steps 1 to 3 of [8.1](#81-steps-for-a-message).
 2. `queued_at`: at most 1 hour old and 1 hour in the future, else `refused`, `time`. The control rule in force for this `from`, `command` and target. The limits. `PAUSE` and holds are **not** checked.
-3. Write the record to `prepared/`, durably.
+3. Write the record to `prepared/`, durably. It has the kind, the digest, `queued_at` and the registration as in step 7 of 8.1, and `command`, `from` and `target` as in the frame.
 4. Carry out the command. Its file change is durable before step 5, also for `already` ([3.5](#35-writing-safely)): a hold that exists is written again as it is, a stop flag that exists is only flushed, and for one that is gone the folder is flushed. If the flag is gone when `stop` opens it to flush it, a local `cq wake` came in between. That counts as the later decision: the flag is not made again, and the answer is still `applied`, `already`.
-5. Write the final record `applied`, durably, delete the prepared one, and send the receipt.
+5. Write the final record, durably: `applied`, or `refused`, `not-yours` for a `wake` that [11.4](#114-wake) refuses. Delete the prepared one, and send the receipt.
 
 A crash or a failure from step 3 on closes the connection without an answer. If the final record is not there, recovery gives `unclear`, and the command is **not** repeated: in the meantime the owner may have lifted the hold. The asking session sees `unclear` and can ask again, with a new transfer ID. The same record makes an old command harmless, also after a restart (R10).
 
@@ -1750,6 +1765,7 @@ More tests that this page needs:
 | Claimed message from a removed computer, and from one added again | 10.4 | U |
 | Send to a prepared, removed or unreadable alias list creates no inbox | 3.3, 3.4 | U |
 | `stop` and `wake` next to a local `cq sleep`, in every order; no `wake` sends a message or clears another flag | 10.7, 11.4 | U, P |
+| A refused `wake` that comes again with the same transfer ID gets the same answer, also when there is a stop flag now | 11.2, 11.4 | U |
 | A removal that cannot be saved; then the old text comes back; then a restart | 2.5 | U, P |
 | A folder flush that fails after the rename, in `accept`, `send`, `done` and each receiver step | 3.5, 10.2, 10.3 | U with a failing flush |
 | The flush of `tried` fails, in the first attempt and in a retry; then a power cut and a restart after the expiry: the failed attempt sent no frame. If no earlier attempt sent one, "not delivered" is true | 3.5, 7.3 | U with the power-cut layer |
@@ -1763,11 +1779,12 @@ More tests that this page needs:
 | A new folder for a recipient or a computer, and one that exists but was never flushed: the parent is flushed before the message counts as durable; the flush of the parent fails | 3.5 | U with the power-cut layer, which also undoes new folders |
 | A program ends after it made a fixed folder and before the flush of the parent; another process starts, uses the folder and confirms; then a power cut: the folder and the file are there. The flush fails in the second process: the folder is not used and nothing is confirmed | 3.5 | U with the power-cut layer |
 | A session claims the message between the move and the look after an error: not known, no answer, and recovery finds it | 3.5, 8.3 | U |
+| A crash during the write of each kind of file: the temporary file is in the folder that 3.5 names, and is gone after 1 day | 3.5 | U |
 | The flush of a temporary file fails: the file is not used, and the retry writes a new one | 3.5 | U |
 | The flush of a message in the queue or of an existing stop flag fails: nothing is confirmed, and the file is still there, unchanged | 3.5, 11.2 | U |
 | The bridge runs with `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_HOST_SESSION_ID` set: messages, results and notices have neither ID. The same for an outbox entry of `cq send` | 7.1, 8.2, 15.3 | U, P |
 | A second answer to one task is refused, also after exit 4 | 10.2, 10.3 | U |
-| Recovery with a missing or unreadable message: the task is not answered, a later result is held, `settle` frees it | 8.3, 9.2, 10.6 | U |
+| Recovery with a missing or unreadable message: the task is not answered, a later result is held, `settle` frees it. The same for a held result: `settle` with `held`, once its file can be read, gives the code of 9.2 again | 8.3, 9.2, 10.6 | U |
 | `settle` for each kind and target, followed by a query | 6.5, 10.6 | U, P |
 | `clean`, `lift` and `settle` when something changes while the owner reads; a bridge that starts during `clean` or after it | 10.6, 3.3 | U, P |
 | Doctor does not replace a live connection and is logged as a test | 6.4, 13 | P |
@@ -1786,7 +1803,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
 | 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
-| 2 | `cq` library, shared by both programs: the formats of all files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables | Both programs are written against one tested base | 1 |
+| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The formats of `state.json` and `limits/` come with the slices that first use them | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
