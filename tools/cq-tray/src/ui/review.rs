@@ -2,7 +2,7 @@
 //! the minimal Review panel with **Accept** and **Revert**. The logic is in
 //! `cq_tray::check`; this only shows it. Settings opens the panel too.
 //! **Import** (from Settings and the "no config" state) is here as well:
-//! it writes `watchers.json`, which this check then shows.
+//! it writes `watchers.toml`, which this check then shows.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -30,7 +30,7 @@ type CheckAsk = (u64, bool);
 
 /// The state of the watchers config in the window.
 pub struct Review {
-    /// The app folder, or why it cannot be used.
+    /// The settings folder, or why it cannot be used.
     dir: Result<AppDir, String>,
     /// The last change check, or why it failed; `None` until the first
     /// one comes back.
@@ -53,7 +53,7 @@ pub struct Review {
     /// `start-watchers.ps1`'s config in the queue root, for **Import**;
     /// `None` without a queue root.
     import_from: Option<PathBuf>,
-    /// **Import** found a `watchers.json` and waits for the owner to
+    /// **Import** found a `watchers.toml` and waits for the owner to
     /// confirm that it may replace it.
     import_confirm: bool,
     /// What the last **Import** did, or why it failed: the fields to fill
@@ -107,12 +107,12 @@ impl Review {
         self.asked
     }
 
-    /// Read `watchers.json` and the accepted copy again.
+    /// Read `watchers.toml` and the accepted copy again.
     pub fn recheck(&mut self) {
         self.ask(true);
     }
 
-    /// Check again if `watchers.json` or the accepted copy changed size or
+    /// Check again if `watchers.toml` or the accepted copy changed size or
     /// time since the last check. Cheap enough for each scan refresh.
     pub fn tick(&mut self) {
         self.ask(false);
@@ -191,7 +191,7 @@ impl Review {
         self.open = false;
     }
 
-    /// The app folder, if it can be used.
+    /// The settings folder, if it can be used.
     pub fn dir(&self) -> Option<&AppDir> {
         self.dir.as_ref().ok()
     }
@@ -207,7 +207,7 @@ impl Review {
         matches!(self.check, Some(Ok(Check::Accepted(_))))
     }
 
-    /// The app folder has no `watchers.json` and no accepted copy.
+    /// The settings folder has no `watchers.toml` and no accepted copy.
     pub fn no_config(&self) -> bool {
         matches!(self.check, Some(Ok(Check::NoConfig)))
     }
@@ -232,7 +232,7 @@ impl Review {
     }
 
     /// The config error banner, with its first line: the check failed, or
-    /// `watchers.json` fails the config check (with **Review**, which shows
+    /// `watchers.toml` fails the config check (with **Review**, which shows
     /// the error and offers **Revert**).
     pub fn error_banner(&mut self, ui: &mut egui::Ui, look: &Look) {
         let (text, review) = match &self.check {
@@ -302,7 +302,7 @@ impl Review {
         }
     }
 
-    /// **Import** can run: there is an app folder and a queue root.
+    /// **Import** can run: there is a settings folder and a queue root.
     pub fn can_import(&self) -> bool {
         self.dir.is_ok() && self.import_from.is_some()
     }
@@ -312,7 +312,7 @@ impl Review {
         self.import_from.as_deref()
     }
 
-    /// **Import**: write the script's config as `watchers.json`. If that
+    /// **Import**: write the script's config as `watchers.toml`. If that
     /// file is there, ask first, unless `replace` (the owner confirmed).
     /// Small files, read and written on the window's thread: the owner
     /// pressed a button and waits for the result.
@@ -350,8 +350,8 @@ impl Review {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(look.text(
-                    "Replace the current watchers.json with the imported one? \
-                     The current file is kept as watchers.before-import-TIME.json.",
+                    "Replace the current watchers.toml with the imported one? \
+                     The current file is kept as watchers.before-import-TIME.toml.",
                     Role::Warn,
                 ));
                 if ui.button("Replace").clicked() {
@@ -437,7 +437,7 @@ impl Review {
         });
         let dir = dir.clone();
         match action {
-            // Accept and Revert write small files in the app folder on
+            // Accept and Revert write small files in the settings folder on
             // the window's thread: the owner pressed a button and waits
             // for the result.
             Some(Action::Accept(change)) => {
@@ -518,13 +518,13 @@ fn imported_text(from: &Path, imported: &import::Imported, kept: Option<&Path>) 
         n => format!("Imported {n} watchers from {}.", from.display()),
     };
     if let Some(kept) = kept {
-        text.push_str(&format!(" The old watchers.json is in {}.", kept.display()));
+        text.push_str(&format!(" The old watchers.toml is in {}.", kept.display()));
     }
     if imported.to_fill.is_empty() {
         text.push_str(" Review it, then accept it: nothing starts before that.");
     } else {
         text.push_str(&format!(
-            " Fill in these empty fields in watchers.json: {}.",
+            " Fill in these empty fields in watchers.toml: {}.",
             capped(&imported.to_fill, ", ")
         ));
     }
@@ -575,7 +575,7 @@ impl Loader {
                         continue;
                     }
                     let checked = check::check(&dir);
-                    // After a failure, or a `watchers.json` that cannot be
+                    // After a failure, or a `watchers.toml` that cannot be
                     // read, check again at each ask: the cause (a file
                     // locked by an editor, a `bin` put back) may pass
                     // without a change to either file.
@@ -612,7 +612,7 @@ mod tests {
             lines: Vec::new(),
         };
         let mut review = Review {
-            dir: Err("no app folder in this test".to_owned()),
+            dir: Err("no settings folder in this test".to_owned()),
             check: Some(Ok(Check::Changed(change.clone()))),
             open: false,
             outcome: None,
@@ -640,7 +640,7 @@ mod tests {
         assert!(review.is_open(), "Review opens it again");
     }
 
-    /// A Review on a temporary app folder, with no loader thread.
+    /// A Review on a temporary settings folder, with no loader thread.
     fn review_at(app: AppDir, import_from: PathBuf) -> Review {
         Review {
             dir: Ok(app),
@@ -659,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn import_asks_before_it_replaces_watchers_json() {
+    fn import_asks_before_it_replaces_watchers_toml() {
         let dir = tempfile::tempdir().unwrap();
         let app = AppDir::at(dir.path().join("app"));
         let from = dir.path().join("watchers.json");
@@ -674,7 +674,7 @@ mod tests {
         };
         assert!(text.starts_with("Imported 0 watchers from "), "{text}");
         assert!(
-            text.contains("Fill in these empty fields in watchers.json: cq."),
+            text.contains("Fill in these empty fields in watchers.toml: cq."),
             "{text}"
         );
         assert!(text.contains("\nNote: cq: left empty;"), "{text}");
@@ -693,7 +693,7 @@ mod tests {
         let Some(Ok(text)) = &review.report_text() else {
             panic!("{:?}", review.import_report);
         };
-        assert!(text.contains("The old watchers.json is in "), "{text}");
+        assert!(text.contains("The old watchers.toml is in "), "{text}");
     }
 
     #[test]
@@ -771,7 +771,7 @@ mod tests {
         let Some(Ok(text)) = &review.report_text() else {
             panic!("{:?}", review.import_report);
         };
-        assert!(text.contains("The old watchers.json is in "), "{text}");
+        assert!(text.contains("The old watchers.toml is in "), "{text}");
     }
 
     /// A Review with an import report that asks to fill in `cq`.
@@ -823,7 +823,7 @@ mod tests {
         let text = review.report_text().unwrap().unwrap();
         assert!(!text.contains(until), "{text}");
         assert!(
-            text.contains("Fill in these empty fields in watchers.json: cq."),
+            text.contains("Fill in these empty fields in watchers.toml: cq."),
             "{text}"
         );
     }
@@ -862,9 +862,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");
         fs::create_dir(&app).unwrap();
-        let app = AppDir::resolve(Some(app.into_os_string()), None, None).unwrap();
+        let app = AppDir::at(app);
         // An accepted copy that cannot be read: the check fails.
-        fs::create_dir(app.accepted()).unwrap();
+        fs::create_dir_all(app.accepted()).unwrap();
         let (asks, checks) = Loader::spawn(app.clone(), std::sync::Arc::new(|| {})).unwrap();
         let wait = Duration::from_secs(5);
         asks.send((1, false)).unwrap();
@@ -888,7 +888,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = dir.path().join("app");
         fs::create_dir(&app).unwrap();
-        let app = AppDir::resolve(Some(app.into_os_string()), None, None).unwrap();
+        let app = AppDir::at(app);
         // A folder in its place: a change that cannot be accepted.
         fs::create_dir(app.watchers()).unwrap();
         let (asks, checks) = Loader::spawn(app.clone(), std::sync::Arc::new(|| {})).unwrap();

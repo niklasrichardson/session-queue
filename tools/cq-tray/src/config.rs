@@ -1,10 +1,23 @@
-//! The watchers config, `watchers.json` version 2, in the app folder.
+//! The watchers config, `watchers.toml`, in the settings folder.
+//!
+//! ```toml
+//! version = 1
+//! cq = "D:/Tools/cq.exe"
+//!
+//! [[watchers]]
+//! name = "worker-a-codex"
+//! mode = "codex"
+//! id = "THREAD_ID"
+//! bin = "D:/Tools/codex.exe"
+//! ```
 //!
 //! The config names programs that the app starts, so it is checked strictly:
 //! unknown fields are an error, `cq` and every entry's `bin` are required
 //! absolute paths to existing files, and every entry is a `codex` or `agy`
 //! watcher. Broker and dispatch entries come in phase 2 and are refused
-//! with a line that says so. Each error is one line that names the field.
+//! with a line that says so. Each error is one line that names the field,
+//! or the line of the file if the text is not valid TOML. TOML has no
+//! `null`: an optional field is left out.
 //!
 //! This module only reads. It starts nothing.
 
@@ -14,10 +27,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use serde_json::{Map, Value};
+use toml::{Table, Value};
 
 /// The only config version this app reads.
-pub const VERSION: u64 = 2;
+pub const VERSION: i64 = 1;
 
 /// Fields of a watcher entry.
 const ENTRY_FIELDS: &[&str] = &[
@@ -89,7 +102,7 @@ pub struct Watcher {
     pub autostart: bool,
     pub restart: Restart,
     /// The working folder: `cwd`, or for a `codex` watcher without it, the
-    /// app folder. `agy` turns run in it, and the member record stores it.
+    /// settings folder. `agy` turns run in it, and the member record stores it.
     pub cwd: PathBuf,
 }
 
@@ -133,7 +146,7 @@ pub struct Config {
 
 /// Read and check the config at `path`. A missing file is no config, not
 /// an error. `default_cwd` is the working folder of a `codex` watcher
-/// without `cwd`: the app folder. An error is one line that starts with
+/// without `cwd`: the settings folder. An error is one line that starts with
 /// the file's path.
 pub fn load(path: &Path, default_cwd: &Path) -> Result<Option<Config>, String> {
     let text = match fs::read_to_string(path) {
@@ -154,20 +167,17 @@ pub fn load(path: &Path, default_cwd: &Path) -> Result<Option<Config>, String> {
 
 /// Check the config text. See `load`.
 pub fn parse(text: &str, default_cwd: &Path) -> Result<Config, String> {
-    // A leading byte order mark, as Windows PowerShell 5.1 writes with
-    // `Set-Content -Encoding UTF8`; `start-watchers.ps1` and cq accept it.
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let value: Value = serde_json::from_str(text)
-        .map_err(|e| format!("not valid JSON ({})", one_line(&e.to_string())))?;
-    let Value::Object(top) = value else {
-        return Err("the config must be a JSON object".to_owned());
-    };
-    // The version first: a config in `start-watchers.ps1`'s format has
-    // none, and that says more than its first unknown field.
+    let top = table(text)?;
+    // The version first: a file of another version can have fields that
+    // this one does not know.
     match top.get("version") {
-        Some(v) if v.as_u64() == Some(VERSION) => {}
+        Some(v) if v.as_integer() == Some(VERSION) => {}
         Some(_) => return Err(format!("\"version\" must be {VERSION}")),
-        None => return Err(format!("\"version\" is missing; it must be {VERSION}")),
+        None => {
+            return Err(format!(
+                "\"version\" is missing; it must be {VERSION}, above the first [[watchers]]"
+            ));
+        }
     }
     for key in top.keys() {
         match key.as_str() {
@@ -177,19 +187,28 @@ pub fn parse(text: &str, default_cwd: &Path) -> Result<Config, String> {
             }
             "notify" => {
                 return Err(
-                    "unknown field \"notify\" (the stale seconds moved to settings.json)"
-                        .to_owned(),
+                    "unknown field \"notify\" (the stale seconds moved to tray.toml)".to_owned(),
                 );
             }
             _ => return Err(format!("unknown field \"{}\"", one_line(key))),
         }
     }
-    let cq = path_field(&top, "cq", Want::File)?
-        .ok_or("\"cq\" is required: the absolute path to the cq executable")?;
+    let cq = path_field(&top, "cq", Want::File)?.ok_or(
+        "\"cq\" is required, above the first [[watchers]]: the absolute path to the cq executable",
+    )?;
     let entries = match top.get("watchers") {
         Some(Value::Array(entries)) => entries,
-        Some(_) => return Err("\"watchers\" must be a list".to_owned()),
-        None => return Err("\"watchers\" is missing; it must be a list".to_owned()),
+        Some(_) => {
+            return Err(
+                "\"watchers\" must be a list: start each watcher with [[watchers]]".to_owned(),
+            );
+        }
+        None => {
+            return Err(
+                "\"watchers\" is missing: start each watcher with [[watchers]], or write watchers = [] for none"
+                    .to_owned(),
+            );
+        }
     };
     let mut names = HashSet::new();
     let mut watchers = Vec::with_capacity(entries.len());
@@ -206,11 +225,25 @@ pub fn parse(text: &str, default_cwd: &Path) -> Result<Config, String> {
     Ok(Config { cq, watchers })
 }
 
+/// The top-level table of a TOML file's text. A leading byte order mark,
+/// as Windows PowerShell 5.1 writes with `Set-Content -Encoding UTF8`, is
+/// dropped, as `cq` does for its `config.toml`. A field that is there twice
+/// is an error of the parser.
+pub(crate) fn table(text: &str) -> Result<Table, String> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    toml::from_str(text).map_err(|e| {
+        format!(
+            "not valid TOML ({})",
+            one_line(&cq::config::located(text, &e))
+        )
+    })
+}
+
 /// Check entry number `n` (from 1) of `"watchers"`.
 fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, String> {
-    let Value::Object(obj) = entry else {
+    let Value::Table(obj) = entry else {
         return Err(format!(
-            "watcher #{n}: each entry in \"watchers\" must be an object"
+            "watcher #{n}: each entry in \"watchers\" must be a table"
         ));
     };
     // Name the entry by its name once that is known to be safe to print.
@@ -238,7 +271,7 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
     for key in obj.keys() {
         if !ENTRY_FIELDS.contains(&key.as_str()) {
             let hint = if key == "enabled" {
-                " (version 2 uses \"autostart\")"
+                " (use \"autostart\")"
             } else {
                 ""
             };
@@ -289,10 +322,8 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
                 "\"bin\" is required: the absolute path to {program}"
             ))
         })?;
-    // An optional field set to `null` counts as left out, as in
-    // `start-watchers.ps1`.
     let prompt = match obj.get("prompt") {
-        None | Some(Value::Null) => None,
+        None => None,
         Some(Value::String(p)) if !p.trim().is_empty() => {
             if p.starts_with('-') {
                 return Err(fail("\"prompt\" must not start with \"-\"".to_owned()));
@@ -306,22 +337,22 @@ fn watcher(n: usize, entry: &Value, default_cwd: &Path) -> Result<Watcher, Strin
         }
     };
     let codex_resume = match obj.get("codex_resume") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) if mode != Mode::Codex => {
+        None | Some(Value::Boolean(false)) => false,
+        Some(Value::Boolean(true)) if mode != Mode::Codex => {
             return Err(fail(
                 "\"codex_resume\" is for \"codex\" watchers only".to_owned(),
             ));
         }
-        Some(Value::Bool(b)) => *b,
+        Some(Value::Boolean(b)) => *b,
         Some(_) => return Err(fail("\"codex_resume\" must be true or false".to_owned())),
     };
     let autostart = match obj.get("autostart") {
-        None | Some(Value::Null) => true,
-        Some(Value::Bool(b)) => *b,
+        None => true,
+        Some(Value::Boolean(b)) => *b,
         Some(_) => return Err(fail("\"autostart\" must be true or false".to_owned())),
     };
     let restart = match obj.get("restart") {
-        None | Some(Value::Null) => Restart::OnFailure,
+        None => Restart::OnFailure,
         Some(Value::String(s)) if s == "on-failure" => Restart::OnFailure,
         Some(Value::String(s)) if s == "never" => Restart::Never,
         Some(Value::String(s)) if s == "always" => Restart::Always,
@@ -361,15 +392,11 @@ enum Want {
     Folder,
 }
 
-/// The path in `field`, if it is there and not `null`: an absolute path on
+/// The path in `field`, if it is there: an absolute path on
 /// a local drive to an existing file or folder.
-fn path_field(
-    obj: &Map<String, Value>,
-    field: &str,
-    want: Want,
-) -> Result<Option<PathBuf>, String> {
+fn path_field(obj: &Table, field: &str, want: Want) -> Result<Option<PathBuf>, String> {
     let value = match obj.get(field) {
-        None | Some(Value::Null) => return Ok(None),
+        None => return Ok(None),
         Some(value) => value,
     };
     let path = match value {
@@ -438,14 +465,55 @@ pub(crate) fn shown_path(path: &Path) -> String {
     one_line(&path.display().to_string())
 }
 
+/// A config in JSON, which tests build with `json!`, as TOML text: `cq` and
+/// the other fields first, then a `[[watchers]]` table per entry.
+#[cfg(test)]
+pub(crate) fn toml_text(v: &serde_json::Value) -> String {
+    use serde_json::Value as Json;
+    fn value(v: &Json) -> String {
+        match v {
+            Json::String(s) => toml_edit::Value::from(s).to_string(),
+            Json::Array(a) => format!("[{}]", a.iter().map(value).collect::<Vec<_>>().join(", ")),
+            Json::Object(o) => {
+                let fields: Vec<_> = o.iter().map(field).collect();
+                format!("{{ {} }}", fields.join(", "))
+            }
+            Json::Null => panic!("TOML has no null"),
+            other => other.to_string(),
+        }
+    }
+    fn field((k, v): (&String, &Json)) -> String {
+        format!("{} = {}", toml_edit::Key::new(k), value(v))
+    }
+    let (mut top, mut tables) = (String::new(), String::new());
+    for (k, v) in v.as_object().unwrap() {
+        match v {
+            Json::Array(a) if k == "watchers" && !a.is_empty() && a.iter().all(Json::is_object) => {
+                for entry in a {
+                    tables.push_str("\n[[watchers]]\n");
+                    for f in entry.as_object().unwrap() {
+                        tables.push_str(&field(f));
+                        tables.push('\n');
+                    }
+                }
+            }
+            _ => {
+                top.push_str(&field((k, v)));
+                top.push('\n');
+            }
+        }
+    }
+    top + &tables
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
 
     /// A temporary folder with stand-ins for `cq`, `codex` and `agy`, a
-    /// project folder, and the app folder. Nothing is ever run.
+    /// project folder, and the settings folder. Nothing is ever run.
     struct Fixture {
         dir: TempDir,
         cq: PathBuf,
@@ -481,7 +549,7 @@ mod tests {
         /// A valid config: one `codex` and one `agy` watcher.
         fn config(&self) -> Value {
             json!({
-                "version": 2,
+                "version": 1,
                 "cq": self.cq,
                 "watchers": [
                     { "name": "worker-a-codex", "mode": "codex", "id": "THREAD_ID",
@@ -493,7 +561,7 @@ mod tests {
         }
 
         fn parse(&self, v: &Value) -> Result<Config, String> {
-            parse(&v.to_string(), &self.app)
+            parse(&toml_text(v), &self.app)
         }
 
         /// The error for `v`, which must be one line.
@@ -577,7 +645,7 @@ mod tests {
     fn an_empty_list_is_valid() {
         let f = Fixture::new();
         let c = f
-            .parse(&json!({ "version": 2, "cq": f.cq, "watchers": [] }))
+            .parse(&json!({ "version": 1, "cq": f.cq, "watchers": [] }))
             .unwrap();
         assert!(c.watchers.is_empty());
     }
@@ -585,21 +653,21 @@ mod tests {
     #[test]
     fn a_missing_file_is_no_config() {
         let f = Fixture::new();
-        assert_eq!(load(&f.app.join("watchers.json"), &f.app), Ok(None));
+        assert_eq!(load(&f.app.join("watchers.toml"), &f.app), Ok(None));
     }
 
     #[test]
     fn load_reads_the_file_and_names_it_in_an_error() {
         let f = Fixture::new();
-        let path = f.app.join("watchers.json");
-        fs::write(&path, f.config().to_string()).unwrap();
+        let path = f.app.join("watchers.toml");
+        fs::write(&path, toml_text(&f.config())).unwrap();
         let c = load(&path, &f.app).unwrap().unwrap();
         assert_eq!(c.watchers.len(), 2);
 
-        fs::write(&path, "{ not json").unwrap();
+        fs::write(&path, "version = 1\ncq = D:/cq.exe\n").unwrap();
         let e = load(&path, &f.app).unwrap_err();
         assert!(
-            e.starts_with(&format!("{}: not valid JSON", path.display())),
+            e.starts_with(&format!("{}: not valid TOML (line 2: ", path.display())),
             "{e}"
         );
         assert!(!e.contains('\n'), "{e}");
@@ -608,25 +676,84 @@ mod tests {
     #[test]
     fn load_of_a_folder_is_an_error_not_no_config() {
         let f = Fixture::new();
-        let path = f.app.join("watchers.json");
+        let path = f.app.join("watchers.toml");
         fs::create_dir(&path).unwrap();
         assert!(load(&path, &f.app).is_err());
     }
 
     #[test]
-    fn the_config_must_be_an_object() {
+    fn a_config_written_by_hand() {
         let f = Fixture::new();
-        assert_eq!(f.error(&json!([])), "the config must be a JSON object");
+        let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
+        let text = format!(
+            "# My watchers.\nversion = 1\ncq = \"{}\"\n\n[[watchers]]\nname = \"a\"\n\
+             mode = \"codex\"  # the plan chat\nid = \"T\"\nbin = '{}'\n# cwd = \"C:/x\"\n\
+             \n[[watchers]]\nname = \"b\"\nmode = \"agy\"\nid = \"C\"\nbin = \"{}\"\n\
+             cwd = \"{}\"\nautostart = false\n",
+            slashes(&f.cq),
+            f.codex.display(),
+            slashes(&f.agy),
+            slashes(&f.project),
+        );
+        for text in [text.replace('\n', "\r\n"), text] {
+            let c = parse(&text, &f.app).unwrap();
+            assert_eq!(c.cq, PathBuf::from(slashes(&f.cq)));
+            assert_eq!(c.watchers[0].bin, f.codex);
+            assert_eq!(c.watchers[0].cwd, f.app);
+            assert_eq!(c.watchers[1].name, "b");
+            assert!(!c.watchers[1].autostart);
+        }
     }
 
     #[test]
-    fn version_must_be_2() {
+    fn text_that_is_not_toml_names_the_line() {
+        let f = Fixture::new();
+        for (text, line) in [
+            ("version = 1\ncq = \n", 2),
+            // Twice the same field, at the top and in a watcher.
+            ("version = 1\nversion = 1\n", 2),
+            ("version = 1\n[[watchers]]\nname = \"a\"\nname = \"b\"\n", 4),
+            // A single backslash in double quotes.
+            ("version = 1\n\ncq = \"C:\\Users\\x\"\n", 3),
+            // TOML has no null.
+            ("version = 1\n[[watchers]]\nprompt = null\n", 3),
+            ("{ \"version\": 1 }", 1),
+        ] {
+            let e = parse(text, &f.app).unwrap_err();
+            assert!(
+                e.starts_with(&format!("not valid TOML (line {line}: ")),
+                "{text}: {e}"
+            );
+            assert!(!e.contains('\n'), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_top_field_below_a_watcher_is_missing_at_the_top() {
+        let f = Fixture::new();
+        let e = parse("[[watchers]]\nname = \"a\"\nversion = 1\n", &f.app).unwrap_err();
+        assert_eq!(
+            e,
+            "\"version\" is missing; it must be 1, above the first [[watchers]]"
+        );
+        let e = parse("version = 1\n[[watchers]]\ncq = \"C:/cq.exe\"\n", &f.app).unwrap_err();
+        assert!(
+            e.starts_with("\"cq\" is required, above the first [[watchers]]"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn version_must_be_1() {
         let f = Fixture::new();
         let e = f.error_after(|v| remove(v, "version"));
-        assert_eq!(e, "\"version\" is missing; it must be 2");
-        for bad in [json!(1), json!(3), json!("2"), json!(2.5)] {
+        assert_eq!(
+            e,
+            "\"version\" is missing; it must be 1, above the first [[watchers]]"
+        );
+        for bad in [json!(0), json!(2), json!("1"), json!(1.0)] {
             let e = f.error_after(|v| v["version"] = bad);
-            assert_eq!(e, "\"version\" must be 2");
+            assert_eq!(e, "\"version\" must be 1");
         }
     }
 
@@ -638,7 +765,7 @@ mod tests {
         let e = f.error_after(|v| v["notify"] = json!({}));
         assert_eq!(
             e,
-            "unknown field \"notify\" (the stale seconds moved to settings.json)"
+            "unknown field \"notify\" (the stale seconds moved to tray.toml)"
         );
     }
 
@@ -671,19 +798,22 @@ mod tests {
     fn watchers_must_be_a_list() {
         let f = Fixture::new();
         let e = f.error_after(|v| remove(v, "watchers"));
-        assert_eq!(e, "\"watchers\" is missing; it must be a list");
+        assert_eq!(
+            e,
+            "\"watchers\" is missing: start each watcher with [[watchers]], or write watchers = [] for none"
+        );
         let e = f.error_after(|v| v["watchers"] = json!({}));
-        assert_eq!(e, "\"watchers\" must be a list");
+        assert_eq!(
+            e,
+            "\"watchers\" must be a list: start each watcher with [[watchers]]"
+        );
     }
 
     #[test]
-    fn an_entry_must_be_an_object() {
+    fn an_entry_must_be_a_table() {
         let f = Fixture::new();
         let e = f.error_after(|v| v["watchers"][1] = json!("worker-b-agy"));
-        assert_eq!(
-            e,
-            "watcher #2: each entry in \"watchers\" must be an object"
-        );
+        assert_eq!(e, "watcher #2: each entry in \"watchers\" must be a table");
     }
 
     #[test]
@@ -694,7 +824,7 @@ mod tests {
         let e = f.error_after(|v| v["watchers"][0]["enabled"] = json!(true));
         assert_eq!(
             e,
-            "watcher 'worker-a-codex': unknown field \"enabled\" (version 2 uses \"autostart\")"
+            "watcher 'worker-a-codex': unknown field \"enabled\" (use \"autostart\")"
         );
     }
 
@@ -908,7 +1038,7 @@ mod tests {
     }
 
     #[test]
-    fn cwd_defaults_to_the_app_folder_for_codex() {
+    fn cwd_defaults_to_the_settings_folder_for_codex() {
         let f = Fixture::new();
         let w = f.watcher_after(|_| {});
         assert_eq!(w.cwd, f.app);
@@ -946,9 +1076,9 @@ mod tests {
     #[test]
     fn a_leading_byte_order_mark_is_accepted() {
         let f = Fixture::new();
-        let text = format!("\u{FEFF}{}", f.config());
+        let text = format!("\u{FEFF}{}", toml_text(&f.config()));
         assert_eq!(parse(&text, &f.app).unwrap().watchers.len(), 2);
-        let path = f.app.join("watchers.json");
+        let path = f.app.join("watchers.toml");
         fs::write(&path, text).unwrap();
         assert_eq!(load(&path, &f.app).unwrap().unwrap().watchers.len(), 2);
     }
@@ -970,31 +1100,6 @@ mod tests {
                 "watcher 'worker-a-codex': \"id\" must not start or end with a space"
             );
         }
-    }
-
-    #[test]
-    fn null_counts_as_left_out() {
-        let f = Fixture::new();
-        let w = f.watcher_after(|v| {
-            for field in ["prompt", "cwd", "codex_resume", "autostart", "restart"] {
-                v["watchers"][0][field] = json!(null);
-            }
-        });
-        assert_eq!(w.prompt, None);
-        assert_eq!(w.cwd, f.app);
-        assert!(!w.codex_resume);
-        assert!(w.autostart);
-        assert_eq!(w.restart, Restart::OnFailure);
-        // A required field set to null is still missing.
-        let e = f.error_after(|v| v["watchers"][1]["cwd"] = json!(null));
-        assert!(
-            e.contains("\"cwd\" is required for \"agy\" watchers"),
-            "{e}"
-        );
-        let e = f.error_after(|v| v["watchers"][0]["bin"] = json!(null));
-        assert!(e.contains("\"bin\" is required"), "{e}");
-        let e = f.error_after(|v| v["cq"] = json!(null));
-        assert!(e.starts_with("\"cq\" is required"), "{e}");
     }
 
     #[test]

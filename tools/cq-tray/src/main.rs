@@ -9,13 +9,13 @@
 //! It starts, stops and restarts the watchers of the accepted config
 //! (`cq_tray::owned` decides, `cq_tray::supervisor` runs them); this file
 //! only carries the decisions out. It reads the queue root through
-//! the `cq` library and writes nothing there. It writes in the app folder
+//! the `cq` library and writes nothing there. It writes in the settings folder
 //! when the owner accepts or reverts a config change or changes a setting,
 //! and its log. Under `HKEY_CURRENT_USER` it writes the toasts' sender ID
 //! at each start, and the Run value when the owner turns **Start at
 //! Windows logon** on or off (`registry.rs`).
 //!
-//! One app runs per app folder (a named mutex); a second start shows the
+//! One app runs per settings folder (a named mutex); a second start shows the
 //! first one's window and exits. `cq-tray --send-break PID` is the stop
 //! helper of the supervisor (`supervisor.rs`): it sends Ctrl+Break to the
 //! watcher PID and exits, with no window.
@@ -40,7 +40,7 @@ fn main() -> eframe::Result {
     if args.first().is_some_and(|a| a == "--send-break") {
         std::process::exit(send_break(&args[1..]));
     }
-    // With no app folder there is nothing to start; the window shows why.
+    // With no settings folder there is nothing to start; the window shows why.
     // If the mutex cannot be made, the app runs anyway, and says so in the
     // window and the log: cq's own lock still stops a second watcher for a
     // name.
@@ -51,7 +51,7 @@ fn main() -> eframe::Result {
         // The first instance shows its window.
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) => Err(format!(
-            "The single-instance guard failed ({e}). A second cq-tray on this app folder \
+            "The single-instance guard failed ({e}). A second cq-tray on this settings folder \
              would not be stopped, and its watchers would exit 5 (held elsewhere)."
         )),
         Err(_) => Ok(None),
@@ -143,7 +143,7 @@ mod tray {
     }
 
     /// What starts the owned watchers: the root they read and the
-    /// supervisor. `None` without a root or an app folder.
+    /// supervisor. `None` without a root or a settings folder.
     struct Starter {
         root: Root,
         sup: Supervisor,
@@ -227,7 +227,7 @@ mod tray {
         /// **Open config folder** and **Open log folder** run on their own
         /// thread; its error, if any, comes back here.
         opening: Option<Receiver<Option<String>>>,
-        /// Held for the app's life: one app per app folder.
+        /// Held for the app's life: one app per settings folder.
         _instance: Option<Arc<Instance>>,
     }
 
@@ -321,7 +321,7 @@ mod tray {
                 (Ok(root), Ok(dir)) => match supervisor::Options::new() {
                     Ok(options) => Some(Starter {
                         root: root.clone(),
-                        sup: Supervisor::new(dir.log_dir(), options, event_tx),
+                        sup: Supervisor::new(dir.state_dir(), options, event_tx),
                     }),
                     Err(e) => {
                         errors.push(format!(
@@ -330,7 +330,7 @@ mod tray {
                         None
                     }
                 },
-                // The window shows the root or app folder error.
+                // The window shows the root or settings folder error.
                 _ => None,
             };
             if let Some(s) = &starter {
@@ -745,7 +745,7 @@ mod tray {
             self.run(commands, now);
         }
 
-        /// **Open config folder**: the app folder in Explorer.
+        /// **Open config folder**: the settings folder in Explorer.
         fn open_config_folder(&mut self, ctx: &egui::Context) {
             if let Some(dir) = self.review.dir() {
                 let path = dir.config_dir().to_owned();
@@ -756,7 +756,7 @@ mod tray {
         /// **Open log folder**: the folder of `cq-tray.log` in Explorer.
         fn open_log_folder(&mut self, ctx: &egui::Context) {
             if let Some(dir) = self.review.dir() {
-                let path = dir.log_dir().to_owned();
+                let path = dir.state_dir().to_owned();
                 self.open_folder(ctx, path, "the log folder");
             }
         }
@@ -1190,8 +1190,8 @@ mod tray {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The app folder. `root` is the queue root, when it is known: the app
-    /// folder must be outside it.
+    /// The settings folder. `root` is the queue root, when it is known: the
+    /// settings folder must be outside it.
     fn app_dir(root: Option<&std::path::Path>) -> Result<AppDir, String> {
         let dir = AppDir::from_env()?;
         if let Some(root) = root {

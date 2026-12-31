@@ -15,9 +15,14 @@ publish = false
 cq = { path = "../.." }
 # Wall-clock times in the row model (the heartbeat and the exit log).
 jiff = "0.2.38"
+# The script's `watchers.json`, for **Import**.
 serde_json = "1.0.154"
 # The hash of the accepted config.
 sha2 = "0.10.9"
+# Reads the settings files; the same features as in `cq`.
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+# Writes them, and keeps the owner's comments and order in `tray.toml`.
+toml_edit = "0.25.18"
 
 [target.'cfg(windows)'.dependencies]
 # OpenGL (glow) instead of the default wgpu: a smaller build for one window.

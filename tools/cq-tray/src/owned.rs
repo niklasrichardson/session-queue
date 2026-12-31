@@ -166,7 +166,7 @@ impl Owned {
     /// A new change check; `None` if it failed. The first good one plans
     /// the app start's autostarts. If its accepted copy differs from the
     /// one the entries follow, and this app did not accept it (an edit of
-    /// `accepted.json`), the entries follow it: removed ones stop, the
+    /// `accepted.toml`), the entries follow it: removed ones stop, the
     /// rest start as their policy says, and no new one starts by itself.
     /// An accepted copy that is there but fails the config check is not
     /// followed: it only blocks starts (`may_start`), and the entries

@@ -32,7 +32,7 @@ pub struct Detail<'a> {
     /// The kept `cq` lines, oldest first, and whether they are from the
     /// run before.
     pub output: (Vec<String>, bool),
-    /// The app has a log folder to open.
+    /// The app has a state folder, with the log, to open.
     pub log_folder: bool,
     /// When the rows were last read, if the reader has stopped since:
     /// the panel is dimmed and says so.

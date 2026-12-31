@@ -1,23 +1,22 @@
-//! The app's own settings, `settings.json` in the app folder, and the
+//! The app's own settings, `tray.toml` in the settings folder, and the
 //! rules of **Start at Windows logon**. The Settings panel
 //! (`ui/settings.rs`) shows them; the Run value itself is written in
 //! `registry.rs`, on Windows only.
 //!
-//! `settings.json` names no program, so it needs no change check (plan,
+//! `tray.toml` names no program, so it needs no change check (plan,
 //! S13). A missing file gives the defaults. A file that cannot be read or
 //! fails a check gives the defaults too, with an error, and is never
-//! written over: the owner fixes or deletes it. Fields that this version
-//! does not know are kept as they are when the app writes the file, so a
+//! written over: the owner fixes or deletes it. When the app writes the
+//! file, it changes only the values that changed: the owner's comments and
+//! order stay, and so do fields that this version does not know, so a
 //! newer version's settings survive. The app also refuses to write over a
 //! file that changed since it read it.
 //!
-//! ```json
-//! {
-//!   "theme": "classic",
-//!   "toast_owned": true,
-//!   "toast_stale": true,
-//!   "stale_after_s": 90
-//! }
+//! ```toml
+//! theme = "classic"
+//! toast_owned = true
+//! toast_stale = true
+//! stale_after_s = 90
 //! ```
 
 use std::fs;
@@ -25,9 +24,11 @@ use std::io;
 use std::path::Path;
 
 use cq::theme::{self, Palette, Role};
-use serde_json::{Map, Value};
+use toml::Value;
+use toml_edit::DocumentMut;
 
-use crate::config::{one_line, shown_path};
+use crate::appdir;
+use crate::config::{self, one_line, shown_path};
 use crate::model;
 use crate::notify::Alert;
 
@@ -65,7 +66,7 @@ impl Theme {
         }
     }
 
-    /// The name in `settings.json`, as cq-top names it.
+    /// The name in `tray.toml`, as cq-top names it.
     pub fn name(self) -> &'static str {
         self.palette().name
     }
@@ -117,26 +118,11 @@ impl Settings {
     }
 }
 
-/// Check the text of `settings.json`. Returns the settings and the fields
-/// this version does not know. A known field set to `null` counts as left
-/// out; an unknown one is kept, `null` and all.
-pub fn parse(text: &str) -> Result<(Settings, Map<String, Value>), String> {
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-    let value: Value = serde_json::from_str(text)
-        .map_err(|e| format!("not valid JSON ({})", one_line(&e.to_string())))?;
-    let Value::Object(top) = value else {
-        return Err("the settings must be a JSON object".to_owned());
-    };
+/// Check the text of `tray.toml`. A field this version does not know is
+/// left alone.
+pub fn parse(text: &str) -> Result<Settings, String> {
     let mut s = Settings::default();
-    let mut unknown = Map::new();
-    for (key, v) in top {
-        let known = matches!(
-            key.as_str(),
-            "theme" | "toast_owned" | "toast_stale" | "stale_after_s"
-        );
-        if known && v.is_null() {
-            continue;
-        }
+    for (key, v) in config::table(text)? {
         match key.as_str() {
             "theme" => {
                 s.theme = v.as_str().and_then(Theme::from_name).ok_or_else(|| {
@@ -148,7 +134,8 @@ pub fn parse(text: &str) -> Result<(Settings, Map<String, Value>), String> {
             "toast_stale" => s.toast_stale = boolean(&key, &v)?,
             "stale_after_s" => {
                 s.stale_after_s = v
-                    .as_u64()
+                    .as_integer()
+                    .and_then(|n| u64::try_from(n).ok())
                     .filter(|n| (STALE_MIN_S..=STALE_MAX_S).contains(n))
                     .ok_or_else(|| {
                         format!(
@@ -156,12 +143,10 @@ pub fn parse(text: &str) -> Result<(Settings, Map<String, Value>), String> {
                         )
                     })?;
             }
-            _ => {
-                unknown.insert(key, v);
-            }
+            _ => {}
         }
     }
-    Ok((s, unknown))
+    Ok(s)
 }
 
 fn boolean(key: &str, v: &Value) -> Result<bool, String> {
@@ -169,19 +154,71 @@ fn boolean(key: &str, v: &Value) -> Result<bool, String> {
         .ok_or_else(|| format!("\"{key}\" must be true or false"))
 }
 
-/// The file's text for `settings`, with the `unknown` fields kept.
-pub fn render(settings: &Settings, unknown: &Map<String, Value>) -> String {
-    let mut top = unknown.clone();
-    top.insert("theme".to_owned(), settings.theme.name().into());
-    top.insert("toast_owned".to_owned(), settings.toast_owned.into());
-    top.insert("toast_stale".to_owned(), settings.toast_stale.into());
-    top.insert("stale_after_s".to_owned(), settings.stale_after_s.into());
-    let mut text = serde_json::to_string_pretty(&Value::Object(top)).expect("a JSON object");
-    text.push('\n');
-    text
+/// The file's text for `settings`: `old`, the text there now, with only
+/// the values that differ from it changed, and the fields it leaves out
+/// added. Comments, order, unknown fields and Windows line ends stay.
+pub fn render(settings: &Settings, old: &str) -> Result<String, String> {
+    let old = old.strip_prefix('\u{FEFF}').unwrap_or(old);
+    let was = parse(old)?;
+    let mut doc: DocumentMut = old
+        .parse()
+        .map_err(|e: toml_edit::TomlError| format!("not valid TOML ({})", one_line(e.message())))?;
+    // In a file with only comments, they stay at the top.
+    let head = if doc.is_empty() {
+        let head = doc.trailing().as_str().unwrap_or_default().to_owned();
+        doc.set_trailing("");
+        head
+    } else {
+        String::new()
+    };
+    let mut set = |key: &str, same: bool, value: toml_edit::Value| {
+        match doc.get_mut(key).and_then(|item| item.as_value_mut()) {
+            Some(_) if same => {}
+            // The space and the comment around the old value stay.
+            Some(v) => {
+                let decor = v.decor().clone();
+                *v = value;
+                *v.decor_mut() = decor;
+            }
+            None => {
+                doc.insert(key, toml_edit::Item::Value(value));
+            }
+        }
+    };
+    set(
+        "theme",
+        was.theme == settings.theme,
+        settings.theme.name().into(),
+    );
+    set(
+        "toast_owned",
+        was.toast_owned == settings.toast_owned,
+        settings.toast_owned.into(),
+    );
+    set(
+        "toast_stale",
+        was.toast_stale == settings.toast_stale,
+        settings.toast_stale.into(),
+    );
+    set(
+        "stale_after_s",
+        was.stale_after_s == settings.stale_after_s,
+        // At most `STALE_MAX_S`, so it fits.
+        (settings.stale_after_s as i64).into(),
+    );
+    let mut text = head;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&doc.to_string());
+    // `toml_edit` writes `\n` only.
+    if old.contains("\r\n") {
+        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    Ok(text)
 }
 
-/// The settings as read from `settings.json`.
+/// The settings as read from `tray.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stored {
     /// The settings in use: the file's, or the defaults if it is missing or
@@ -192,8 +229,6 @@ pub struct Stored {
     /// Whether `settings` came from the file, read or saved, rather than
     /// being the defaults.
     from_file: bool,
-    /// The fields this version does not know, kept for `save`.
-    unknown: Map<String, Value>,
     /// The file's bytes as read; `None` if it was missing. `save` writes
     /// only over the same bytes.
     read: Option<Vec<u8>>,
@@ -215,13 +250,12 @@ impl Stored {
     }
 
     /// The defaults, with no file read. `error`, if any, says why: for
-    /// example, the app folder cannot be used.
+    /// example, the settings folder cannot be used.
     pub fn defaults(error: Option<String>) -> Stored {
         Stored {
             settings: Settings::default(),
             error,
             from_file: false,
-            unknown: Map::new(),
             read: None,
         }
     }
@@ -245,18 +279,16 @@ impl Stored {
             .map_err(|_| "not UTF-8 text".to_owned())
             .and_then(parse);
         match parsed {
-            Ok((settings, unknown)) => Stored {
+            Ok(settings) => Stored {
                 settings,
                 error: None,
                 from_file: true,
-                unknown,
                 read: Some(bytes),
             },
             Err(e) => Stored {
                 settings: Settings::default(),
                 error: Some(format!("{}: {e}", shown_path(path))),
                 from_file: false,
-                unknown: Map::new(),
                 read: Some(bytes),
             },
         }
@@ -284,13 +316,12 @@ impl Stored {
                 shown_path(path)
             ));
         }
-        let text = render(&settings, &self.unknown);
-        let written = match path.parent() {
-            Some(dir) => fs::create_dir_all(dir),
-            None => Ok(()),
-        }
-        .and_then(|()| cq::fsutil::write_durable(path, text.as_bytes()));
-        written.map_err(|e| format!("Not saved: {}", io_error(path, &e)))?;
+        // Read without an error, so it is UTF-8.
+        let old = self.read.as_deref().unwrap_or_default();
+        let text = render(&settings, &String::from_utf8_lossy(old))
+            .map_err(|e| format!("Not saved: {}: {e}", shown_path(path)))?;
+        appdir::write(path, text.as_bytes())
+            .map_err(|e| format!("Not saved: {}", io_error(path, &e)))?;
         self.settings = settings;
         self.from_file = true;
         self.read = Some(text.into_bytes());
@@ -379,7 +410,7 @@ pub fn logon_switch(
     read: Result<Option<&RunValue>, &str>,
     exe: Option<&Path>,
     accepted: bool,
-    tray_dir: bool,
+    config_dir: bool,
     cq_root: bool,
 ) -> Switch {
     let mut notes = Vec::new();
@@ -407,7 +438,7 @@ pub fn logon_switch(
                 ));
                 (true, true)
             }
-            Logon::Off => match cannot_turn_on(accepted, tray_dir) {
+            Logon::Off => match cannot_turn_on(accepted, config_dir) {
                 Some(why) => {
                     notes.push((Role::Dim, why.to_owned()));
                     (false, false)
@@ -426,11 +457,12 @@ pub fn logon_switch(
 }
 
 /// Why **Start at Windows logon** cannot be turned on now, if it cannot.
-/// `accepted`: the config is accepted and no change waits. `tray_dir`:
-/// `CQ_TRAY_DIR` is set, so at logon the app would use another folder.
-pub fn cannot_turn_on(accepted: bool, tray_dir: bool) -> Option<&'static str> {
-    if tray_dir {
-        Some("CQ_TRAY_DIR is set: at logon the app would use another app folder.")
+/// `accepted`: the config is accepted and no change waits. `config_dir`:
+/// `CQ_CONFIG_DIR` is set, perhaps only for this start, so at logon the app might use
+/// another folder.
+pub fn cannot_turn_on(accepted: bool, config_dir: bool) -> Option<&'static str> {
+    if config_dir {
+        Some("CQ_CONFIG_DIR is set: at logon the app might use another settings folder.")
     } else if !accepted {
         Some("Accept a watchers config first: nothing changed may start at logon.")
     } else {
@@ -441,12 +473,11 @@ pub fn cannot_turn_on(accepted: bool, tray_dir: bool) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::path::PathBuf;
 
     fn file() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("settings.json");
+        let path = t.path().join("tray.toml");
         (t, path)
     }
 
@@ -470,12 +501,8 @@ mod tests {
     #[test]
     fn a_file_is_read() {
         let (_t, path) = file();
-        let text = json!({
-            "theme": "neon",
-            "toast_owned": false,
-            "toast_stale": true,
-            "stale_after_s": 300
-        });
+        let text =
+            "theme = \"neon\"\ntoast_owned = false\ntoast_stale = true\nstale_after_s = 300\n";
         // With a byte order mark, as Windows PowerShell 5.1 writes.
         fs::write(&path, format!("\u{FEFF}{text}")).unwrap();
         let s = Stored::load(&path);
@@ -492,70 +519,59 @@ mod tests {
     }
 
     #[test]
-    fn left_out_and_null_fields_take_the_defaults() {
-        let (s, unknown) = parse(r#"{"theme": null, "toast_stale": false}"#).unwrap();
+    fn left_out_fields_take_the_defaults() {
         assert_eq!(
-            s,
+            parse("toast_stale = false\n").unwrap(),
             Settings {
                 toast_stale: false,
                 ..Settings::default()
             }
         );
-        assert!(unknown.is_empty());
-        assert_eq!(parse("{}").unwrap().0, Settings::default());
+        assert_eq!(parse("").unwrap(), Settings::default());
     }
 
     #[test]
     fn each_bad_value_is_an_error_that_names_the_field() {
         for (text, want) in [
-            ("[]", "the settings must be a JSON object"),
-            ("{", "not valid JSON"),
+            ("theme = 'neon'\n{", "not valid TOML (line 2: "),
+            ("theme = 'neon'\ntheme = 'neon'", "not valid TOML (line 2: "),
             (
-                r#"{"theme": "dark"}"#,
+                "theme = 'dark'",
                 "\"theme\" must be one of classic, amber, neon",
             ),
-            (r#"{"theme": 1}"#, "\"theme\" must be one of"),
+            ("theme = 1", "\"theme\" must be one of"),
+            ("[theme]", "\"theme\" must be one of"),
             (
-                r#"{"toast_owned": "yes"}"#,
+                "toast_owned = 'yes'",
                 "\"toast_owned\" must be true or false",
             ),
+            ("toast_stale = 1", "\"toast_stale\" must be true or false"),
             (
-                r#"{"toast_stale": 1}"#,
-                "\"toast_stale\" must be true or false",
-            ),
-            (
-                r#"{"stale_after_s": 89}"#,
+                "stale_after_s = 89",
                 "\"stale_after_s\" must be a whole number from 90 to 86400",
             ),
-            (r#"{"stale_after_s": 86401}"#, "\"stale_after_s\" must be"),
-            (r#"{"stale_after_s": 120.5}"#, "\"stale_after_s\" must be"),
-            (r#"{"stale_after_s": -1}"#, "\"stale_after_s\" must be"),
+            ("stale_after_s = 86401", "\"stale_after_s\" must be"),
+            ("stale_after_s = 120.5", "\"stale_after_s\" must be"),
+            ("stale_after_s = -1", "\"stale_after_s\" must be"),
         ] {
             let e = parse(text).unwrap_err();
             assert!(e.starts_with(want), "{text}: {e}");
         }
-        assert_eq!(
-            parse(r#"{"stale_after_s": 90}"#).unwrap().0.stale_after_s,
-            90
-        );
-        assert_eq!(
-            parse(r#"{"stale_after_s": 86400}"#)
-                .unwrap()
-                .0
-                .stale_after_s,
-            86400
-        );
+        for n in [90, 86400] {
+            let s = parse(&format!("stale_after_s = {n}")).unwrap();
+            assert_eq!(s.stale_after_s, n);
+        }
     }
 
     #[test]
     fn a_bad_file_keeps_the_defaults_shows_an_error_and_is_never_written_over() {
         let (_t, path) = file();
-        let bad = r#"{"theme": "amber", "stale_after_s": 5}"#;
+        let bad = "theme = \"amber\"\nstale_after_s = 5\n";
         fs::write(&path, bad).unwrap();
         let mut s = Stored::load(&path);
         assert_eq!(s.settings, Settings::default());
         let e = s.error.clone().unwrap();
-        assert!(e.contains("settings.json: \"stale_after_s\""), "{e}");
+        assert!(e.contains("tray.toml: \"stale_after_s\""), "{e}");
         let want = Settings {
             theme: Theme::Neon,
             ..Settings::default()
@@ -587,8 +603,8 @@ mod tests {
     #[test]
     fn save_writes_the_file_and_reads_back_the_same() {
         let t = tempfile::tempdir().unwrap();
-        // The app folder may not exist yet.
-        let path = t.path().join("app").join("settings.json");
+        // The settings folder may not exist yet.
+        let path = t.path().join("app").join("tray.toml");
         let mut s = Stored::load(&path);
         let want = Settings {
             theme: Theme::Amber,
@@ -601,10 +617,9 @@ mod tests {
         let back = Stored::load(&path);
         assert_eq!(back.settings, want);
         assert_eq!(back.error, None);
-        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            v,
-            json!({"theme": "amber", "toast_owned": false, "toast_stale": false, "stale_after_s": 600})
+            fs::read_to_string(&path).unwrap(),
+            "theme = \"amber\"\ntoast_owned = false\ntoast_stale = false\nstale_after_s = 600\n"
         );
         // A second save from the same `Stored` works: it wrote the file.
         s.save(&path, Settings::default()).unwrap();
@@ -612,36 +627,72 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_are_kept_and_change_nothing() {
+    fn save_keeps_comments_order_and_unknown_fields() {
         let (_t, path) = file();
-        let text = json!({
-            "theme": "neon",
-            "waiting_after_m": 30,
-            "future": {"a": [1, 2]}
-        });
-        fs::write(&path, text.to_string()).unwrap();
+        let text = "# My settings.\n\nstale_after_s = 1_20 # two minutes\n# No toasts at night.\n\
+                    toast_stale   =   true   # inbox\nwaiting_after_m = 30\ntheme = 'neon'\n\n\
+                    [future] # later\na = [1, 2]\n# The end.\n";
+        let want = "# My settings.\n\nstale_after_s = 1_20 # two minutes\n# No toasts at night.\n\
+                    toast_stale   =   false   # inbox\nwaiting_after_m = 30\ntheme = 'neon'\n\
+                    toast_owned = true\n\n[future] # later\na = [1, 2]\n# The end.\n";
+        // Also with Windows line ends, which stay.
+        for (text, want) in [
+            (text.to_owned(), want.to_owned()),
+            (text.replace('\n', "\r\n"), want.replace('\n', "\r\n")),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let mut s = Stored::load(&path);
+            assert_eq!(s.error, None);
+            assert_eq!(s.settings.stale_after_s, 120);
+            let new = Settings {
+                toast_stale: false,
+                ..s.settings
+            };
+            s.save(&path, new).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), want);
+            assert_eq!(Stored::load(&path).settings, new);
+        }
+    }
+
+    #[test]
+    fn save_into_a_file_with_only_comments_keeps_them_at_the_top() {
+        let (_t, path) = file();
+        for (text, head) in [
+            ("# My settings.\n\n", "# My settings.\n\n"),
+            // No line end after the last one, and a byte order mark.
+            ("\u{FEFF}# theme = \"neon\"", "# theme = \"neon\"\n"),
+        ] {
+            fs::write(&path, text).unwrap();
+            let mut s = Stored::load(&path);
+            s.save(&path, Settings::default()).unwrap();
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                format!(
+                    "{head}theme = \"classic\"\ntoast_owned = true\ntoast_stale = true\nstale_after_s = 90\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn save_adds_fields_after_a_last_line_without_a_line_end() {
+        let (_t, path) = file();
+        fs::write(&path, "theme = \"neon\" # mine").unwrap();
         let mut s = Stored::load(&path);
-        assert_eq!(s.error, None);
-        assert_eq!(s.settings.theme, Theme::Neon);
-        let want = Settings {
-            toast_stale: false,
-            ..s.settings
-        };
-        s.save(&path, want).unwrap();
-        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v["waiting_after_m"], json!(30));
-        assert_eq!(v["future"], json!({"a": [1, 2]}));
-        assert_eq!(v["toast_stale"], json!(false));
-        assert_eq!(v["theme"], json!("neon"));
+        s.save(&path, Settings::default()).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "theme = \"classic\" # mine\ntoast_owned = true\ntoast_stale = true\nstale_after_s = 90\n"
+        );
     }
 
     #[test]
     fn a_file_changed_since_it_was_read_is_not_written_over() {
         let (_t, path) = file();
-        fs::write(&path, r#"{"theme": "amber"}"#).unwrap();
+        fs::write(&path, "theme = \"amber\"\n").unwrap();
         let mut s = Stored::load(&path);
         // The owner edits it while the app runs.
-        let edited = r#"{"theme": "neon", "toast_owned": false}"#;
+        let edited = "theme = \"neon\"\ntoast_owned = false\n";
         fs::write(&path, edited).unwrap();
         let e = s.save(&path, Settings::default()).unwrap_err();
         assert!(e.contains("changed since the app read it"), "{e}");
@@ -654,7 +705,7 @@ mod tests {
         // Made while the app ran with no file: also not written over.
         let (_t, path) = file();
         let mut s = Stored::load(&path);
-        fs::write(&path, r#"{"theme": "amber"}"#).unwrap();
+        fs::write(&path, "theme = \"amber\"\n").unwrap();
         assert!(s.save(&path, Settings::default()).is_err());
         assert_eq!(s.settings.theme, Theme::Amber);
         // Deleted while the app ran: read again as the defaults.
@@ -755,26 +806,26 @@ mod tests {
         let ours = sz(&run_command(&exe).unwrap());
         let other = sz("\"D:/old/cq-tray.exe\"");
         let exe = Some(exe.as_path());
-        let sw = |read, accepted, tray_dir| logon_switch(read, exe, accepted, tray_dir, false);
-        // Off: on only with an accepted config and no CQ_TRAY_DIR.
+        let sw = |read, accepted, config_dir| logon_switch(read, exe, accepted, config_dir, false);
+        // Off: on only with an accepted config and no CQ_CONFIG_DIR.
         let off = sw(Ok(None), true, false);
         assert_eq!((off.on, off.enabled), (false, true));
         assert!(off.notes.is_empty());
-        for (accepted, tray_dir) in [(false, false), (true, true), (false, true)] {
-            let s = sw(Ok(None), accepted, tray_dir);
+        for (accepted, config_dir) in [(false, false), (true, true), (false, true)] {
+            let s = sw(Ok(None), accepted, config_dir);
             assert_eq!((s.on, s.enabled), (false, false));
             assert_eq!(s.notes.len(), 1);
             assert_eq!(s.notes[0].0, Role::Dim);
         }
         // On, ours or another copy's: always enabled, so it can go off.
-        for (accepted, tray_dir) in [(true, false), (false, true)] {
-            let s = sw(Ok(Some(&ours)), accepted, tray_dir);
+        for (accepted, config_dir) in [(true, false), (false, true)] {
+            let s = sw(Ok(Some(&ours)), accepted, config_dir);
             assert_eq!((s.on, s.enabled), (true, true));
             assert_eq!(
                 s.notes,
                 [(Role::Dim, format!("At logon, Windows runs {}.", ours.text))]
             );
-            let s = sw(Ok(Some(&other)), accepted, tray_dir);
+            let s = sw(Ok(Some(&other)), accepted, config_dir);
             assert_eq!((s.on, s.enabled), (true, true));
             assert_eq!(s.notes[0].0, Role::Warn);
             assert!(s.notes[0].1.contains("not this copy"), "{:?}", s.notes);
@@ -799,27 +850,15 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_null_field_is_kept() {
-        let (_t, path) = file();
-        fs::write(&path, r#"{"theme": null, "later": null}"#).unwrap();
-        let mut s = Stored::load(&path);
-        assert_eq!(s.error, None);
-        s.save(&path, Settings::default()).unwrap();
-        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(v.get("later"), Some(&Value::Null));
-        assert_eq!(v["theme"], json!("classic"));
-    }
-
-    #[test]
     fn a_bad_edit_while_the_app_runs_keeps_the_last_good_settings() {
         let (_t, path) = file();
-        let good = r#"{"theme": "neon", "toast_stale": false}"#;
+        let good = "theme = \"neon\"\ntoast_stale = false\n";
         fs::write(&path, good).unwrap();
         let mut s = Stored::load(&path);
         let want = s.settings;
         assert!(!want.toast_stale);
         // A bad hand edit: the last good settings stay, with the error.
-        fs::write(&path, r#"{"toast_stale": "no"}"#).unwrap();
+        fs::write(&path, "toast_stale = \"no\"\n").unwrap();
         s.reload(&path);
         assert_eq!(s.settings, want);
         assert!(s.error.as_deref().unwrap().contains("toast_stale"));
@@ -830,17 +869,17 @@ mod tests {
         fs::write(&path, good).unwrap();
         s.reload(&path);
         assert_eq!((s.settings, s.error.clone()), (want, None));
-        fs::write(&path, "{").unwrap();
+        fs::write(&path, "{\n").unwrap();
         assert!(s.save(&path, Settings::default()).is_err());
         assert_eq!(s.settings, want);
         assert!(s.error.is_some());
         // Fixed: read again, and in use.
-        fs::write(&path, r#"{"theme": "amber"}"#).unwrap();
+        fs::write(&path, "theme = \"amber\"\n").unwrap();
         s.reload(&path);
         assert_eq!(s.error, None);
         assert_eq!(s.settings.theme, Theme::Amber);
         // Never good (at start): the defaults.
-        fs::write(&path, "{").unwrap();
+        fs::write(&path, "{\n").unwrap();
         let mut s = Stored::load(&path);
         assert_eq!(s.settings, Settings::default());
         assert_eq!(s.in_use(), "the defaults are in use");
@@ -850,11 +889,19 @@ mod tests {
     }
 
     #[test]
-    fn start_at_logon_needs_an_accepted_config_and_the_real_app_folder() {
+    fn start_at_logon_needs_an_accepted_config_and_the_default_folder() {
         assert_eq!(cannot_turn_on(true, false), None);
         assert!(cannot_turn_on(false, false).unwrap().contains("Accept"));
-        assert!(cannot_turn_on(true, true).unwrap().contains("CQ_TRAY_DIR"));
-        assert!(cannot_turn_on(false, true).unwrap().contains("CQ_TRAY_DIR"));
+        assert!(
+            cannot_turn_on(true, true)
+                .unwrap()
+                .contains("CQ_CONFIG_DIR")
+        );
+        assert!(
+            cannot_turn_on(false, true)
+                .unwrap()
+                .contains("CQ_CONFIG_DIR")
+        );
     }
 
     #[test]

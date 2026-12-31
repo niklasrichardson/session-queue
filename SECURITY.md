@@ -26,12 +26,12 @@ On macOS, Antigravity's Seatbelt sandbox runs as the same OS user (same UID), so
 
 ## cq-tray
 
-[cq-tray](docs/TRAY.md) starts programs. Its config, `watchers.json`, names the `cq`, `codex` and `agy` executables that it runs, also at every logon if **Start at Windows logon** is on. Anyone who can write that file can run code as you.
+[cq-tray](docs/TRAY.md) starts programs. Its config, `watchers.toml`, names the `cq`, `codex` and `agy` executables that it runs, also at every logon if **Start at Windows logon** is on. Anyone who can write that file can run code as you.
 
-- The config lives in `%APPDATA%\cq-tray`, not in the queue root, because the queue root is not a boundary. The app refuses an app folder inside the queue root.
+- The config lives in cq's settings folder, `.cq` in your home folder (or `CQ_CONFIG_DIR`), not in the queue root, because the queue root is not a boundary. The app refuses a settings folder inside the queue root. On macOS and Linux, a settings folder that cq creates has mode 0700.
 - Paths must be absolute and on a local drive. The app always passes `--codex-bin` or `--agy-bin`, so `cq` never looks one up on `PATH`. Nothing runs through a shell, and the app never takes a prompt, path or ID from a queue message.
-- **The change check is a guard rail, not a boundary.** The app starts watchers only from the copy that you last accepted, `accepted.json`, and shows a changed path before you accept it. Any process of your user can write both files, so the check catches mistakes and careless agents, not a determined local process. Keep agent workspaces and sandbox write grants away from the app folder.
+- **The change check is a guard rail, not a boundary.** The app starts watchers only from the copy that you last accepted, `accepted.toml` in `.cq/state/tray`, and shows a changed path before you accept it. Any process of your user can write both files, so the check catches mistakes and careless agents, not a determined local process. Keep agent workspaces and sandbox write grants away from the settings folder.
 - **Import** reads `watchers.json` from the queue root, so it trusts none of its paths: a relative or `PATH` path is left empty for you to fill in, and the result waits for **Accept**.
-- The app writes only in its app folder and in two places under `HKEY_CURRENT_USER`: the Run value `cq-tray` and the toast key `Software\Classes\AppUserModelId\cq.Tray`. It needs no admin rights. [How to remove them](docs/TRAY.md#remove-what-cq-tray-writes).
+- The app writes only in its settings folder and in two places under `HKEY_CURRENT_USER`: the Run value `cq-tray` and the toast key `Software\Classes\AppUserModelId\cq.Tray`. It needs no admin rights. [How to remove them](docs/TRAY.md#remove-what-cq-tray-writes).
 
-A process of your own user that edits the app folder is not a vulnerability in cq-tray.
+A process of your own user that edits the settings folder is not a vulnerability in cq-tray.

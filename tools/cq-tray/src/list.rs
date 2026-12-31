@@ -260,7 +260,7 @@ impl Empty {
 }
 
 /// The state of the list area for the last scan, `no_config` when the
-/// app folder has no `watchers.json` and no accepted copy, and `shown`,
+/// settings folder has no `watchers.toml` and no accepted copy, and `shown`,
 /// the number of rows the filter shows. `None` shows the table. A scan
 /// that found only unreadable records shows no state: the window already
 /// says how many records could not be read.

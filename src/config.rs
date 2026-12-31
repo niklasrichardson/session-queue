@@ -163,10 +163,11 @@ fn parse(text: &str, root: &Path) -> (Config, Vec<String>) {
 }
 
 /// The error's message, with the line it points at.
-fn located(text: &str, e: &toml::de::Error) -> String {
+pub fn located(text: &str, e: &toml::de::Error) -> String {
     match e.span() {
         Some(span) => {
-            let line = text[..span.start.min(text.len())].lines().count().max(1);
+            let before = &text.as_bytes()[..span.start.min(text.len())];
+            let line = 1 + before.iter().filter(|b| **b == b'\n').count();
             format!("line {line}: {}", e.message())
         }
         None => e.message().to_owned(),
@@ -309,6 +310,9 @@ mod tests {
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("line 2"), "{problems:?}");
         assert!(problems[0].ends_with("the file is ignored"), "{problems:?}");
+        // An error at the start of a line names that line.
+        let (_, problems) = parse("tz_label = 'UK'\ntz_label = 'EU'\n", root());
+        assert!(problems[0].contains("line 2"), "{problems:?}");
     }
 
     #[test]

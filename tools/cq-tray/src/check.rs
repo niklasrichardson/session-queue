@@ -1,8 +1,8 @@
 //! The config change check.
 //!
 //! The app keeps a copy of the config that the owner last accepted,
-//! `accepted.json`, beside `watchers.json`. Its SHA-256 is the hash of
-//! that copy's bytes. If `watchers.json` differs from it, the app starts
+//! `accepted.toml`, in the state folder. Its SHA-256 is the hash of
+//! that copy's bytes. If `watchers.toml` differs from it, the app starts
 //! nothing from the change: the owner sees which entries were added,
 //! removed or changed, with executable paths and working folders in full,
 //! and picks **Accept** or **Revert**. With no accepted copy, the first
@@ -10,8 +10,8 @@
 //! once.
 //!
 //! The hash is as writable as the config, so this catches mistakes and
-//! careless agents, not a determined process. Writes go only to the app
-//! folder, each through a temporary file and a rename.
+//! careless agents, not a determined process. Writes go only to
+//! the settings folder, each through a temporary file and a rename.
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,25 +21,25 @@ use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
-use crate::appdir::AppDir;
+use crate::appdir::{self, AppDir};
 use crate::config::{self, Config, Watcher, one_line, shown_path};
 
 /// What the check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Check {
-    /// No `watchers.json` and no accepted copy.
+    /// No `watchers.toml` and no accepted copy.
     NoConfig,
-    /// `watchers.json` is the accepted copy, and passes the config check.
+    /// `watchers.toml` is the accepted copy, and passes the config check.
     Accepted(Config),
-    /// `watchers.json` differs from the accepted copy, there is no copy
-    /// yet, or `watchers.json` is gone. Nothing from it starts.
+    /// `watchers.toml` differs from the accepted copy, there is no copy
+    /// yet, or `watchers.toml` is gone. Nothing from it starts.
     Changed(Change),
 }
 
 /// A change that waits for **Accept** or **Revert**.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
-    /// The SHA-256 of `watchers.json` as compared, or `None` if the file
+    /// The SHA-256 of `watchers.toml` as compared, or `None` if the file
     /// is gone. **Accept** goes ahead only if the file still has it.
     pub hash: Option<String>,
     /// No accepted copy yet: the first run with this config.
@@ -47,13 +47,13 @@ pub struct Change {
     /// The accepted copy, parsed, if there is one and it still passes the
     /// config check. The app keeps running it while the change waits.
     pub accepted: Option<Config>,
-    /// `watchers.json`, parsed, if it is there and passes the config
+    /// `watchers.toml`, parsed, if it is there and passes the config
     /// check. `policy::may_start` compares it with the accepted copy: an
     /// entry that it changes or removes waits for **Accept**. If it is
     /// `None` (gone, or a half-saved edit), the accepted entries still
     /// start, since nothing unreviewed runs.
     pub current: Option<Config>,
-    /// Why `watchers.json` cannot be accepted: the config check's line.
+    /// Why `watchers.toml` cannot be accepted: the config check's line.
     pub error: Option<String>,
     /// What changed, one line each, in the order to show.
     pub lines: Vec<Line>,
@@ -87,7 +87,7 @@ pub enum LineKind {
     Note,
 }
 
-/// The size and modification time of `watchers.json` and the accepted
+/// The size and modification time of `watchers.toml` and the accepted
 /// copy: a cheap test of whether a check could find something new. `None`
 /// for a file that cannot be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,10 +113,10 @@ pub fn hash(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Compare `watchers.json` with the accepted copy in `dir`. An error is an
+/// Compare `watchers.toml` with the accepted copy in `dir`. An error is an
 /// accepted copy that cannot be read, or an accepted config that no longer
 /// passes the config check (for example, a `bin` that was removed): one
-/// line that starts with the file's path. A `watchers.json` that cannot be
+/// line that starts with the file's path. A `watchers.toml` that cannot be
 /// read is a change that cannot be accepted, like a half-saved edit: it
 /// blocks no accepted entry.
 pub fn check(dir: &AppDir) -> Result<Check, String> {
@@ -141,7 +141,7 @@ pub fn check(dir: &AppDir) -> Result<Check, String> {
 }
 
 /// The check on given bytes: `accepted` is the accepted copy and `current`
-/// is `watchers.json`, each `None` if the file is missing. `dir` gives the
+/// is `watchers.toml`, each `None` if the file is missing. `dir` gives the
 /// default working folder and the path for error lines.
 pub fn compare(
     dir: &AppDir,
@@ -183,8 +183,8 @@ pub fn compare(
     }
 }
 
-/// **Accept**: make `watchers.json` the accepted copy, if it still has the
-/// hash in `shown` and passes the config check. If `watchers.json` is gone,
+/// **Accept**: make `watchers.toml` the accepted copy, if it still has the
+/// hash in `shown` and passes the config check. If `watchers.toml` is gone,
 /// the accepted copy goes too. Nothing is written on an error. Returns the
 /// config now accepted, parsed from the bytes written, or `None` after a
 /// deletion.
@@ -195,7 +195,7 @@ pub fn accept(dir: &AppDir, shown: &Change) -> Result<Option<Config>, String> {
     let current = read(&dir.watchers())?;
     if current.as_deref().map(hash) != shown.hash {
         return Err(
-            "watchers.json changed again after it was shown; nothing was accepted. Review the new change."
+            "watchers.toml changed again after it was shown; nothing was accepted. Review the new change."
                 .to_owned(),
         );
     }
@@ -215,11 +215,11 @@ pub fn accept(dir: &AppDir, shown: &Change) -> Result<Option<Config>, String> {
     }
 }
 
-/// **Revert**: write the accepted copy back to `watchers.json`. First the
+/// **Revert**: write the accepted copy back to `watchers.toml`. First the
 /// current file, if it differs, is saved as
-/// `watchers.rejected-YYYYMMDDTHHMMSSZ.json` (UTC), so a hand edit is never
+/// `watchers.rejected-YYYYMMDDTHHMMSSZ.toml` (UTC), so a hand edit is never
 /// lost; each revert keeps its own file. If the save fails,
-/// `watchers.json` is left as it is. Returns the rejected file's path if it
+/// `watchers.toml` is left as it is. Returns the rejected file's path if it
 /// saved one.
 pub fn revert(dir: &AppDir) -> Result<Option<PathBuf>, String> {
     let accepted = read(&dir.accepted())?
@@ -381,10 +381,9 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// Write through a temporary file in the same folder and a rename, so a
-/// reader sees the old file or the new one, never part of one.
+/// See `appdir::write`.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    cq::fsutil::write_durable(path, bytes).map_err(|e| io_error(path, &e))
+    appdir::write(path, bytes).map_err(|e| io_error(path, &e))
 }
 
 fn io_error(path: &Path, e: &io::Error) -> String {
@@ -398,7 +397,7 @@ mod tests {
     use tempfile::TempDir;
 
     /// A temporary folder with stand-ins for `cq`, two `codex` and one
-    /// `agy`, a project folder, and the app folder. Nothing is ever run.
+    /// `agy`, a project folder, and the settings folder. Nothing is ever run.
     struct Fixture {
         _dir: TempDir,
         cq: PathBuf,
@@ -427,7 +426,7 @@ mod tests {
             let app = dir.path().join("app");
             fs::create_dir(&project).unwrap();
             fs::create_dir(&app).unwrap();
-            let app = AppDir::resolve(Some(app.into_os_string()), None, None).unwrap();
+            let app = AppDir::at(app);
             Self {
                 _dir: dir,
                 cq,
@@ -442,7 +441,7 @@ mod tests {
         /// A valid config: one `codex` and one `agy` watcher.
         fn config(&self) -> Value {
             json!({
-                "version": 2,
+                "version": 1,
                 "cq": self.cq,
                 "watchers": [
                     { "name": "worker-a-codex", "mode": "codex", "id": "THREAD_ID",
@@ -454,7 +453,7 @@ mod tests {
         }
 
         fn write(&self, v: &Value) {
-            fs::write(self.app.watchers(), v.to_string()).unwrap();
+            fs::write(self.app.watchers(), config::toml_text(v)).unwrap();
         }
 
         /// Write `v` and accept it, as the owner would.
@@ -474,15 +473,23 @@ mod tests {
         }
     }
 
-    /// The rejected files in the app folder, by name.
-    fn rejected_files(f: &Fixture) -> Vec<String> {
-        let mut names: Vec<_> = fs::read_dir(f.app.config_dir())
-            .unwrap()
+    /// The names of the files and folders in `dir`; none if it is missing.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|n| n.starts_with("watchers.rejected-"))
             .collect();
         names.sort();
         names
+    }
+
+    /// The rejected files in the state folder, by name.
+    fn rejected_files(f: &Fixture) -> Vec<String> {
+        names_in(f.app.state_dir())
+            .into_iter()
+            .filter(|n| n.starts_with("watchers.rejected-"))
+            .collect()
     }
 
     fn texts(c: &Change, kind: LineKind) -> Vec<String> {
@@ -627,7 +634,7 @@ mod tests {
         f.accepted(&f.config());
         fs::write(
             f.app.watchers(),
-            serde_json::to_string_pretty(&f.config()).unwrap(),
+            format!("# A comment.\n{}", config::toml_text(&f.config())),
         )
         .unwrap();
         let c = f.change();
@@ -677,7 +684,7 @@ mod tests {
         let f = Fixture::new();
         f.write(&f.config());
         let mut shown = f.change();
-        shown.error = Some("watchers.json: \"bin\" ...".to_owned());
+        shown.error = Some("watchers.toml: \"bin\" ...".to_owned());
         assert!(accept(&f.app, &shown).is_err());
         assert!(!f.app.accepted().exists());
     }
@@ -697,19 +704,15 @@ mod tests {
         assert_eq!(fs::read(&saved).unwrap(), edited);
         assert!(matches!(check(&f.app).unwrap(), Check::Accepted(_)));
         let name = saved.file_name().unwrap().to_str().unwrap();
-        // watchers.rejected-YYYYMMDDTHHMMSSZ.json
+        // watchers.rejected-YYYYMMDDTHHMMSSZ.toml
         let stamp = name
             .strip_prefix("watchers.rejected-")
-            .and_then(|s| s.strip_suffix(".json"))
+            .and_then(|s| s.strip_suffix(".toml"))
             .unwrap();
         assert!(cq::timefmt::parse_id_stamp(stamp).is_some(), "{name}");
-        // No temporary files are left in the app folder.
-        let mut names: Vec<_> = fs::read_dir(f.app.config_dir())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["accepted.json", "watchers.json", name]);
+        // No temporary files are left.
+        assert_eq!(names_in(f.app.config_dir()), ["state", "watchers.toml"]);
+        assert_eq!(names_in(f.app.state_dir()), ["accepted.toml", name]);
     }
 
     #[test]
@@ -775,7 +778,7 @@ mod tests {
         f.accepted(&f.config());
         fs::remove_file(&f.codex).unwrap();
         let e = check(&f.app).unwrap_err();
-        assert!(e.contains("watchers.json") && e.contains("\"bin\""), "{e}");
+        assert!(e.contains("watchers.toml") && e.contains("\"bin\""), "{e}");
     }
 
     #[test]
@@ -803,7 +806,7 @@ mod tests {
     fn an_unreadable_accepted_copy_is_an_error() {
         let f = Fixture::new();
         f.write(&f.config());
-        fs::create_dir(f.app.accepted()).unwrap();
+        fs::create_dir_all(f.app.accepted()).unwrap();
         assert!(check(&f.app).is_err());
     }
 
@@ -830,7 +833,7 @@ mod tests {
     fn non_utf8_bytes_cannot_be_accepted() {
         let f = Fixture::new();
         f.accepted(&f.config());
-        fs::write(f.app.watchers(), b"{\"version\": 2, \xff}").unwrap();
+        fs::write(f.app.watchers(), b"version = 1 # \xff\n").unwrap();
         let c = f.change();
         assert!(c.error.as_deref().unwrap().contains("not UTF-8"), "{c:?}");
         assert!(accept(&f.app, &c).is_err());

@@ -11,7 +11,7 @@
 //! - **Output:** stdout and stderr are always read, each on its own
 //!   thread, so a watcher never blocks on a full pipe. Lines that start
 //!   with `cq` are kept: the last 50 per watcher in memory, and all in
-//!   `cq-tray.log` in the log folder (rotated at 1 MB to
+//!   `cq-tray.log` in the state folder (rotated at 1 MB to
 //!   `cq-tray.log.old`). Other lines are dropped.
 //! - **Stop:** a helper process, `cq-tray --send-break PID`, sends Ctrl+Break
 //!   to the watcher (`cq::platform::send_break`). The app runs one helper
@@ -37,7 +37,7 @@ use crate::config::Watcher;
 
 /// How many `cq` lines the app keeps per watcher.
 pub const KEEP: usize = 50;
-/// The log's file name in the log folder.
+/// The log's file name in the state folder.
 pub const LOG_NAME: &str = "cq-tray.log";
 /// The log's size limit; at it, the log moves to `cq-tray.log.old`.
 pub const LOG_MAX: u64 = 1_000_000;
@@ -59,6 +59,8 @@ pub fn command(cq: &Path, watcher: &Watcher, root: &Root, takeover: bool) -> Com
 }
 
 /// The environment and working folder of a watcher's command.
+/// `CQ_CONFIG_DIR` is inherited, if it is set: `cq` does not read it, and a
+/// program that does then finds the same settings folder as the app.
 fn environment<'a>(command: &'a mut Command, root: &Root, cwd: &Path) -> &'a mut Command {
     cq::members::remove_session_vars(command)
         .env_remove(SOCKET_VAR)
@@ -72,7 +74,7 @@ pub fn keep(line: &str) -> bool {
     line.starts_with("cq")
 }
 
-/// The name of the single-instance mutex for the app folder `dir`:
+/// The name of the single-instance mutex for the settings folder `dir`:
 /// `cq-tray-` and a hash of the folder, so a test instance on its own
 /// folder never clashes with the live app. The folder is made absolute by
 /// name only (on Windows, `..` and `/` are resolved too; links are not),
@@ -126,7 +128,7 @@ pub struct Log {
 }
 
 impl Log {
-    /// The log in the log folder `dir`, rotated at `LOG_MAX`.
+    /// The log in the state folder `dir`, rotated at `LOG_MAX`.
     pub fn new(dir: &Path) -> Log {
         Log::with_max(dir, LOG_MAX)
     }
@@ -162,7 +164,7 @@ impl Log {
         }
         if self.file.is_none() {
             if let Some(dir) = self.path.parent() {
-                fs::create_dir_all(dir)?;
+                cq::settings_dir::create(dir)?;
             }
             let file = OpenOptions::new()
                 .create(true)

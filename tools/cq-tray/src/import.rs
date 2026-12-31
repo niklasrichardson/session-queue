@@ -1,21 +1,22 @@
 //! **Import**: turn `start-watchers.ps1`'s `watchers.json` in the queue
-//! root into cq-tray's own `watchers.json` version 2, once.
+//! root into cq-tray's own `watchers.toml`, once.
 //!
 //! The script's file is in the queue root, which every session can write,
 //! so the import trusts none of its paths: a `cq` or `bin` that is missing,
 //! relative or a bare name on `PATH` stays empty for the owner to fill in.
 //! `enabled` becomes `autostart`. Broker entries come in phase 2, so they
-//! are skipped with a note, as are fields that version 2 does not know.
-//! An `agy` entry gets an empty `cwd`, which version 2 requires. Field
-//! names are matched without case, as PowerShell does. The file may be
-//! UTF-8 (with or without a byte order mark) or UTF-16 with one, as
+//! are skipped with a note, as are fields that `watchers.toml` does not
+//! know. An `agy` entry gets an empty `cwd`, which `watchers.toml` requires.
+//! A `name`, `mode`, `id` or `prompt` that is not a string is left empty
+//! too. Field names are matched without case, as PowerShell does. The file
+//! may be UTF-8 (with or without a byte order mark) or UTF-16 with one, as
 //! Windows PowerShell 5.1's `Out-File` writes; it may be 1 MB at most.
 //!
 //! The result is only written; it starts nothing. It goes through the
 //! change check like any edit, so nothing runs until the owner accepts it,
-//! and it fails the config check until the empty paths are filled in. An
-//! existing `watchers.json` is replaced only when the owner confirms, and
-//! then kept as `watchers.before-import-YYYYMMDDTHHMMSSZ.json`.
+//! and it fails the config check until the empty fields are filled in. An
+//! existing `watchers.toml` is replaced only when the owner confirms, and
+//! then kept as `watchers.before-import-YYYYMMDDTHHMMSSZ.toml`.
 
 use std::collections::HashMap;
 use std::fs;
@@ -23,14 +24,16 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
-use crate::appdir::AppDir;
+use crate::appdir::{self, AppDir};
 use crate::config::{VERSION, one_line, shown_path};
 
 /// The script's fields of a broker watcher.
 const BROKER_FIELDS: &[&str] = &["allow_from", "exchange", "sandbox_sid"];
 
-/// Fields copied as they are: the config check then checks them.
+/// Fields copied as they are, if they are strings: the config check then
+/// checks them.
 const COPIED: &[&str] = &["name", "mode", "id", "prompt"];
 
 /// The script's other fields of a watcher entry.
@@ -51,10 +54,10 @@ pub fn source(root: &Path) -> PathBuf {
     root.join("watchers.json")
 }
 
-/// The script's config, turned into version 2.
+/// The script's config, turned into cq-tray's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Imported {
-    /// The text of cq-tray's `watchers.json`.
+    /// The text of `watchers.toml`.
     pub text: String,
     /// How many watchers it holds.
     pub watchers: usize,
@@ -68,19 +71,19 @@ pub struct Imported {
 /// What `import` did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// It wrote `watchers.json`, and kept the file it replaced here.
+    /// It wrote `watchers.toml`, and kept the file it replaced here.
     Written {
         imported: Imported,
         kept: Option<PathBuf>,
     },
-    /// `watchers.json` is there and `replace` was false: nothing was
+    /// `watchers.toml` is there and `replace` was false: nothing was
     /// written. Ask the owner, then import again with `replace`.
     Exists,
 }
 
-/// Read the script's config at `source` and write it as `watchers.json`
+/// Read the script's config at `source` and write it as `watchers.toml`
 /// in `dir`. If that file is there, write only with `replace`, after its
-/// bytes are kept as `watchers.before-import-STAMP.json`; `stamp` is the
+/// bytes are kept as `watchers.before-import-STAMP.toml`; `stamp` is the
 /// UTC time, `YYYYMMDDTHHMMSSZ`. An error is one line.
 pub fn import(source: &Path, dir: &AppDir, replace: bool, stamp: &str) -> Result<Outcome, String> {
     let imported = read(source)?;
@@ -99,7 +102,6 @@ pub fn import(source: &Path, dir: &AppDir, replace: bool, stamp: &str) -> Result
         }
         None => None,
     };
-    fs::create_dir_all(dir.config_dir()).map_err(|e| io_error(dir.config_dir(), &e))?;
     write(&dest, imported.text.as_bytes())?;
     Ok(Outcome::Written { imported, kept })
 }
@@ -155,7 +157,7 @@ fn decode(bytes: &[u8]) -> Result<String, String> {
     }
 }
 
-/// Turn the script's config text into version 2. See the module notes.
+/// Turn the script's config text into cq-tray's. See the module notes.
 pub fn convert(text: &str) -> Result<Imported, String> {
     // A leading byte order mark, as Windows PowerShell 5.1 writes.
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
@@ -174,10 +176,7 @@ pub fn convert(text: &str) -> Result<Imported, String> {
     };
     let top = folded(&top, TOP_FIELDS, "the config")?;
     if top.contains_key("version") {
-        return Err(
-            "this is not start-watchers.ps1's config: it has a \"version\"; copy it instead"
-                .to_owned(),
-        );
+        return Err("this is not start-watchers.ps1's config: it has a \"version\"".to_owned());
     }
     let mut notes = Vec::new();
     let mut to_fill = Vec::new();
@@ -199,8 +198,8 @@ pub fn convert(text: &str) -> Result<Imported, String> {
         }
     }
     Ok(Imported {
-        text: render(&cq, &watchers),
         watchers: watchers.len(),
+        text: render(&cq, watchers),
         to_fill,
         notes,
     })
@@ -212,7 +211,7 @@ fn watcher(
     entry: &Value,
     to_fill: &mut Vec<String>,
     notes: &mut Vec<String>,
-) -> Result<Option<Vec<(&'static str, Value)>>, String> {
+) -> Result<Option<Table>, String> {
     let Value::Object(obj) = entry else {
         return Err(format!(
             "watcher #{n}: each entry in \"watchers\" must be an object"
@@ -257,22 +256,27 @@ fn watcher(
             ));
         }
     }
-    let mut fields: Vec<(&'static str, Value)> = Vec::new();
+    let mut fields = Table::new();
     for &key in COPIED {
         match obj.get(key) {
             None | Some(Value::Null) => {}
-            Some(v) => fields.push((key, v.clone())),
+            Some(Value::String(s)) => fields[key] = toml_edit::value(s),
+            Some(_) => {
+                notes.push(format!("{label}: {key}: left empty; it is not a string"));
+                to_fill.push(format!("{label}: {key}"));
+                fields[key] = toml_edit::value("");
+            }
         }
     }
     let bin = path(obj, "bin", &format!("{label}: bin"), to_fill, notes);
-    fields.push(("bin", Value::String(bin)));
+    fields["bin"] = toml_edit::value(bin);
     if obj.get("mode").and_then(Value::as_str) == Some("agy") {
-        // Version 2 requires the conversation's project folder; the script
-        // has no such field.
+        // An `agy` watcher needs the conversation's project folder; the
+        // script has no such field.
         to_fill.push(format!("{label}: cwd"));
-        fields.push(("cwd", Value::String(String::new())));
+        fields["cwd"] = toml_edit::value("");
     }
-    fields.push(("autostart", Value::Bool(autostart)));
+    fields["autostart"] = toml_edit::value(autostart);
     Ok(Some(fields))
 }
 
@@ -366,29 +370,18 @@ pub(crate) fn quoted(s: &str) -> String {
     }
 }
 
-/// The version 2 text, with the fields in a fixed order, so the owner
-/// finds `cq` first and each entry's name first.
-fn render(cq: &str, watchers: &[Vec<(&'static str, Value)>]) -> String {
-    let json = |v: &Value| serde_json::to_string(v).unwrap_or_default();
-    let mut out = format!(
-        "{{\n  \"version\": {VERSION},\n  \"cq\": {},\n  \"watchers\": [",
-        json(&Value::String(cq.to_owned()))
-    );
-    for (i, fields) in watchers.iter().enumerate() {
-        out.push_str(if i == 0 { "\n    {\n" } else { ",\n    {\n" });
-        let lines: Vec<String> = fields
-            .iter()
-            .map(|(k, v)| format!("      \"{k}\": {}", json(v)))
-            .collect();
-        out.push_str(&lines.join(",\n"));
-        out.push_str("\n    }");
-    }
-    out.push_str(if watchers.is_empty() {
-        "]\n}\n"
+/// The text of `watchers.toml`, with the fields in a fixed order, so the
+/// owner finds `cq` first and each entry's name first.
+fn render(cq: &str, watchers: Vec<Table>) -> String {
+    let mut doc = DocumentMut::new();
+    doc["version"] = toml_edit::value(VERSION);
+    doc["cq"] = toml_edit::value(cq);
+    doc["watchers"] = if watchers.is_empty() {
+        toml_edit::value(toml_edit::Array::new())
     } else {
-        "\n  ]\n}\n"
-    });
-    out
+        Item::ArrayOfTables(ArrayOfTables::from_iter(watchers))
+    };
+    doc.to_string()
 }
 
 /// A kept file's path for `stamp` that does not exist yet: with `-2`, `-3`
@@ -403,9 +396,9 @@ fn free_before_import(dir: &AppDir, stamp: &str) -> PathBuf {
     path
 }
 
-/// Write through a temporary file in the same folder and a rename.
+/// See `appdir::write`.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    cq::fsutil::write_durable(path, bytes).map_err(|e| io_error(path, &e))
+    appdir::write(path, bytes).map_err(|e| io_error(path, &e))
 }
 
 fn io_error(path: &Path, e: &io::Error) -> String {
@@ -420,7 +413,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    /// A temporary folder with a stand-in queue root and app folder, and
+    /// A temporary folder with a stand-in queue root and settings folder, and
     /// stand-ins for `cq`, `codex` and `agy`. Nothing is ever run.
     struct Fixture {
         _dir: TempDir,
@@ -470,8 +463,13 @@ mod tests {
         }
 
         fn written(&self) -> Value {
-            serde_json::from_str(&fs::read_to_string(self.app.watchers()).unwrap()).unwrap()
+            json_of(&fs::read_to_string(self.app.watchers()).unwrap())
         }
+    }
+
+    /// TOML text as JSON, to compare with `json!`.
+    fn json_of(text: &str) -> Value {
+        serde_json::to_value(config::table(text).unwrap()).unwrap()
     }
 
     fn s(p: &Path) -> &str {
@@ -480,7 +478,7 @@ mod tests {
 
     fn converted(v: Value) -> (Value, Imported) {
         let imported = convert(&v.to_string()).unwrap();
-        (serde_json::from_str(&imported.text).unwrap(), imported)
+        (json_of(&imported.text), imported)
     }
 
     #[test]
@@ -497,7 +495,7 @@ mod tests {
         assert_eq!(
             v,
             json!({
-                "version": 2,
+                "version": 1,
                 "cq": s(&f.cq),
                 "watchers": [
                     { "name": "a", "mode": "codex", "id": "T1", "prompt": "Check the queue.",
@@ -512,9 +510,13 @@ mod tests {
         assert!(imported.notes.is_empty(), "{:?}", imported.notes);
         // The name comes first in each entry, and `cq` before the list.
         let text = &imported.text;
-        assert!(text.find("\"cq\"").unwrap() < text.find("\"watchers\"").unwrap());
-        assert!(text.find("\"name\"").unwrap() < text.find("\"mode\"").unwrap());
-        assert!(text.ends_with("}\n"));
+        assert!(text.starts_with("version = 1\ncq = "), "{text}");
+        assert_eq!(
+            text.matches("\n\n[[watchers]]\nname = ").count(),
+            2,
+            "{text}"
+        );
+        assert!(text.ends_with("cwd = \"\"\nautostart = false\n"), "{text}");
     }
 
     #[test]
@@ -699,7 +701,7 @@ mod tests {
     }
 
     #[test]
-    fn import_writes_watchers_json_which_waits_for_accept() {
+    fn import_writes_watchers_toml_which_waits_for_accept() {
         let f = Fixture::new();
         f.put(&json!({
             "cq": s(&f.cq),
@@ -738,14 +740,14 @@ mod tests {
         let mut v = f.written();
         v["cq"] = json!(s(&f.cq));
         v["watchers"][0]["cwd"] = json!(s(&f.project));
-        fs::write(f.app.watchers(), v.to_string()).unwrap();
+        fs::write(f.app.watchers(), config::toml_text(&v)).unwrap();
         config::load(&f.app.watchers(), f.app.config_dir())
             .unwrap()
             .unwrap();
     }
 
     #[test]
-    fn an_existing_watchers_json_is_replaced_only_with_replace_and_kept() {
+    fn an_existing_watchers_toml_is_replaced_only_with_replace_and_kept() {
         let f = Fixture::new();
         f.put(&json!({ "cq": s(&f.cq), "watchers": [] }));
         fs::create_dir_all(f.app.config_dir()).unwrap();
@@ -787,11 +789,11 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
-        assert_eq!(names, ["watchers.json"]);
+        assert_eq!(names, ["watchers.toml"]);
     }
 
     #[test]
-    fn an_unreadable_watchers_json_is_an_error_not_replaced() {
+    fn an_unreadable_watchers_toml_is_an_error_not_replaced() {
         let f = Fixture::new();
         f.put(&json!({ "cq": s(&f.cq), "watchers": [] }));
         // A folder in its place.
@@ -801,9 +803,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_list_renders_as_valid_json() {
+    fn an_empty_list_renders_as_valid_toml() {
         let (v, imported) = converted(json!({ "watchers": [] }));
-        assert_eq!(v, json!({ "version": 2, "cq": "", "watchers": [] }));
+        assert_eq!(v, json!({ "version": 1, "cq": "", "watchers": [] }));
         assert_eq!(imported.to_fill, ["cq"]);
     }
 
@@ -882,7 +884,7 @@ mod tests {
             }
             fs::write(f.source(), &bytes).unwrap();
             let imported = read(&f.source()).unwrap();
-            let v: Value = serde_json::from_str(&imported.text).unwrap();
+            let v = json_of(&imported.text);
             assert_eq!(v["watchers"][0]["id"], json!("T£"));
         }
         // UTF-16 without a byte order mark: NULs in the first bytes.
@@ -906,6 +908,52 @@ mod tests {
             err.ends_with("not UTF-8 text; save the file as UTF-8"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_field_that_is_not_a_string_is_left_empty() {
+        let f = Fixture::new();
+        let (v, imported) = converted(json!({
+            "cq": s(&f.cq),
+            "watchers": [
+                { "name": "a", "mode": "codex", "id": 42, "prompt": ["x"], "bin": s(&f.codex) },
+                { "name": null, "mode": "codex", "id": "T", "bin": s(&f.codex) },
+            ]
+        }));
+        assert_eq!(v["watchers"][0]["id"], json!(""));
+        assert_eq!(v["watchers"][0]["prompt"], json!(""));
+        // `null` counts as left out.
+        assert!(v["watchers"][1].get("name").is_none());
+        assert_eq!(imported.to_fill, ["watcher 'a': id", "watcher 'a': prompt"]);
+        assert_eq!(
+            imported.notes,
+            [
+                "watcher 'a': id: left empty; it is not a string",
+                "watcher 'a': prompt: left empty; it is not a string",
+            ]
+        );
+        let e = config::parse(&imported.text, f.app.config_dir()).unwrap_err();
+        assert!(e.starts_with("watcher 'a': \"id\" must be"), "{e}");
+    }
+
+    #[test]
+    fn text_values_come_back_the_same() {
+        let f = Fixture::new();
+        for prompt in [
+            "It's \"quoted\" \\ and # not a comment",
+            "two\nlines\r\nand a tab\t",
+            "\u{1}\u{7f} £ …",
+            "'''\"\"\"",
+        ] {
+            let (v, imported) = converted(json!({
+                "cq": s(&f.cq),
+                "watchers": [{ "name": "a", "mode": "codex", "id": "T", "bin": s(&f.codex),
+                               "prompt": prompt }]
+            }));
+            assert_eq!(v["watchers"][0]["prompt"], json!(prompt));
+            let c = config::parse(&imported.text, f.app.config_dir()).unwrap();
+            assert_eq!(c.watchers[0].prompt.as_deref(), Some(prompt));
+        }
     }
 
     #[test]

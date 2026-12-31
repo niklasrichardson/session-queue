@@ -2,6 +2,8 @@
 
 Status: plan for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 16 Dec 2026, revised after the plan review. Built on `feat/tray-app` (draft PR #145) before that PR is merged. Design: [`tray-app.md`](tray-app.md). Window layout: [`tray-app-wireframes.html`](tray-app-wireframes.html). This plan does not change an owner decision in the design.
 
+> **Changed 31 Dec 2026** ([#159](https://github.com/niklasrichardson/session-queue/issues/159)): the app's files are now in `.cq` in the home folder, as TOML: `watchers.toml` (`version = 1`), `tray.toml` (was `settings.json`), and `state/tray/` for `accepted.toml`, the kept copies and the log. `CQ_CONFIG_DIR` replaces `CQ_TRAY_DIR`. Where this page names `%APPDATA%\cq-tray`, `watchers.json` version 2, `accepted.json`, `settings.json` or `CQ_TRAY_DIR`, read the new names. Current behaviour: [cq-tray](../TRAY.md).
+
 ## 1. Goal and scope
 
 Goal: the owner starts cq-tray once (or at logon), and it keeps the Codex and Antigravity CLI watchers running, shows every watcher's state in a window that looks finished, and notifies when one fails or goes stale.
@@ -224,14 +226,14 @@ Each slice is one commit and one review. "Unit tests" means tests on a temporary
 
 ## 4. Live checks for the owner
 
-On Windows 11, with `CQ_TRAY_DIR` and a test queue root unless it says otherwise.
+On Windows 11, with `CQ_CONFIG_DIR` and a test queue root unless it says otherwise.
 
 1. Window, list, detail, tray menu and icon colour look finished, in each theme.
 2. Accept a config; Start, Stop, Restart now and Take over on one test Codex watcher; Stop writes a `watch-exits.log` line.
 3. Quit stops the owned watchers; ending cq-tray in Task Manager leaves no watcher running, and an `agy` turn in progress runs on.
-4. A changed `bin` path starts nothing until Accept; Revert keeps a `watchers.rejected-*.json` file.
+4. A changed `bin` path starts nothing until Accept; Revert keeps a `state/tray/watchers.rejected-*.toml` file.
 5. Toasts show "cq" as the sender; a click opens the right row; no stale toasts right after start.
-6. Start at logon (real app folder): after sign-out and sign-in, the app starts the auto-start watchers.
+6. Start at logon (the real settings folder, `~/.cq`): after sign-out and sign-in, the app starts the auto-start watchers.
 7. Finally, on the live root: the status list matches `cq status`.
 
 ## 5. Questions for the owner

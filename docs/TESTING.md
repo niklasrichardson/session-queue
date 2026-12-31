@@ -15,6 +15,26 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Tray app settings folder on Windows, 31 December 2026
+
+Issue [#159](https://github.com/niklasrichardson/session-queue/issues/159) (for [#63](https://github.com/niklasrichardson/session-queue/issues/63), not released). cq-tray keeps its files in one settings folder, `.cq` in the home folder, as TOML: `watchers.toml`, `tray.toml` and `state/tray/`. `CQ_CONFIG_DIR` replaces `CQ_TRAY_DIR`. The older tray app entries below name the old files and the old variable.
+
+Checked on Windows 11 with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (935 passed, 0 failed, 2 ignored). All tests use temporary folders: no test opens the window or uses the real `.cq`.
+
+- `src/settings_dir.rs` unit tests (9): `CQ_CONFIG_DIR` set, empty, unset and relative; no home folder; a folder in the queue root is refused, also through a link, `..` or another letter case; the folder and its parents are created, and a folder that exists is kept. The checks for mode 0700 are in the same test, but run only on Unix.
+- `src/config.rs`: a TOML error at the start of a line now names that line, not the line before. This also corrects `cq`'s own `config.toml` warnings.
+- `tools/cq-tray/src/appdir.rs` (4): the file names; a state folder that links into the queue root is refused.
+- `tools/cq-tray/src/config.rs` (40): the rules of the JSON draft, now on TOML; a hand-written file with comments, with LF and CRLF line ends; the line number of a syntax error and of a field written twice; `version` or `cq` below a `[[watchers]]` line; a byte order mark.
+- `tools/cq-tray/src/settings.rs` (18): a change keeps comments, order, spacing, unknown fields and CRLF line ends.
+- `check.rs` (23) and `import.rs` (25): the tests of the change check and of **Import**, on the new files. **Import** still reads the script's JSON file, and writes `watchers.toml`.
+
+Not run live:
+
+- The app itself with the new files: a hand-written `watchers.toml`, **Review**, **Accept**, **Revert**, **Import**, and a changed setting that keeps the comments in `tray.toml`.
+- The default folder `.cq`, and **Start at Windows logon** with it. Nothing has created that folder yet.
+- That a file written to `.cq` from the Claude app, Codex or Antigravity is the same file that a normal terminal sees.
+- macOS and Linux: this change has not run there yet, so mode 0700 is not tested.
+
 ## Unix watcher launcher script on macOS, 30 December 2026
 
 Phase 4 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): added `examples/start-watchers.sh` (reading v1 `watchers.json` with built-in `/usr/bin/osascript -l JavaScript` on macOS and `python3` on Linux, no auto-restart, refusing `sandbox_sid` off Windows) and updated `skills/cq-start` and `skills/cq-stop` for macOS.

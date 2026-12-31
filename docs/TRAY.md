@@ -12,50 +12,59 @@ What it does and does not do:
 - It has no `PAUSE`, sleep or wake buttons. It writes no queue file.
 - [`start-watchers.ps1`](WATCHERS.md) keeps working. cq-tray has its own config; **Import** can copy the script's config once.
 
-## App folder
+## Settings folder
 
-| Folder | Holds |
+The app keeps everything in one folder: `.cq` in your home folder (`C:/Users/<you>/.cq`). It is cq's folder for settings, so other cq programs may use it later too.
+
+| File | Holds |
 | --- | --- |
-| `%APPDATA%\cq-tray` | `watchers.json`, `accepted.json`, `settings.json`, `watchers.rejected-*.json`, `watchers.before-import-*.json` |
-| `%LOCALAPPDATA%\cq-tray` | `cq-tray.log` and `cq-tray.log.old` |
+| `.cq/watchers.toml` | The config that you edit. See [Config](#config). |
+| `.cq/tray.toml` | The app's own settings. You can edit it. See [Settings](#settings). |
+| `.cq/state/tray/` | What the app writes for itself. Do not edit it. |
 
-- `watchers.json`: the config that you edit. See [Config](#config).
-- `accepted.json`: the copy of the config that you last accepted. Watchers start only from it. See [Change check](#change-check).
-- `settings.json`: the app's own settings. See [Settings](#settings).
-- `watchers.rejected-YYYYMMDDTHHMMSSZ.json`: a config that **Revert** replaced, one per revert.
-- `watchers.before-import-YYYYMMDDTHHMMSSZ.json`: a config that **Import** replaced.
+In the state folder, `.cq/state/tray/`:
+
+- `accepted.toml`: the copy of the config that you last accepted. Watchers start only from it. See [Change check](#change-check).
+- `watchers.rejected-YYYYMMDDTHHMMSSZ.toml`: a config that **Revert** replaced, one per revert.
+- `watchers.before-import-YYYYMMDDTHHMMSSZ.toml`: a config that **Import** replaced.
 - `cq-tray.log`: lines from the watchers that start with `cq`, as `TIME NAME PID TEXT`, and what the app did: starts, exits, Quit, **Accept**, **Take over**, failed starts, toasts, changed settings and the end of the Windows session. At 1 MB it moves to `cq-tray.log.old`. It never holds message text.
 
-Each JSON file is written to a temporary file in the same folder, then renamed, so no reader sees half a file. `cq-tray.log` is appended to.
+Each TOML file is written to a temporary file in the same folder, then renamed, so no reader sees half a file. `cq-tray.log` is appended to.
 
-**`CQ_TRAY_DIR`.** Set it to an absolute path to use one folder for all these files. Use it for tests and live checks, so the real app folder stays untouched. An empty value counts as unset. The app folder must be outside the queue root: the app refuses to start watchers from a folder inside it.
+**`CQ_CONFIG_DIR`.** Set it to an absolute path to use another folder in place of `.cq`. Use it for tests and live checks, so your real settings stay untouched. An empty value counts as unset. The settings folder must be outside the queue root: the app refuses to start watchers from a folder inside it. The queue's own [`config.toml`](SETUP.md#configtoml) stays in the queue root, and `cq` itself does not read `CQ_CONFIG_DIR`.
 
-One app runs per app folder. A second start shows the first app's window and exits. A test app with its own `CQ_TRAY_DIR` does not clash with the real one. If this guard cannot be set up, the app runs anyway and says so in the window and the log.
+One app runs per settings folder. A second start shows the first app's window and exits. A test app with its own `CQ_CONFIG_DIR` does not clash with the real one. If this guard cannot be set up, the app runs anyway and says so in the window and the log.
 
 ## Config
 
-`watchers.json` version 2 lists the watchers that the app owns.
+`watchers.toml` lists the watchers that the app owns. It is a [TOML](https://toml.io) file: `#` starts a comment, and each watcher is one `[[watchers]]` table.
 
-```json
-{
-  "version": 2,
-  "cq": "C:/Users/me/.cargo/bin/cq.exe",
-  "watchers": [
-    { "name": "worker-a-codex", "mode": "codex", "id": "THREAD_ID",
-      "bin": "C:/Users/me/AppData/Local/Programs/codex/codex.exe",
-      "codex_resume": true, "autostart": true, "restart": "on-failure" },
-    { "name": "worker-b-agy", "mode": "agy", "id": "CONVERSATION_ID",
-      "bin": "C:/Users/me/AppData/Local/Programs/agy/agy.exe",
-      "cwd": "D:/Code/project-b", "autostart": true, "restart": "on-failure" }
-  ]
-}
+```toml
+version = 1
+cq = "C:/Users/me/.cargo/bin/cq.exe"
+
+[[watchers]]
+name = "worker-a-codex"
+mode = "codex"
+id = "THREAD_ID"
+bin = "C:/Users/me/AppData/Local/Programs/codex/codex.exe"
+codex_resume = true
+autostart = true
+restart = "on-failure"
+
+[[watchers]]
+name = "worker-b-agy"
+mode = "agy"
+id = "CONVERSATION_ID"
+bin = "C:/Users/me/AppData/Local/Programs/agy/agy.exe"
+cwd = "D:/Code/project-b"
 ```
 
 | Field | Rule |
 | --- | --- |
-| `version` | Required. Must be `2`. |
+| `version` | Required. Must be `1`. |
 | `cq` | Required. Absolute path to an existing file. |
-| `watchers` | Required. A list; it may be empty. |
+| `watchers` | Required. One `[[watchers]]` table for each watcher, or `watchers = []` for none. |
 | `name` | Required. A valid cq name; no name twice. |
 | `mode` | Required. `codex` or `agy`. |
 | `id` | Required. The Codex thread or the Antigravity conversation, on one line, with no space at either end. Must not start with `-`. |
@@ -64,10 +73,14 @@ One app runs per app folder. A second start shows the first app's window and exi
 | `codex_resume` | Optional. `true` (`codex` only) or `false` (default). |
 | `autostart` | Optional. `true` (default) or `false`. Start the watcher when the app starts. |
 | `restart` | Optional. `never`, `on-failure` (default) or `always`. See [Restart policy](#restart-policy). |
-| `cwd` | Required for `agy` (the conversation's project folder); optional for `codex` (default: the app folder). Absolute path to an existing folder. The watcher runs in it, and so do its `agy` turns. |
+| `cwd` | Required for `agy` (the conversation's project folder); optional for `codex` (default: the settings folder). Absolute path to an existing folder. The watcher runs in it, and so do its `agy` turns. |
 
 - `cq`, `bin` and `cwd` must be on a local drive letter (`C:/...`). Network shares and device paths are refused.
-- An optional field set to `null` counts as left out. `codex_resume: false` is accepted on an `agy` entry. A leading byte order mark is accepted.
+- Write `version` and `cq` above the first `[[watchers]]`. Below it, TOML reads them as fields of that watcher.
+- Write paths with `/`, or in single quotes (`'C:\Users\me\cq.exe'`). In double quotes, TOML reads `\` as an escape.
+- TOML has no `null`. To leave out an optional field, delete it or put `#` before it.
+- A field written twice is an error. `codex_resume = false` is accepted on an `agy` entry. A leading byte order mark is accepted.
+- An error names the watcher and the field. If the file is not valid TOML, the error names the line.
 - Any other field is an error. Broker fields (`broker`, `allow_from`, `exchange`, `sandbox_sid`), `dispatch` and `helpers` come in phase 2, and are refused with a line that says so. The script's `enabled` is `autostart` here.
 
 Each watcher runs as one of these, with each argument passed separately, never through a shell:
@@ -85,20 +98,20 @@ The app reads the config on a thread of its own, so a slow drive never blocks th
 
 The config names programs to run, so the app starts nothing from a config that you have not accepted.
 
-- `accepted.json` is a copy of the config that you last accepted. The app compares the SHA-256 of `watchers.json` with it.
+- `accepted.toml`, in the [state folder](#settings-folder), is a copy of the config that you last accepted, byte for byte. The app compares the SHA-256 of `watchers.toml` with it.
 - If they differ, the window shows a banner with **Review**. The first config is a change too: nothing starts until you accept it once.
-- **Review** lists each added, removed and changed watcher: every field of a new watcher (the prompt in full, on one line), each changed field, and the `cq`, `bin` and `cwd` paths in full. A change to spacing or order only still needs **Accept**. If the file changes again while the panel is open, the panel says so.
-- **Accept** copies `watchers.json` to `accepted.json`, but only if the file is still the one shown and it passes the config check. If `watchers.json` was deleted, **Accept** removes `accepted.json`.
-- **Revert** first saves the current `watchers.json` as `watchers.rejected-YYYYMMDDTHHMMSSZ.json` (UTC), then writes the accepted copy back. It needs an accepted copy.
-- If `watchers.json` fails the config check, the window shows a banner with its first line and **Review**.
+- **Review** lists each added, removed and changed watcher: every field of a new watcher (the prompt in full, on one line), each changed field, and the `cq`, `bin` and `cwd` paths in full. A change to comments, spacing or order only still needs **Accept**. If the file changes again while the panel is open, the panel says so.
+- **Accept** copies `watchers.toml` to `accepted.toml`, but only if the file is still the one shown and it passes the config check. If `watchers.toml` was deleted, **Accept** removes `accepted.toml`.
+- **Revert** first saves the current `watchers.toml` as `watchers.rejected-YYYYMMDDTHHMMSSZ.toml` (UTC) in the state folder, then writes the accepted copy back. It needs an accepted copy.
+- If `watchers.toml` fails the config check, the window shows a banner with its first line and **Review**.
 - If the accepted copy no longer passes the config check (for example, its `bin` was removed), the window shows the error.
 
 While a change waits:
 
 - Every start uses the accepted copy, never the file on disk. This includes a backoff restart.
 - A change that passes the config check blocks only the entries that it changes or removes, and every entry if it changes `cq`. The other entries go on.
-- A `watchers.json` that fails the config check, or cannot be read, blocks no accepted entry. A half-saved edit stops nothing.
-- An `accepted.json` that cannot be read, or fails the config check, blocks every start, but stops nothing.
+- A `watchers.toml` that fails the config check, or cannot be read, blocks no accepted entry. A half-saved edit stops nothing.
+- An `accepted.toml` that cannot be read, or fails the config check, blocks every start, but stops nothing.
 
 What **Accept** does to running watchers:
 
@@ -108,30 +121,31 @@ What **Accept** does to running watchers:
 - A changed entry that stopped on an error, gave up, or waits for a retry starts at once, with its failures forgotten.
 - An entry that you stopped, or that another watcher holds, stays stopped.
 
-If `accepted.json` itself changes (not through **Accept**), the app follows it: removed entries stop, and nothing new starts by itself.
+If `accepted.toml` itself changes (not through **Accept**), the app follows it: removed entries stop, and nothing new starts by itself.
 
 The hash is as writable as the config. This catches mistakes and careless agents, not a determined process. See [Security](../SECURITY.md#cq-tray).
 
 ## Import
 
-**Import** copies `start-watchers.ps1`'s `watchers.json` from the queue root into a new `watchers.json` version 2 in the app folder, once. It is in Settings and in the "No watchers config yet" state.
+**Import** copies `start-watchers.ps1`'s `watchers.json` from the queue root into a new `watchers.toml` in the settings folder, once. It is in Settings and in the "No watchers config yet" state.
 
 - It reads only `watchers.json` in the app's queue root, not the script's `-Config` or `CQ_WATCHERS`.
 - `enabled` becomes `autostart`. `name`, `mode`, `id` and `prompt` are copied as they are. `restart` and `codex_resume` are left out, so they take their defaults.
 - A `cq` or `bin` that is missing, relative, or a bare name on `PATH` is written as `""` for you to fill in. The queue root is not a trust boundary, so the import trusts none of its paths. An absolute path is kept as it is; the config check then reports it if it does not exist.
-- An `agy` entry gets `"cwd": ""` to fill in, because version 2 requires `cwd` for `agy`.
+- An `agy` entry gets `cwd = ""` to fill in, because `watchers.toml` requires `cwd` for `agy`.
+- A copied field that is not a string is written as `""` for you to fill in, with a note.
 - Broker entries are skipped with a note. Unknown fields are dropped with a note.
-- If `watchers.json` already exists, the app asks first (**Replace** or **Cancel**), and keeps the old file as `watchers.before-import-YYYYMMDDTHHMMSSZ.json`.
+- If `watchers.toml` already exists, the app asks first (**Replace** or **Cancel**), and keeps the old file as `watchers.before-import-YYYYMMDDTHHMMSSZ.toml` in the state folder.
 - The window lists the fields to fill in and the notes. Until the empty paths are filled in, the config check fails, so nothing can be accepted.
 - The result starts nothing. It goes through the change check like any edit.
-- The file may be UTF-8, with or without a byte order mark, or UTF-16 with a byte order mark (what Windows PowerShell 5.1's `Out-File` writes). It may be 1 MB at most. Field names are matched without case, as PowerShell does.
+- The script's file may be UTF-8, with or without a byte order mark, or UTF-16 with a byte order mark (what Windows PowerShell 5.1's `Out-File` writes). It may be 1 MB at most. Field names are matched without case, as PowerShell does.
 
 ## Window
 
 The close button hides the window. The app keeps running in the tray until **Quit**. A left click on the tray icon opens the window.
 
 - **Header:** "cq watchers", the queue root, the cq-tray version and the `cq` version (the `cq` library it is built with), **Settings**, and one line about the config.
-- **Banners,** top to bottom: Quit's progress; PAUSE, while the queue root has a `PAUSE` file; a config error; a config change that waits (**Review**); the import report; then the app's errors (the single-instance guard, the status reader, unreadable member records, the toast sender, a folder that does not open, the tray icon, a bad `settings.json`).
+- **Banners,** top to bottom: Quit's progress; PAUSE, while the queue root has a `PAUSE` file; a config error; a config change that waits (**Review**); the import report; then the app's errors (the single-instance guard, the status reader, unreadable member records, the toast sender, a folder that does not open, the tray icon, a bad `tray.toml`).
 - **Toolbar:** a filter (all, needs attention, owned, sessions) and **Start all auto-start**. "Needs attention" shows the rows whose state is red or yellow.
 - **Table:** Name, Kind, Owner, State, Heartbeat, Mode, Last exit, Actions. The app's rows come first, then the sessions', then the others', each by name. The order never follows the state, so a row does not move under the pointer. A click on a name opens the [detail panel](#detail-panel). The State cell shows its word in its colour, so the meaning never rests on colour alone; its hover shows the last `cq` line or start error.
 - **Legend:** each state's word in its colour.
@@ -280,27 +294,25 @@ The app shows a Windows notification (a toast) when a row enters one of these st
 
 ## Settings
 
-Open Settings from the window's header or the tray menu. Each change is saved to `settings.json` at once.
+Open Settings from the window's header or the tray menu. Each change is saved to `tray.toml` at once.
 
 - **Start at Windows logon:** writes the value `cq-tray` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, with this program's absolute path in double quotes. Unticking deletes the value.
-  - It can be turned on only while the config is accepted and no change waits, and only while `CQ_TRAY_DIR` is not set (at logon the app would use another app folder).
+  - It can be turned on only while the config is accepted and no change waits, and only while `CQ_CONFIG_DIR` is not set (at logon the app might use another settings folder).
   - It can always be turned off, also when the Run value cannot be read.
   - The switch shows the Run value as read back, not as asked for. If the value starts another program, or another copy of cq-tray, the panel says so: untick, then tick, to use this copy.
   - If `CQ_ROOT` is set, the panel notes that a start at logon uses it only if it is set for your Windows user.
 - **Theme:** `classic` (default), `amber` or `neon`, as in cq-top. See [Theme](#states-and-colours).
 - **Notifications:** a switch for the toasts of owned watchers, a switch for stale inbox watchers, and the stale time in seconds (90 to 86400, default 90). The stale time applies to every row that the app does not own.
 - **Send test notification.**
-- **Config file:** the path of `watchers.json` and its state, with **Review**, **Open folder** and **Import**.
+- **Config file:** the path of `watchers.toml` and its state, with **Review**, **Open folder** and **Import**.
 
-`settings.json`:
+`tray.toml`:
 
-```json
-{
-  "theme": "classic",
-  "toast_owned": true,
-  "toast_stale": true,
-  "stale_after_s": 90
-}
+```toml
+theme = "classic"
+toast_owned = true
+toast_stale = true
+stale_after_s = 90
 ```
 
 | Field | Rule |
@@ -310,15 +322,15 @@ Open Settings from the window's header or the tray menu. Each change is saved to
 | `toast_stale` | `true` (default) or `false`. Toasts for a stale inbox watcher. |
 | `stale_after_s` | A whole number from 90 to 86400. Default 90. |
 
-- `settings.json` names no program, so it needs no change check.
-- A missing file gives the defaults. A field set to `null` counts as left out. A leading byte order mark is accepted.
-- Fields that this version does not know are kept when the app writes the file.
+- `tray.toml` names no program, so it needs no change check.
+- A missing file gives the defaults, and so does a field that is left out. A leading byte order mark is accepted.
+- When the app writes the file, it keeps your comments, the order of the fields, and fields that this version does not know.
 - A file that cannot be read, or fails a check, is never written over. The window shows a banner, and the last good settings stay in use (the defaults, if the file was never good). Fix or delete the file, then open Settings again.
 - The app does not write over a file that changed since it read it. It reads the file again and asks you to make the change again.
 
 ## Remove what cq-tray writes
 
-cq-tray writes only in its app folder and in two places under `HKEY_CURRENT_USER`. It needs no admin rights.
+cq-tray writes only in its settings folder and in two places under `HKEY_CURRENT_USER`. It needs no admin rights.
 
 1. **Quit** cq-tray from the tray menu. It writes the toast key again at each start.
 2. In Settings, untick **Start at Windows logon**, or delete the Run value:
@@ -333,6 +345,6 @@ cq-tray writes only in its app folder and in two places under `HKEY_CURRENT_USER
    reg delete "HKCU\Software\Classes\AppUserModelId\cq.Tray" /f
    ```
 
-4. Delete the app folders, `%APPDATA%\cq-tray` and `%LOCALAPPDATA%\cq-tray`, or your `CQ_TRAY_DIR` folder. This deletes your config and its accepted copy.
+4. In `.cq` in your home folder, delete `watchers.toml`, `tray.toml` and the folder `state/tray`. This deletes your config and its accepted copy. Keep the rest of `.cq` if another cq program uses it. If you used `CQ_CONFIG_DIR`, do the same in that folder.
 
 `reg delete` exits with an error if the value or key is not there. Nothing in the queue root needs to be removed.

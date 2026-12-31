@@ -33,17 +33,17 @@ The app shows a tray icon. A left click opens the window; a right click opens th
 
 It reads the queue root from `CQ_ROOT`, or cq's default.
 
-## `CQ_TRAY_DIR`
+## `CQ_CONFIG_DIR`
 
-By default the app keeps its files in `%APPDATA%\cq-tray` (config and settings) and `%LOCALAPPDATA%\cq-tray` (log). Set `CQ_TRAY_DIR` to an absolute path to use one folder for all of them. Use it for tests and live checks, with a test queue root in `CQ_ROOT`, so the real app folder and queue stay untouched:
+By default the app keeps its files in `.cq` in your home folder: `watchers.toml`, `tray.toml`, and `state/tray/` for the accepted copy and the log. Set `CQ_CONFIG_DIR` to an absolute path to use another folder. Use it for tests and live checks, with a test queue root in `CQ_ROOT`, so the real settings folder and queue stay untouched:
 
 ```powershell
-$env:CQ_TRAY_DIR = "E:/tray-test/app"
+$env:CQ_CONFIG_DIR = "E:/tray-test/config"
 $env:CQ_ROOT = "E:/tray-test/root"
 cargo run -p cq-tray
 ```
 
-One app runs per app folder, so a test app with its own `CQ_TRAY_DIR` runs beside the real one. **Start at Windows logon** stays off while `CQ_TRAY_DIR` is set.
+One app runs per settings folder, so a test app with its own `CQ_CONFIG_DIR` runs beside the real one. **Start at Windows logon** stays off while `CQ_CONFIG_DIR` is set.
 
 ## Layout
 

@@ -2,6 +2,8 @@
 
 Status: draft for [issue #63](https://github.com/niklasrichardson/session-queue/issues/63), 11 Dec 2026, against cq 1.18.2. Phase 0 is built (see "Phase 0 spike result"). Phase 1 is built on `feat/tray-app` as cq-tray 0.1.0 (22 Dec 2026), not released; most of it is not yet checked live. How it works as built: [`TRAY.md`](../TRAY.md); the plan: [`tray-app-phase1.md`](tray-app-phase1.md). Phases 2 and 3 are not built. Wireframes: [`tray-app-wireframes.html`](tray-app-wireframes.html).
 
+> **Changed 31 Dec 2026** ([#159](https://github.com/niklasrichardson/session-queue/issues/159)): the app's files are now in `.cq` in the home folder, as TOML: `watchers.toml` (`version = 1`), `tray.toml` (was `settings.json`), and `state/tray/` for `accepted.toml`, the kept copies and the log. `CQ_CONFIG_DIR` replaces `CQ_TRAY_DIR`. Where this page names `%APPDATA%\cq-tray`, `watchers.json` version 2, `accepted.json`, `settings.json` or `CQ_TRAY_DIR`, read the new names. Current behaviour: [cq-tray](../TRAY.md).
+
 ## Problem
 
 Codex, Antigravity CLI and dispatch watchers run outside any chat, as loose terminal processes or from [`start-watchers.ps1`](../WATCHERS.md). They stop when the window closes, at sign-out and at every restart. Nothing restarts a watcher that exits.
@@ -155,7 +157,7 @@ Windows first, in Rust, as `tools/cq-tray` in the workspace.
 
 ## Owner decisions (11 Dec 2026, decision 2 changed 14 Dec 2026)
 
-1. **Config place.** A new file in `%APPDATA%\cq-tray`. The queue root is not a trust boundary, and the config names programs to run. `start-watchers.ps1` keeps its own `watchers.json`.
+1. **Config place** (changed 31 Dec 2026, #159: `watchers.toml` in `.cq` in the home folder). A new file in `%APPDATA%\cq-tray`. The queue root is not a trust boundary, and the config names programs to run. `start-watchers.ps1` keeps its own `watchers.json`.
 2. **No takeover at start** (changed 14 Dec 2026, replacing "at start, the app takes over only watchers that it started in its last run"). At start, the app takes over no watcher. It starts each configured watcher normally, without `--takeover`. If the name is already in use (cq exits 5), it shows the conflict, and the owner resolves it. Reason: a takeover by a remembered PID and by name could stop an independent watcher that took the name after the old one exited.
 3. **Quit.** When the app quits, it stops the watchers that it owns: the ones that it started in this run.
 4. **App-server.** Not in phase 1. Reconsider in phase 2 once the unloaded-Desktop-chat resume is verified.

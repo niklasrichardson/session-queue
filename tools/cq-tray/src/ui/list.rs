@@ -158,7 +158,7 @@ pub enum NoConfigAct {
 
 /// "No watchers config yet", with **Open config folder** and **Import**.
 /// `import_from` is the script's config, if there is a queue root and an
-/// app folder.
+/// settings folder.
 pub fn no_config(ui: &mut egui::Ui, import_from: Option<&Path>) -> Option<NoConfigAct> {
     let mut act = None;
     ui.horizontal_wrapped(|ui| {
@@ -168,7 +168,7 @@ pub fn no_config(ui: &mut egui::Ui, import_from: Option<&Path>) -> Option<NoConf
         }
         let hover = match import_from {
             Some(p) => format!(
-                "Read start-watchers.ps1's config, {}, once, and write it as this app's watchers.json. Nothing starts until you accept it.",
+                "Read start-watchers.ps1's config, {}, once, and write it as this app's watchers.toml. Nothing starts until you accept it.",
                 p.display()
             ),
             None => String::new(),
@@ -176,7 +176,7 @@ pub fn no_config(ui: &mut egui::Ui, import_from: Option<&Path>) -> Option<NoConf
         if ui
             .add_enabled(import_from.is_some(), egui::Button::new("Import"))
             .on_hover_text(hover)
-            .on_disabled_hover_text("Import needs the queue root and the app folder.")
+            .on_disabled_hover_text("Import needs the queue root and the settings folder.")
             .clicked()
         {
             act = Some(NoConfigAct::Import);

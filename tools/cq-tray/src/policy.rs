@@ -673,10 +673,10 @@ impl Policy {
 }
 
 /// Whether `entry` may start now, by the config. It must be an entry of
-/// the parsed accepted copy, exactly. If `watchers.json` differs and
+/// the parsed accepted copy, exactly. If `watchers.toml` differs and
 /// passes the config check, it must leave the entry and the `cq` path as
 /// they are: a changed or removed entry waits for **Accept**. If
-/// `watchers.json` is gone or fails the check (a half-saved edit), the
+/// `watchers.toml` is gone or fails the check (a half-saved edit), the
 /// accepted entries may still start, since nothing unreviewed runs. No
 /// process of it may run, nor the session be ending.
 ///
@@ -1903,7 +1903,7 @@ mod tests {
             first_run: accepted.is_none(),
             accepted,
             current,
-            error: error.then(|| "watchers.json: bad".to_owned()),
+            error: error.then(|| "watchers.toml: bad".to_owned()),
             lines: Vec::new(),
         })
     }
@@ -1938,7 +1938,7 @@ mod tests {
         // Changed: neither the old entry nor the new one starts.
         assert!(!may_start(&b, &check, &p));
         assert!(!may_start(&b2, &check, &p));
-        // Removed from watchers.json.
+        // Removed from watchers.toml.
         let check = changed(Some(accepted.clone()), Some(config(vec![b.clone()])), false);
         assert!(!may_start(&a, &check, &p));
         // A new `cq` path changes every entry.
@@ -1963,7 +1963,7 @@ mod tests {
         let mut edited = a.clone();
         edited.id = "OTHER".into();
         assert!(!may_start(&edited, &bad, &p));
-        // watchers.json deleted: the same until **Accept**.
+        // watchers.toml deleted: the same until **Accept**.
         assert!(may_start(&a, &changed(Some(accepted), None, false), &p));
         // No accepted copy and a bad file: nothing.
         assert!(!may_start(&a, &changed(None, None, true), &p));

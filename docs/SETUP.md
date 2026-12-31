@@ -237,6 +237,8 @@ On macOS or Linux, `export CQ_ROOT=...` in `~/.zshrc` or `~/.bashrc` reaches onl
 | `CQ_OVERDUE_UNCLAIMED_MINUTES` | Minutes before an unclaimed task counts as overdue (see [Overdue tasks](COMMANDS.md#overdue-tasks)). Whole number, 1 or more. | 30 |
 | `CQ_OVERDUE_CLAIMED_MINUTES` | Minutes before a claimed task with no `cq done` counts as overdue. Whole number, 1 or more. | 120 |
 
+`cq-tray` keeps its settings outside the queue root, in one settings folder: `.cq` in your home folder. `CQ_CONFIG_DIR` (an absolute path) replaces that folder. `cq` and `cq-top` do not read it. See [cq-tray](TRAY.md#settings-folder).
+
 How each agent's session key is chosen is in [Claude Code setup](agents/CLAUDE-CODE.md#session-identity) and [Codex setup](agents/CODEX.md#session-identity).
 
 ### Which value cq uses

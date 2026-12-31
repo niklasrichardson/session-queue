@@ -4,14 +4,14 @@
 //! with **Review**, **Open folder** and **Import**. The rules are in
 //! `cq_tray::settings`; the Run value is written in `registry.rs`.
 //!
-//! Each change is saved to `settings.json` at once; the app picks it up
+//! Each change is saved to `tray.toml` at once; the app picks it up
 //! from `settings()`. The switch for logon shows the Run value as read
 //! back from the registry after each change, never what was asked for.
 
 use std::path::PathBuf;
 
 use cq::theme::Role;
-use cq_tray::appdir::{self, AppDir};
+use cq_tray::appdir::AppDir;
 use cq_tray::settings::{self, RunValue, STALE_MAX_S, STALE_MIN_S, Settings, Stored, Theme};
 use eframe::egui;
 
@@ -33,13 +33,13 @@ pub enum Act {
 
 pub struct SettingsPanel {
     open: bool,
-    /// `settings.json`, or `None` without an app folder.
+    /// `tray.toml`, or `None` without a settings folder.
     path: Option<PathBuf>,
     stored: Stored,
     /// The Run value as last read back: `Ok(None)` when there is none.
     run_value: Result<Option<RunValue>, String>,
-    /// `CQ_TRAY_DIR` is set.
-    tray_dir: bool,
+    /// `CQ_CONFIG_DIR` is set.
+    config_dir: bool,
     /// What the last change did, if it failed.
     error: Option<String>,
     /// The stale seconds while they are dragged or typed; saved when the
@@ -48,13 +48,13 @@ pub struct SettingsPanel {
 }
 
 impl SettingsPanel {
-    /// Read `settings.json` in `dir`, if there is an app folder.
+    /// Read `tray.toml` in `dir`, if there is a settings folder.
     pub fn new(dir: Option<&AppDir>) -> SettingsPanel {
         let path = dir.map(AppDir::settings);
         let stored = match &path {
             Some(p) => Stored::load(p),
             None => Stored::defaults(Some(
-                "no app folder, so the settings cannot be saved".to_owned(),
+                "no settings folder, so they cannot be saved".to_owned(),
             )),
         };
         SettingsPanel {
@@ -62,7 +62,7 @@ impl SettingsPanel {
             path,
             stored,
             run_value: Ok(None),
-            tray_dir: std::env::var_os(appdir::ENV).is_some_and(|v| !v.is_empty()),
+            config_dir: std::env::var_os(cq::settings_dir::ENV).is_some_and(|v| !v.is_empty()),
             error: None,
             stale_draft: None,
         }
@@ -73,7 +73,7 @@ impl SettingsPanel {
         self.stored.settings
     }
 
-    /// Why `settings.json` cannot be used, if it cannot. The window shows
+    /// Why `tray.toml` cannot be used, if it cannot. The window shows
     /// it as a banner; meanwhile the last good settings stay in use (the
     /// defaults, if the file was never good).
     pub fn file_error(&self) -> Option<&str> {
@@ -89,7 +89,7 @@ impl SettingsPanel {
         self.open
     }
 
-    /// Open the panel: read `settings.json` and the Run value again, so
+    /// Open the panel: read `tray.toml` and the Run value again, so
     /// a hand edit or a change made outside the app shows.
     pub fn open(&mut self) {
         self.open = true;
@@ -215,7 +215,7 @@ impl SettingsPanel {
                     ui.label(state);
                 }
                 None => {
-                    ui.label(look.text("No app folder.", Role::Bad));
+                    ui.label(look.text("No settings folder.", Role::Bad));
                 }
             }
             ui.horizontal(|ui| {
@@ -234,7 +234,7 @@ impl SettingsPanel {
                 }
                 let hover = match review.import_from() {
                     Some(p) => format!(
-                        "Read start-watchers.ps1's config, {}, once, and write it as watchers.json here. If watchers.json is there, you are asked first and the old file is kept. Nothing starts until you accept it.",
+                        "Read start-watchers.ps1's config, {}, once, and write it as watchers.toml here. If watchers.toml is there, you are asked first and the old file is kept. Nothing starts until you accept it.",
                         p.display()
                     ),
                     None => String::new(),
@@ -242,7 +242,7 @@ impl SettingsPanel {
                 if ui
                     .add_enabled(review.can_import(), egui::Button::new("Import"))
                     .on_hover_text(hover)
-                    .on_disabled_hover_text("Import needs the queue root and the app folder.")
+                    .on_disabled_hover_text("Import needs the queue root and the settings folder.")
                     .clicked()
                 {
                     act = Some(Act::Import);
@@ -267,7 +267,7 @@ impl SettingsPanel {
                 .map_err(String::as_str),
             exe.as_deref(),
             accepted,
-            self.tray_dir,
+            self.config_dir,
             std::env::var_os(cq::root::ENV_ROOT).is_some_and(|v| !v.is_empty()),
         );
         let mut wanted = switch.on;
