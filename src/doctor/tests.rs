@@ -970,6 +970,48 @@ fn a_paused_queue_warns_and_is_checked() {
     assert!(!r.failed());
 }
 
+/// One warning per hold, next to the one for `PAUSE`, and the name that a
+/// remote computer stopped is asleep.
+#[test]
+fn holds_of_remote_computers_warn() {
+    let fx = Fx::new();
+    let holds = |r: &Report| -> Vec<(String, String)> {
+        r.checks()
+            .iter()
+            .filter(|c| c.id == "queue.pause" && c.status == Status::Warn)
+            .map(|c| (c.detail.clone(), c.fix.clone().unwrap()))
+            .collect()
+    };
+    let mac = "9f3a61c27d0e4b58a1c6f2093be47d15";
+    let set = r#""by":"mac-admin","time":"2026-12-31T10:15:00Z","transfer_id":"5b0c1a52e4c94f0d8a6be3b1f9d2c847""#;
+    fx.write(
+        &format!("root/bridge/holds/{mac}.json"),
+        &format!(r#"{{"computer":"mac",{set}}}"#),
+    );
+    fx.write(
+        &format!("root/bridge/stops/{mac}/worker-a.json"),
+        &format!(r#"{{{set},"reason":"asked by mac"}}"#),
+    );
+    let r = fx.run();
+    let found = holds(&r);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].0.contains("by=mac since=2026-12-31T10:15:00Z"));
+    assert!(found[0].1.contains("cq remote lift mac"), "{}", found[0].1);
+    assert_check(&r, "watcher.state", Some("worker-a"), Status::Ok, "asleep");
+    assert!(!r.failed());
+
+    fx.write("root/PAUSE", "");
+    fx.write("root/bridge/holds/x.json", "");
+    let found = holds(&fx.run());
+    assert_eq!(found.len(), 3);
+    assert!(found[0].0.contains("PAUSE exists"));
+    assert!(
+        found
+            .iter()
+            .any(|(detail, _)| detail.contains("by=? since=-"))
+    );
+}
+
 #[test]
 fn lock_states() {
     let fx = Fx::new();
