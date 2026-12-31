@@ -348,7 +348,7 @@ COMPUTER name=mac state=active waiting=2 unclear=0 held=0 hold=2026-12-31T10:15:
 
 `cq remote show COMPUTER` starts with the same line. Then come lines that start with `ALIAS`, `HOLD`, `STOP`, `OUTGOING`, `UNCLEAR`, `HELD` and `UNREADABLE`. They show subjects, but no message text. Give the ID after `transfer=` as `TRANSFER_ID` to see one transfer with its text. A message past its `expires` time shows as `expired`, or as `unclear` when it was tried, also while no bridge runs.
 
-`cq remote lift COMPUTER` shows the holds and asks the owner to type the computer's name. It removes every hold of that computer and every hold that cannot be read. It leaves `PAUSE`, the holds of other computers and all stop flags. When a hold changed while the owner was reading, it changes nothing and exits 5. It compares each file again directly before it removes it. It leaves one that changed since, removes the others, and exits 5. When it cannot be sure that a removal lasts, it exits 70 and says to run it again. When both happen, it reports both and exits 70. When the computer has no hold, it says so and exits 0. Without a `remotes.json` that holds for every valid computer name. When something else still pauses the queue, the last line names it.
+`cq remote lift COMPUTER` shows the holds and asks the owner to type the computer's name. It removes every hold of that computer. It also removes every hold that cannot be read, unless its file name is the registration of another known computer. It leaves `PAUSE`, the holds of other computers and all stop flags. When a hold changed while the owner was reading, it changes nothing and exits 5. That is also so when a hold names two computers, or when the folder of the holds is a link or a junction. It compares each file again directly before it removes it. It leaves one that changed since, removes the others, and exits 5. When it cannot be sure that a removal lasts, it exits 70 and says to run it again. When both happen, it reports both and exits 70. When the computer has no hold, it says so and exits 0. Without a `remotes.json` that holds for every valid computer name. When something else still pauses the queue, the last line names it.
 
 `--json` prints the same as one object. Neither `list` nor `show` takes a computer's lock or creates a file. Both try the bridge's own lock for a moment, to see whether a bridge runs.
 
@@ -368,8 +368,11 @@ It refuses the message with exit 5, and writes nothing, in these cases:
 - The subject is over 1024 bytes, or an [hourly limit](PROTOCOL.md#storm-limits) is reached. Messages in the outbox and in `sent/` count.
 - The outbox of that computer is full: `max_waiting` entries in `remotes.json`, or 8 MiB.
 - An answer to the same task is queued or was sent. Another one is possible only after a `refused` or `expired` one.
+- A folder of that computer in `bridge/` is a link or a junction.
 
-It exits 70 when it cannot store the message. When nobody can tell whether the message is in the outbox, the error has its ID. Then look at `cq list --as A --outgoing` before you send it again.
+An entry that still waits after its `expires` time was never sent. When `cq` needs its place in the outbox, or a second answer depends on it, `cq` records it as `expired` first. It never does that for a `tried` entry, because that message may have arrived.
+
+It exits 70 when it cannot store the message. For a `result`, that is also so when a power cut could bring the finished task back: then nothing is queued. When nobody can tell whether the message is in the outbox, the error has its ID. Then look at `cq list --as A --outgoing` before you send it again.
 
 `cq list --as A --outgoing` prints one line per message or control command:
 
@@ -399,9 +402,17 @@ A control command has `id=-`, `type=control`, and its name as `subject`. A file 
 - `PAUSE` or a hold is active. Run the same command again after it. For a local task, `done --reply` still finishes the task and exits 4.
 - The claimed file cannot be read. Finish it with `cq done --as B ID`.
 
-When the task has moved but the answer could not be queued, `done` exits 4. The task is finished: do not run it again. The error gives the `cq send --type result --reply-to` command that sends the answer. That command is safe to run: it is refused when the first answer is queued.
+They exit 70, and the message stays claimed too, when the check itself fails. Examples are a full disk, or a file in the outbox or in `sent/` that cannot be read: nobody can tell whether it is an earlier answer. The error names the file.
 
-A crash of `cq done` leaves one of these states. Before the move, the message is still claimed, and the same command works. After the move, the task is finished. `cq list --outgoing` then shows whether the answer is queued.
+When the task has moved but the answer could not be queued, `done` exits 4. The task is finished: do not run it again. The error gives the `cq send --type result --reply-to` command that sends the answer. That command is safe to run: it is refused when the first answer is queued. `done` also exits 4 when a power cut could undo the move of the task. It never queues an answer then, because the task could come back and run again.
+
+A crash of `cq done` leaves one of these states:
+
+- **Before the move:** the message is still claimed, and the same command works.
+- **Between the move and the queueing:** the task is finished, and its answer is lost. Nothing sends it later. The caller sees no success. Send the answer by hand with `cq send --type result --reply-to`.
+- **After the queueing:** the answer is in the outbox.
+
+`cq list --outgoing` shows whether the answer is queued.
 
 ### Ask a remote computer
 
@@ -427,7 +438,11 @@ It works also while this queue is paused. It needs a rule for this command, else
 - It only records the outcome. It never sends, delivers or takes back anything.
 - An outcome is final. The same command again exits 0. Another outcome exits 5.
 - When the transfer changed while the owner was reading, or it is not unclear, it exits 5 and changes nothing.
+- It must be certain whose transfer it is. When a file names another computer than its folder, when nobody can tell which computer a record belongs to, or when a folder is a link or a junction, it exits 5 and changes nothing.
+- A `tried` transfer whose time is over is unclear too, also while no bridge runs.
 - When it cannot be sure that the outcome lasts, it exits 70. Run the same command again.
+- It exits 0 once the outcome is recorded for good. When the entry could not be moved to `sent/`, a note on stderr says so, and `cq-bridge` moves it later.
+- `drop` exits 0 with `nothing is held under the transfer ID ID` when neither the result nor its record is there. So it can run again after exit 70. It does not say that the result was ever there.
 
 ### Remove what is left of a computer
 
@@ -438,6 +453,8 @@ It works also while this queue is paused. It needs a rule for this command, else
 - Messages in local folders stay. They can no longer be answered. Finish a claimed one with `cq done --as NAME ID`.
 - The records of received transfers stay, so no message can arrive twice. The aliases stay reserved.
 - When something changed while the owner was reading, or there is no `remotes.json`, it exits 5 and changes nothing.
+- A file is removed only when nothing in it names another computer. When its place and its contents name different computers, or when a folder that `clean` uses is a link or a junction, it exits 5 and changes nothing. The error names the path.
+- When a folder cannot be listed, it exits 70 and changes nothing. Only a missing folder counts as empty.
 - After a crash or exit 70, run it again. It does the rest. When nothing is left, it does not ask.
 - A hold that cannot be read and has an unknown registration stays. `cq remote lift` removes it.
 
@@ -551,8 +568,8 @@ The example is shortened. When several names have the same problem and the same 
 | 1 | `claim`: the message is no longer in the inbox (another claim won, or a duplicate event). Ignore it. `lock take` and `lock status`: another name holds the lock. `lock release`: the lock is not held, or not by this name. `lock break`: the lock is not held. |
 | 2 | A rename still failed after 3 retries over 1 second. `lock wait`: the lock is still held at `--max`. |
 | 3 | `claim`: the message is invalid and went to `dlq/`. The sender was told, when known. |
-| 4 | `done` or `dispatch` completion: the message is finished, but the reply was not sent. This includes `done --reply` or `done --reject` on a claimed file that cannot be read. For a remote task: the answer could not be put into the outbox. |
-| 5 | Refused: bad name, body over 20 KB, hop limit, a pair, recipient or sender limit, `PAUSE`, a hold of a [remote computer](#remote-computers), missing parent, a name reserved for the bridge, bridge files in a format that this `cq` does not support, a remote session or computer that is not registered or has no rule for this, a full outbox, a second answer to a remote task, a watcher already running, `done --reply` or `send --reply-to` on a `result` or `info`, or `sleep` of another name by a name that is not a coordinator. `lock`: a bad lock name, `--as owner`, `--for` over 200 characters, `--owner` or `break` by a name that is not a coordinator, or a session acting as a name other than its recorded one. `remote lift`, `settle` and `clean`: also no terminal, a wrong answer, or something that changed meanwhile. `remote clean`: also an active computer while a bridge runs. `watch --agy-broker`: a job record that is torn, unknown or needs review, a claimed message without a record, or more than one unfinished record. `watch --to-agy-session`: also a watcher that already holds the name. |
+| 4 | `done` or `dispatch` completion: the message is finished, but the reply was not sent. This includes `done --reply` or `done --reject` on a claimed file that cannot be read. For a remote task: the answer could not be put into the outbox, or a power cut could undo the move of the task. |
+| 5 | Refused: bad name, body over 20 KB, hop limit, a pair, recipient or sender limit, `PAUSE`, a hold of a [remote computer](#remote-computers), missing parent, a name reserved for the bridge, bridge files in a format that this `cq` does not support, a remote session or computer that is not registered or has no rule for this, a full outbox, a second answer to a remote task, a watcher already running, `done --reply` or `send --reply-to` on a `result` or `info`, or `sleep` of another name by a name that is not a coordinator. `lock`: a bad lock name, `--as owner`, `--for` over 200 characters, `--owner` or `break` by a name that is not a coordinator, or a session acting as a name other than its recorded one. `remote lift`, `settle` and `clean`: also no terminal, a wrong answer, something that changed meanwhile, a file that names two computers, or a folder that is a link or a junction. `remote clean`: also an active computer while a bridge runs. `watch --agy-broker`: a job record that is torn, unknown or needs review, a claimed message without a record, or more than one unfinished record. `watch --to-agy-session`: also a watcher that already holds the name. |
 | 6 | `done`: the message is not claimed by this session. `requeue`: the message is not in this session's `rejected/` folder. `remote`: the computer, the session or the transfer is not known. |
 | 7 | `watch`: the name is asleep (`sleep/<name>` or a stop flag of a remote computer exists). Do not re-arm. `status`: the name is asleep. |
 | 8 | `watch --to-inbox`: the session's inbox could not be reached, or took no data for 5 seconds, after 4 tries. The session has probably ended. `watch --to-agy-session`: the launching process exited, the address failed 3 connects in a row, agentapi failed 4 times in a row, the agentapi path no longer opens the file checked at start, or no `started` came within `ack_minutes`. `--to-inbox`: start the watcher again with the same line. `--to-agy-session`: follow the stop line it prints last; when no `started` came, it says not to restart, because a restart would stop again at once. |
@@ -563,7 +580,7 @@ The example is shortened. When several names have the same problem and the same 
 | 64 | Bad arguments or bad JSON input, `done` input without `--reply` or `--reject`, `watch --to-inbox` without `CLAUDE_CODE_MESSAGING_SOCKET` or `CLAUDE_CODE_MESSAGING_TOKEN`, or `watch --to-codex` with an empty thread, an empty prompt or a Codex executable that cannot be found, or `watch --to-agy` with an empty conversation ID, an empty prompt or an `agy` executable that cannot be found, or `watch --agy-broker` without `--agy-allow-from`, with a bad exchange folder or path, a prompt without `{request}` and `{reply}`, on Windows without a valid `--agy-sandbox-sid`, or off Windows with `--agy-sandbox-sid`. `watch --to-agy-session` with any other flag, on Linux, in a build without `CQ_DEFAULT_ROOT`, with a missing or bad `[agy-session.NAME]` table (including `sandbox_sids` off Windows or a relative `exchange`), with no conversation ID (neither `ANTIGRAVITY_CONVERSATION_ID` nor `conversation` in the table) or two that differ, or when a start check fails. A bad `CQ_OVERDUE_UNCLAIMED_MINUTES` or `CQ_OVERDUE_CLAIMED_MINUTES` value for `list --overdue`, a coordinator's `watch` or `cq-top`. A bad `CQ_LOCK_STALE_MINUTES` value for `lock` or a coordinator's `watch`. A problem in `config.toml` in the queue root is not an error: `cq` warns on stderr and ignores the bad part (see [Setup](SETUP.md#configtoml)). |
 | 70 | Dispatch timeout/interruption (task stays claimed), or any other error (I/O, `CQ_ROOT` missing or not initialised). |
 
-`send` and `done` exit 0 once the message is written or moved, even when stdout or stderr is closed and the ID, the `done` line or a note cannot be printed. Before 1.18.1 they could exit 101 here, and a retried `send` sent a duplicate.
+`send` and `done` exit 0 once the message is written or moved, even when stdout or stderr is closed and the ID, the `done` line or a note cannot be printed. The `remote` commands do the same once their change is made. Before 1.18.1 they could exit 101 here, and a retried `send` sent a duplicate.
 
 
 ## Layout
@@ -618,7 +635,7 @@ To stop all queue traffic at once, create a file named `PAUSE` in the queue root
 
 ## Codex dispatch
 
-`dispatch` requires an explicit executable, workspace, trusted scope file and sender allowlist. Paths must be absolute. It holds the same lock as `watch`; it has no takeover option. It scans every second, observes PAUSE and the holds of [remote computers](#remote-computers), and handles the current inbox once with --once. Each task starts `codex exec` with stdin data, structured output, no interactive approvals and an explicit read-only (default) or workspace-write sandbox. Hooks and user configuration are disabled for that invocation. Info/result messages finish without starting Codex. Disallowed senders are rejected. If the hop or rate limit refuses that rejection reply, the job is still recorded `completed` and the dispatcher continues.
+`dispatch` requires an explicit executable, workspace, trusted scope file and sender allowlist. Paths must be absolute. It holds the same lock as `watch`; it has no takeover option. It scans every second, observes PAUSE and the holds of [remote computers](#remote-computers), and handles the current inbox once with --once. Each task starts `codex exec` with stdin data, structured output, no interactive approvals and an explicit read-only (default) or workspace-write sandbox. Hooks and user configuration are disabled for that invocation. Info/result messages finish without starting Codex. Disallowed senders are rejected. If that rejection cannot be answered, for example because of the hop or rate limit, or because no rule allows an answer to a remote computer, the message still goes to `rejected/` with the reason. The job is recorded `completed`, the dispatcher prints `CQ-DISPATCH id=ID status=rejected reply=not-sent`, and it continues.
 
 Agent failures become failed results; a successfully delivered failed result leaves dispatch running (exit 0 with --once). Timeout/interruption leaves work claimed and exits 70. Completion failures preserve their existing cq exit code. Claimed tasks and unresolved dispatch records refuse restart with exit 5. A job folder whose `state.json` is missing or not valid JSON counts as unresolved. See [recovery](agents/CODEX-DISPATCH.md#failure-handling-and-recovery) before restarting. No automatic retry occurs.
 
