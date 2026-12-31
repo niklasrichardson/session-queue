@@ -19,7 +19,7 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 5 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the new program [`cq-bridge`](../tools/cq-bridge/README.md) with `check` and `can`. It has no network code and is not ready for use.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (853 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (854 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
 - Unit tests in `tools/cq-bridge/src/` (64): the two examples of the specification, each rule for a value, unknown fields in every table, and each row of the table in section 2.5: an addition waits, a removal works at once, also when one edit does both. Also a missing or damaged file, and the reasons that `can` gives. A test compares every yes of `can` with the rules in force that `check` lists, for many sets of rules, also with local names that look remote. Nothing is in force with a rules file that is a link into a queue root, a record in `members/` that cannot be read or is too large, or a network path as queue root.
 - `tests/cli.rs` (8) runs the real program with a temporary settings folder and queue: exit codes, text, JSON, also for a usage error, and that no file is added or removed.
