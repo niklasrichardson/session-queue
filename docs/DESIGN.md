@@ -213,7 +213,7 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 - **Simple rules, default deny.** One rule names a sender, a recipient and the message types. Both computers check their own rules. No roles, no wildcards.
 - **Prepare and accept.** AI sessions may run every `cq-bridge` command. A change that widens access waits until the owner accepts it in a terminal. A change that narrows access works at once. This guards against mistakes; it is not a security boundary.
 - **Registrations.** Each stay of a remote computer or session has an ID that is never used again. Outbox entries, remote tasks, holds and stop flags store it. So nothing old can reach another session that gets the same alias later.
-- **Holds next to `PAUSE`, stop flags next to sleep.** A remote computer pauses the queue or stops a session with a file of its own. It can never lift the owner's `PAUSE` or end a sleep that it did not start.
+- **Holds next to `PAUSE`, stop flags next to sleep.** A remote computer pauses the queue or stops a session with a file of its own. It can never lift the owner's `PAUSE` or end a sleep that it did not start. A remote `wake` only removes that file: it starts no session, because `/cq-start` would end every other sleep too.
 
 ## Dependencies
 

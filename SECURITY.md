@@ -48,7 +48,7 @@ On macOS, Antigravity's Seatbelt sandbox runs as the same OS user (same UID), so
 | **Someone who records traffic to read it later** | The key exchange is post-quantum: `X25519MLKEM768` only, with no fall-back. No early data and no session resumption. | Sizes and times of the traffic. |
 | **Someone with a quantum computer during a live connection** | Nothing in the first version. The certificates and signatures are classic (Ed25519). | Forging a signature and acting as a computer, if they are also at a listed address. This needs a machine that is not known to exist. Keys can be replaced with the normal key change when a post-quantum certificate type is supported. |
 | **A stolen or misled remote computer** | It can use only the rules in force for its own sessions. It cannot act as a session of another computer, choose a file path, start a program, change rules, or pass a message to a third computer. It cannot lift the owner's `PAUSE` or another computer's hold, or end a sleep that it did not start. After it was removed, its old rights, waiting messages and answers never pass to a computer or session that gets the same name later. Limits apply per computer. | **Everything that its rules allow.** The certificate proves that the other side has the key, not which machine it is. The session name in a message is only that computer's claim (R2). So a compromised computer can use every rule for its registered sessions, and can put any text in a message. |
-| **Someone with a stolen key** | The key works only from an address that is listed for that computer. Removing the fingerprint on the other computers ends it within a second, without `accept`. | The same as the row above, until the fingerprint is removed. A new key on the robbed computer alone does not stop the thief. |
+| **Someone with a stolen key** | The key works only from an address that is listed for that computer. Removing the fingerprint on the other computers ends it within a second, without `accept`. Use the command for that: it confirms that the removal is saved ([2.5](docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)). | The same as the row above, until the fingerprint is removed. A new key on the robbed computer alone does not stop the thief. |
 | **Another local user of the computer** | The settings folder, the key and the queue root are for the owner only. The bridge refuses to start when others can read the key. On Windows the port cannot be shared. | An administrator can read everything. Another user can take the port first, which stops the listener but gives no messages. |
 | **A session of the owner that makes a mistake or was misled** | A change that widens access is only prepared. It has no effect until the owner accepts it in a terminal, after reading it in plain words (R19). `accept` refuses to run without a terminal. No remote message can start a `cq-bridge` command. | Narrowing access: a session can remove a computer or break `bridge.toml`, which stops the traffic. Preparing a change and asking the owner to accept it. |
 | **A session of the owner that sets out to do harm** | **Nothing in the bridge.** It runs under the owner's account. | It can write the accepted copy, read the key, write outbox entries as any session, or open a terminal of its own. Only a sandbox or a separate account limits it. |
@@ -73,11 +73,13 @@ On macOS, Antigravity's Seatbelt sandbox runs as the same OS user (same UID), so
 
 ### Which account faces the network
 
-**Open question for the owner.** The process that listens reads data from the network before login. A flaw there runs with the rights of its account.
+**Decided by the owner on 31 Dec 2026:** the owner's account in version 1. The process that listens and dials reads data from the network before login. A flaw there runs with the rights of its account.
+
+**The accepted risk:** a flaw in the TLS library or in the bridge's own code before login can give an attacker at a listed address everything that the owner can do on that computer.
 
 | Option | For | Against |
 | --- | --- | --- |
-| **The owner's account** (default in the text) | One process, simple setup, no admin rights. The same on Windows and macOS. One implementation to test. | A flaw in the code before login gives an attacker everything that the owner can do, including all sessions and files. |
+| **The owner's account** (version 1) | One process, simple setup, no admin rights. The same on Windows and macOS. One implementation to test. | A flaw in the code before login gives an attacker everything that the owner can do, including all sessions and files. |
 | **A restricted helper that does TLS**, for listening and for dialling | A flaw in TLS or in reading frames reaches only that account: no files, no sessions. | Needs admin rights to set up. A second process, with a local channel and key access that differ on Windows and macOS. |
 | **A plain TCP relay** in a restricted account | The port and the address check are out of the owner's account. | TLS and frames are still read in the owner's account, so the largest part of the risk stays. It hides the source address, so the relay must check it or report it. |
 
@@ -92,7 +94,7 @@ On macOS, Antigravity's Seatbelt sandbox runs as the same OS user (same UID), so
 - The queue part still checks every rule, and maps fingerprint and address itself. It must not take a computer name from the helper.
 - **Limit:** a helper that was taken over can read the traffic and act as every registered computer. It can do what the rules allow, and no more.
 
-With the first option, the risk is limited by these points: private addresses only, a check of the source address before TLS, small limits before login, a TLS library written in Rust with TLS 1.3 only, and a firewall rule for the listed computers. The TLS library's cryptography (`aws-lc-rs`) is C and assembly code.
+In version 1, the risk is limited by these points: private addresses only, a check of the source address before TLS, small limits before login, a TLS library written in Rust with TLS 1.3 only, and a firewall rule for the listed computers. The TLS library's cryptography (`aws-lc-rs`) is C and assembly code.
 
 The files and the wire format do not depend on this choice, and the code is split so that the network part can move later ([5.8](docs/BRIDGE.md#58-two-parts-in-one-program)).
 
