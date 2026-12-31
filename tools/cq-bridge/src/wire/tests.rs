@@ -1,0 +1,787 @@
+//! The rules of section 6, one by one. `fuzz` tries many frames at random.
+
+use std::io::{self, Read};
+
+use cq::bridge::values::Digest;
+use serde_json::{Value, json};
+
+use super::stream::{ReadError, Reader};
+use super::*;
+
+const TRANSFER: &str = "5b0c1a52e4c94f0d8a6be3b1f9d2c847";
+const OTHER_TRANSFER: &str = "0c6d2f9be7514a38925fd4a1c83be670";
+const ORIGINAL: &str = "20261231T101500Z-queue-admin-3f9a";
+const QUEUED: &str = "2026-12-31T10:15:00Z";
+const TASK_DIGEST: &str = "94ffdcc2e4356c75ddd4cb94d3654aa4f064a708087dbe67ea90ff2562ec98d6";
+
+fn value<T: TryFrom<String, Error = String>>(s: &str) -> T {
+    T::try_from(s.to_owned()).expect("a valid value")
+}
+
+/// The first test value of section 6.8.
+fn task() -> Message {
+    Message {
+        transfer_id: value(TRANSFER),
+        kind: MsgType::Task,
+        from: "queue-admin".into(),
+        to: "admin".into(),
+        subject: "Review the diff".into(),
+        body: "Please review branch feat/x.".into(),
+        hops: 0,
+        status: None,
+        reply_to: None,
+        original_id: ORIGINAL.into(),
+        created: value(QUEUED),
+        queued_at: value(QUEUED),
+    }
+}
+
+fn result() -> Message {
+    Message {
+        kind: MsgType::Result,
+        from: "admin".into(),
+        to: "queue-admin".into(),
+        subject: "Re: Review the diff".into(),
+        body: "No findings.".into(),
+        hops: 1,
+        status: Some(Status::Ok),
+        reply_to: Some(value(TRANSFER)),
+        original_id: "20261231T102000Z-admin-0a1b".into(),
+        queued_at: value("2026-12-31T10:20:00Z"),
+        ..task()
+    }
+}
+
+/// The second test value of section 6.8.
+fn stop() -> Control {
+    Control {
+        transfer_id: value(TRANSFER),
+        command: Command::Stop,
+        from: "queue-admin".into(),
+        target: Some("builder".into()),
+        queued_at: value(QUEUED),
+    }
+}
+
+fn query(kind: QueryKind) -> Query {
+    Query {
+        transfer_id: value(TRANSFER),
+        kind,
+        queued_at: value(QUEUED),
+    }
+}
+
+fn receipt(outcome: Outcome, code: Option<Code>) -> Receipt {
+    let done = matches!(outcome, Outcome::Stored | Outcome::Applied | Outcome::Held);
+    Receipt {
+        transfer_id: value(TRANSFER),
+        outcome,
+        code,
+        digest: done.then(|| value(TASK_DIGEST)),
+        local_id: (outcome == Outcome::Stored).then(|| ORIGINAL.into()),
+        stored_at: done.then(|| value(QUEUED)),
+        retry_after: (outcome == Outcome::Later).then_some(60),
+    }
+}
+
+fn hello() -> Hello {
+    Hello {
+        protocol: PROTOCOL,
+        program: "0.1.0".into(),
+        purpose: Purpose::Queue,
+        time: value(QUEUED),
+    }
+}
+
+/// One of each type, and more of those with optional fields.
+pub(super) fn frames() -> Vec<Frame> {
+    vec![
+        Frame::Hello(hello()),
+        Frame::Message(task()),
+        Frame::Message(result()),
+        Frame::Receipt(receipt(Outcome::Stored, None)),
+        Frame::Receipt(receipt(Outcome::Applied, None)),
+        Frame::Receipt(receipt(Outcome::Applied, Some(Code::FlagOnly))),
+        Frame::Receipt(receipt(Outcome::Held, Some(Code::NoTask))),
+        Frame::Receipt(receipt(Outcome::Refused, Some(Code::NoRule))),
+        Frame::Receipt(receipt(Outcome::Later, Some(Code::StorageFull))),
+        Frame::Receipt(receipt(Outcome::Unclear, Some(Code::IdReused))),
+        Frame::Receipt(receipt(Outcome::Unknown, None)),
+        Frame::Query(query(QueryKind::Message)),
+        Frame::Control(stop()),
+        Frame::Control(Control {
+            command: Command::Pause,
+            target: None,
+            ..stop()
+        }),
+        Frame::Ping,
+        Frame::Pong,
+        Frame::Close(CloseReason::BadFrame),
+    ]
+}
+
+/// A frame with this payload, whether it is valid or not.
+pub(super) fn raw(kind: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = u32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+    bytes.push(kind);
+    bytes.extend(payload);
+    bytes
+}
+
+pub(super) fn bytes(frame: &Frame) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    frame.encode().unwrap().write_to(&mut bytes).unwrap();
+    bytes
+}
+
+fn read(bytes: &[u8]) -> Result<Frame, ReadError> {
+    let mut rest = bytes;
+    let frame = Reader::new().read(&mut rest, &Kind::ALL)?;
+    assert!(rest.is_empty(), "bytes are left");
+    Ok(frame)
+}
+
+fn broken(bytes: &[u8]) -> Broken {
+    match read(bytes) {
+        Err(ReadError::Broken(broken)) => broken,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+/// The payload of `frame` as an object, to change.
+fn object(frame: &Frame) -> Value {
+    serde_json::from_slice(&frame.payload()).unwrap()
+}
+
+fn read_object(kind: Kind, object: &Value) -> Result<Frame, ReadError> {
+    read(&raw(kind as u8, object.to_string().as_bytes()))
+}
+
+/// `frame` with `field` as `value`, or without it, is refused as bad-frame.
+fn refused(frame: &Frame, field: &str, value: Option<Value>) {
+    let mut changed = object(frame);
+    let fields = changed.as_object_mut().unwrap();
+    let what = format!("{} {field}={value:?}", frame.kind().name());
+    match value {
+        Some(value) => fields.insert(field.to_owned(), value),
+        None => fields.remove(field),
+    };
+    match read_object(frame.kind(), &changed) {
+        Err(ReadError::Broken(b)) => assert_eq!(b.reason, CloseReason::BadFrame, "{what}"),
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+#[test]
+fn the_bytes_of_a_frame() {
+    assert_eq!(bytes(&Frame::Ping), [0, 0, 0, 2, 6, 0x7B, 0x7D]);
+    let close = br#"{"reason":"too-large"}"#;
+    assert_eq!(bytes(&Frame::Close(CloseReason::TooLarge)), raw(8, close));
+    let text = format!(
+        r#"{{"transfer_id":"{TRANSFER}","type":"task","from":"queue-admin","to":"admin","subject":"Review the diff","body":"Please review branch feat/x.","hops":0,"original_id":"{ORIGINAL}","created":"{QUEUED}","queued_at":"{QUEUED}"}}"#
+    );
+    assert_eq!(bytes(&Frame::Message(task())), raw(2, text.as_bytes()));
+}
+
+#[test]
+fn every_frame_is_read_as_it_was_written() {
+    let frames = frames();
+    let mut stream = Vec::new();
+    for (i, frame) in frames.iter().enumerate() {
+        assert_eq!(read(&bytes(frame)).unwrap(), *frame, "frame {i}");
+        stream.extend(bytes(frame));
+    }
+    let mut rest = &stream[..];
+    let mut reader = Reader::new();
+    for frame in &frames {
+        assert_eq!(reader.read(&mut rest, &Kind::ALL).unwrap(), *frame);
+        assert!(!reader.started());
+    }
+    let end = reader.read(&mut rest, &Kind::ALL);
+    assert!(matches!(end, Err(ReadError::Ended)));
+}
+
+#[test]
+fn the_digest_test_values() {
+    assert_eq!(task().digest().as_str(), TASK_DIGEST);
+    assert_eq!(
+        stop().digest().as_str(),
+        "d5dd8a35d9aedb9fb52912d6b1fdd9ffed07e9e732d56e9ae9422820fe2d5db2"
+    );
+}
+
+/// Worked out with a separate Python script, not with this code.
+#[test]
+fn more_digest_values() {
+    let unicode = Message {
+        kind: MsgType::Info,
+        subject: "Größe → 5 €".into(),
+        body: "line 1\nline 2\t\"q\" \\ \u{0} \u{1F600}".into(),
+        queued_at: value("2026-12-31T10:15:07Z"),
+        ..task()
+    };
+    let empty = Message {
+        kind: MsgType::Info,
+        subject: String::new(),
+        body: String::new(),
+        ..task()
+    };
+    let rejected = Message {
+        subject: "Rejected: Review the diff".into(),
+        body: "No.".into(),
+        status: Some(Status::Rejected),
+        ..result()
+    };
+    // A bad value has a digest too: the lookup comes before the check.
+    let bad = Message {
+        from: "Bad Name".into(),
+        subject: "s".into(),
+        body: "b".into(),
+        hops: -1,
+        ..task()
+    };
+    for (message, digest) in [
+        (
+            unicode,
+            "b463f669c8add2c1cf406e77bf2970a7f929cc44bb9be709b3cf57a5f0df3aa7",
+        ),
+        (
+            empty,
+            "28810f2f758ddad5d4b1d34ad077ebe7e3a7b6ab921048ca01f1a8348e27b411",
+        ),
+        (
+            result(),
+            "959506818a2c89d6b104f7094f5cae1f428f55a672494fd464ca276cde47e8e0",
+        ),
+        (
+            rejected,
+            "e07f49d938cadf6daf0b43db6639544f9b8c49d29029a492b0d7109a9ddb0ab7",
+        ),
+        (
+            bad,
+            "ece069aea1a3ad08a1b426012f7f0b4eeba6913284e7feedbf6330a4615d3e35",
+        ),
+    ] {
+        assert_eq!(message.digest().as_str(), digest, "{}", message.subject);
+    }
+    let pause = Control {
+        command: Command::Pause,
+        from: "admin".into(),
+        target: None,
+        ..stop()
+    };
+    let wake = Control {
+        command: Command::Wake,
+        ..stop()
+    };
+    for (control, digest) in [
+        (
+            pause,
+            "3028e8d3197cd46d14f7897f2aa27441daa3858c9ae68b5a414ebf2101a27a1b",
+        ),
+        (
+            wake,
+            "877a4bfd007d66935d0d5f547108a68754ac694366b031c9250bee9e62f385e3",
+        ),
+    ] {
+        assert_eq!(control.digest().as_str(), digest, "{control:?}");
+    }
+}
+
+#[test]
+fn the_digest_covers_every_field_but_the_transfer_id() {
+    let same = Message {
+        transfer_id: value(OTHER_TRANSFER),
+        ..result()
+    };
+    assert_eq!(same.digest(), result().digest());
+    let later: Time = value("2026-12-31T10:15:01Z");
+    let changes: [fn(&mut Message, Time); 11] = [
+        |m, _| m.kind = MsgType::Info,
+        |m, _| m.from.push('x'),
+        |m, _| m.to.push('x'),
+        |m, _| m.subject.push('x'),
+        |m, _| m.body.push('x'),
+        |m, _| m.status = Some(Status::Failed),
+        |m, _| m.hops = 0,
+        |m, _| m.reply_to = Some(value(OTHER_TRANSFER)),
+        |m, _| m.original_id = ORIGINAL.into(),
+        |m, t| m.created = t,
+        |m, t| m.queued_at = t,
+    ];
+    let mut digests: Vec<Digest> = vec![result().digest()];
+    for change in changes {
+        let mut message = result();
+        change(&mut message, later);
+        digests.push(message.digest());
+    }
+    // Text that moves from one field to the next is another content.
+    digests.push(
+        Message {
+            subject: "Re: Review the diffN".into(),
+            body: "o findings.".into(),
+            ..result()
+        }
+        .digest(),
+    );
+    for (i, digest) in digests.iter().enumerate() {
+        assert!(!digests[..i].contains(digest), "change {i}");
+    }
+}
+
+#[test]
+fn unknown_null_and_missing_fields_are_refused() {
+    for frame in frames() {
+        for field in ["extra", "", "Reason", "from_session_id", "path"] {
+            refused(&frame, field, Some(json!("x")));
+        }
+        for (field, _) in object(&frame).as_object().unwrap() {
+            refused(&frame, field, Some(Value::Null));
+            let optional = matches!(&frame, Frame::Receipt(r) if r.outcome == Outcome::Applied);
+            if !(optional && field == "code") {
+                refused(&frame, field, None);
+            }
+        }
+    }
+}
+
+/// Neither ID, no path and no parent can be sent or received.
+#[test]
+fn session_ids_and_links_do_not_cross() {
+    let sent = object(&Frame::Message(result()));
+    let mut names: Vec<&str> = sent.as_object().unwrap().keys().map(|k| &**k).collect();
+    names.sort_unstable();
+    let mut known = Kind::Message.fields().to_vec();
+    known.sort_unstable();
+    assert_eq!(names, known);
+    for field in ["from_session_id", "from_host_session_id", "parent"] {
+        assert!(!known.contains(&field));
+        refused(&Frame::Message(result()), field, Some(json!("x")));
+        refused(&Frame::Message(result()), field, Some(Value::Null));
+    }
+}
+
+#[test]
+fn a_field_that_is_there_twice_is_refused() {
+    for twice in [
+        r#"{"reason":"idle","reason":"idle"}"#,
+        r#"{"reason":"idle","\u0072eason":"idle"}"#,
+    ] {
+        assert_eq!(
+            broken(&raw(8, twice.as_bytes())).to_string(),
+            "close frame: reason is there twice"
+        );
+    }
+}
+
+#[test]
+fn values_of_another_type_or_form_are_refused() {
+    let nested = format!("{}{}", "[".repeat(1500), "]".repeat(1500));
+    for (frame, field, good) in [
+        (
+            r#"{"protocol":@,"program":"0.1.0","purpose":"test","time":"2026-12-31T10:15:00Z"}"#,
+            "protocol",
+            "1",
+        ),
+        (
+            r#"{"protocol":1,"program":@,"purpose":"test","time":"2026-12-31T10:15:00Z"}"#,
+            "program",
+            r#""1""#,
+        ),
+    ] {
+        let hello = |value: &str| read(&raw(1, frame.replace('@', value).as_bytes()));
+        assert!(hello(good).is_ok(), "{field}");
+        for bad in [
+            "null",
+            "true",
+            "1.0",
+            "1e0",
+            "1E2",
+            "-0",
+            "0.5",
+            "[]",
+            "{}",
+            "[1]",
+            r#"{"a":1}"#,
+            "18446744073709551616",
+            "1e999",
+            &nested,
+            // Not JSON at all.
+            "01",
+            "+1",
+            "NaN",
+            "0x1",
+            "'1'",
+            "",
+            "1,",
+            "\"\n\"",
+            "\"\\x\"",
+            r#""\ud800""#,
+        ] {
+            match hello(bad) {
+                Err(ReadError::Broken(b)) => assert_eq!(b.reason, CloseReason::BadFrame, "{bad}"),
+                other => panic!("{field} {bad}: {other:?}"),
+            }
+        }
+    }
+    refused(&Frame::Hello(hello()), "protocol", Some(json!("1")));
+    refused(&Frame::Hello(hello()), "program", Some(json!(1)));
+    refused(&Frame::Message(task()), "hops", Some(json!(u64::MAX)));
+}
+
+#[test]
+fn values_outside_their_rule_are_refused() {
+    let message = Frame::Message(result());
+    let control = Frame::Control(stop());
+    let later = Frame::Receipt(receipt(Outcome::Later, Some(Code::Limit)));
+    let stored = Frame::Receipt(receipt(Outcome::Stored, None));
+    for (frame, field, bad) in [
+        (&message, "transfer_id", json!(TRANSFER.to_uppercase())),
+        (&message, "transfer_id", json!(&TRANSFER[1..])),
+        (&message, "reply_to", json!(ORIGINAL)),
+        (&message, "type", json!("Task")),
+        (&message, "type", json!("control")),
+        (&message, "status", json!("done")),
+        (&message, "original_id", json!("../x")),
+        (&message, "created", json!("2026-12-31T10:15:00.5Z")),
+        (&message, "queued_at", json!("2026-12-31T10:15:00+00:00")),
+        (&message, "queued_at", json!("2026-02-30T10:15:00Z")),
+        (&control, "command", json!("requeue")),
+        (&control, "queued_at", json!("2026-12-31 10:15:00Z")),
+        (&later, "retry_after", json!(0)),
+        (&later, "retry_after", json!(3601)),
+        (&later, "retry_after", json!(-1)),
+        (&later, "code", json!("removed")),
+        (&later, "code", json!("no-rule")),
+        (&later, "outcome", json!("waiting")),
+        (&stored, "local_id", json!("x")),
+        (&stored, "digest", json!(TRANSFER)),
+        (&stored, "stored_at", json!("now")),
+        (&stored, "retry_after", json!(60)),
+        (&stored, "code", json!("already")),
+        (&Frame::Hello(hello()), "purpose", json!("doctor")),
+        (&Frame::Hello(hello()), "program", json!("é".repeat(33))),
+        (&Frame::Hello(hello()), "program", json!("0.1\n0")),
+        (
+            &Frame::Query(query(QueryKind::Message)),
+            "kind",
+            json!("task"),
+        ),
+        (
+            &Frame::Close(CloseReason::Idle),
+            "reason",
+            json!("bad_frame"),
+        ),
+    ] {
+        refused(frame, field, Some(bad));
+    }
+    let longest = Frame::Hello(Hello {
+        program: "é".repeat(32),
+        ..hello()
+    });
+    assert_eq!(read(&bytes(&longest)).unwrap(), longest);
+}
+
+#[test]
+fn fields_that_do_not_fit_the_type_are_refused() {
+    for kind in [MsgType::Task, MsgType::Info] {
+        let frame = Frame::Message(Message { kind, ..task() });
+        assert!(read(&bytes(&frame)).is_ok());
+        refused(&frame, "status", Some(json!("ok")));
+        refused(&frame, "reply_to", Some(json!(TRANSFER)));
+    }
+    refused(&Frame::Message(result()), "status", None);
+    refused(&Frame::Message(result()), "reply_to", None);
+    for (command, target) in [
+        (Command::Pause, Some("admin")),
+        (Command::Resume, Some("admin")),
+        (Command::Stop, None),
+        (Command::Wake, None),
+    ] {
+        let frame = Frame::Control(Control {
+            command,
+            target: target.map(str::to_owned),
+            ..stop()
+        });
+        assert_eq!(
+            frame.encode().unwrap_err().to_string(),
+            "control frame: target does not fit the command"
+        );
+        let payload = frame.payload();
+        assert_eq!(broken(&raw(5, &payload)).reason, CloseReason::BadFrame);
+    }
+}
+
+#[test]
+fn only_one_object_and_nothing_around_it() {
+    let good = br#"{"reason":"idle"}"#;
+    assert!(read(&raw(8, good)).is_ok());
+    assert!(read(&raw(8, b"{ \"reason\" :\t\"idle\"\r\n}")).is_ok());
+    for (before, after) in [
+        ("", " "),
+        ("", "\n"),
+        ("", "\0"),
+        ("", "{}"),
+        ("", "}"),
+        ("", ",{}"),
+        (" ", ""),
+        ("\u{FEFF}", ""),
+        ("[", "]"),
+    ] {
+        let payload = [before.as_bytes(), good, after.as_bytes()].concat();
+        let reason = broken(&raw(8, &payload)).reason;
+        assert_eq!(reason, CloseReason::BadFrame, "{before:?} {after:?}");
+    }
+    for bad in [
+        &b""[..],
+        b"{",
+        b"}",
+        b"[]",
+        b"null",
+        b"\"{}\"",
+        b"{]}",
+        b"{}{}",
+    ] {
+        assert_eq!(
+            broken(&raw(6, bad)).reason,
+            CloseReason::BadFrame,
+            "{bad:?}"
+        );
+    }
+    for not_utf8 in [&b"\xFF"[..], b"\xC3", b"\xC0\x80", b"\xED\xA0\x80"] {
+        let payload = [br#"{"reason":""#, not_utf8, br#""}"#].concat();
+        assert_eq!(
+            broken(&raw(8, &payload)).to_string(),
+            "close frame: the payload is not UTF-8"
+        );
+    }
+}
+
+/// These end in a receipt, not in the end of the connection.
+#[test]
+fn bad_names_lengths_and_hops_are_read_and_then_refused() {
+    let changes: [fn(&mut Message); 7] = [
+        |m| m.from = "Queue Admin".into(),
+        |m| m.to = "../x".into(),
+        |m| m.to = String::new(),
+        |m| m.subject = "x".repeat(1025),
+        |m| m.body = "x".repeat(20481),
+        |m| m.hops += 1,
+        |m| m.hops = -1,
+    ];
+    for message in [task(), result()] {
+        assert_eq!(message.check_values(), Ok(()));
+        for (i, change) in changes.iter().enumerate() {
+            let mut bad = message.clone();
+            change(&mut bad);
+            let Frame::Message(received) = read(&bytes(&Frame::Message(bad))).unwrap() else {
+                panic!("not a message");
+            };
+            assert_eq!(received.check_values(), Err(Code::BadValue), "change {i}");
+        }
+    }
+    assert_eq!(stop().check_values(), Ok(()));
+    for (from, target) in [("Admin", "builder"), ("admin", "a b"), ("admin", "")] {
+        let control = Control {
+            from: from.into(),
+            target: Some(target.into()),
+            ..stop()
+        };
+        let Frame::Control(received) = read(&bytes(&Frame::Control(control))).unwrap() else {
+            panic!("not a control command");
+        };
+        assert_eq!(received.check_values(), Err(Code::BadValue));
+    }
+}
+
+#[test]
+fn the_largest_valid_message_fits() {
+    let message = Message {
+        from: "a".repeat(32),
+        to: "b".repeat(32),
+        subject: "\u{1}".repeat(1024),
+        body: "\u{0}".repeat(20480),
+        original_id: format!("20261231T101500Z-{}-3f9a", "a".repeat(32)),
+        ..result()
+    };
+    assert_eq!(message.check_values(), Ok(()));
+    let frame = Frame::Message(message);
+    assert_eq!(read(&bytes(&frame)).unwrap(), frame);
+}
+
+#[test]
+fn a_payload_can_be_as_large_as_the_limit_and_no_larger() {
+    for (kind, limit) in [
+        (Kind::Hello, 4096),
+        (Kind::Message, 163_840),
+        (Kind::Receipt, 4096),
+        (Kind::Query, 1024),
+        (Kind::Control, 4096),
+        (Kind::Ping, 64),
+        (Kind::Pong, 64),
+        (Kind::Close, 1024),
+    ] {
+        let frame = frames().into_iter().find(|f| f.kind() == kind).unwrap();
+        let mut payload = frame.payload();
+        payload.pop();
+        payload.resize(limit - 1, b' ');
+        payload.push(b'}');
+        assert_eq!(read(&raw(kind as u8, &payload)).unwrap(), frame);
+        payload.insert(1, b' ');
+        // Only the header is read, so the payload is left.
+        let bytes = raw(kind as u8, &payload);
+        let mut rest = &bytes[..];
+        match Reader::new().read(&mut rest, &Kind::ALL) {
+            Err(ReadError::Broken(b)) => assert_eq!(b.reason, CloseReason::TooLarge),
+            other => panic!("{kind:?}: {other:?}"),
+        }
+        assert_eq!(rest.len(), limit + 1);
+    }
+    let long = Frame::Message(Message {
+        body: "x".repeat(200_000),
+        ..task()
+    });
+    assert_eq!(long.encode().unwrap_err().reason, CloseReason::TooLarge);
+}
+
+#[test]
+fn an_unknown_or_unexpected_type_is_refused_from_its_header() {
+    for byte in [0, 9, 0x7B, 0xFF] {
+        assert_eq!(
+            broken(&[0, 0, 0, 2, byte]).to_string(),
+            "frame: the type is not known"
+        );
+    }
+    let mut rest = &bytes(&Frame::Message(task()))[..];
+    let mut reader = Reader::new();
+    for _ in 0..2 {
+        let len = rest.len();
+        match reader.read(&mut rest, &[Kind::Hello, Kind::Close]) {
+            Err(ReadError::Broken(b)) => {
+                assert_eq!(b.reason, CloseReason::BadOrder);
+                assert_eq!(b.to_string(), "message frame: it is not expected now");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The second call reads nothing.
+        assert!(rest.len() == len || rest.len() == len - 5);
+    }
+}
+
+/// Gives one byte at a time, with a time-out before each.
+struct Drip<'a> {
+    rest: &'a [u8],
+    ready: bool,
+}
+
+impl Read for Drip<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.ready = !self.ready;
+        if self.ready {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let len = buf.len().min(1);
+        self.rest.read(&mut buf[..len])
+    }
+}
+
+#[test]
+fn a_read_goes_on_after_a_time_out() {
+    let bytes = [bytes(&Frame::Message(task())), bytes(&Frame::Ping)].concat();
+    let mut stream = Drip {
+        rest: &bytes,
+        ready: false,
+    };
+    let mut reader = Reader::new();
+    let mut found = Vec::new();
+    while found.len() < 2 {
+        let started = reader.started();
+        match reader.read(&mut stream, &Kind::ALL) {
+            Ok(frame) => found.push(frame),
+            Err(ReadError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                assert!(reader.started() || !started);
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    assert_eq!(found, [Frame::Message(task()), Frame::Ping]);
+}
+
+#[test]
+fn an_end_inside_a_frame_is_an_error() {
+    let bytes = bytes(&Frame::Close(CloseReason::Idle));
+    assert!(matches!(read(&[]), Err(ReadError::Ended)));
+    for len in 1..bytes.len() {
+        match read(&bytes[..len]) {
+            Err(ReadError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            other => panic!("{len}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_receipt_must_answer_the_request() {
+    use Outcome::*;
+    let result = Frame::Message(result());
+    let task = Frame::Message(task());
+    let control = Frame::Control(stop());
+    let about_message = Frame::Query(query(QueryKind::Message));
+    let about_control = Frame::Query(query(QueryKind::Control));
+    for (outcome, code, answers) in [
+        (Stored, None, [true, true, false, true, false]),
+        (Applied, None, [false, false, true, false, true]),
+        (Held, Some(Code::NoTask), [false, true, false, true, false]),
+        (Refused, Some(Code::NoRule), [true; 5]),
+        (Later, Some(Code::Limit), [true, true, true, false, false]),
+        (Unclear, Some(Code::Crash), [true; 5]),
+        (Unknown, None, [false, false, false, true, true]),
+    ] {
+        let good = receipt(outcome, code);
+        let other = Receipt {
+            transfer_id: value(OTHER_TRANSFER),
+            ..good.clone()
+        };
+        let requests = [&task, &result, &control, &about_message, &about_control];
+        for (request, fits) in requests.into_iter().zip(answers) {
+            assert_eq!(
+                request.check_answer(&good).is_ok(),
+                fits,
+                "{outcome:?} for {request:?}"
+            );
+            let e = request.check_answer(&other).unwrap_err();
+            assert_eq!(e.reason, CloseReason::BadFrame);
+        }
+        let e = Frame::Ping.check_answer(&good).unwrap_err();
+        assert_eq!(e.reason, CloseReason::BadOrder);
+    }
+}
+
+#[test]
+fn errors_and_debug_output_have_no_received_text() {
+    const MARK: &str = "MARKER";
+    let mark = |frame: &Frame, field: &str| {
+        let mut changed = object(frame);
+        changed[field] = json!(MARK);
+        changed
+    };
+    let mut seen = 0;
+    for frame in frames() {
+        let fields = frame.kind().fields().iter().chain(&[MARK]);
+        for field in fields {
+            // Free text is accepted, and is not in the debug output either.
+            let text = match read_object(frame.kind(), &mark(&frame, field)) {
+                Ok(Frame::Hello(_)) => continue,
+                Ok(frame) => format!("{frame:?} {:?}", frame.encode()),
+                Err(ReadError::Broken(b)) => format!("{b} {b:?}"),
+                Err(e) => panic!("{e:?}"),
+            };
+            assert!(!text.contains(MARK), "{text}");
+            seen += 1;
+        }
+        let cut = format!("{{\"{MARK}\":\"{MARK}\\x\"}}");
+        let b = broken(&raw(frame.kind() as u8, cut.as_bytes()));
+        assert!(!format!("{b} {b:?}").contains(MARK));
+    }
+    assert!(seen > 50, "{seen}");
+}
