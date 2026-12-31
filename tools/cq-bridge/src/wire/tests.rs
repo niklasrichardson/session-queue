@@ -245,6 +245,10 @@ fn more_digest_values() {
         status: Some(Status::Rejected),
         ..result()
     };
+    let failed = Message {
+        status: Some(Status::Failed),
+        ..result()
+    };
     // A bad value has a digest too: the lookup comes before the check.
     let bad = Message {
         from: "Bad Name".into(),
@@ -271,6 +275,10 @@ fn more_digest_values() {
             "e07f49d938cadf6daf0b43db6639544f9b8c49d29029a492b0d7109a9ddb0ab7",
         ),
         (
+            failed,
+            "ee9c0b8612485b540cae9a354bc67c31ac908fc373c2637dd6a403046c6ea7b8",
+        ),
+        (
             bad,
             "ece069aea1a3ad08a1b426012f7f0b4eeba6913284e7feedbf6330a4615d3e35",
         ),
@@ -283,6 +291,10 @@ fn more_digest_values() {
         target: None,
         ..stop()
     };
+    let resume = Control {
+        command: Command::Resume,
+        ..pause.clone()
+    };
     let wake = Control {
         command: Command::Wake,
         ..stop()
@@ -291,6 +303,10 @@ fn more_digest_values() {
         (
             pause,
             "3028e8d3197cd46d14f7897f2aa27441daa3858c9ae68b5a414ebf2101a27a1b",
+        ),
+        (
+            resume,
+            "90446a1f1898e5a386c1f4aa2a229ee71f5124e614ab44a8a63a6d23b35f336e",
         ),
         (
             wake,
@@ -430,6 +446,9 @@ fn values_of_another_type_or_form_are_refused() {
             "\"\n\"",
             "\"\\x\"",
             r#""\ud800""#,
+            r#""\udc00""#,
+            r#""\ud800\u0041""#,
+            r#""\udc00\ud800""#,
         ] {
             match hello(bad) {
                 Err(ReadError::Broken(b)) => assert_eq!(b.reason, CloseReason::BadFrame, "{bad}"),
@@ -440,6 +459,12 @@ fn values_of_another_type_or_form_are_refused() {
     refused(&Frame::Hello(hello()), "protocol", Some(json!("1")));
     refused(&Frame::Hello(hello()), "program", Some(json!(1)));
     refused(&Frame::Message(task()), "hops", Some(json!(u64::MAX)));
+    // The largest number, and the first one that is too large.
+    let mut largest = object(&Frame::Hello(hello()));
+    largest["protocol"] = json!(i64::MAX);
+    assert!(read_object(Kind::Hello, &largest).is_ok());
+    let too_large = json!(1_u64 << 63);
+    refused(&Frame::Hello(hello()), "protocol", Some(too_large));
 }
 
 #[test]
