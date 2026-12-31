@@ -19,17 +19,18 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 8 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the reader and writer of frames and the digest, in `tools/cq-bridge/src/wire/`. No command uses them yet, and there is still no network code.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (859 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (865 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
-- `wire/tests.rs` (20): the bytes of a frame, every type written and read back, each field missing, unknown, there twice, `null` or with a wrong value, the size limits, and which receipt can answer which request. The digest has the two test values of the specification and seven more, worked out with a separate Python script.
+- `wire/tests.rs` (26): the bytes of a frame, every type written and read back, each field missing, unknown, there twice, `null` or with a wrong value, the size limits, and for each request every outcome and code, allowed or not. The digest has the two test values of the specification and nine more, worked out with a separate Python script.
+- Also in `wire/tests.rs`: a side that sends or takes one byte at a time, with a `hello` and with a message of 160 KiB, does not extend the 10 seconds. These tests move a clock of their own and use no socket.
 - `wire/fuzz.rs` (4) runs 10,000 cases per test, always the same ones, in about 3 seconds: valid frames in any form and in pieces, valid frames with one thing wrong, changed and random bytes, and headers. The tests also measure the memory: a refused header allocates none. A failure prints the seed of its case.
-- One longer fuzz run used another seed and 1,000,000 cases per test, without a failure.
-- Five faults were put into the reader on purpose, one at a time, for example no check for a field that is there twice. The tests failed each time.
+- One longer fuzz run used another seed and 1,000,000 cases per test, without a failure. It ran before the reader had a deadline.
+- 14 faults were put into the code on purpose, one at a time, for example no check for a field that is there twice, or no look at the clock. The tests failed each time.
 
 Not verified:
 
 - macOS and Linux: the code was not compiled or run there locally.
-- The reader on a real connection.
+- The reader and the writer on a real connection, and so the time-out of a socket.
 
 ## Rules files of cq-bridge on Windows, 31 December 2026
 
