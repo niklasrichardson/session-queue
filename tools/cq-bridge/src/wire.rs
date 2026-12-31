@@ -23,6 +23,7 @@ use cq::bridge::receipt::{Code, Outcome, Receipt};
 use cq::bridge::values::{Time, TransferId};
 use cq::message::{MAX_BODY_BYTES, MsgType, Status, breaks_line};
 use cq::names::{is_valid_id, is_valid_name};
+use cq::timefmt::parse_rfc3339_z;
 use serde::{Deserialize, Serialize};
 
 use strict::Fields;
@@ -194,7 +195,7 @@ pub enum Purpose {
     Test,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Hello {
     /// Any whole number. The connection checks it: another one than
     /// `PROTOCOL` ends it with `protocol`, not with `bad-frame`.
@@ -206,20 +207,30 @@ pub struct Hello {
     pub time: Time,
 }
 
+/// Without the text of the other side.
+impl fmt::Debug for Hello {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hello")
+            .field("protocol", &self.protocol)
+            .field("purpose", &self.purpose)
+            .field("time", &self.time)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One queue message. It has no field for a session ID, a path or a parent,
 /// so none can be sent, and one that is received is an unknown field.
+/// Only `check_values` gives the fields that are private here.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
     pub transfer_id: TransferId,
     #[serde(rename = "type")]
     pub kind: MsgType,
-    /// Not checked, as `to`, `subject`, `body` and `hops`: see
-    /// `check_values`.
-    pub from: String,
-    pub to: String,
-    pub subject: String,
-    pub body: String,
-    pub hops: i64,
+    from: String,
+    to: String,
+    subject: String,
+    body: String,
+    hops: i64,
     /// Only for a result, and always there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
@@ -232,17 +243,75 @@ pub struct Message {
     pub queued_at: Time,
 }
 
+/// The values of a message that keep the queue rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct MessageValues<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub subject: &'a str,
+    pub body: &'a str,
+    pub hops: u32,
+}
+
 impl Message {
-    /// The queue rules for the names, the lengths and the hops. Call this
-    /// after the lookup of the transfer ID, and before a name is used or
-    /// logged. The error is the code of the receipt `refused`.
-    pub fn check_values(&self) -> Result<(), Code> {
+    /// `message` as it is sent. `to` is the name on the other computer, not
+    /// the alias, and `reply_to` the transfer ID of the task. The session IDs
+    /// and the parent are left out. `encode` checks the rest.
+    pub fn new(
+        transfer_id: TransferId,
+        message: &cq::message::Message,
+        to: &str,
+        reply_to: Option<TransferId>,
+        queued_at: Time,
+    ) -> Result<Self, Broken> {
+        // As `cq` reads it: a part of a second is possible, and is dropped.
+        let created = parse_rfc3339_z(&message.created).ok_or(Broken::field(
+            Kind::Message,
+            "created",
+            VALUE,
+        ))?;
+        Ok(Self {
+            transfer_id,
+            kind: message.kind,
+            from: message.from.clone(),
+            to: to.to_owned(),
+            subject: message.subject.clone(),
+            body: message.body.clone(),
+            hops: message.hops.into(),
+            status: message.status,
+            reply_to,
+            original_id: message.id.clone(),
+            created: created.into(),
+            queued_at,
+        })
+    }
+
+    /// The names, the text and the hops, when they keep the queue rules. Call
+    /// this after the lookup of the transfer ID, which needs only `digest`.
+    /// The error is the code of the receipt `refused`.
+    pub fn check_values(&self) -> Result<MessageValues<'_>, Code> {
+        let hops = u32::from(self.kind == MsgType::Result);
         let ok = is_valid_name(&self.from)
             && is_valid_name(&self.to)
             && self.subject.len() <= MAX_SUBJECT_BYTES
             && self.body.len() <= MAX_BODY_BYTES
-            && self.hops == i64::from(self.kind == MsgType::Result);
-        if ok { Ok(()) } else { Err(Code::BadValue) }
+            && self.hops == i64::from(hops);
+        if !ok {
+            return Err(Code::BadValue);
+        }
+        Ok(MessageValues {
+            from: &self.from,
+            to: &self.to,
+            subject: &self.subject,
+            body: &self.body,
+            hops,
+        })
+    }
+
+    /// `receipt` can be the answer to this message.
+    pub fn check_answer(&self, receipt: &Receipt) -> Result<(), Broken> {
+        let original = Original::Message(self.kind);
+        check_answer(&self.transfer_id, original, false, receipt)
     }
 }
 
@@ -256,26 +325,58 @@ impl fmt::Debug for Message {
     }
 }
 
+/// One control command. Only `check_values` gives the names.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Control {
     pub transfer_id: TransferId,
     pub command: Command,
-    /// Not checked, as `target`: see `check_values`.
-    pub from: String,
+    from: String,
     /// The session for `stop` and `wake`. None for `pause` and `resume`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
+    target: Option<String>,
     pub queued_at: Time,
 }
 
+/// The names of a control command that keep the queue rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ControlValues<'a> {
+    pub from: &'a str,
+    pub target: Option<&'a str>,
+}
+
 impl Control {
+    /// `target` is the name on the other computer, not the alias. `encode`
+    /// checks that it fits the command.
+    pub fn new(
+        transfer_id: TransferId,
+        command: Command,
+        from: &str,
+        target: Option<&str>,
+        queued_at: Time,
+    ) -> Self {
+        Self {
+            transfer_id,
+            command,
+            from: from.to_owned(),
+            target: target.map(str::to_owned),
+            queued_at,
+        }
+    }
+
     /// As `Message::check_values`, for the two names.
-    pub fn check_values(&self) -> Result<(), Code> {
-        if is_valid_name(&self.from) && self.target.as_deref().is_none_or(is_valid_name) {
-            Ok(())
+    pub fn check_values(&self) -> Result<ControlValues<'_>, Code> {
+        let (from, target) = (&*self.from, self.target.as_deref());
+        if is_valid_name(from) && target.is_none_or(is_valid_name) {
+            Ok(ControlValues { from, target })
         } else {
             Err(Code::BadValue)
         }
+    }
+
+    /// `receipt` can be the answer to this command.
+    pub fn check_answer(&self, receipt: &Receipt) -> Result<(), Broken> {
+        let original = Original::Control(self.command);
+        check_answer(&self.transfer_id, original, false, receipt)
     }
 }
 
@@ -303,6 +404,76 @@ pub struct Query {
     pub kind: QueryKind,
     /// That of the outbox entry.
     pub queued_at: Time,
+}
+
+impl Query {
+    /// `receipt` can be the answer to this query. `original` is what the
+    /// outbox entry holds; the query does not say it.
+    pub fn check_answer(&self, original: Original, receipt: &Receipt) -> Result<(), Broken> {
+        debug_assert_eq!(self.kind, original.kind());
+        check_answer(&self.transfer_id, original, true, receipt)
+    }
+}
+
+/// What a receipt is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Original {
+    Message(MsgType),
+    Control(Command),
+}
+
+impl Original {
+    /// For the `kind` of a query about it.
+    pub fn kind(self) -> QueryKind {
+        match self {
+            Original::Message(_) => QueryKind::Message,
+            Original::Control(_) => QueryKind::Control,
+        }
+    }
+
+    /// A receiver that follows sections 6.5, 8, 9.2 and 11 can give this
+    /// outcome and code. The reader has checked that they fit each other.
+    fn allows(self, asked: bool, outcome: Outcome, code: Option<Code>) -> bool {
+        let is_message = self.kind() == QueryKind::Message;
+        let is_wake = self == Original::Control(Command::Wake);
+        match outcome {
+            Outcome::Stored => is_message,
+            Outcome::Held => self == Original::Message(MsgType::Result),
+            Outcome::Applied => {
+                !is_message && (is_wake || matches!(code, None | Some(Code::Already)))
+            }
+            Outcome::Refused => match code {
+                Some(Code::NotStored) => true,
+                Some(Code::NotYours) => is_wake,
+                // A refusal by the rules leaves no record for a query. Only
+                // recovery writes one, and only for a message.
+                Some(Code::NoRule) => !asked || is_message,
+                _ => !asked,
+            },
+            // A pause does not stop a control command.
+            Outcome::Later => !asked && (is_message || code != Some(Code::Paused)),
+            Outcome::Unclear => true,
+            Outcome::Unknown => asked,
+        }
+    }
+}
+
+/// `asked`: the request was a query.
+fn check_answer(
+    transfer_id: &TransferId,
+    original: Original,
+    asked: bool,
+    receipt: &Receipt,
+) -> Result<(), Broken> {
+    if receipt.transfer_id != *transfer_id {
+        let problem = "is not that of the request";
+        return Err(Broken::field(Kind::Receipt, "transfer_id", problem));
+    }
+    if !original.allows(asked, receipt.outcome, receipt.code) {
+        let problem = "the outcome or the code does not fit the request";
+        return Err(Broken::frame(Kind::Receipt, problem));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,48 +539,6 @@ impl Frame {
             Kind::Pong => Frame::Pong,
             Kind::Close => Frame::Close(fields.required("reason")?),
         })
-    }
-
-    /// `receipt` can be the answer to this request: it has its transfer ID,
-    /// and an outcome that a `message`, `control` or `query` can have.
-    pub fn check_answer(&self, receipt: &Receipt) -> Result<(), Broken> {
-        use Outcome::{Applied, Held, Later, Refused, Stored, Unclear, Unknown};
-        let outcome = receipt.outcome;
-        let (transfer_id, fits) = match self {
-            Frame::Message(m) => (
-                &m.transfer_id,
-                matches!(outcome, Stored | Refused | Later | Unclear)
-                    || (outcome == Held && m.kind == MsgType::Result),
-            ),
-            Frame::Control(c) => (
-                &c.transfer_id,
-                matches!(outcome, Applied | Refused | Later | Unclear),
-            ),
-            Frame::Query(q) => (
-                &q.transfer_id,
-                match q.kind {
-                    QueryKind::Message => {
-                        matches!(outcome, Stored | Held | Refused | Unclear | Unknown)
-                    }
-                    QueryKind::Control => matches!(outcome, Applied | Refused | Unclear | Unknown),
-                },
-            ),
-            _ => {
-                return Err(Broken {
-                    reason: CloseReason::BadOrder,
-                    ..Broken::frame(Kind::Receipt, "answers no request")
-                });
-            }
-        };
-        if receipt.transfer_id != *transfer_id {
-            let problem = "is not that of the request";
-            return Err(Broken::field(Kind::Receipt, "transfer_id", problem));
-        }
-        if !fits {
-            let problem = "does not fit the request";
-            return Err(Broken::field(Kind::Receipt, "outcome", problem));
-        }
-        Ok(())
     }
 }
 

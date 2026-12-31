@@ -970,6 +970,54 @@ fn a_frame_that_is_no_longer_expected_is_refused() {
 }
 
 #[test]
+fn a_message_of_the_queue_becomes_a_frame() {
+    let mut message = cq::message::Message {
+        schema_version: 1,
+        id: "20261231T102000Z-admin-0a1b".into(),
+        from: "admin".into(),
+        to: "pc-queue-admin".into(),
+        kind: MsgType::Result,
+        subject: "Re: Review the diff".into(),
+        body: "No findings.".into(),
+        reply_to: Some("20261231T101502Z-pc-queue-admin-3f9a".into()),
+        parent: Some(ORIGINAL.into()),
+        status: Some(Status::Ok),
+        hops: 1,
+        created: "2026-12-31T10:15:00.25Z".into(),
+        from_session_id: Some("s1".into()),
+        from_host_session_id: Some("s2".into()),
+    };
+    let frame = |message: &cq::message::Message| {
+        let task = Some(value(TRANSFER));
+        let queued_at = value("2026-12-31T10:20:00Z");
+        Message::new(value(TRANSFER), message, "queue-admin", task, queued_at)
+    };
+    let sent = frame(&message).unwrap();
+    assert!(sent == result());
+    let values = sent.check_values().ok().unwrap();
+    assert_eq!((values.from, values.to), ("admin", "queue-admin"));
+    assert_eq!(values.subject, "Re: Review the diff");
+    assert_eq!((values.body, values.hops), ("No findings.", 1));
+    message.created = "today".into();
+    assert_eq!(
+        frame(&message).unwrap_err().to_string(),
+        "message frame: created has a wrong type or value"
+    );
+
+    let target = Some("builder");
+    let control = Control::new(
+        value(TRANSFER),
+        Command::Stop,
+        "queue-admin",
+        target,
+        value(QUEUED),
+    );
+    assert!(control == stop());
+    let values = control.check_values().ok().unwrap();
+    assert_eq!((values.from, values.target), ("queue-admin", target));
+}
+
+#[test]
 fn an_end_inside_a_frame_is_an_error() {
     let bytes = bytes(&Frame::Close(CloseReason::Idle));
     assert!(matches!(read(&[]), Err(ReadError::Ended)));
@@ -981,40 +1029,136 @@ fn an_end_inside_a_frame_is_an_error() {
     }
 }
 
+/// Every answer that sections 6.5, 8, 9.2 and 11 make possible.
 #[test]
-fn a_receipt_must_answer_the_request() {
+fn a_receipt_must_fit_the_request() {
+    use Code::*;
     use Outcome::*;
-    let result = Frame::Message(result());
-    let task = Frame::Message(task());
-    let control = Frame::Control(stop());
-    let about_message = Frame::Query(query(QueryKind::Message));
-    let about_control = Frame::Query(query(QueryKind::Control));
-    for (outcome, code, answers) in [
-        (Stored, None, [true, true, false, true, false]),
-        (Applied, None, [false, false, true, false, true]),
-        (Held, Some(Code::NoTask), [false, true, false, true, false]),
-        (Refused, Some(Code::NoRule), [true; 5]),
-        (Later, Some(Code::Limit), [true, true, true, false, false]),
-        (Unclear, Some(Code::Crash), [true; 5]),
-        (Unknown, None, [false, false, false, true, true]),
+    const UNCLEAR: [(Outcome, Option<Code>); 3] = [
+        (Unclear, Some(IdReused)),
+        (Unclear, Some(Pruned)),
+        (Unclear, Some(Crash)),
+    ];
+    const HELD: [(Outcome, Option<Code>); 4] = [
+        (Held, Some(NoTask)),
+        (Held, Some(TaskExpired)),
+        (Held, Some(SecondResult)),
+        (Held, Some(ResultUnclear)),
+    ];
+    const DONE: [(Outcome, Option<Code>); 2] = [(Applied, None), (Applied, Some(Already))];
+    const WAKE: [(Outcome, Option<Code>); 3] = [
+        (Applied, Some(FlagOnly)),
+        (Applied, Some(StillAsleep)),
+        (Refused, Some(NotYours)),
+    ];
+    let message = [
+        (Stored, None),
+        (Refused, Some(NoRule)),
+        (Refused, Some(BadValue)),
+        (Refused, Some(Time)),
+        (Refused, Some(NotStored)),
+        (Later, Some(Paused)),
+        (Later, Some(Limit)),
+        (Later, Some(StorageFull)),
+    ];
+    let about_message = [
+        (Stored, None),
+        (Refused, Some(NoRule)),
+        (Refused, Some(NotStored)),
+        (Unknown, None),
+    ];
+    let control = [
+        (Refused, Some(NoRule)),
+        (Refused, Some(BadValue)),
+        (Refused, Some(Time)),
+        (Refused, Some(NotStored)),
+        (Later, Some(Limit)),
+        (Later, Some(StorageFull)),
+    ];
+    let about_control = [(Refused, Some(NotStored)), (Unknown, None)];
+
+    let mut requests = Vec::new();
+    for kind in [MsgType::Task, MsgType::Info, MsgType::Result] {
+        let held: &[_] = if kind == MsgType::Result { &HELD } else { &[] };
+        requests.push((
+            Original::Message(kind),
+            [&message[..], held, &UNCLEAR].concat(),
+            [&about_message[..], held, &UNCLEAR].concat(),
+        ));
+    }
+    for command in [
+        Command::Pause,
+        Command::Resume,
+        Command::Stop,
+        Command::Wake,
     ] {
-        let good = receipt(outcome, code);
-        let other = Receipt {
-            transfer_id: value(OTHER_TRANSFER),
-            ..good.clone()
-        };
-        let requests = [&task, &result, &control, &about_message, &about_control];
-        for (request, fits) in requests.into_iter().zip(answers) {
-            assert_eq!(
-                request.check_answer(&good).is_ok(),
-                fits,
-                "{outcome:?} for {request:?}"
-            );
-            let e = request.check_answer(&other).unwrap_err();
-            assert_eq!(e.reason, CloseReason::BadFrame);
+        let wake: &[_] = if command == Command::Wake { &WAKE } else { &[] };
+        requests.push((
+            Original::Control(command),
+            [&control[..], &DONE, wake, &UNCLEAR].concat(),
+            [&about_control[..], &DONE, wake, &UNCLEAR].concat(),
+        ));
+    }
+
+    let outcomes = [Stored, Applied, Held, Refused, Later, Unclear, Unknown];
+    let codes = [
+        NoRule,
+        BadValue,
+        Time,
+        NotStored,
+        NotYours,
+        IdReused,
+        Pruned,
+        Crash,
+        Paused,
+        Limit,
+        StorageFull,
+        NoTask,
+        TaskExpired,
+        SecondResult,
+        ResultUnclear,
+        Already,
+        FlagOnly,
+        StillAsleep,
+        Removed,
+    ];
+    let mut possible = Vec::new();
+    for outcome in outcomes {
+        for code in codes.map(Some).into_iter().chain([None]) {
+            // The reader refuses the others.
+            if receipt(outcome, code).check().is_ok() {
+                possible.push((outcome, code));
+            }
         }
-        let e = Frame::Ping.check_answer(&good).unwrap_err();
-        assert_eq!(e.reason, CloseReason::BadOrder);
+    }
+    // Each code of a receipt with its outcome, and three outcomes without one.
+    assert_eq!(possible.len(), 18 + 3);
+
+    for (original, answers, to_query) in requests {
+        let check = |asked: bool, receipt: &Receipt| match original {
+            _ if asked => query(original.kind()).check_answer(original, receipt),
+            Original::Message(kind) => Message { kind, ..task() }.check_answer(receipt),
+            Original::Control(command) => Control { command, ..stop() }.check_answer(receipt),
+        };
+        for (asked, allowed) in [(false, answers), (true, to_query)] {
+            assert!(allowed.iter().all(|a| possible.contains(a)));
+            for (outcome, code) in &possible {
+                let what = format!("{original:?} asked={asked}: {outcome:?} {code:?}");
+                let mut receipt = receipt(*outcome, *code);
+                match check(asked, &receipt) {
+                    Ok(()) => assert!(allowed.contains(&(*outcome, *code)), "{what}"),
+                    Err(e) => {
+                        assert!(!allowed.contains(&(*outcome, *code)), "{what}");
+                        assert_eq!(e.reason, CloseReason::BadFrame);
+                    }
+                }
+                receipt.transfer_id = value(OTHER_TRANSFER);
+                let e = check(asked, &receipt).unwrap_err();
+                assert_eq!(e.reason, CloseReason::BadFrame);
+                let problem = "receipt frame: transfer_id is not that of the request";
+                assert_eq!(e.to_string(), problem);
+            }
+        }
     }
 }
 
@@ -1032,7 +1176,6 @@ fn errors_and_debug_output_have_no_received_text() {
         for field in fields {
             // Free text is accepted, and is not in the debug output either.
             let text = match read_object(frame.kind(), &mark(&frame, field)) {
-                Ok(Frame::Hello(_)) => continue,
                 Ok(frame) => format!("{frame:?} {:?}", frame.encode()),
                 Err(ReadError::Broken(b)) => format!("{b} {b:?}"),
                 Err(e) => panic!("{e:?}"),
