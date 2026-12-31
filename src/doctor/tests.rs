@@ -1,0 +1,692 @@
+use std::process::Command;
+
+use serde_json::json;
+use tempfile::TempDir;
+
+use super::*;
+use crate::check::{Check, Status};
+use crate::record::Record;
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+struct Fx {
+    dir: TempDir,
+    facts: Facts,
+}
+
+impl Fx {
+    /// An empty queue root, an empty home folder, and a `cq` that is alone
+    /// on `PATH`.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |d: &str| {
+            let p = dir.path().join(d);
+            fs::create_dir_all(&p).unwrap();
+            p
+        };
+        let (bin, home) = (path("bin"), path("home"));
+        let (local, roaming) = (path("appdata/Local"), path("appdata/Roaming"));
+        let exe = program_in(&bin);
+        let root = dir.path().join("root");
+        Root::at(root.clone()).init().unwrap();
+        let facts = Facts {
+            root: Some(root),
+            source: Source::Env,
+            vars: HashMap::from([
+                ("PATH", bin.into_os_string()),
+                ("LOCALAPPDATA", local.into_os_string()),
+                ("APPDATA", roaming.into_os_string()),
+                (HOME, home.into_os_string()),
+            ]),
+            exe: Some(exe),
+        };
+        Self { dir, facts }
+    }
+
+    fn root(&self) -> Root {
+        Root::at(self.facts.root.clone().unwrap())
+    }
+
+    fn write(&self, rel: &str, text: &str) -> PathBuf {
+        let path = self.dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn old(&self, rel: &str, text: &str, age: Duration) -> PathBuf {
+        let path = self.write(rel, text);
+        fsutil::set_modified(&path, SystemTime::now() - age).unwrap();
+        path
+    }
+
+    fn message(&self, dir: &str, n: u16, kind: &str, age: Duration) {
+        let id = format!("20261231T100000Z-lead-{n:04x}");
+        let text = json!({"from": "lead", "type": kind, "subject": "SECRET-SUBJECT",
+                          "body": "SECRET-BODY"});
+        self.old(&format!("root/{dir}/{id}.json"), &text.to_string(), age);
+    }
+
+    /// A watcher of `name` with this process ID and heartbeat age.
+    fn watcher(&self, name: &str, pid: u32, version: Option<&str>, age: Duration) {
+        let beat = SystemTime::now() - age;
+        let beat = timefmt::rfc3339(timefmt::from_system_time(beat).unwrap());
+        self.write(&format!("root/heartbeat/{name}"), &beat);
+        self.write(&format!("root/heartbeat/{name}.pid"), &pid.to_string());
+        if let Some(version) = version {
+            let record = Record {
+                pid,
+                version: Some(version.to_owned()),
+                started: platform::start_token(pid),
+                target: None,
+                session: None,
+            };
+            self.write(&format!("root/heartbeat/{name}.watcher"), &record.text());
+        }
+    }
+
+    fn member(&self, key: &str, name: &str) {
+        members::record(&self.root(), key, name, Mode::Inbox).unwrap();
+    }
+
+    fn set(&mut self, var: &'static str, value: &str) {
+        self.facts.vars.insert(var, value.into());
+    }
+
+    fn run(&self) -> Report {
+        run(&self.facts, None)
+    }
+}
+
+fn program_in(dir: &Path) -> PathBuf {
+    let exe = dir.join(if cfg!(windows) { "cq.exe" } else { "cq" });
+    fs::create_dir_all(dir).unwrap();
+    fs::write(&exe, "a program").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    exe
+}
+
+/// A process that runs until the test ends, to stand for a watcher: a pid
+/// file that names the reading process counts as a dead watcher's.
+struct Other(std::process::Child);
+
+impl Other {
+    fn start() -> Self {
+        #[cfg(windows)]
+        let mut c = Command::new("ping");
+        #[cfg(windows)]
+        c.args(["-n", "60", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let mut c = Command::new("sleep");
+        #[cfg(not(windows))]
+        c.arg("60");
+        Self(
+            c.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Other {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The only check with this ID, and subject when given.
+#[track_caller]
+fn one<'a>(r: &'a Report, id: &str, subject: Option<&str>) -> &'a Check {
+    let found: Vec<&Check> = r
+        .checks()
+        .iter()
+        .filter(|c| c.id == id && (subject.is_none() || c.subject.as_deref() == subject))
+        .collect();
+    assert_eq!(found.len(), 1, "{id} {subject:?} in\n{}", r.text());
+    found[0]
+}
+
+#[track_caller]
+fn assert_check(r: &Report, id: &str, subject: Option<&str>, status: Status, part: &str) {
+    let c = one(r, id, subject);
+    assert_eq!(c.status, status, "{c:?}");
+    assert!(c.detail.contains(part), "{part:?} in {c:?}");
+    assert_eq!(c.fix.is_some(), status != Status::Ok, "{c:?}");
+}
+
+/// Every path under `dir`, with its size and modified time.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(p) = todo.pop() {
+        let m = fs::metadata(&p).unwrap();
+        if m.is_dir() {
+            todo.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+        }
+        out.push((p, m.len(), m.modified().unwrap()));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn a_fresh_root_is_all_ok() {
+    let mut fx = Fx::new();
+    // Not the build's rules file, which may not exist here.
+    let rules = fx.write("rules.md", "");
+    fx.set(config::ENV_RULES, rules.to_str().unwrap());
+    let r = fx.run();
+    let s = r.summary();
+    assert_eq!((s.warn, s.fail), (0, 0), "{}", r.text());
+    assert_check(&r, "root.path", None, Status::Ok, "from CQ_ROOT");
+    assert_check(&r, "cq.path", None, Status::Ok, "is this program");
+}
+
+#[test]
+fn a_missing_root_fails_and_the_rest_still_runs() {
+    let mut fx = Fx::new();
+    let gone = fx.dir.path().join("gone");
+    fx.facts.root = Some(gone.clone());
+    let r = fx.run();
+    assert_check(&r, "root.exists", None, Status::Fail, "does not exist");
+    assert!(
+        one(&r, "root.exists", None)
+            .fix
+            .as_ref()
+            .unwrap()
+            .contains("cq init")
+    );
+    assert!(r.failed());
+    assert!(!gone.exists());
+    assert_check(&r, "cq.version", None, Status::Ok, VERSION);
+    assert_check(
+        &r,
+        "agents.claude_hook",
+        None,
+        Status::Ok,
+        "no SessionStart",
+    );
+    assert!(!r.checks().iter().any(|c| c.id.starts_with("messages.")));
+}
+
+#[test]
+fn a_root_path_that_cannot_be_used_fails() {
+    let mut fx = Fx::new();
+    fx.facts.root = Some("relative/root".into());
+    assert_check(
+        &fx.run(),
+        "root.path",
+        None,
+        Status::Fail,
+        "not an absolute",
+    );
+    fx.facts.root = None;
+    fx.facts.source = Source::User;
+    assert_check(&fx.run(), "root.path", None, Status::Fail, "unknown");
+    fx.facts.root = Some(fx.write("file", ""));
+    assert_check(&fx.run(), "root.exists", None, Status::Fail, "is a file");
+}
+
+#[test]
+fn an_incomplete_layout_fails() {
+    let fx = Fx::new();
+    fs::remove_dir(fx.root().path().join("dlq")).unwrap();
+    fs::remove_dir(fx.root().tmp()).unwrap();
+    // Made on demand by other commands, so not a fault.
+    fs::remove_dir(fx.root().members()).unwrap();
+    let r = fx.run();
+    assert_check(&r, "root.layout", None, Status::Fail, "tmp, dlq");
+    assert!(!one(&r, "root.layout", None).detail.contains("members"));
+    assert!(!r.checks().iter().any(|c| c.id == "messages.dead"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_without_access_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let inbox = fx.root().path().join("inbox");
+    let mode = |m| fs::set_permissions(&inbox, fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    // Root may write anywhere.
+    if platform::can_add_files(&inbox).is_ok() {
+        mode(0o700);
+        return;
+    }
+    let r = fx.run();
+    mode(0o300);
+    let unreadable = fx.run();
+    mode(0o700);
+    assert_check(&r, "root.writable", None, Status::Fail, "inbox");
+    assert_check(&r, "root.readable", None, Status::Ok, "");
+    assert_check(&unreadable, "root.readable", None, Status::Fail, "inbox");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_without_access_fails() {
+    let fx = Fx::new();
+    let inbox = fx.root().path().join("inbox");
+    // Deny adding files and folders to Everyone, for this folder only.
+    let icacls = |args: &[&str]| {
+        let out = Command::new("icacls")
+            .arg(&inbox)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    icacls(&["/deny", "*S-1-1-0:(WD,AD)"]);
+    let r = fx.run();
+    icacls(&["/remove:d", "*S-1-1-0"]);
+    assert_check(&r, "root.writable", None, Status::Fail, "inbox");
+    assert_check(&r, "root.readable", None, Status::Ok, "");
+}
+
+#[test]
+fn app_data_paths_map_to_a_package_copy() {
+    let fx = Fx::new();
+    let base = fx.dir.path().join("appdata");
+    let packages = base.join("Local").join("Packages");
+    let of = |p: PathBuf| in_app_data(&fx.facts, &p);
+    assert_eq!(
+        of(base.join("Local").join("cq")),
+        Some((packages.clone(), "Local", "cq".into()))
+    );
+    assert_eq!(
+        of(base.join("ROAMING").join("a").join("cq")),
+        Some((packages, "Roaming", Path::new("a").join("cq")))
+    );
+    assert_eq!(of(base.join("Localx").join("cq")), None);
+    assert_eq!(of(fx.root().path().to_owned()), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_root_under_app_data_warns() {
+    let mut fx = Fx::new();
+    assert_check(
+        &fx.run(),
+        "root.private_copy",
+        None,
+        Status::Ok,
+        "not under",
+    );
+
+    let root = fx.dir.path().join("appdata/Local/cq");
+    Root::at(root.clone()).init().unwrap();
+    fx.facts.root = Some(root);
+    let r = fx.run();
+    assert_check(
+        &r,
+        "root.private_copy",
+        None,
+        Status::Warn,
+        "no copy was found",
+    );
+    assert!(
+        one(&r, "root.private_copy", None)
+            .fix
+            .as_ref()
+            .unwrap()
+            .contains("marker test")
+    );
+
+    fx.write(
+        "appdata/Local/Packages/Agent_1/LocalCache/Local/cq/x.txt",
+        "",
+    );
+    fx.write("appdata/Local/Packages/Other_2/LocalCache/Local/y.txt", "");
+    let r = fx.run();
+    assert_check(&r, "root.private_copy", None, Status::Warn, "Agent_1");
+    assert!(!r.text().contains("Other_2"));
+}
+
+#[test]
+fn a_broken_config_fails_and_a_wrong_key_warns() {
+    let fx = Fx::new();
+    fx.write("root/config.toml", "rules = 'unclosed\n");
+    let r = fx.run();
+    assert_check(&r, "config.file", None, Status::Fail, "line 1");
+    assert!(!r.text().contains("unclosed"));
+
+    fx.write("root/config.toml", "tz_lable = 'SECRET-LABEL'\n");
+    let r = fx.run();
+    assert_check(&r, "config.file", None, Status::Warn, "tz_lable");
+    assert!(!r.text().contains("SECRET-LABEL"));
+
+    fx.write("root/config.toml", "tz = 'Mars/Olympus'\n");
+    let r = fx.run();
+    assert_check(
+        &r,
+        "config.file",
+        None,
+        Status::Warn,
+        "not a known time zone",
+    );
+    assert!(!r.text().contains("Mars"));
+}
+
+#[test]
+fn each_setting_names_its_source_and_no_value() {
+    let mut fx = Fx::new();
+    fx.write("root/rules.md", "");
+    fx.write(
+        "root/config.toml",
+        "rules = 'rules.md'\ntz = 'Europe/London'\ntz_label = 'HOMELABEL'\n",
+    );
+    fx.set(timefmt::ENV_TZ, "Europe/Paris");
+    let r = fx.run();
+    let ok = |name, part| assert_check(&r, "config.setting", Some(name), Status::Ok, part);
+    ok("rules", "from config.toml");
+    ok("tz", "from the environment");
+    ok("tz_label", "from config.toml");
+    ok(overdue::ENV_CLAIMED, "built-in default");
+    for value in ["rules.md", "Paris", "HOMELABEL"] {
+        assert!(!r.text().contains(value), "{value} in\n{}", r.text());
+    }
+}
+
+#[test]
+fn a_wrong_setting_is_reported() {
+    let mut fx = Fx::new();
+    fx.write("root/config.toml", "rules = 'gone.md'\n");
+    fx.set(timefmt::ENV_TZ, "Mars/Olympus");
+    fx.set(overdue::ENV_UNCLAIMED, "soon");
+    let r = fx.run();
+    let c = |name, s, part| assert_check(&r, "config.setting", Some(name), s, part);
+    c("rules", Status::Warn, "does not exist");
+    c("tz", Status::Warn, "from the environment");
+    c(overdue::ENV_UNCLAIMED, Status::Fail, "whole number");
+    assert!(!r.text().contains("soon") && !r.text().contains("Mars"));
+}
+
+#[test]
+fn watcher_states() {
+    let fx = Fx::new();
+    let other = Other::start();
+    let pid = other.0.id();
+    let day = HOUR * 24;
+    fx.watcher("runs", pid, Some(VERSION), Duration::ZERO);
+    fx.watcher("stale", pid, Some(VERSION), HOUR);
+    fx.watcher("old-version", pid, Some("1.2.3"), Duration::ZERO);
+    fx.watcher("new-version", pid, Some("999.0.0"), Duration::ZERO);
+    fx.watcher("no-version", pid, None, Duration::ZERO);
+    fx.write("root/heartbeat/retired", "2026-12-01T10:00:00Z");
+    fx.write("root/heartbeat/waiting", "2026-12-01T10:00:00Z");
+    fx.message("inbox/waiting", 1, "info", Duration::ZERO);
+    fx.write("root/heartbeat/owned", "2026-12-01T10:00:00Z");
+    fx.member("SECRET-KEY", "owned");
+    fx.write("root/heartbeat/rests", "2026-12-01T10:00:00Z");
+    fx.write("root/sleep/rests", "");
+    fx.watcher("just-ended", pid, None, Duration::ZERO);
+    fs::remove_file(fx.root().pid_file("just-ended")).unwrap();
+    // The record says that the process with this ID started at another time.
+    fx.watcher("reused", pid, Some(VERSION), day);
+    let mut record = Record::read(&fx.root(), "reused").unwrap();
+    record.started = Some(1);
+    fx.write("root/heartbeat/reused.watcher", &record.text());
+    fx.message("inbox/reused", 2, "info", Duration::ZERO);
+
+    let r = fx.run();
+    let c = |name, s, part| assert_check(&r, "watcher.state", Some(name), s, part);
+    c("runs", Status::Ok, "running");
+    c("stale", Status::Warn, "stale heartbeat");
+    c("retired", Status::Ok, "nothing waits");
+    c("waiting", Status::Warn, "waiting: 1");
+    c("owned", Status::Warn, "stopped");
+    c("rests", Status::Ok, "asleep");
+    c("just-ended", Status::Ok, "less than 90s");
+    if platform::start_token(pid).is_some() {
+        c("reused", Status::Warn, "another program");
+    }
+    let v = |name, part| assert_check(&r, "watcher.version", Some(name), Status::Warn, part);
+    v("old-version", "1.2.3");
+    v("new-version", "newer");
+    v("no-version", "no version");
+    assert!(!r.text().contains("SECRET-KEY") && !r.json().contains("SECRET-KEY"));
+}
+
+#[test]
+fn as_name_limits_the_session_checks() {
+    let fx = Fx::new();
+    fx.member("key-a", "worker-a");
+    fx.member("key-b", "worker-b");
+    fx.message("inbox/worker-b", 1, "task", HOUR);
+    fx.message("dlq/worker-b", 2, "task", HOUR);
+    let r = run(&fx.facts, Some("worker-a"));
+    assert_check(
+        &r,
+        "watcher.state",
+        Some("worker-a"),
+        Status::Warn,
+        "stopped",
+    );
+    assert!(!r.text().contains("worker-b"), "{}", r.text());
+    let r = run(&fx.facts, Some("worker-x"));
+    assert_check(
+        &r,
+        "watcher.state",
+        Some("worker-x"),
+        Status::Warn,
+        "no watcher",
+    );
+}
+
+#[test]
+fn messages_that_wait_too_long() {
+    let fx = Fx::new();
+    fx.message("inbox/worker-a", 1, "task", HOUR);
+    fx.message("inbox/worker-a", 2, "task", HOUR * 3);
+    fx.message("inbox/worker-a", 3, "info", HOUR * 3);
+    fx.message("inbox/worker-b", 4, "task", Duration::from_secs(60));
+    fx.message("inbox/worker-b/.processing", 5, "task", HOUR);
+    fx.message("inbox/worker-c/.processing", 6, "task", HOUR * 3);
+    let r = fx.run();
+    let w = |id, name, part| assert_check(&r, id, Some(name), Status::Warn, part);
+    w(
+        "messages.unclaimed",
+        "worker-a",
+        "2 tasks unclaimed for 30 minutes",
+    );
+    w(
+        "messages.claimed",
+        "worker-c",
+        "1 task claimed for 120 minutes",
+    );
+    assert_eq!(one(&r, "messages.unclaimed", None).status, Status::Warn);
+    assert_eq!(one(&r, "messages.claimed", None).status, Status::Warn);
+    assert!(!r.json().contains("SECRET"));
+}
+
+#[test]
+fn a_held_claim_lock_does_not_matter() {
+    let fx = Fx::new();
+    fx.message("inbox/worker-a/.processing", 1, "task", HOUR * 3);
+    let held = fsutil::open_lock_file(&fx.root().claim_lock("worker-a")).unwrap();
+    held.lock().unwrap();
+    let r = fx.run();
+    assert_check(&r, "messages.claimed", None, Status::Warn, "1 task");
+}
+
+#[test]
+fn the_limits_come_from_the_environment() {
+    let mut fx = Fx::new();
+    fx.message("inbox/worker-a", 1, "task", HOUR);
+    fx.set(overdue::ENV_UNCLAIMED, "90");
+    let r = fx.run();
+    assert_check(&r, "messages.unclaimed", None, Status::Ok, "90 minutes");
+}
+
+#[test]
+fn dead_letters_and_left_files() {
+    let fx = Fx::new();
+    fx.message("dlq/worker-a", 1, "task", HOUR);
+    fx.write(
+        "root/dlq/worker-a/20261231T100000Z-lead-0001.reason.json",
+        "{}",
+    );
+    fx.write("root/dlq/worker-a/not-an-id.json", "{");
+    fx.old("root/tmp/a.1.0001.tmp", "SECRET", HOUR * 2);
+    fx.write("root/tmp/b.1.0001.tmp", "");
+    let r = fx.run();
+    assert_check(
+        &r,
+        "messages.dead",
+        Some("worker-a"),
+        Status::Warn,
+        "2 dead letters",
+    );
+    assert_check(&r, "messages.tmp", None, Status::Warn, "1 file left");
+    assert!(!r.json().contains("SECRET"));
+}
+
+#[test]
+fn a_paused_queue_warns_and_is_checked() {
+    let fx = Fx::new();
+    fx.write("root/PAUSE", "");
+    fx.message("inbox/worker-a", 1, "task", HOUR);
+    let r = fx.run();
+    assert_check(&r, "queue.pause", None, Status::Warn, "paused");
+    assert_check(&r, "messages.unclaimed", None, Status::Warn, "1 task");
+    assert!(!r.failed());
+}
+
+#[test]
+fn lock_states() {
+    let fx = Fx::new();
+    let other = Other::start();
+    let hold = |name: &str, holder: &str, age: Duration| {
+        let taken = timefmt::from_system_time(SystemTime::now() - age).unwrap();
+        let taken = timefmt::rfc3339(taken);
+        let id = format!("20261231T100000Z-{holder}-abcd");
+        let text = json!({"lock": name, "id": id, "holder": holder, "by": holder, "taken": taken, "taken_local": taken, "for": "SECRET-PURPOSE"});
+        fx.old(&format!("root/locks/{name}.lock"), &text.to_string(), age);
+    };
+    fx.watcher("worker-a", other.0.id(), Some(VERSION), Duration::ZERO);
+    hold("live", "worker-a", Duration::from_secs(60));
+    hold("stale", "worker-a", HOUR * 5);
+    hold("orphan", "worker-b", HOUR);
+    fx.old("root/locks/damaged.lock", "", HOUR);
+    let r = fx.run();
+    let c = |name, s, part| assert_check(&r, "locks.state", Some(name), s, part);
+    c("live", Status::Ok, "held by worker-a");
+    c("stale", Status::Warn, "stale");
+    c("orphan", Status::Warn, "whose watcher has stopped");
+    c("damaged", Status::Warn, "damaged");
+    assert!(!r.json().contains("SECRET"));
+
+    let r = run(&fx.facts, Some("worker-b"));
+    assert_check(&r, "locks.state", None, Status::Warn, "worker-b");
+}
+
+#[test]
+fn cq_on_path() {
+    let mut fx = Fx::new();
+    let mine = fx.facts.vars["PATH"].clone();
+    let other = fx.dir.path().join("other");
+    program_in(&other);
+    fx.facts.vars.insert(
+        "PATH",
+        std::env::join_paths([other.clone(), PathBuf::from(&mine)]).unwrap(),
+    );
+    assert_check(&fx.run(), "cq.path", None, Status::Warn, "another file");
+    fx.facts.vars.insert(
+        "PATH",
+        std::env::join_paths([PathBuf::from(&mine), other]).unwrap(),
+    );
+    assert_check(&fx.run(), "cq.path", None, Status::Ok, "this program");
+    fx.facts.vars.insert("PATH", OsString::new());
+    assert_check(&fx.run(), "cq.path", None, Status::Warn, "no cq on PATH");
+}
+
+fn hook(event: &str, command: &str) -> String {
+    json!({"env": {"TOKEN": "SECRET-TOKEN"},
+           "hooks": {event: [{"hooks": [{"type": "command", "command": command}]}]}})
+    .to_string()
+}
+
+#[test]
+fn the_session_start_hook() {
+    let fx = Fx::new();
+    let id = "agents.claude_hook";
+    fx.member("key-a", "worker-a");
+    assert_check(&fx.run(), id, None, Status::Warn, "no SessionStart hook");
+    for command in [
+        "cq session-start",
+        r#""C:\Program Files\cq\cq.exe" session-start"#,
+        "/Users/me/.cargo/bin/cq session-start --debug",
+    ] {
+        fx.write("home/.claude/settings.json", &hook("SessionStart", command));
+        let r = fx.run();
+        assert_check(&r, id, None, Status::Ok, "session-start");
+        assert!(!r.json().contains("SECRET"));
+    }
+    for (event, command) in [
+        ("SessionStart", "other session-start"),
+        ("SessionStart", "cq list"),
+        ("Stop", "cq session-start"),
+    ] {
+        fx.write("home/.claude/settings.json", &hook(event, command));
+        assert_check(&fx.run(), id, None, Status::Warn, "no SessionStart hook");
+    }
+    fx.write("home/.claude/settings.json", "{ SECRET");
+    let r = fx.run();
+    assert_check(&r, id, None, Status::Warn, "not valid JSON");
+    assert!(!r.json().contains("SECRET"));
+}
+
+#[test]
+fn the_idle_hook_counts_only_with_idle_alerts() {
+    let fx = Fx::new();
+    let id = "agents.claude_idle_hook";
+    fx.write("root/idle-alerts", "# none\n\n");
+    assert!(!fx.run().checks().iter().any(|c| c.id == id));
+    fx.write("root/idle-alerts", "worker-a lead\n");
+    assert_check(&fx.run(), id, None, Status::Warn, "no Stop hook");
+    fx.write("home/.claude/settings.json", &hook("Stop", "cq turn-end"));
+    assert_check(&fx.run(), id, None, Status::Ok, "turn-end");
+}
+
+#[test]
+fn installed_skills_are_compared() {
+    let fx = Fx::new();
+    let check = |s, part| assert_check(&fx.run(), "agents.skills", Some("Codex"), s, part);
+    check(Status::Ok, "not installed");
+    let [(start, start_text), (stop, stop_text)] = SKILLS;
+    let file = |name: &str| format!("home/.agents/skills/{name}/SKILL.md");
+    fx.write(&file(start), &start_text.replace('\n', "\r\n"));
+    check(Status::Warn, "cq-stop is not installed");
+    let manual = stop_text.replacen("---\n", "---\ndisable-model-invocation: true\n", 1);
+    fx.write(&file(stop), &manual);
+    check(Status::Ok, "the same");
+    fx.write(&file(stop), "an older text");
+    check(Status::Warn, "cq-stop not the same");
+}
+
+#[test]
+fn a_run_changes_nothing() {
+    let fx = Fx::new();
+    let other = Other::start();
+    fx.watcher("worker-a", other.0.id(), Some("1.2.3"), Duration::ZERO);
+    fx.member("key-b", "worker-b");
+    fx.message("inbox/worker-b", 1, "task", HOUR);
+    fx.message("inbox/worker-b/.processing", 2, "task", HOUR * 5);
+    fx.message("dlq/worker-b", 3, "task", HOUR);
+    fx.old("root/tmp/a.1.0001.tmp", "x", HOUR * 2);
+    fx.old("root/locks/desktop.lock", "", HOUR);
+    fx.write("root/config.toml", "tz = 'nowhere'\n");
+    fx.write("root/PAUSE", "");
+    // Folders made on demand stay missing.
+    fs::remove_dir(fx.root().sleep_dir()).unwrap();
+    let before = snapshot(fx.dir.path());
+    let r = fx.run();
+    assert!(r.summary().warn >= 6, "{}", r.text());
+    assert_eq!(snapshot(fx.dir.path()), before);
+}

@@ -23,6 +23,7 @@ Every command has `--help`. Message text never goes on the command line: `send` 
 | `cq sleep --as A B [--reason TEXT]` | Put `B` to sleep: write `sleep/B`. `A` may be `B` itself or a coordinator. |
 | `cq wake --as A B` | Wake `B`: remove `sleep/B`. Any name may wake any name. Exit 0 when `B` was not asleep. |
 | `cq status --as B` | Print one line saying whether `B`'s watcher runs: `running` (exit 0), `stopped` with the reason (exit 10), or `asleep` (exit 7). Reads only, and needs no session key: any session or the user may check any name. See [Watcher status and exit log](#watcher-status-and-exit-log). |
+| `cq doctor [--as B] [--json]` | Check this install and its queue, and print `OK`, `WARN` or `FAIL` per check, with the fix. Exit 12 when a check fails; a `WARN` alone exits 0. Reads only, takes no lock, and works without a usable root and under `PAUSE`. See [Check an install](#check-an-install). |
 | `cq lock take LOCK --as A --for TEXT [--owner]` | Take the named lock `LOCK`. Exit 0 when taken or already `A`'s, 1 when another name holds it (the holder is printed). Refused (exit 5) under `PAUSE`. `--owner` takes the user's hold; coordinators only. See [Locks](#locks). |
 | `cq lock release LOCK --as A [--owner]` | Release `LOCK`. Exit 0 when released, 1 when it is not held or not `A`'s. |
 | `cq lock status LOCK` | Print whether `LOCK` is free (exit 0) or held (exit 1), with the holder, time taken, `--for` text and age, and `orphaned` or `stale`. Reads only. |
@@ -350,6 +351,68 @@ asleep name=B by=lead reason="done for today" watcher=stopped why="no pid file" 
 - **Not caught.** A watcher that is killed outright cannot write its line: `TerminateProcess` on Windows (Task Manager, a stopped Monitor, `--takeover`), SIGKILL, and under a Monitor on macOS and Linux any signal. Its pid file stays; every exit that writes its line removes it. The next watcher for the name finds it and writes the line for it: `stopped by --takeover from PID N` after `--takeover`, else `previous watcher ended without logging (last heartbeat T)`. Holding the lock proves that the old process is gone. The `mode` of such a line is read from the `members/` record before the new watcher writes its own, and its `version` from the old watcher's `heartbeat/<name>.watcher`; `version=unknown` when it wrote none (a `cq` older than 1.11.0).
 - **Size.** When the log is over 1 MiB, the next watcher exit renames it to `watch-exits.log.old`, replacing the last one, and starts a new file. Watchers lock `watch-exits.log.lock` around the size check, the rename and the append, so exits at the same time rename once and keep every line. A watcher waits at most 0.5 seconds for the lock when it writes its own exit line, because a console event leaves it only a few seconds. It waits up to 5 seconds when it writes a line at start for an old watcher, because several watchers can start at once, for example after the computer resumes. After that wait it drops its line and writes nothing to either file; its pid file stays, so the next watcher for the name reports the exit as `previous watcher ended without logging`.
 
+## Check an install
+
+`cq doctor` checks an install and its queue. For each problem it says what is wrong and how to fix it. Run it after the install, after an upgrade, or when sessions do not get their messages.
+
+```text
+cq doctor 1.19.0
+
+Queue root
+  OK    D:/queue (from CQ_ROOT)
+  OK    the layout is complete
+
+Messages
+  WARN  worker-b: 1 dead letter
+        fix: read why with `cq list --as worker-b`, have the sender send again if it still matters, then delete the files in dlq/worker-b
+
+Summary: 2 OK, 1 WARN, 0 FAIL
+```
+
+The example is shortened. `FAIL` means that something is broken. `WARN` means that something needs a look, but `cq` works.
+
+| Check ID | What it checks |
+| --- | --- |
+| `cq.version`, `cq.path` | The version and path of this `cq`, and whether `cq` on `PATH` is the same file. |
+| `root.path`, `root.exists`, `root.layout` | Which queue root is used and why, and whether it is an absolute path to a folder with the full layout. |
+| `root.readable`, `root.writable` | Whether the access rights let you read the root's folders and add files to them. |
+| `root.private_copy` | Windows only. Warns when the root is under `AppData`, where Windows can give an app a private copy ([marker test](SETUP.md#check-that-agents-write-the-root-for-real)). |
+| `config.file`, `config.setting` | Whether `config.toml` is valid, and where each setting comes from. A value is never printed. |
+| `watcher.state`, `watcher.version` | For each name: running, stopped, asleep or a stale heartbeat, and whether a running watcher has another version than this `cq`. |
+| `messages.unclaimed`, `messages.claimed` | Tasks that wait longer than the [overdue limits](#overdue-tasks). |
+| `messages.dead`, `messages.tmp`, `messages.readable` | Dead letters, files left in `tmp/` for an hour or more, and message folders that cannot be read. The last one is listed only when it fails. |
+| `queue.pause`, `locks.state` | Whether `PAUSE` exists, and each held, stale or orphaned [lock](#locks). |
+| `agents.claude_hook`, `agents.claude_idle_hook` | Whether the user's Claude Code settings run `cq session-start`, and `cq turn-end` when `idle-alerts` lists a worker. Project settings are not read. |
+| `agents.skills` | Whether the installed `cq-start` and `cq-stop` skills are the same as in this `cq`. |
+| `agents.home` | Listed only when the home folder is unknown, so the hooks and skills were not checked. |
+
+- **One name.** `--as B` limits the watcher, message and lock checks to `B`. A bad name exits 5.
+- **No usable root.** Without a root that it can open, `cq doctor` leaves out the checks of settings, watchers, messages and locks. It still checks `cq` and the agent setup.
+- **What it never prints.** Message subjects and bodies, session keys, tokens, the `--for` text of a lock, and values from settings files.
+- **Limits.** `root.writable` looks at access rights only. A sandbox or antivirus software can still refuse a write or redirect it. An `OK` for `root.private_copy` says where the root is, not that every agent writes it for real.
+
+`--json` prints one object with the same results. The field names and check IDs are stable, and every field is always there. New checks can be added. A check that runs for several names has the same ID for each, with the name in `subject`:
+
+```json
+{
+  "program": "cq doctor",
+  "version": "1.19.0",
+  "summary": { "ok": 2, "warn": 1, "fail": 0 },
+  "checks": [
+    {
+      "id": "messages.dead",
+      "group": "Messages",
+      "subject": "worker-b",
+      "status": "warn",
+      "detail": "1 dead letter",
+      "fix": "read why with ..."
+    }
+  ]
+}
+```
+
+`status` is `ok`, `warn` or `fail`. `subject` and `fix` can be `null`; `fix` is `null` for `ok`. Do not parse `detail` and `fix`: their text can change.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -366,6 +429,7 @@ asleep name=B by=lead reason="done for today" watcher=stopped why="no pid file" 
 | 9 | `watch --to-codex`: `codex queue` failed 4 times in a row. Nothing wakes the Codex chat until the watcher is started again. |
 | 10 | `status`: no watcher runs for the name, and it is not asleep. |
 | 11 | `watch --to-agy`: an `agy` turn failed 4 times in a row, or ran in another conversation. Nothing wakes the conversation until the watcher is started again. With `--agy-broker`: a job needs review, or `agy` could not start 4 times in a row. With `--to-agy-session`: a job needs review, or 4 replies in a row were not valid. |
+| 12 | `doctor`: at least one check has the status `FAIL`. |
 | 64 | Bad arguments or bad JSON input, `done` input without `--reply` or `--reject`, `watch --to-inbox` without `CLAUDE_CODE_MESSAGING_SOCKET` or `CLAUDE_CODE_MESSAGING_TOKEN`, or `watch --to-codex` with an empty thread, an empty prompt or a Codex executable that cannot be found, or `watch --to-agy` with an empty conversation ID, an empty prompt or an `agy` executable that cannot be found, or `watch --agy-broker` without `--agy-allow-from`, with a bad exchange folder or path, a prompt without `{request}` and `{reply}`, on Windows without a valid `--agy-sandbox-sid`, or off Windows with `--agy-sandbox-sid`. `watch --to-agy-session` with any other flag, on Linux, in a build without `CQ_DEFAULT_ROOT`, with a missing or bad `[agy-session.NAME]` table (including `sandbox_sids` off Windows or a relative `exchange`), with no conversation ID (neither `ANTIGRAVITY_CONVERSATION_ID` nor `conversation` in the table) or two that differ, or when a start check fails. A bad `CQ_OVERDUE_UNCLAIMED_MINUTES` or `CQ_OVERDUE_CLAIMED_MINUTES` value for `list --overdue`, a coordinator's `watch` or `cq-top`. A bad `CQ_LOCK_STALE_MINUTES` value for `lock` or a coordinator's `watch`. A problem in `config.toml` in the queue root is not an error: `cq` warns on stderr and ignores the bad part (see [Setup](SETUP.md#configtoml)). |
 | 70 | Dispatch timeout/interruption (task stays claimed), or any other error (I/O, `CQ_ROOT` missing or not initialised). |
 

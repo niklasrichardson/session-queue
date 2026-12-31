@@ -25,7 +25,9 @@ use cq::send::{self, Hops, Outgoing};
 use cq::watch::{
     self, DEFAULT_MAX_SECONDS, DEFAULT_RESCAN_SECONDS, Ended, Lines, Sink, WatchOptions,
 };
-use cq::{Root, claim, idle, list, lock, members, overdue, platform, record, sleep, timefmt};
+use cq::{
+    Root, claim, doctor, idle, list, lock, members, overdue, platform, record, sleep, timefmt,
+};
 
 const EXIT_CODES: &str = "\
 Exit codes:
@@ -53,6 +55,7 @@ Exit codes:
       needs review (see its record), or agy could not start 4 times. With
       --to-agy-session: a job needs review, or 4 replies in a row were not
       valid
+  12  doctor: at least one check has the status FAIL
   64  bad arguments or bad JSON input
   70  any other error (I/O, CQ_ROOT missing or not initialised)";
 
@@ -477,6 +480,21 @@ enum Cmd {
         name: String,
     },
 
+    /// Check this install and its queue: the root, config.toml, the watchers,
+    /// waiting and dead messages, PAUSE, locks, cq on PATH and the Claude Code
+    /// setup. Prints OK, WARN or FAIL per check, with the fix. Reads only,
+    /// takes no lock, and works without a usable root and while PAUSE exists.
+    /// Exit 12 when a check fails; a WARN alone exits 0.
+    #[command(after_help = exit_help())]
+    Doctor {
+        /// Check the watcher, messages and locks of this name only.
+        #[arg(long = "as", value_name = "NAME")]
+        name: Option<String>,
+        /// Print the results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Take, release, wait for and list named locks, such as one for the
     /// desktop that GUI tests drive. Sessions read a lock instead of
     /// messaging its holder.
@@ -678,6 +696,8 @@ fn main() -> ExitCode {
     };
     if let Some(w) = config_warning
         && (!is_hook(&cli.cmd) || hook_debug(&cli.cmd))
+        // `cq doctor` reports the same problems as checks.
+        && !matches!(cli.cmd, Cmd::Doctor { .. })
     {
         eprintln!("cq: warning: {w}");
     }
@@ -1307,6 +1327,18 @@ fn run(cmd: Cmd) -> Result<i32> {
             }
         }
         Cmd::Status { name } => return status(&name),
+        Cmd::Doctor { name, json } => {
+            if let Some(name) = &name {
+                cq::names::check_name("--as", name)?;
+            }
+            let report = doctor::run(&doctor::Facts::from_env(), name.as_deref());
+            let text = if json { report.json() } else { report.text() };
+            // Ignore a failed write: the exit code still tells the result.
+            let _ = io::stdout().write_all(text.as_bytes());
+            if report.failed() {
+                return Ok(exit::CHECK_FAILED);
+            }
+        }
         Cmd::Lock { cmd } => return lock_cmd(cmd),
         Cmd::SessionStart { debug } => session_start(debug),
         Cmd::IdleAlert {
@@ -1496,9 +1528,9 @@ fn session_start(debug: bool) {
         return;
     };
     let candidates = config::candidates(
-        ENV_RULES,
+        config::ENV_RULES,
         config::installed().rules.as_deref(),
-        BUILD_RULES_PATH,
+        config::BUILD_RULES_PATH,
     );
     let rules = rules_ref(&candidates);
     // A running inbox watcher whose record does not match this session's
@@ -1636,11 +1668,8 @@ fn parse_idle_after(s: &str) -> std::result::Result<Duration, String> {
 /// so the hook also fires in a subagent after it compacts (issue #5).
 const SUBAGENT_NOTE: &str = "This reminder is for the main conversation only: a subagent ignores it and does not act as this queue name.";
 
-/// The session rules file named in the `session-start` reminder: `CQ_RULES`
-/// at run time, else `rules` in the root's `config.toml`, else the build's
-/// `CQ_RULES_PATH`, else a generic pointer.
-const ENV_RULES: &str = "CQ_RULES";
-const BUILD_RULES_PATH: Option<&str> = option_env!("CQ_RULES_PATH");
+/// The session rules named in the `session-start` reminder when no source
+/// gives a file (see `config::ENV_RULES`).
 const GENERIC_RULES: &str = "your cq session rules file (docs/SESSION-RULES.md in your cq setup)";
 
 /// The first of the candidate paths (see `config::candidates`) that has no

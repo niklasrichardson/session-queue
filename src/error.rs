@@ -37,6 +37,8 @@ pub mod exit {
     /// `cq watch --to-agy`: the `agy` turn failed after every retry, or ran
     /// in another conversation, so the conversation is not being woken.
     pub const AGY_TURN_FAILED: i32 = 11;
+    /// `cq doctor`: at least one check has the status FAIL.
+    pub const CHECK_FAILED: i32 = 12;
     /// `cq lock take` and `status`: another name holds the lock. `cq lock
     /// release`: the lock is not held, or not by this name. `cq lock break`:
     /// the lock is not held.

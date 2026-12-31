@@ -2,6 +2,8 @@
 
 A short index of common problems. Each entry says what to check, what to do, and where the detail is. The exit codes are in [Commands](COMMANDS.md#exit-codes). Back to the [README](../README.md).
 
+Start with `cq doctor`. It checks the install and the queue, and prints a fix for each problem it finds ([Check an install](COMMANDS.md#check-an-install)).
+
 ## A watcher has stopped
 
 Messages wait, and nothing wakes the session.

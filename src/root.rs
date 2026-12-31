@@ -58,18 +58,38 @@ pub struct Root {
     path: PathBuf,
 }
 
+/// Where the queue root's path comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// `CQ_ROOT`.
+    Env,
+    /// The build's `CQ_DEFAULT_ROOT`.
+    Build,
+    /// `cq` in the per-user data folder.
+    User,
+}
+
+/// The queue root's path before any check, and where it comes from. No path
+/// when `CQ_ROOT` is unset and the per-user data folder is unknown.
+pub fn locate() -> (Option<PathBuf>, Source) {
+    match std::env::var_os(ENV_ROOT).filter(|v| !v.is_empty()) {
+        Some(v) => (Some(PathBuf::from(v)), Source::Env),
+        None if BUILD_DEFAULT_ROOT.is_some_and(|p| !p.is_empty()) => {
+            (default_root(), Source::Build)
+        }
+        None => (default_root(), Source::User),
+    }
+}
+
 impl Root {
     /// Read `CQ_ROOT` (or the default). The path must be absolute so that
     /// sessions in worktrees share one queue.
     pub fn from_env() -> Result<Self> {
-        let raw = match std::env::var_os(ENV_ROOT).filter(|v| !v.is_empty()) {
-            Some(v) => PathBuf::from(v),
-            None => default_root().ok_or_else(|| {
-                CqError::error(
-                    "CQ_ROOT is not set and the per-user data folder is unknown; set CQ_ROOT",
-                )
-            })?,
-        };
+        let raw = locate().0.ok_or_else(|| {
+            CqError::error(
+                "CQ_ROOT is not set and the per-user data folder is unknown; set CQ_ROOT",
+            )
+        })?;
         if !raw.is_absolute() {
             return Err(CqError::error(format!(
                 "queue root {raw:?} is not an absolute path; use a full path such as {ABSOLUTE_EXAMPLE}"
@@ -88,8 +108,8 @@ impl Root {
             .map(|path| Self { path })
     }
 
-    /// A root at `path`, for unit tests.
-    #[cfg(test)]
+    /// A root at `path`, which need not exist: for `cq doctor` and unit
+    /// tests.
     pub(crate) fn at(path: PathBuf) -> Self {
         Self { path }
     }
@@ -115,7 +135,30 @@ impl Root {
 
     /// `cq init` has created the layout.
     pub fn ready(&self) -> bool {
-        TOP_DIRS.iter().all(|d| self.path.join(d).is_dir())
+        self.missing_dirs().is_empty()
+    }
+
+    /// The folders of the layout that do not exist and that no command but
+    /// `cq init` creates.
+    pub fn missing_dirs(&self) -> Vec<&'static str> {
+        TOP_DIRS
+            .into_iter()
+            .filter(|d| !self.path.join(d).is_dir())
+            .collect()
+    }
+
+    /// Every folder of the layout that exists, with the root itself.
+    pub fn dirs(&self) -> Vec<PathBuf> {
+        [self.path.clone()]
+            .into_iter()
+            .chain(
+                TOP_DIRS
+                    .into_iter()
+                    .chain([MEMBERS_DIR, SLEEP_DIR, LOCKS_DIR])
+                    .map(|d| self.path.join(d)),
+            )
+            .filter(|p| p.is_dir())
+            .collect()
     }
 
     /// Create the layout. Safe to run more than once.

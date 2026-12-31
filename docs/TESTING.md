@@ -15,6 +15,16 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## cq doctor on Windows, 31 December 2026
+
+cq 1.19.0: `cq doctor` ([Check an install](COMMANDS.md#check-an-install)). Checked on Windows 11 with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (614 tests with cq-top, 0 failed, 1 ignored).
+
+- Unit tests in `src/doctor/tests.rs`, each with a temporary root and home folder: a fresh root; a missing root, a relative path and a file as the root; missing folders; a folder without the right to add files (with `icacls` on Windows); a root under `AppData`, with and without a private copy; a broken `config.toml`, a wrong key and the source of each setting; each watcher state and version; tasks that wait too long, also while another handle holds the claim lock; dead letters and files left in `tmp/`; `PAUSE`; live, stale, orphaned and damaged locks; `cq` on `PATH`; the Claude Code hooks; the skills. One test compares the name, size and modified time of every file before and after a run. Several check that no message text, session key or setting's value is printed.
+- `tests/doctor.rs`, with the real program: the text, `--json`, exit codes 0, 5 and 12, and a running watcher that still reports a message after `cq doctor` ran.
+- By hand: one run in a temporary root with a broken `config.toml`, `PAUSE`, a stopped watcher, an old task and a dead letter printed the expected lines and exited 12.
+
+Not verified: a build or run on macOS or Linux, a run against a queue in use, and a run inside an app whose `AppData` writes Windows redirects. The private copy in the tests is a folder made by the test.
+
 ## Unix watcher launcher script on macOS, 30 December 2026
 
 Phase 4 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): added `examples/start-watchers.sh` (reading v1 `watchers.json` with built-in `/usr/bin/osascript -l JavaScript` on macOS and `python3` on Linux, no auto-restart, refusing `sandbox_sid` off Windows) and updated `skills/cq-start` and `skills/cq-stop` for macOS.

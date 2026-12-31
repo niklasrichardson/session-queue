@@ -54,7 +54,7 @@ cargo install --locked --git https://github.com/niklasrichardson/session-queue c
 cq init
 ```
 
-Every session must see the same queue folder. Some agent sandboxes on Windows redirect writes into a private copy, so [check that agents write the queue for real](docs/SETUP.md#check-that-agents-write-the-root-for-real) before the first hand-off.
+Every session must see the same queue folder. Some agent sandboxes on Windows redirect writes into a private copy, so [check that agents write the queue for real](docs/SETUP.md#check-that-agents-write-the-root-for-real) before the first hand-off. [`cq doctor`](docs/COMMANDS.md#check-an-install) checks the install and says how to fix what it finds.
 
 **3. Let Claude Code run `cq` without asking.** Add `Bash(cq *)` to `permissions.allow` in `~/.claude/settings.json`, with the three deny rules in [Permissions](docs/agents/CLAUDE-SNIPPETS.md#6-permissions), then restart the Claude app. On Windows, Claude Code also needs Git for Windows.
 

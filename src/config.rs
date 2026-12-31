@@ -22,6 +22,7 @@
 //! text, and other text that is not UTF-8, is ignored whole. A missing file
 //! is fine.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -35,6 +36,10 @@ use crate::root::Root;
 
 /// The file name in the queue root.
 pub const FILE: &str = "config.toml";
+/// The session rules file that the `session-start` reminder names: this
+/// variable, else `rules` in the file, else the build's `CQ_RULES_PATH`.
+pub const ENV_RULES: &str = "CQ_RULES";
+pub const BUILD_RULES_PATH: Option<&str> = option_env!("CQ_RULES_PATH");
 
 /// The settings in the file. Empty values count as unset.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -51,37 +56,90 @@ pub struct Config {
 /// `cq watch --to-agy-session` (`src/session.rs`).
 const KEYS: [&str; 4] = ["rules", "tz", "tz_label", "agy-session"];
 
+/// One problem in the file. `Display` is the warning's text, which can name
+/// a value; `brief` never does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Problem {
+    /// The whole file is ignored, and why.
+    File(String),
+    UnknownKey(String),
+    /// A key whose value is not a string, and the type it has.
+    WrongType(&'static str, &'static str),
+    /// `rules` with a control character.
+    RulesControl,
+    /// A `tz` that is not a known zone.
+    UnknownZone(String),
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Problem::UnknownZone(name) => write!(
+                f,
+                "tz {name:?} is not a known time zone and is ignored; use an IANA name such as Europe/London"
+            ),
+            _ => f.write_str(&self.brief()),
+        }
+    }
+}
+
+impl Problem {
+    /// The problem without any value from the file.
+    pub fn brief(&self) -> String {
+        match self {
+            Problem::File(why) => why.clone(),
+            Problem::UnknownKey(key) => format!(
+                "unknown key {key:?} is ignored; the keys are rules, tz, tz_label and agy-session"
+            ),
+            Problem::WrongType(key, kind) => {
+                format!("{key} must be a string, not {kind}; it is ignored")
+            }
+            Problem::RulesControl => "rules contains a control character; it is ignored".to_owned(),
+            Problem::UnknownZone(_) => "tz is not a known time zone and is ignored".to_owned(),
+        }
+    }
+}
+
+/// The warning for `problems` in the file at `path`, if there are any.
+fn warning(path: &Path, problems: &[Problem]) -> Option<String> {
+    let all: Vec<String> = problems.iter().map(Problem::to_string).collect();
+    (!all.is_empty()).then(|| format!("{}: {}", path.display(), all.join("; ")))
+}
+
 impl Config {
     /// Read `config.toml` in `root`. A missing file gives no settings and no
     /// warning. Otherwise the warning, if any, names the file and every
     /// problem in it; the settings are the ones that could be used.
     pub fn load(root: &Root) -> (Config, Option<String>) {
-        let path = root.path().join(FILE);
-        let (config, problems) = match fs::read(&path) {
-            Ok(bytes) => match text_of(&bytes) {
-                Ok(text) => parse(text, root.path()),
-                Err(problem) => (Config::default(), vec![problem.to_owned()]),
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Config::default(), None),
+        let (config, problems) = Self::load_problems(root);
+        (config, warning(&root.path().join(FILE), &problems))
+    }
+
+    /// `load`, with each problem on its own.
+    pub fn load_problems(root: &Root) -> (Config, Vec<Problem>) {
+        match fs::read(root.path().join(FILE)) {
+            Ok(bytes) => Self::problems_in(&bytes, root.path()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Config::default(), Vec::new()),
             Err(e) => (
                 Config::default(),
-                vec![format!("cannot read it ({e}); the file is ignored")],
+                vec![Problem::File(format!(
+                    "cannot read it ({e}); the file is ignored"
+                ))],
             ),
-        };
-        let warning =
-            (!problems.is_empty()).then(|| format!("{}: {}", path.display(), problems.join("; ")));
-        (config, warning)
+        }
     }
 
     /// `load` for bytes already read, from `config.toml` in `root`.
     pub fn from_bytes(bytes: &[u8], root: &Path) -> (Config, Option<String>) {
-        let (config, problems) = match text_of(bytes) {
+        let (config, problems) = Self::problems_in(bytes, root);
+        (config, warning(&root.join(FILE), &problems))
+    }
+
+    fn problems_in(bytes: &[u8], root: &Path) -> (Config, Vec<Problem>) {
+        match text_of(bytes) {
             Ok(text) => parse(text, root),
-            Err(problem) => (Config::default(), vec![problem.to_owned()]),
-        };
-        let warning = (!problems.is_empty())
-            .then(|| format!("{}: {}", root.join(FILE).display(), problems.join("; ")));
-        (config, warning)
+            Err(why) => (Config::default(), vec![Problem::File(why.to_owned())]),
+        }
     }
 }
 
@@ -97,30 +155,28 @@ pub fn text_of(bytes: &[u8]) -> Result<&str, &'static str> {
 
 /// The settings in `text`, with a relative `rules` path joined to `root`,
 /// and the problems found. Each problem says what was ignored.
-fn parse(text: &str, root: &Path) -> (Config, Vec<String>) {
+fn parse(text: &str, root: &Path) -> (Config, Vec<Problem>) {
     let table: toml::Table = match toml::from_str(text) {
         Ok(t) => t,
         Err(e) => {
             return (
                 Config::default(),
-                vec![format!("{}; the file is ignored", located(text, &e))],
+                vec![Problem::File(format!(
+                    "{}; the file is ignored",
+                    located(text, &e)
+                ))],
             );
         }
     };
     let mut problems = Vec::new();
     for key in table.keys().filter(|k| !KEYS.contains(&k.as_str())) {
-        problems.push(format!(
-            "unknown key {key:?} is ignored; the keys are rules, tz, tz_label and agy-session"
-        ));
+        problems.push(Problem::UnknownKey(key.clone()));
     }
-    let mut string = |key: &str| match table.get(key) {
+    let mut string = |key: &'static str| match table.get(key) {
         None => None,
         Some(toml::Value::String(s)) => non_empty(s),
         Some(other) => {
-            problems.push(format!(
-                "{key} must be a string, not {}; it is ignored",
-                other.type_str()
-            ));
+            problems.push(Problem::WrongType(key, other.type_str()));
             None
         }
     };
@@ -132,16 +188,14 @@ fn parse(text: &str, root: &Path) -> (Config, Vec<String>) {
     let rules = rules.filter(|r| {
         let clean = !r.chars().any(breaks_line);
         if !clean {
-            problems.push("rules contains a control character; it is ignored".to_owned());
+            problems.push(Problem::RulesControl);
         }
         clean
     });
     let tz = tz.filter(|name| {
         let known = TimeZone::get(name).is_ok();
         if !known {
-            problems.push(format!(
-                "tz {name:?} is not a known time zone and is ignored; use an IANA name such as Europe/London"
-            ));
+            problems.push(Problem::UnknownZone(name.clone()));
         }
         known
     });
@@ -216,17 +270,46 @@ pub fn candidates(var: &str, file: Option<&str>, build: Option<&str>) -> Vec<Str
 }
 
 fn candidates_from(env: Option<String>, file: Option<&str>, build: Option<&str>) -> Vec<String> {
-    [env, file.map(str::to_owned), build.map(str::to_owned)]
+    sourced(env, file, build)
         .into_iter()
-        .flatten()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+        .map(|(_, v)| v)
         .collect()
+}
+
+/// Where a setting's value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Env,
+    File,
+    Build,
+}
+
+/// `candidates` with the environment's value passed in, each with its source.
+pub fn sourced(
+    env: Option<String>,
+    file: Option<&str>,
+    build: Option<&str>,
+) -> Vec<(Source, String)> {
+    [
+        (Source::Env, env),
+        (Source::File, file.map(str::to_owned)),
+        (Source::Build, build.map(str::to_owned)),
+    ]
+    .into_iter()
+    .filter_map(|(source, v)| Some((source, v?.trim().to_owned())))
+    .filter(|(_, v)| !v.is_empty())
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `super::parse`, with each problem as its warning text.
+    fn parse(text: &str, root: &Path) -> (Config, Vec<String>) {
+        let (c, problems) = super::parse(text, root);
+        (c, problems.iter().map(Problem::to_string).collect())
+    }
 
     fn root() -> &'static Path {
         Path::new(if cfg!(windows) { r"C:\q" } else { "/q" })
@@ -309,6 +392,13 @@ mod tests {
         assert_eq!(problems.len(), 1);
         assert!(problems[0].contains("line 2"), "{problems:?}");
         assert!(problems[0].ends_with("the file is ignored"), "{problems:?}");
+    }
+
+    #[test]
+    fn a_brief_problem_names_no_value() {
+        let (_, problems) = super::parse("tz = 'Mars/Olympus'\n", root());
+        assert!(problems[0].to_string().contains("Mars/Olympus"));
+        assert!(!problems[0].brief().contains("Mars"), "{problems:?}");
     }
 
     #[test]
