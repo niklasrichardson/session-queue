@@ -49,8 +49,8 @@ pub const CHILD_ENV: [&str; 5] = [
 ];
 
 /// The variables the agentapi child gets on Unix (macOS). Live test M-L3
-/// confirmed `agentapi` works with `ANTIGRAVITY_LS_ADDRESS`,
-/// `ANTIGRAVITY_CSRF_TOKEN` and `TMPDIR`.
+/// confirmed `agentapi get-conversation-metadata` works with
+/// `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and `TMPDIR`.
 #[cfg(not(windows))]
 pub const CHILD_ENV: [&str; 3] = [ADDRESS_VAR, "ANTIGRAVITY_CSRF_TOKEN", "TMPDIR"];
 

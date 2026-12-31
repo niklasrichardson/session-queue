@@ -1781,7 +1781,7 @@ pub(crate) mod imp {
     /// `allow_admin_group` is true (ancestor folders of a program path),
     /// group-writable `admin` (gid 80) directories are accepted.
     #[cfg(target_os = "macos")]
-    fn check_session_dir(
+    pub(crate) fn check_session_dir(
         fd: &OwnedFd,
         st: &libc::stat,
         below: Option<u32>,
@@ -1897,58 +1897,61 @@ pub(crate) mod imp {
                     at.push(name);
                     pins.push((fd, at.clone()));
                 }
-                Err(e)
-                    if idx == 0
-                        && e.raw_os_error() == Some(libc::ELOOP)
-                        && matches!(name.as_str(), "var" | "tmp" | "etc") =>
-                {
-                    // Allow only the standard root-owned macOS system symlinks
-                    // `/var`, `/tmp`, `/etc` -> `private/<name>`.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                    // On macOS `openat(..., O_DIRECTORY | O_NOFOLLOW)` on a symlink
+                    // returns ENOTDIR (not ELOOP). Inspect with `fstatat` to tell a
+                    // symlink from a non-directory file.
                     let mut lst: libc::stat = unsafe { std::mem::zeroed() };
-                    // SAFETY: `parent_fd` is `/` and `c` is NUL-terminated.
+                    // SAFETY: `parent_fd` is open and `c` is NUL-terminated.
                     if unsafe {
                         libc::fstatat(parent_fd, c.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
                     } != 0
                     {
                         return Err(io::Error::last_os_error());
                     }
-                    if lst.st_mode & libc::S_IFMT != libc::S_IFLNK || lst.st_uid != 0 {
-                        return Err(io::Error::other(format!("/{name} is not a root symlink")));
+                    if lst.st_mode & libc::S_IFMT != libc::S_IFLNK {
+                        return Err(e);
                     }
-                    let mut link_buf = [0u8; 64];
-                    // SAFETY: `parent_fd` is `/` and `c` is NUL-terminated.
-                    let n = unsafe {
-                        libc::readlinkat(
-                            parent_fd,
-                            c.as_ptr(),
-                            link_buf.as_mut_ptr().cast(),
-                            link_buf.len(),
-                        )
-                    };
-                    let expected = format!("private/{name}");
-                    if n <= 0 || &link_buf[..n as usize] != expected.as_bytes() {
+                    if idx == 0 && matches!(name.as_str(), "var" | "tmp" | "etc") {
+                        // Allow only the standard root-owned macOS system symlinks
+                        // `/var`, `/tmp`, `/etc` -> `private/<name>`.
+                        if lst.st_uid != 0 {
+                            return Err(io::Error::other(format!("/{name} is not a root symlink")));
+                        }
+                        let mut link_buf = [0u8; 64];
+                        // SAFETY: `parent_fd` is `/` and `c` is NUL-terminated.
+                        let n = unsafe {
+                            libc::readlinkat(
+                                parent_fd,
+                                c.as_ptr(),
+                                link_buf.as_mut_ptr().cast(),
+                                link_buf.len(),
+                            )
+                        };
+                        let expected = format!("private/{name}");
+                        if n <= 0 || &link_buf[..n as usize] != expected.as_bytes() {
+                            return Err(io::Error::other(format!(
+                                "/{name} does not point to {expected}"
+                            )));
+                        }
+                        let priv_fd = open_at(parent_fd, c"private", DIR_FLAGS, 0)?;
+                        at.push("private");
+                        pins.push((priv_fd, at.clone()));
+                        let target_fd = open_at(
+                            pins.last().expect("private").0.as_raw_fd(),
+                            &c,
+                            DIR_FLAGS,
+                            0,
+                        )?;
+                        at.push(name);
+                        pins.push((target_fd, at.clone()));
+                    } else {
+                        at.push(name);
                         return Err(io::Error::other(format!(
-                            "/{name} does not point to {expected}"
+                            "{} is a symbolic link",
+                            at.display()
                         )));
                     }
-                    let priv_fd = open_at(parent_fd, c"private", DIR_FLAGS, 0)?;
-                    at.push("private");
-                    pins.push((priv_fd, at.clone()));
-                    let target_fd = open_at(
-                        pins.last().expect("private").0.as_raw_fd(),
-                        &c,
-                        DIR_FLAGS,
-                        0,
-                    )?;
-                    at.push(name);
-                    pins.push((target_fd, at.clone()));
-                }
-                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                    at.push(name);
-                    return Err(io::Error::other(format!(
-                        "{} is a symbolic link",
-                        at.display()
-                    )));
                 }
                 Err(e) => return Err(e),
             }

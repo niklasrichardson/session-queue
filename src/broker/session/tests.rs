@@ -1130,3 +1130,28 @@ fn the_wake_texts_hold_only_the_name_id_and_paths() {
         "cq: queue job ID1 for 'w' was already started. Do not start it again. If it is finished, write C:/q/agy-exchange/w/ID1/reply.json now, exactly in the shape that C:/q/agy-exchange/w/ID1/request.json's \"reply_format\" gives. If you are still working on it, carry on. If you cannot tell whether it ran, write a reply with status \"failed\" that says so."
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_job_folder_swapped_for_a_link_between_wakes_is_held() {
+    let env = Env::new();
+    let id = env.send(MsgType::Task);
+    let mut b = env.broker();
+    b.tick().unwrap();
+    assert_eq!(env.session.posts().len(), 1);
+
+    // Swap the job folder for a symlink to another folder before the second wake.
+    let job_path = default_exchange(&env.root, NAME).join(&id);
+    let moved = default_exchange(&env.root, NAME).join(format!("{id}.moved"));
+    let decoy = env._dir.path().join("decoy");
+    fs::create_dir(&decoy).unwrap();
+    fs::rename(&job_path, &moved).unwrap();
+    std::os::unix::fs::symlink(&decoy, &job_path).unwrap();
+
+    // Advance to the second NEW-WORK wake (2 minutes): the folder check holds the job
+    // and sends no second wake.
+    let e = env.fails_after(&mut b, 2 * MINUTE);
+    assert_eq!(e.code, exit::AGY_TURN_FAILED);
+    assert_eq!(env.state(&id).phase, Phase::NeedsReview);
+    assert_eq!(env.session.posts().len(), 1);
+}

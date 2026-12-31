@@ -170,12 +170,19 @@ pub trait Process {
     fn alive(&self) -> bool;
 }
 
-/// What session mode asks Windows. Tests use a fake.
+/// What session mode asks the OS. Tests use a fake.
 pub trait System {
     fn processes(&self) -> io::Result<Vec<Entry>>;
     fn open(&self, pid: u32) -> io::Result<Box<dyn Process>>;
     /// The listening TCP sockets and the process that owns each.
     fn listeners(&self) -> io::Result<Vec<(SocketAddr, u32)>>;
+    /// True when nothing on the machine listens on `addr` (connect fails with
+    /// `ConnectionRefused`). On macOS, unprivileged `lsof` skips other users'
+    /// sockets, so for a multi-IP address (`localhost`) where the launcher
+    /// binds one family only, this checks that no other user holds the other.
+    fn port_free(&self, _addr: SocketAddr) -> bool {
+        true
+    }
 }
 
 /// Where the inputs come from. Only `main` builds the real one.
@@ -247,13 +254,18 @@ impl SessionInputs {
                 "the cq path holds a space; install cq in a folder without spaces",
             ));
         }
-        let (cq_pins, _cq_file) = imp::pin_program(&src.exe, sids).map_err(|e| {
-            CqError::usage(format!(
-                "cq fails the session-mode checks: {e}. Its path must have no links or \
-                 junctions and must not be writable from the sandbox"
-            ))
-        })?;
-        pins.extend(cq_pins);
+        #[cfg(windows)]
+        pins.extend(pin(&src.exe, true, None, sids, "cq.exe")?.0);
+        #[cfg(not(windows))]
+        {
+            let (cq_pins, _cq_file) = imp::pin_program(&src.exe, sids).map_err(|e| {
+                CqError::usage(format!(
+                    "cq fails the session-mode checks: {e}. Its path must have no links or \
+                     junctions and must not be writable from the sandbox"
+                ))
+            })?;
+            pins.extend(cq_pins);
+        }
         let root = Root::pinned(path);
         if !root.ready() {
             return Err(CqError::usage(
@@ -299,7 +311,7 @@ impl SessionInputs {
             .system
             .listeners()
             .map_err(|e| CqError::usage(format!("list the listening sockets: {e}")))?;
-        if let Some(why) = address.problem(&listeners, launcher) {
+        if let Some(why) = address.problem_with(&listeners, launcher, &*src.system) {
             return Err(CqError::usage(format!(
                 "{} does not belong to the launching session: {why}",
                 crate::wake::ADDRESS_VAR
@@ -405,10 +417,13 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// so a reused process ID is not taken for a parent.
 fn find_launcher(system: &dyn System, pid: u32) -> Result<(u32, Box<dyn Process>, PathBuf)> {
     let none = || {
-        CqError::usage(
-            "no agy.exe or language_server.exe above this process; start the watcher from an \
-             Antigravity session",
-        )
+        #[cfg(windows)]
+        let names = "agy.exe or language_server.exe";
+        #[cfg(not(windows))]
+        let names = "language_server, antigravity or agy";
+        CqError::usage(format!(
+            "no {names} above this process; start the watcher from an Antigravity session"
+        ))
     };
     let entries = system
         .processes()
@@ -485,22 +500,57 @@ impl Address {
 
     /// Why `listeners` show the address is not `pid`'s: another process
     /// listens where a connect could land, or nothing does.
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn problem(&self, listeners: &[(SocketAddr, u32)], pid: u32) -> Option<&'static str> {
-        let mut found = false;
+        self.problem_with_probe(listeners, pid, |_| true)
+    }
+
+    /// Like `problem`, and for any IP in `self.ips` not covered by `pid`
+    /// (for example `::1` when `localhost` resolves to both `127.0.0.1` and
+    /// `::1` and the launcher binds IPv4 only), checks `system.port_free` so
+    /// another user's socket hidden from unprivileged `lsof` is still caught.
+    fn problem_with(
+        &self,
+        listeners: &[(SocketAddr, u32)],
+        pid: u32,
+        system: &dyn System,
+    ) -> Option<&'static str> {
+        self.problem_with_probe(listeners, pid, |addr| system.port_free(addr))
+    }
+
+    fn problem_with_probe(
+        &self,
+        listeners: &[(SocketAddr, u32)],
+        pid: u32,
+        port_free: impl Fn(SocketAddr) -> bool,
+    ) -> Option<&'static str> {
+        let mut covered = vec![false; self.ips.len()];
         for (at, owner) in listeners {
-            let takes = at.port() == self.port
-                && self.ips.iter().any(|ip| {
-                    at.ip() == *ip || (at.ip().is_unspecified() && at.is_ipv4() == ip.is_ipv4())
-                });
-            if !takes {
+            if at.port() != self.port {
                 continue;
             }
-            if *owner != pid {
+            let mut matched = false;
+            for (i, ip) in self.ips.iter().enumerate() {
+                if at.ip() == *ip || (at.ip().is_unspecified() && at.is_ipv4() == ip.is_ipv4()) {
+                    matched = true;
+                    if *owner == pid {
+                        covered[i] = true;
+                    }
+                }
+            }
+            if matched && *owner != pid {
                 return Some("another process listens on it");
             }
-            found = true;
         }
-        (!found).then_some("nothing listens on it")
+        if !covered.iter().any(|&c| c) {
+            return Some("nothing listens on it");
+        }
+        for (ip, &owned) in self.ips.iter().zip(&covered) {
+            if !owned && !port_free(SocketAddr::new(*ip, self.port)) {
+                return Some("another process listens on it");
+            }
+        }
+        None
     }
 }
 
@@ -528,9 +578,11 @@ impl Link for SessionLink {
     }
 
     fn owned(&mut self) -> bool {
-        self.system
-            .listeners()
-            .is_ok_and(|l| self.address.problem(&l, self.pid).is_none())
+        self.system.listeners().is_ok_and(|l| {
+            self.address
+                .problem_with(&l, self.pid, &*self.system)
+                .is_none()
+        })
     }
 
     fn program(&mut self) -> bool {
@@ -592,9 +644,8 @@ pub(crate) fn parse_lsof_listeners(output: &str) -> io::Result<Vec<(SocketAddr, 
                         Some("IPv4") => {
                             out.push((SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port), owner));
                         }
-                        Some("IPv6") => {
-                            out.push((SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port), owner));
-                        }
+                        // An IPv6 wildcard (`*:PORT`) on macOS can be dual-stack
+                        // and also accept IPv4 connections, so record both families.
                         _ => {
                             out.push((SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port), owner));
                             out.push((SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port), owner));
@@ -923,25 +974,34 @@ mod os {
 
     impl System for Os {
         fn processes(&self) -> io::Result<Vec<Entry>> {
-            // SAFETY: null buffer asks for the current byte size needed.
-            let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-            if bytes <= 0 {
+            // `proc_listallpids(NULL, 0)` returns a PID count (libproc already
+            // divides by `sizeof(pid_t)`), not a byte count. Retry with a
+            // larger buffer if the snapshot fills the buffer.
+            // SAFETY: null buffer asks for the current PID count.
+            let est = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+            if est <= 0 {
                 return Err(io::Error::last_os_error());
             }
-            // Oversize to absorb processes spawned between the two calls.
-            let cap = (bytes as usize / std::mem::size_of::<libc::pid_t>()).max(64) * 2;
-            let mut pids: Vec<libc::pid_t> = vec![0; cap];
-            // SAFETY: `pids` holds `cap` writable `pid_t` values.
-            let count = unsafe {
-                libc::proc_listallpids(
-                    pids.as_mut_ptr().cast(),
-                    (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-                )
+            let mut cap = (est as usize).max(64) + 128;
+            let mut pids: Vec<libc::pid_t>;
+            let count = loop {
+                pids = vec![0; cap];
+                // SAFETY: `pids` holds `cap` writable `pid_t` values.
+                let n = unsafe {
+                    libc::proc_listallpids(
+                        pids.as_mut_ptr().cast(),
+                        (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+                    )
+                };
+                if n <= 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let n = n as usize;
+                if n < pids.len() || cap >= 1_048_576 {
+                    break n.min(pids.len());
+                }
+                cap *= 2;
             };
-            if count <= 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let count = (count as usize).min(pids.len());
             let mut out = Vec::with_capacity(count);
             for &raw in &pids[..count] {
                 if raw <= 0 {
@@ -967,6 +1027,13 @@ mod os {
             let created = platform::start_token(pid)
                 .ok_or_else(|| io::Error::other(format!("cannot inspect process {pid}")))?;
             Ok(Box::new(OsProcess { pid, created }))
+        }
+
+        fn port_free(&self, addr: SocketAddr) -> bool {
+            matches!(
+                std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused
+            )
         }
 
         fn listeners(&self) -> io::Result<Vec<(SocketAddr, u32)>> {
@@ -1064,6 +1131,7 @@ n*:8080
             listeners,
             vec![
                 (SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 50165), 699),
+                (SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), 50165), 699),
                 (SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 50165), 699),
                 (SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 59025), 25208),
                 (SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 59047), 25208),
@@ -1076,6 +1144,17 @@ n*:8080
                 (SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 8080), 9001),
             ]
         );
+    }
+
+    #[test]
+    fn localhost_uncovered_family_fails_when_other_user_listens() {
+        let addr = Address::parse("http://localhost:59047").unwrap();
+        let v4_only = [(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 59047), 25208)];
+        // When [::1]:59047 is free (ConnectionRefused), IPv4-only launcher passes.
+        assert_eq!(addr.problem_with_probe(&v4_only, 25208, |_| true), None);
+        // When another user holds [::1]:59047 (hidden from unprivileged lsof), refused.
+        let why = addr.problem_with_probe(&v4_only, 25208, |a| !a.is_ipv6());
+        assert_eq!(why, Some("another process listens on it"));
     }
 
     #[test]
@@ -1284,11 +1363,12 @@ reply_minutes = 30
             assert_eq!(inputs.conversation, "conv-1");
             assert!(inputs.link.program(), "{launcher}");
 
-            // Modifying the agentapi binary in place changes size/ctime and is caught.
-            fs::write(fx.server(launcher), b"tampered-server-bin").unwrap();
+            // Same-size rewrite updates ctime and must be caught even with identical size.
+            std::thread::sleep(Duration::from_millis(5));
+            fs::write(fx.server(launcher), b"SERVER-BIN").unwrap();
             assert!(
                 !inputs.link.program(),
-                "{launcher}: in-place edit not caught"
+                "{launcher}: same-size rewrite not caught"
             );
         }
     }
@@ -1311,10 +1391,84 @@ reply_minutes = 30
     }
 
     #[test]
+    fn macos_admin_group_rule_on_program_vs_root_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let fd: std::os::fd::OwnedFd = fs::File::open(&dir).unwrap().into();
+        // SAFETY: no arguments.
+        let me = unsafe { libc::geteuid() };
+        // SAFETY: zeroed stat is valid.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_uid = me;
+        st.st_mode = libc::S_IFDIR | 0o775;
+        st.st_gid = 80; // admin
+
+        // Accepted on a program's ancestor folder.
+        imp::check_session_dir(&fd, &st, Some(me), &dir, true).unwrap();
+        // Refused on root / config.toml (allow_admin_group = false).
+        assert!(imp::check_session_dir(&fd, &st, Some(me), &dir, false).is_err());
+        // Refused for staff (gid 20) even on a program's ancestor folder.
+        st.st_gid = 20;
+        assert!(imp::check_session_dir(&fd, &st, Some(me), &dir, true).is_err());
+        // Refused when world-writable even with gid 80.
+        st.st_gid = 80;
+        st.st_mode = libc::S_IFDIR | 0o777;
+        assert!(imp::check_session_dir(&fd, &st, Some(me), &dir, true).is_err());
+    }
+
+    #[test]
+    fn macos_session_paths_refuse_acls_and_symlinks_and_accept_tmp_system_link() {
+        let fx = Fixture::new("language_server");
+        // A symlink parent folder is refused with "symbolic link".
+        let linked_parent = fx.base.join("bin-link");
+        symlink(fx.base.join("bin"), &linked_parent).unwrap();
+        let e = build_with(&fx, "language_server", linked_parent.join("cq"))
+            .err()
+            .unwrap();
+        assert_eq!(e.code, exit::USAGE);
+        assert!(e.message.contains("symbolic link"), "{}", e.message);
+
+        // An ACL allowing write on the queue root is refused.
+        let chmod = |p: &Path, args: &[&str]| {
+            let out = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        chmod(&fx.root(), &["+a", "everyone allow add_file"]);
+        let e = build_with(&fx, "language_server", fx.cq()).err().unwrap();
+        assert_eq!(e.code, exit::USAGE);
+        assert!(e.message.contains("ACL"), "{}", e.message);
+        chmod(&fx.root(), &["-N"]);
+
+        // An ACL allowing write on a program's parent folder is refused.
+        chmod(&fx.base.join("bin"), &["+a", "everyone allow add_file"]);
+        let e = build_with(&fx, "language_server", fx.cq()).err().unwrap();
+        assert_eq!(e.code, exit::USAGE);
+        assert!(e.message.contains("ACL"), "{}", e.message);
+        chmod(&fx.base.join("bin"), &["-N"]);
+
+        // The root-owned `/tmp` -> `private/tmp` system symlink is accepted.
+        let in_tmp = tempfile::tempdir_in("/tmp").unwrap();
+        fs::set_permissions(in_tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let via_tmp = PathBuf::from("/tmp").join(in_tmp.path().file_name().unwrap());
+        imp::pin_trusted(&via_tmp, false, None, &[]).unwrap();
+    }
+
+    #[test]
     fn macos_os_finds_this_process_and_its_listener() {
         let me = std::process::id();
+        // SAFETY: no arguments.
+        let ppid = unsafe { libc::getppid() } as u32;
         let procs = Os.processes().unwrap();
         assert!(procs.iter().any(|p| p.pid == me));
+        assert!(
+            procs.iter().any(|p| p.pid == ppid),
+            "expected parent pid {ppid} in processes snapshot"
+        );
         let proc = Os.open(me).unwrap();
         assert!(proc.alive());
         assert!(proc.image().unwrap().is_file());

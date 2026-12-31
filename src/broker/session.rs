@@ -403,12 +403,16 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
         let round = Self::at(job, "round", Some(&wake.round))?;
         let n = wake.wakes.len();
         if n < WAKE_AT.len() && wall >= later(round, WAKE_AT[n]) {
+            let folder = job.folder.as_ref().expect("prepared");
+            if let Err(why) = self.folder_trusted(folder) {
+                return Err(self.hold(job, why));
+            }
+            let dir = folder.path().to_owned();
             if let Some(w) = job.state.wake.as_mut() {
                 w.wakes.push(rfc3339(wall));
             }
             // Durable before the call: a restart counts this wake as sent.
             self.write_state(job)?;
-            let dir = job.folder.as_ref().expect("prepared").path().to_owned();
             let text = new_work(&self.cfg.name, &dir);
             if !self.post(&text)? {
                 // Not counted: it goes out again once the name is free.
@@ -436,13 +440,17 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
         let deadline = Self::at(job, "reply_deadline", wake.reply_deadline.as_deref())?;
         match &wake.reminder {
             None if wall >= deadline => {
+                let folder = job.folder.as_ref().expect("prepared");
+                if let Err(why) = self.folder_trusted(folder) {
+                    return Err(self.hold(job, why));
+                }
+                let dir = folder.path().to_owned();
                 if let Some(w) = job.state.wake.as_mut() {
                     w.reminder = Some(rfc3339(wall));
                     w.review_at = Some(rfc3339(later(wall, self.launcher.timing.resume)));
                 }
                 // Durable before the call: it is never sent again.
                 self.write_state(job)?;
-                let dir = job.folder.as_ref().expect("prepared").path().to_owned();
                 let text = resume(&self.cfg.name, &job.state.id, &dir);
                 if !self.post(&text)? {
                     // Still due: it goes out once the name is free.
@@ -569,6 +577,10 @@ impl<W: Wake, K: Link> Launcher for SessionWake<W, K> {
         }
         if job.folder.is_none() {
             return Err(b.hold(job, "the exchange job folder is gone"));
+        }
+        let folder = job.folder.as_ref().expect("checked");
+        if let Err(why) = b.folder_trusted(folder) {
+            return Err(b.hold(job, why));
         }
         if let Err(why) = b.request_current(job) {
             return Err(b.hold(job, why));
