@@ -24,8 +24,8 @@ const MAX_RULES: usize = 256;
 const MAX_ADDRESSES: usize = 8;
 const MAX_FINGERPRINTS: usize = 2;
 const MAX_SCOPE_CHARS: usize = 200;
-/// Why a network path is refused as the queue root.
-pub const LOCAL: &str = "must be on a drive of this computer, not a network path";
+/// Why a path that does not look local is refused as the queue root.
+pub const NETWORK_PATH: &str = "must not be a network path";
 
 /// Which of the two files is read. They have the same fields, but only the
 /// accepted copy has registrations and may have empty lists.
@@ -475,8 +475,8 @@ impl<'t> Reader<'t> {
             let path = PathBuf::from(s);
             if !path.is_absolute() {
                 Err("must be an absolute path".to_owned())
-            } else if !is_on_a_drive(&path) {
-                Err(LOCAL.to_owned())
+            } else if !looks_local(&path) {
+                Err(NETWORK_PATH.to_owned())
             } else {
                 Ok(path)
             }
@@ -835,12 +835,13 @@ fn values<T>(list: Vec<(T, usize)>) -> Vec<T> {
     list.into_iter().map(|(v, _)| v).collect()
 }
 
-/// Whether an absolute path is on a drive, by its form. A queue needs
-/// renames and locks of a local volume (section 2.1). On Windows only a path
-/// with a drive letter is one: `\\host\share` has several other spellings.
-/// Elsewhere it is a path that does not start with two slashes, which some
-/// systems use for another computer.
-pub fn is_on_a_drive(path: &Path) -> bool {
+/// Whether an absolute path has the form of a local one. That is no proof:
+/// a volume of another computer can be mounted under such a path, and the
+/// owner must see to that (section 2.1). On Windows only a path with a drive
+/// letter looks local: `\\host\share` has several other spellings. Elsewhere
+/// it is a path that does not start with two slashes, which some systems use
+/// for another computer.
+pub fn looks_local(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
@@ -1377,7 +1378,11 @@ mod tests {
                 Ok(_) => Vec::new(),
                 Err(problems) => problems.iter().map(Problem::to_string).collect(),
             };
-            assert_eq!(problems, [format!("line 3: queue_root {LOCAL}")], "{path}");
+            assert_eq!(
+                problems,
+                [format!("line 3: queue_root {NETWORK_PATH}")],
+                "{path}"
+            );
         }
     }
 }

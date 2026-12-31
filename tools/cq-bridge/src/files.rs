@@ -10,7 +10,7 @@ use cq::root::Root;
 use cq::{fsutil, members, settings_dir};
 
 use crate::force;
-use crate::rules::{File, LOCAL, MAX_BYTES, Problem, Rules, is_on_a_drive, parse};
+use crate::rules::{File, MAX_BYTES, NETWORK_PATH, Problem, Rules, looks_local, parse};
 
 pub const EDITED: &str = "bridge.toml";
 
@@ -117,23 +117,14 @@ fn outside(file: &Path, root: &Path) -> Result<(), String> {
 
 /// `None` when the file does not exist.
 fn read(path: &Path) -> Result<Option<Vec<u8>>, Problem> {
-    let failed = |e: io::Error| Problem::file(format!("cannot be read: {e}"));
-    match std::fs::metadata(path) {
-        // The parser refuses it too, but a huge file is not read first.
-        Ok(m) if m.len() > MAX_BYTES as u64 => {
-            return Err(Problem::file(format!(
-                "must be at most {} KiB",
-                MAX_BYTES / 1024
-            )));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(failed(e)),
-    }
-    match fsutil::read_with_retry(path) {
+    match fsutil::read_regular(path, MAX_BYTES) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(failed(e)),
+        Err(e) if e.kind() == io::ErrorKind::FileTooLarge => Err(Problem::file(format!(
+            "must be at most {} KiB",
+            MAX_BYTES / 1024
+        ))),
+        Err(e) => Err(Problem::file(format!("cannot be read: {e}"))),
     }
 }
 
@@ -150,10 +141,11 @@ fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
     if !root.ready() {
         return vec![at_root("must be the folder of a queue".to_owned())];
     }
-    // A link, or a drive letter that stands for a share.
+    // A link, or the letter of a network drive, can lead to a share. A
+    // volume that is mounted under a local path is not noticed.
     match root.path().canonicalize() {
-        Ok(real) if is_on_a_drive(&real) => {}
-        Ok(_) => return vec![at_root(LOCAL.to_owned())],
+        Ok(real) if looks_local(&real) => {}
+        Ok(_) => return vec![at_root(NETWORK_PATH.to_owned())],
         Err(e) => return vec![at_root(format!("cannot be used: {e}"))],
     }
     let mut out = Vec::new();
@@ -478,6 +470,38 @@ mod tests {
         if link(&t.root().join("later"), &path, false) {
             let p = accepted_problems(&t.read());
             assert!(p.contains("is a link to something"), "{p}");
+        }
+    }
+
+    /// Read in time, because the test for a FIFO would else wait for ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_a_file_is_refused_without_waiting() {
+        for place in ["bridge.toml", "state/bridge/accepted.toml", "members/key"] {
+            let t = Setup::accepted();
+            let path = match place {
+                "members/key" => t.root().join(place),
+                _ => t.settings().join(place),
+            };
+            let _ = std::fs::remove_file(&path);
+            let made = std::process::Command::new("mkfifo").arg(&path).status();
+            assert!(made.unwrap().success());
+            let (send, receive) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let files = t.read();
+                let problems = match (&files.edited, &files.accepted) {
+                    (Err(p), _) | (_, Accepted::Unusable(p)) => p.iter(),
+                    _ => [].iter(),
+                };
+                let text: String = problems.map(Problem::to_string).collect();
+                let _ = send.send((text, files.in_force.is_none()));
+            });
+            let limit = std::time::Duration::from_secs(20);
+            let (text, nothing) = receive.recv_timeout(limit).expect(place);
+            assert!(
+                nothing && text.contains("not a regular file"),
+                "{place}: {text}"
+            );
         }
     }
 }
