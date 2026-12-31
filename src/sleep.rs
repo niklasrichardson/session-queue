@@ -26,11 +26,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::flags::Stop;
+use crate::bridge::names::{check_flagged, check_local};
 use crate::bridge::{self, Bridge, Folder, ReadError};
 use crate::error::{CqError, Result};
 use crate::fsutil;
 use crate::message::{EVENT_SUBJECT_MAX, event_text};
-use crate::names::{check_name, is_valid_name};
+use crate::names::is_valid_name;
 use crate::root::{Root, message_file};
 use crate::timefmt::{self, rfc3339};
 
@@ -83,8 +84,8 @@ pub fn is_coordinator(root: &Root, name: &str) -> bool {
 /// Put `name` to sleep. Replaces an earlier record. Refused (exit 5)
 /// unless `actor` is `name` itself or a coordinator.
 pub fn sleep(root: &Root, actor: &str, name: &str, reason: Option<&str>) -> Result<()> {
-    check_name("--as", actor)?;
-    check_name("NAME", name)?;
+    check_local(root, "--as", actor)?;
+    check_flagged(root, "stop", actor, name)?;
     if actor != name && !is_coordinator(root, actor) {
         return Err(CqError::refused(format!(
             "{actor} may not sleep {name}: a name may sleep only itself, unless it is listed in {}",
@@ -114,8 +115,8 @@ pub fn sleep(root: &Root, actor: &str, name: &str, reason: Option<&str>) -> Resu
 /// Wake `name`: remove its own flag and every stop flag for it. Any name may
 /// wake any name. Returns false when it was not asleep.
 pub fn wake(root: &Root, actor: &str, name: &str) -> Result<bool> {
-    check_name("--as", actor)?;
-    check_name("NAME", name)?;
+    check_local(root, "--as", actor)?;
+    check_flagged(root, "wake", actor, name)?;
     let stops = stops_of(root, name).map_err(|e| {
         let dir = Bridge::of(root).folder(Folder::Stops);
         CqError::io(format!("look for stop flags in {}", dir.display()), e)

@@ -1,0 +1,266 @@
+//! Which names stand for remote sessions, so that no local session acts as
+//! one, and no message for one goes to a local inbox.
+
+use std::fmt::Display;
+
+use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart};
+use super::{Bridge, ReadError, read_bytes};
+use crate::error::{CqError, Result};
+use crate::message::line_text;
+use crate::names::check_name;
+use crate::root::Root;
+
+/// The alias list, as far as it can be used.
+#[derive(Debug)]
+pub enum Aliases {
+    /// There is none.
+    Missing,
+    List(AliasList),
+    /// In a format that this `cq` does not support. The reserved names are
+    /// known all the same.
+    Format(FixedPart),
+    /// It is there, but damaged, or it cannot be read now.
+    Unreadable {
+        problem: String,
+        /// As far as they can still be read.
+        reserved: Vec<String>,
+    },
+}
+
+impl Aliases {
+    pub fn of(root: &Root) -> Self {
+        let bridge = Bridge::of(root);
+        let problem = match AliasList::read(&bridge) {
+            Ok(list) => return Aliases::List(list),
+            Err(AliasError::Format(fixed)) => return Aliases::Format(fixed),
+            Err(AliasError::File(ReadError::Missing)) => return Aliases::Missing,
+            Err(AliasError::File(ReadError::Failed(e))) => e.to_string(),
+            Err(AliasError::File(ReadError::Damaged(e))) => e,
+        };
+        let reserved = read_bytes(&bridge.remotes())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<FixedPart>(&b).ok())
+            .map_or_else(Vec::new, |fixed| fixed.reserved);
+        Aliases::Unreadable { problem, reserved }
+    }
+
+    /// The names that no local session may have. `cq-bridge` is one as soon
+    /// as there is a list.
+    pub fn reserved(&self) -> Vec<&str> {
+        let listed = match self {
+            Aliases::Missing => return Vec::new(),
+            Aliases::List(list) => &list.reserved,
+            Aliases::Format(FixedPart { reserved, .. }) | Aliases::Unreadable { reserved, .. } => {
+                reserved
+            }
+        };
+        let mut names: Vec<&str> = listed.iter().map(String::as_str).collect();
+        if !names.contains(&BRIDGE_NAME) {
+            names.push(BRIDGE_NAME);
+        }
+        names
+    }
+
+    pub fn is_reserved(&self, name: &str) -> bool {
+        self.reserved().contains(&name)
+    }
+
+    /// `name` stands for a remote session, or nobody can tell: the list
+    /// cannot be read, and `name` has no inbox. An alias never has one.
+    pub fn may_be_remote(&self, root: &Root, name: &str) -> bool {
+        let unknown = matches!(self, Aliases::Unreadable { .. });
+        self.is_reserved(name) || (unknown && !root.inbox(name).is_dir())
+    }
+
+    /// The list, for an action that needs it. Refused (exit 5) when it has
+    /// another format or cannot be read. `None` when there is none.
+    pub fn usable(&self, root: &Root) -> Result<Option<&AliasList>> {
+        match self {
+            Aliases::Missing => Ok(None),
+            Aliases::List(list) => Ok(Some(list)),
+            Aliases::Format(fixed) => Err(CqError::refused(format_problem(fixed))),
+            Aliases::Unreadable { problem, .. } => Err(CqError::refused(format!(
+                "{} cannot be read, so nobody can tell which names are remote sessions: {}",
+                Bridge::of(root).remotes().display(),
+                line_text(problem, 200)
+            ))),
+        }
+    }
+}
+
+/// Why the files in `bridge/` cannot be used, in two lines.
+pub fn format_problem(fixed: &FixedPart) -> String {
+    let supported: Vec<String> = FORMATS.iter().map(u64::to_string).collect();
+    format!(
+        "the bridge files in this queue have format {}, written by {}. This cq {} supports format {}.\n\
+         Update cq or cq-bridge so that both support the same format.",
+        fixed.format,
+        line_text(&fixed.written_by, 80),
+        env!("CARGO_PKG_VERSION"),
+        supported.join(", ")
+    )
+}
+
+/// Refuse (exit 5) `name` as that of a local session: one that is not valid,
+/// or one that stands for a remote session. `what` names the flag in the
+/// error message.
+pub fn check_local(root: &Root, what: &str, name: &str) -> Result<()> {
+    check_name(what, name)?;
+    if Aliases::of(root).is_reserved(name) {
+        return Err(reserved_for(what, name));
+    }
+    Ok(())
+}
+
+/// `check_local` for a command that creates the folders of the session. A new
+/// name is refused too while the alias list cannot be read, because an alias
+/// must never get an inbox.
+pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
+    check_name(what, name)?;
+    let aliases = Aliases::of(root);
+    if aliases.is_reserved(name) {
+        return Err(reserved_for(what, name));
+    }
+    if aliases.may_be_remote(root, name) {
+        aliases.usable(root)?;
+    }
+    Ok(())
+}
+
+/// Refuse (exit 5) to `cq sleep` or `cq wake` a remote session. `command` is
+/// what `cq remote ask` would send for it.
+pub fn check_flagged(root: &Root, command: &str, actor: &str, name: &str) -> Result<()> {
+    check_name("NAME", name)?;
+    if !Aliases::of(root).is_reserved(name) {
+        return Ok(());
+    }
+    if name == BRIDGE_NAME {
+        return Err(reserved_for("NAME", name));
+    }
+    Err(CqError::refused(format!(
+        "{name} is a session on another computer; ask that computer with cq remote ask {command} {name} --as {actor}"
+    )))
+}
+
+fn reserved_for(what: impl Display, name: &str) -> CqError {
+    let holder = if name == BRIDGE_NAME {
+        "the bridge itself"
+    } else {
+        "a session on another computer"
+    };
+    CqError::refused(format!(
+        "invalid {what} {name:?}: the name is reserved for {holder}"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::super::Folder;
+    use super::super::fixtures::alias_list;
+    use super::*;
+    use crate::error::exit;
+
+    fn root() -> (tempfile::TempDir, Root) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        (dir, root)
+    }
+
+    fn with_list() -> (tempfile::TempDir, Root) {
+        let (dir, root) = root();
+        let bridge = Bridge::of(&root);
+        bridge.make_durable(&[Folder::Locks]).unwrap();
+        bridge.write(&bridge.remotes(), &alias_list()).unwrap();
+        (dir, root)
+    }
+
+    fn put(root: &Root, text: &str) {
+        fs::create_dir_all(Bridge::of(root).dir()).unwrap();
+        fs::write(Bridge::of(root).remotes(), text).unwrap();
+    }
+
+    #[test]
+    fn a_queue_without_the_bridge_reserves_nothing() {
+        let (_dir, root) = root();
+        for name in ["mac-admin", BRIDGE_NAME] {
+            check_local(&root, "--as", name).unwrap();
+            check_owned(&root, "--as", name).unwrap();
+            check_flagged(&root, "stop", "a", name).unwrap();
+        }
+        assert!(!Bridge::of(&root).dir().exists());
+    }
+
+    #[test]
+    fn every_state_of_an_alias_is_reserved() {
+        let (_dir, root) = with_list();
+        for name in ["mac-admin", "mac-old", "mac-writer", BRIDGE_NAME] {
+            let e = check_local(&root, "--as", name).unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("reserved for"), "{e}");
+            assert_eq!(
+                check_owned(&root, "--as", name).unwrap_err().code,
+                exit::REFUSED
+            );
+        }
+        check_owned(&root, "--as", "queue-admin").unwrap();
+        let e = check_flagged(&root, "stop", "a", "mac-admin").unwrap_err();
+        assert!(
+            e.message.contains("cq remote ask stop mac-admin --as a"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_reserved_names_are_known_in_every_format() {
+        let (_dir, root) = root();
+        put(
+            &root,
+            r#"{"format": 2, "written_by": "cq-bridge 0.9.0", "reserved": ["mac-admin"], "new": 1}"#,
+        );
+        assert!(check_local(&root, "--as", "mac-admin").is_err());
+        assert!(check_local(&root, "--as", BRIDGE_NAME).is_err());
+        check_owned(&root, "--as", "new-name").unwrap();
+        let e = Aliases::of(&root).usable(&root).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert_eq!(
+            e.message,
+            format!(
+                "the bridge files in this queue have format 2, written by cq-bridge 0.9.0. This cq {} supports format 1.\n\
+                 Update cq or cq-bridge so that both support the same format.",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
+
+    /// A damaged list: what can still be read of it counts, and a name
+    /// without an inbox may be an alias.
+    #[test]
+    fn a_list_that_cannot_be_read_keeps_names_without_an_inbox_out() {
+        for text in [
+            "",
+            "{",
+            r#"{"format": 1, "written_by": "x", "reserved": ["mac-admin"], "new": 1}"#,
+        ] {
+            let (_dir, root) = root();
+            root.ensure_session_dirs("a").unwrap();
+            put(&root, text);
+            let aliases = Aliases::of(&root);
+            assert!(matches!(aliases, Aliases::Unreadable { .. }), "{text}");
+            assert!(aliases.may_be_remote(&root, "mac-admin"));
+            assert!(aliases.may_be_remote(&root, "b"));
+            assert!(!aliases.may_be_remote(&root, "a"));
+            check_owned(&root, "--as", "a").unwrap();
+            check_local(&root, "--as", "b").unwrap();
+            let e = check_owned(&root, "--as", "b").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("remotes.json"), "{e}");
+            assert_eq!(
+                check_local(&root, "--as", "mac-admin").is_err(),
+                text.contains("mac-admin")
+            );
+        }
+    }
+}

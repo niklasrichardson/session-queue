@@ -31,6 +31,7 @@ pub mod fixtures;
 pub mod flags;
 pub mod incoming;
 pub mod locks;
+pub mod names;
 pub mod outgoing;
 pub mod receipt;
 pub mod values;

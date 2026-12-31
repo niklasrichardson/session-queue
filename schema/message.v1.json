@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.invalid/cq/message.v1.json",
   "title": "cq message, schema version 1",
-  "description": "One message file, inbox/<to>/<id>.json, UTF-8 without BOM. Readers ignore unknown fields. cq always writes every field listed here.",
+  "description": "One message file, inbox/<to>/<id>.json, UTF-8 without BOM. Readers ignore unknown fields. cq always writes every field listed here. A message from a session on another computer also has the field remote (docs/BRIDGE.md, section 8.2).",
   "type": "object",
   "required": [
     "schema_version",

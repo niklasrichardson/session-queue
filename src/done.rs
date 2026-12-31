@@ -12,12 +12,16 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 
+use crate::bridge::aliases::State;
+use crate::bridge::incoming::Origin;
+use crate::bridge::names::{Aliases, check_owned};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
 use crate::message::{
     DoneInput, EVENT_SUBJECT_MAX, MAX_BODY_BYTES, Message, MsgType, Status, event_text,
 };
-use crate::names::{check_id, check_name, id_parts};
+use crate::names::{check_id, id_parts};
+use crate::pause;
 use crate::root::{Root, message_file, reason_file};
 use crate::send::{self, Hops, Outgoing};
 use crate::timefmt;
@@ -137,7 +141,7 @@ fn prune_dir(dir: &Path) {
 }
 
 pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
-    check_name("--as", &req.name)?;
+    check_owned(root, "--as", &req.name)?;
     check_id("ID", &req.id)?;
     let DoneInput { reply, reason } = req.input;
     if req.reply && req.reject {
@@ -208,9 +212,10 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
             format!("message {id} is not claimed by {name} (not in inbox/{name}/.processing/)"),
         ));
     }
-    let original: Option<Message> = fsutil::read_with_retry(&src)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let bytes = fsutil::read_with_retry(&src).ok();
+    let original: Option<Message> = bytes
+        .as_deref()
+        .and_then(|b| serde_json::from_slice(b).ok());
     // Refuse before the move, so the message stays claimed and the session
     // can run `cq done` again without --reply.
     if req.reply
@@ -221,6 +226,12 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
             "--reply refused: {id} is a {}, and only task messages get replies. Nothing was moved; run cq done without --reply",
             m.kind.as_str()
         )));
+    }
+    let answers = req.reply || req.reject;
+    let origin = bytes.as_deref().map_or(Origin::Local, Origin::of);
+    let remote = answers && is_remote(root, id, original.as_ref(), &origin);
+    if remote {
+        check_answer(root, name, id, original.as_ref(), &origin)?;
     }
 
     let (dir, moved_to) = if req.reject {
@@ -294,6 +305,16 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     };
 
     if req.reject && original.kind != MsgType::Task {
+        if remote {
+            add_note(
+                &mut report.note,
+                format!(
+                    "{} is not a session on this computer, so nobody was told",
+                    original.from
+                ),
+            );
+            return Ok(report);
+        }
         if is_rejection(&original) {
             return Ok(report);
         }
@@ -358,6 +379,96 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         }
     }
     Ok(report)
+}
+
+/// The claimed message `id` came from a remote session. The sender in its ID
+/// counts too, for a file that cannot be read.
+fn is_remote(root: &Root, id: &str, original: Option<&Message>, origin: &Origin) -> bool {
+    let senders = [
+        id_parts(id).map(|(_, from)| from),
+        original.map(|m| m.from.as_str()),
+    ];
+    let aliases = Aliases::of(root);
+    *origin != Origin::Local
+        || senders
+            .into_iter()
+            .flatten()
+            .any(|from| aliases.may_be_remote(root, from))
+}
+
+/// Refuse (exit 5) an answer to a remote message that cannot be sent, before
+/// anything is moved. The rejection of an info or a result sends nothing, so
+/// it only needs a format that this `cq` supports.
+fn check_answer(
+    root: &Root,
+    name: &str,
+    id: &str,
+    original: Option<&Message>,
+    origin: &Origin,
+) -> Result<()> {
+    const CLAIMED: &str = "Nothing was moved; the message is still claimed.";
+    let refuse = |why: String| Err(CqError::refused(format!("{why}\n{CLAIMED}")));
+    let never = |why: String| {
+        refuse(format!(
+            "no answer can be sent: {why}.\n\
+             To finish the message without an answer: cq done --as {name} {id}"
+        ))
+    };
+    let aliases = Aliases::of(root);
+    let list = match aliases.usable(root) {
+        Ok(list) => list,
+        Err(e) if matches!(aliases, Aliases::Format(_)) => return refuse(e.message),
+        Err(e) => return never(e.message),
+    };
+    let Some(original) = original else {
+        return never(format!("the file of {id} cannot be read"));
+    };
+    if original.kind != MsgType::Task {
+        return Ok(());
+    }
+    if *origin == Origin::Unreadable {
+        return never(format!("the field `remote` of {id} cannot be read"));
+    }
+    let from = &original.from;
+    let alias = list.and_then(|l| l.aliases.get(from));
+    match (alias.map(|a| a.state), origin) {
+        (Some(State::Active), Origin::Remote(remote))
+            if alias.and_then(|a| a.registration.as_ref()) == Some(&remote.registration) => {}
+        (Some(State::Active), _) => {
+            return never(format!("{from} is not the session that sent this task"));
+        }
+        (Some(State::Prepared), _) => {
+            return never(format!(
+                "{from} waits for the owner to run cq-bridge accept"
+            ));
+        }
+        (Some(State::Removed) | None, _) => {
+            let computer = match (alias, origin) {
+                (Some(a), _) => Some(&a.computer),
+                (None, Origin::Remote(remote)) => Some(&remote.computer),
+                (None, _) => None,
+            };
+            let on = computer.filter(|c| {
+                list.and_then(|l| l.computers.get(c))
+                    .is_none_or(|c| c.state == State::Removed)
+            });
+            return never(match on {
+                Some(c) => {
+                    format!("{from} is on the computer {c}, which was removed from the bridge")
+                }
+                None => format!("{from} was removed from the bridge"),
+            });
+        }
+    }
+    if let Err(e) = pause::check(root, "answer") {
+        return refuse(format!(
+            "no answer can be sent now: {e}.\nRun the same command again after that."
+        ));
+    }
+    // The outbox is the next step of issue #157.
+    never(format!(
+        "{from} is a session on another computer, and this cq cannot send there yet"
+    ))
 }
 
 /// True for a message that reports a rejection: a `rejected` result, or a

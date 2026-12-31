@@ -59,6 +59,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::bridge::names::check_owned;
 use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::exitlog::{self, Exit};
@@ -67,7 +68,7 @@ use crate::idle;
 use crate::lock;
 use crate::members;
 use crate::message::{EVENT_SUBJECT_MAX, event_text, header};
-use crate::names::{check_name, is_valid_id};
+use crate::names::is_valid_id;
 use crate::overdue;
 use crate::pause;
 use crate::platform;
@@ -221,7 +222,7 @@ impl<W: Write> Sink for Lines<W> {
 /// a signal also stops it.
 pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<Ended> {
     let name = opts.name.as_str();
-    check_name("--as", name)?;
+    check_owned(root, "--as", name)?;
     // Asleep at start: take no lock and record nothing. A session-mode
     // watcher cannot be restarted from outside, so it runs on, asleep.
     let stays = opts.session.is_some();

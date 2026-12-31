@@ -10,6 +10,7 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::bridge::names::check_owned;
 use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
@@ -99,7 +100,7 @@ impl Drop for PidFile {
 
 /// Hold the same name lock as watch, scan once a second, and never replay claimed work.
 pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
-    check_name("--as", &opts.name)?;
+    check_owned(root, "--as", &opts.name)?;
     if opts.allow_from.is_empty() || opts.timeout.is_zero() {
         return Err(CqError::usage(
             "dispatch needs allowed senders and a positive timeout",

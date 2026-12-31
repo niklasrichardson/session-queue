@@ -41,6 +41,7 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::bridge::names::check_local;
 use crate::error::{CqError, Result, exit};
 use crate::exitlog;
 use crate::fsutil;
@@ -295,7 +296,7 @@ pub enum Taken {
 /// it. So a session cannot take or release a lock under another session's
 /// name by mistake.
 fn check_actor(root: &Root, actor: &str) -> Result<()> {
-    check_name("--as", actor)?;
+    check_local(root, "--as", actor)?;
     if actor == OWNER {
         return Err(CqError::refused(format!(
             "{OWNER} is the user's hold: a coordinator takes or releases it with --as <coordinator> --owner"

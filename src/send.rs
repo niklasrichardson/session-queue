@@ -6,6 +6,8 @@ use std::fs;
 use jiff::Timestamp;
 use serde_json::Value;
 
+use crate::bridge::aliases::{BRIDGE_NAME, State};
+use crate::bridge::names::{Aliases, check_local};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
 use crate::message::{
@@ -58,6 +60,8 @@ pub fn send(root: &Root, out: Outgoing, hops: Hops) -> Result<String> {
 /// of the new message.
 pub fn check(root: &Root, out: &Outgoing, hops: Hops) -> Result<u32> {
     check_args(out)?;
+    check_local(root, "--from", &out.from)?;
+    check_recipient(root, &out.to)?;
     // Checked after the arguments, so a bad command is still a usage error.
     pause::check(root, "send")?;
     let hops = check_hops(root, out, hops)?;
@@ -92,6 +96,43 @@ pub fn check_args(out: &Outgoing) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Refuse a recipient that is not a session on this computer, so that no
+/// remote session ever gets a local inbox.
+fn check_recipient(root: &Root, to: &str) -> Result<()> {
+    let aliases = Aliases::of(root);
+    if !aliases.may_be_remote(root, to) {
+        return Ok(());
+    }
+    let refuse = |why: String| Err(CqError::refused(why));
+    if to == BRIDGE_NAME {
+        return refuse(format!("{to} is not a session, nothing was sent"));
+    }
+    let Some(list) = aliases.usable(root).map_err(|e| match &aliases {
+        Aliases::Unreadable { .. } => CqError::refused(format!(
+            "{e}. {to} can be one of them, because it has no inbox here, so nothing was sent"
+        )),
+        _ => e,
+    })?
+    else {
+        return Ok(());
+    };
+    match list.aliases.get(to).map(|a| a.state) {
+        Some(State::Prepared) => {
+            refuse(format!("{to} waits for the owner to run cq-bridge accept"))
+        }
+        Some(State::Removed) | None => {
+            refuse(format!("{to} is not registered any more, nothing was sent"))
+        }
+        Some(State::Active) => {
+            pause::check(root, "send")?;
+            // The outbox is the next step of issue #157.
+            refuse(format!(
+                "{to} is a session on another computer, and this cq cannot send there yet, nothing was sent"
+            ))
+        }
+    }
 }
 
 /// The hop limit. Returns the hops of the new message.
