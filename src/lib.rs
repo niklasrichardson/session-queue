@@ -1,15 +1,17 @@
 //! `cq`: a file-based message queue for Claude Code sessions.
 //!
 //! One binary with subcommands `init`, `send`, `watch`, `dispatch`, `claim`,
-//! `done`, `list`, `requeue`, `leave`, `members`, `sleep`, `wake`, `status`, `lock`, `session-start`, `turn-end` and `idle-alert`. The library holds all queue logic so the integration tests can
+//! `done`, `list`, `requeue`, `leave`, `members`, `sleep`, `wake`, `status`, `doctor`, `lock`, `session-start`, `turn-end` and `idle-alert`. The library holds all queue logic so the integration tests can
 //! check the message validator directly.
 
 pub mod agy;
 pub mod broker;
+pub mod check;
 pub mod claim;
 pub mod codex;
 pub mod config;
 pub mod dispatch;
+pub mod doctor;
 pub mod done;
 pub mod error;
 pub mod exchange;

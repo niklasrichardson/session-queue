@@ -19,7 +19,7 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 1 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): library functions for file moves, writes and removals that survive a power cut, one place that says whether the queue is paused, and `send` split into check, prepare and publish. No command uses the new durable functions yet.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (604 tests with cq-top, 0 failed, 1 ignored).
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (648 tests with cq-top, 0 failed, 1 ignored).
 
 - Unit tests in `src/fsutil.rs` use a pretend disk (`src/faults.rs`, unit test builds only). It fails a chosen flush or move, and undoes every change that was not durable. They cover moves, writes and removals; a flush that fails, then a second run; a file that another process takes away; and a new file whose flush fails, which is deleted.
 - With `MOVEFILE_WRITE_THROUGH` taken out of the code, 4 of these tests fail.
@@ -30,6 +30,18 @@ Not verified:
 - macOS and Linux: the code was not compiled or run there locally. The folder flushes run only there.
 - A real power cut. The pretend disk assumes what its module comment lists, for example that the flush of a file found in place also covers its earlier move on Windows, which Windows does not document.
 - That `MoveFileExW` can return an error after it moved the file. The tests only pretend that it does.
+
+## cq doctor on Windows, 31 December 2026
+
+cq 1.19.0: `cq doctor` ([Check an install](COMMANDS.md#check-an-install)). Checked on Windows 11 with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (626 tests with cq-top, 0 failed, 1 ignored).
+
+- Unit tests in `src/doctor/tests.rs`, each with a temporary root and home folder: a fresh root; a missing root, a relative path and a file as the root; missing folders; a folder without the right to add files (with `icacls` on Windows); a root under `AppData`, with and without a private copy; a broken `config.toml`, a wrong key and the source of each setting; a missing or relative `LOCALAPPDATA` or `APPDATA`; a relative rules path; the send limits; each watcher state and version; a pid file with a dead process, also for a dispatcher's name; a claimed message without a watcher, as a failed dispatcher leaves it, and a retired dispatcher; the restart text for each kind of watcher; several names with one problem, in the text and in the JSON; tasks that wait too long, also while another handle holds the claim lock; info and result messages, and messages without a readable type, that wait for a day; folders that cannot be listed (with `icacls` on Windows); dead letters and files left in `tmp/`; `PAUSE`; live, stale, orphaned and damaged locks; `cq` on `PATH`; the Claude Code hooks, also inside a longer shell line, with a full or quoted path, in a script, with a matcher that may leave out `startup`, and with `disableAllHooks`; the skills. One test compares the name, size and modified time of every file before and after a run. Several check that no message text, session key or setting's value is printed.
+- `src/root.rs`: the root from `CQ_ROOT`, from the build and from the per-user folder.
+- `tests/doctor.rs`, with the real program: the text, `--json`, exit codes 0, 5 and 12, and a running watcher that still reports a message after `cq doctor` ran.
+- By hand: one run in a temporary root with a broken `config.toml`, `PAUSE`, a stopped watcher, an old task and a dead letter printed the expected lines and exited 12.
+- On a queue in use, before the last changes: one run, exit 0, with 28 `WARN`. It led to the one-line grouping and to the search for hooks inside a longer shell line.
+
+Not verified: a live run on macOS or Linux, where only CI builds and tests it, a run of the last changes on a queue in use, and a run inside an app whose `AppData` writes Windows redirects. The private copy in the tests is a folder made by the test.
 
 ## Unix watcher launcher script on macOS, 30 December 2026
 
