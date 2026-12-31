@@ -15,6 +15,22 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Durable file moves on Windows, 31 December 2026
+
+Slice 1 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): library functions for file moves, writes and removals that survive a power cut, one place that says whether the queue is paused, and `send` split into check, prepare and publish. No command uses the new durable functions yet.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (648 tests with cq-top, 0 failed, 1 ignored).
+
+- Unit tests in `src/fsutil.rs` use a pretend disk (`src/faults.rs`, unit test builds only). It fails a chosen flush or move, and undoes every change that was not durable. They cover moves, writes and removals; a flush that fails, then a second run; a file that another process takes away; and a new file whose flush fails, which is deleted.
+- With `MOVEFILE_WRITE_THROUGH` taken out of the code, 4 of these tests fail.
+- Unit tests in `src/send.rs`, `src/pause.rs` and `src/sleep.rs` cover the split of `send` and the pause and sleep questions.
+
+Not verified:
+
+- macOS and Linux: the code was not compiled or run there locally. The folder flushes run only there.
+- A real power cut. The pretend disk assumes what its module comment lists, for example that the flush of a file found in place also covers its earlier move on Windows, which Windows does not document.
+- That `MoveFileExW` can return an error after it moved the file. The tests only pretend that it does.
+
 ## cq doctor on Windows, 31 December 2026
 
 cq 1.19.0: `cq doctor` ([Check an install](COMMANDS.md#check-an-install)). Checked on Windows 11 with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (626 tests with cq-top, 0 failed, 1 ignored).

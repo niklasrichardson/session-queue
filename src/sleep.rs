@@ -15,6 +15,7 @@
 
 use std::fs;
 use std::io;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -114,18 +115,20 @@ pub fn wake(root: &Root, actor: &str, name: &str) -> Result<bool> {
     }
 }
 
-pub fn is_asleep(root: &Root, name: &str) -> bool {
-    root.sleep_file(name).is_file()
+/// The file that keeps `name` asleep, or `None` when it is awake.
+fn flag(root: &Root, name: &str) -> Option<PathBuf> {
+    Some(root.sleep_file(name)).filter(|p| p.is_file())
 }
 
-/// The record for `name`, or `None` when it is awake. A record that cannot
+pub fn is_asleep(root: &Root, name: &str) -> bool {
+    flag(root, name).is_some()
+}
+
+/// Who put `name` to sleep, or `None` when it is awake. A record that cannot
 /// be read (for example an empty file made by hand) still means asleep; it
 /// shows `by=?` and no reason.
 pub fn read(root: &Root, name: &str) -> Option<Sleep> {
-    let path = root.sleep_file(name);
-    if !path.is_file() {
-        return None;
-    }
+    let path = flag(root, name)?;
     let unknown = || Sleep {
         by: "?".to_owned(),
         time: String::new(),
@@ -172,5 +175,32 @@ mod tests {
             reason: None,
         };
         assert_eq!(rec.describe(), r#"by=? reason="""#);
+    }
+
+    #[test]
+    fn the_flag_says_who_is_asleep_and_by_whom() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        assert!(!is_asleep(&root, "a"));
+        assert_eq!(read(&root, "a"), None);
+
+        sleep(&root, "a", "a", Some("idle")).unwrap();
+        assert!(is_asleep(&root, "a"));
+        let rec = read(&root, "a").unwrap();
+        assert_eq!(
+            (rec.by.as_str(), rec.reason.as_deref()),
+            ("a", Some("idle"))
+        );
+
+        // Made by hand: asleep, by an unknown name. A folder is no flag.
+        fs::write(root.sleep_file("b"), "").unwrap();
+        fs::create_dir(root.sleep_file("c")).unwrap();
+        assert!(is_asleep(&root, "b"));
+        assert_eq!(read(&root, "b").unwrap().by, "?");
+        assert!(!is_asleep(&root, "c"));
+        assert_eq!(asleep(&root), ["a", "b"]);
+        assert!(wake(&root, "a", "b").unwrap());
+        assert_eq!(read(&root, "b"), None);
     }
 }

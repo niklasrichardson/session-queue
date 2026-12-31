@@ -48,6 +48,7 @@ use crate::members;
 use crate::message::{EVENT_SUBJECT_MAX, event_text};
 use crate::names::{check_name, is_valid_id, is_valid_name};
 use crate::overdue;
+use crate::pause;
 use crate::platform;
 use crate::root::Root;
 use crate::sleep as coordinators;
@@ -360,12 +361,7 @@ fn take_with(
         )));
     }
     // Checked after the arguments, so a bad command is still a usage error.
-    if root.pause().exists() {
-        return Err(CqError::refused(format!(
-            "queue paused: remove PAUSE to take a lock ({})",
-            root.pause().display()
-        )));
-    }
+    pause::check(root, "take a lock")?;
     let holder = if owner { OWNER } else { actor };
     let dir = root.locks_dir();
     fs::create_dir_all(&dir).map_err(|e| CqError::io(format!("create {}", dir.display()), e))?;

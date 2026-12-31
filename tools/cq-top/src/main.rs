@@ -1019,7 +1019,7 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
 
     Snapshot {
         now,
-        paused: root.pause().exists(),
+        paused: cq::pause::is_paused(root),
         watchers,
         in_flight,
         recent,

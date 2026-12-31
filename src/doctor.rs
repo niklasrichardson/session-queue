@@ -34,6 +34,7 @@ use crate::message::{
 };
 use crate::names::{is_valid_id, is_valid_name};
 use crate::overdue::{self, Limits, State};
+use crate::pause;
 use crate::platform;
 use crate::record::VERSION;
 use crate::root::{self, Root, Source, message_file};
@@ -1233,7 +1234,7 @@ fn left_in_tmp(r: &mut Report, root: &Root) {
 // --- PAUSE and locks ---
 
 fn pause(r: &mut Report, root: &Root) {
-    if root.pause().exists() {
+    if pause::is_paused(root) {
         r.warn(
             "queue.pause",
             None,

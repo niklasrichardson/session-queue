@@ -40,7 +40,7 @@ use crate::inbox::{Clock, POST_TRIES, RETRY_FIRST};
 use crate::names::check_name;
 use crate::timefmt::{self, rfc3339};
 use crate::wake::{Link, Wake};
-use crate::{Root, sleep};
+use crate::{Root, pause, sleep};
 
 /// While no `started` exists, NEW-WORK goes out at these times after the
 /// start of the ack round.
@@ -240,7 +240,7 @@ impl<W: Wake, K: Link, C: Clock> AgyBroker<SessionWake<W, K>, C> {
 
     /// No wake may go out: the name is asleep or PAUSE exists.
     fn held(&self) -> bool {
-        self.asleep() || self.root.pause().exists()
+        self.asleep() || pause::is_paused(&self.root)
     }
 
     /// Send `text`, up to `POST_TRIES` times with a doubling wait. False

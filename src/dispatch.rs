@@ -16,7 +16,7 @@ use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
 use crate::job::{self, Finish};
 use crate::message::{MAX_BODY_BYTES, Message, MsgType, Status};
 use crate::names::{check_name, is_valid_id};
-use crate::{Root, fsutil, members, platform, watch};
+use crate::{Root, fsutil, members, pause, platform, watch};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum Sandbox {
@@ -183,7 +183,7 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
             return Ok(());
         }
         heartbeat.tick();
-        if root.pause().exists() {
+        if pause::is_paused(root) {
             if opts.once {
                 return Err(CqError::refused("dispatch paused by CQ_ROOT/PAUSE"));
             }
@@ -192,7 +192,7 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
                 if platform::interrupted() {
                     return Ok(());
                 }
-                if root.pause().exists() {
+                if pause::is_paused(root) {
                     if opts.once {
                         return Err(CqError::refused("dispatch paused by CQ_ROOT/PAUSE"));
                     }
@@ -271,7 +271,7 @@ fn handle(
         },
     };
     let request = job::done_request(&opts.name, id, &finish);
-    while root.pause().exists() {
+    while pause::is_paused(root) {
         heartbeat.tick();
         if platform::interrupted() {
             state(
