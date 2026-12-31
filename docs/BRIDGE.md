@@ -488,16 +488,31 @@ The present functions in `src/fsutil.rs` cover most steps:
 | Replace a file so that it survives a power cut | `write_durable` |
 | Move without replacing | `move_with_retry` |
 | Move without replacing, so that it survives a power cut | **new:** `move_durable` |
+| Folder made on demand, so that it survives a power cut | **new:** `durable_dir` |
 
-`move_with_retry` does not flush the move. A receipt could then leave before the message is safely on the disk. `move_durable` is the same call with `MOVEFILE_WRITE_THROUGH` on Windows, and with a flush of both folders on Unix. "Durable" on this page means that `write_durable` or `move_durable` has returned without an error.
+`move_with_retry` does not flush the move. A receipt could then leave before the message is safely on the disk. `move_durable` is the same call with `MOVEFILE_WRITE_THROUGH` on Windows, and with a flush of both folders on Unix, the new one first. "Durable" on this page means that `write_durable` or `move_durable` has returned without an error, and that the folder is durable too.
+
+**A folder made on demand** (`inbox/<name>/`, or `<computer>/` and `<registration>/` in `bridge/`) can be lost in a power cut on Unix, with everything in it, until its parent folder is flushed. So one new function, `durable_dir`, creates the folder if it is missing and then **always** flushes the parent. It does that also when the folder exists, because an earlier run or a plain `cq send` may have made it without a flush. Both programs call it each time before they put a file that must be durable into such a folder. For the fixed folders of `bridge/`, the program that makes them calls it once for each. If it fails, the write or move is not tried. Windows documents no such call. There the function only creates the folder, and we assume that NTFS logs the new folder before the move into it.
+
+**A rename is one change.** After a power cut, a file is at its old place or at its new one, never at both and never at neither. This is an assumption about the disk of the queue root, which must be a local NTFS or APFS volume. Version 1 does not check that:
+
+- **NTFS** handles a change to its own records as one transaction, which is completed or undone ([Microsoft](https://learn.microsoft.com/en-us/previous-versions/windows/it-pro/windows-2000-server/cc976815(v=technet.10))). The page does not name renames.
+- **APFS** always mounts in a state that existed at some point in time, as an Apple engineer wrote [in the developer forum](https://developer.apple.com/forums/thread/849633). That is not formal documentation.
+- **POSIX** says nothing about a power cut in its text on [`rename`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html).
+
+Recovery does not depend on it for safety: a file at both places is never published twice, and one at neither place goes to a person ([8.3](#83-recovery)).
 
 **An error does not prove that nothing changed.** On Unix the rename can work and the flush of the folder after it can fail. So after an error, the program looks where the file is, while it still holds the lock:
 
 | Found | Then |
 | --- | --- |
-| The new file is not in its place | It did not happen. Report the failure. |
+| The file of the move is still at its old place, or the file to replace has its old content | It did not happen. Report the failure. |
 | The new file is in its place | It happened, but it is not durable yet. Make it durable, as described below. If that fails too, the next rule holds. |
-| Cannot look | Not known. Say so, with the ID. For a `task` or `info`, advise a look at `cq list --outgoing` before sending again. A second `result` needs no such care, because it is refused ([10.2](#102-cq-send-to-an-alias)). |
+| The file of a move is at neither place, or the program cannot look | Not known. In an inbox, a session can have claimed the message already. The receiver closes without an answer, and recovery looks in all folders ([8.3](#83-recovery)). `cq` says so, with the ID. For a `task` or `info`, advise a look at `cq list --outgoing` before sending again. A second `result` needs no such care, because it is refused ([10.2](#102-cq-send-to-an-alias)). |
+
+**A file whose own flush failed is never used.** After a failed flush, a second one can succeed although the content is lost. On Linux that is measured for ext4, XFS and Btrfs ([Rebello and others, 2020](https://www.usenix.org/conference/atc20/presentation/rebello)). For macOS, the [PostgreSQL wiki](https://wiki.postgresql.org/wiki/Fsync_Errors) says that the unsaved content is dropped too. So the program deletes such a file and writes the content to a new one. It never flushes it again, and never moves it into place. Every file that is found in its place has therefore passed its own flush.
+
+That leaves the second flush of a **folder**, after the first one failed. We found no source that says whether it can succeed falsely on APFS. If it can, a move that was reported as durable is lost in a power cut. For a message that is the same gap as on Windows, described below. A later version for Linux must look at this again for each file system. On these three file systems, the same study found that a failed write to the journal makes the volume read-only or unavailable, so a second flush does not hide it.
 
 **What is not durable allows nothing.** As long as a write, a move or a deletion is not durable, or nobody can tell, no program does one of these three things because of it:
 
@@ -970,7 +985,7 @@ Per computer, control commands go first, then messages. Each group goes in the o
 | Before step 3 is durable, or its write gave an error | `waiting` or `tried` | Nothing was sent. The next attempt writes `tried` again and sends. If the entry has expired: `waiting` becomes `expired`, which is true, and `tried` becomes `unclear`, which a query clears up. |
 | After step 3, before or during sending | `tried` | Sent again with the same transfer ID. The receiver publishes it once. |
 | After the receipt, before step 5 is durable | `tried` | Sent again. The receiver gives the same receipt. |
-| After step 5, before step 6 | A final state in `outbox/` | The bridge moves it at its next start. |
+| After step 5, before step 6 | A final state in `outbox/` | The bridge moves it at its next start. If `sent/` has the entry already, it deletes the one in `outbox/`. |
 
 ### 7.5 Waiting messages when the bridge is gone
 
@@ -1017,18 +1032,20 @@ The message in the inbox is a normal `cq` message:
 | `subject`, `body`, `status`, `hops` | From the frame |
 | `remote` | **New, optional:** `computer`, `registration` (of the alias), `transfer_id`, `from`, `original_id`, `created` |
 
+**No session IDs from the environment.** `prepare` in the `cq` library fills `from_session_id` and `from_host_session_id` from the environment. A bridge that was started from a session has the IDs of that session there, and it did not send the message. So the bridge sets both to none in every message that it publishes, also in its own notices ([15.3](#153-notices-to-a-session)). `cq` does the same in every outbox entry ([7.1](#71-content)).
+
 `remote` is what tells `cq done` later that the message came from another computer, also when that computer is no longer registered. Readers of message files already ignore unknown fields, and `cq` moves the files without rewriting them, so older programs can still read these messages.
 
 ### 8.3 Recovery
 
-Recovery runs for all computers at the start, before the bridge listens or dials, and for one computer in step 2 of 8.1. It needs usable rules; without them it waits. A message is in `staging/` or in the queue, never in both, because one rename moves it.
+Recovery runs for all computers at the start, before the bridge listens or dials, and for one computer in step 2 of 8.1. It needs usable rules; without them it waits. **It looks in the queue first, and in `staging/` second.** One rename moves a message from one to the other, so it should never be in both ([3.5](#35-writing-safely)). If it is, the one in the queue counts.
 
 | Found | Meaning | Action |
 | --- | --- | --- |
 | A record in `receipts/`, and leftovers in `staging/` or `prepared/` | Crash in step 10, or during a clean-up | Delete the staging file, then the prepared record |
 | A staging file alone | Crash after step 6. Not published, no answer given. | Delete it. The sender's retry starts again. |
-| Prepared record and staging file | Crash after step 7. Not published. | If the target is `held`, or the record's registration and rule are still in force: go on from step 8. If not: write the final record `refused`, `no-rule`, durably; then delete the staging file, then the prepared record. |
-| Prepared record, no staging file; a file with the local ID **that can be read and has this transfer ID** is in `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/` or `held/`; or the task entry already names this result, and not as `unclear` | Crash after step 8. Published. | Go on from step 9. |
+| Prepared record and staging file, and no such message as in the next row | Crash after step 7. Not published. | If the target is `held`, or the record's registration and rule are still in force: go on from step 8. If not: write the final record `refused`, `no-rule`, durably; then delete the staging file, then the prepared record. |
+| Prepared record; a file with the local ID **that can be read and has this transfer ID** is in `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/` or `held/`; or the task entry already names this result, and not as `unclear` | Crash after step 8. Published. | Make the message durable. Delete the staging file if there is one. Go on from step 9. |
 | Prepared record, no staging file, and no such message | Cannot tell: published and then pruned or deleted, damaged, or the staging file was lost. | For a result with an inbox as target, note it in the task entry as `unclear` ([9.2](#92-accepting-a-result)). Then write the final record `unclear`, `crash`. **For a person.** |
 | Prepared record of a control command | Cannot tell whether it was carried out. | Write the final record `unclear`, `crash`. |
 
@@ -1039,7 +1056,7 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
 - Recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
 
-**Why a retry cannot publish twice.** Only step 8 publishes, and it moves the one staging file of that transfer ID. A new staging file is made only when there is no staging file, no prepared record and no final record, and `queued_at` is later than everything that was ever pruned. All of this is checked under the lock, on the live connection.
+**Why a retry cannot publish twice.** Only step 8 publishes, and it moves the one staging file of that transfer ID. Recovery repeats step 8 only when no message with this transfer ID is in the queue. A new staging file is made only when there is no staging file, no prepared record and no final record, and `queued_at` is later than everything that was ever pruned. All of this is checked under the lock, on the live connection.
 
 This holds for a retry of the same entry: the same transfer ID and `queued_at`. It does not hold if files in `bridge/` are deleted or restored from an older backup. A computer that breaks the protocol can always send the same text under a new transfer ID.
 
@@ -1659,6 +1676,17 @@ Kinds: **U** is a unit test. **P** is two `cq-bridge` processes on one computer,
 
 For a crash test, the library has a hook that ends the process after a named durable step. For a power cut, a test layer under the file functions can fail a chosen flush and then drop everything that is not durable. For `accept`, the library takes the terminal as a parameter, so a unit test can use a fake one. None of these exists in a release build as a flag or environment variable.
 
+**How each program gets the test layer.** In slice 1 it is `cfg(test)` in the `cq` library, so only the unit tests of that library can use it. Slice 2 puts it and the crash hook behind a Cargo feature:
+
+- The `cq` library gets a feature `faults`, off by default. The test code is built with `cfg(any(test, feature = "faults"))`.
+- `tools/cq-bridge` names `cq` a second time under `[dev-dependencies]`, with `features = ["faults"]`. The first slice with such tests adds this, which is slice 7. The test layer works on the thread of the test, so the steps of the sender, the receiver and recovery are plain functions that a test calls directly.
+- For kind P, the crash hook reads the step from an environment variable, only with this feature. `cargo test` builds the `cq-bridge` that the tests start with it.
+- The tests in `tests/` of `cq` start the real program and do not need the layer. The crash steps of `cq send` and `cq done` are unit tests.
+- **Guard:** the library has a `compile_error!` for `faults` without `debug_assertions`. So no release build can contain it, and `cargo test --release` fails on purpose.
+- After `cargo test`, the program in the debug folder can contain the hook. So a live install uses `cargo build --release` or `cargo install`, never the debug folder. The release job does the first.
+
+This was tried with a small workspace of the same shape and Rust 1.98.1: `cargo build` and `cargo build --release` left the feature out, `cargo test` turned it on for the tests and the program they start, and the guard stopped `cargo test --release`. It agrees with the [Cargo documentation](https://doc.rust-lang.org/cargo/reference/features.html) on dev-dependencies.
+
 | Test from the plan (item 3) | Section | Kind |
 | --- | --- | --- |
 | Different versions of `cq` and `cq-bridge` | 3.4, 10.8 | U, P |
@@ -1717,6 +1745,11 @@ More tests that this page needs:
 | An alias that is given to another session between the first check and the lock, in `send`, `send --reply-to`, `done` and `ask`: nothing is queued, and no entry has the new registration | 7.1, 10.2, 10.3, 11.1 | U |
 | `settle` with a crash or a failed flush, then a different result, then `settle` again: the note of the different result stays, and a third result is held. Also for a result with the target `held` | 9.2, 10.6 | U with the power-cut layer |
 | Every row of the table of durable steps: the flush fails, the step runs again and finds the state in place, then a power cut | 3.5 | U with the power-cut layer |
+| Recovery with the message in `staging/` and in the queue, for each folder of the queue: nothing is published again. With the message in neither: `unclear` | 3.5, 8.3 | U |
+| A new folder for a recipient or a computer, and one that exists but was never flushed: the parent is flushed before the message counts as durable; the flush of the parent fails | 3.5 | U with the power-cut layer, which also undoes new folders |
+| A session claims the message between the move and the look after an error: not known, no answer, and recovery finds it | 3.5, 8.3 | U |
+| The flush of a new file fails: the file is not used, and the retry writes a new one | 3.5 | U |
+| The bridge runs with `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_HOST_SESSION_ID` set: messages, results and notices have neither ID. The same for an outbox entry of `cq send` | 7.1, 8.2, 15.3 | U, P |
 | A second answer to one task is refused, also after exit 4 | 10.2, 10.3 | U |
 | Recovery with a missing or unreadable message: the task is not answered, a later result is held, `settle` frees it | 8.3, 9.2, 10.6 | U |
 | `settle` for each kind and target, followed by a query | 6.5, 10.6 | U, P |
@@ -1737,7 +1770,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
 | 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
-| 2 | `cq` library, shared by both programs: the formats of all files in `bridge/`, registrations, locks and their order, the crash hook, and test fixtures for each row of the state and recovery tables | Both programs are written against one tested base | 1 |
+| 2 | `cq` library, shared by both programs: the formats of all files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
