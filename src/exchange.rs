@@ -2076,8 +2076,20 @@ mod imp {
 
             let mut entry: AclEntryT = std::ptr::null_mut();
             let mut next_id = ACL_FIRST_ENTRY;
-            // SAFETY: `acl.0` is a valid ACL from `acl_get_fd_np`.
-            while unsafe { acl_get_entry(acl.0, next_id, &mut entry) } == 0 {
+            loop {
+                // SAFETY: `acl.0` is a valid ACL from `acl_get_fd_np`.
+                let rc = unsafe { acl_get_entry(acl.0, next_id, &mut entry) };
+                if rc != 0 {
+                    let err = io::Error::last_os_error();
+                    // macOS `acl_get_entry(3)` signals end-of-list with -1 and EINVAL.
+                    if err.raw_os_error() == Some(libc::EINVAL) {
+                        break;
+                    }
+                    return Err(io::Error::other(format!(
+                        "{}: cannot read ACL entry: {err}",
+                        at.display()
+                    )));
+                }
                 next_id = ACL_NEXT_ENTRY;
                 let mut tag: libc::c_uint = 0;
                 // SAFETY: `entry` is a valid entry from `acl_get_entry`.
@@ -2467,6 +2479,34 @@ mod unix_tests {
             .err()
             .expect("inherited read-only ACL on new job folder must be refused");
         assert!(e.to_string().contains("ACL"), "{e}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_current_user_allow_is_accepted() {
+        let user = std::env::var("USER").unwrap_or_else(|_| {
+            // SAFETY: `geteuid` takes no arguments; `getpwuid` returns a static struct.
+            let pw = unsafe { libc::getpwuid(libc::geteuid()) };
+            assert!(!pw.is_null());
+            // SAFETY: `pw_name` is a NUL-terminated C string.
+            unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let parent = base.join("parent");
+        fs::create_dir(&parent).unwrap();
+        chmod(&parent, 0o700);
+
+        // An ALLOW entry for the current user is accepted on ancestor, exchange and job folders.
+        chmod_acl(&parent, &["+a", &format!("{user} allow add_file")]);
+        let ex_path = parent.join("a").join("ex");
+        let ex = Exchange::open_or_create(&ex_path, None).unwrap();
+        chmod_acl(&ex_path, &["+a", &format!("{user} allow list")]);
+        let job = ex.create_job("j1").unwrap();
+        chmod_acl(&ex_path.join("j1"), &["+a", &format!("{user} allow list")]);
+        ex.check_trust(&job).unwrap();
     }
 }
 
