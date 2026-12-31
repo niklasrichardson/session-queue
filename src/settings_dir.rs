@@ -9,6 +9,7 @@
 //! name programs to run, and every session can write to the queue root.
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 /// The environment variable that replaces the default folder.
@@ -43,27 +44,41 @@ pub fn resolve(config_dir: Option<OsString>, home: Option<PathBuf>) -> Result<Pa
 
 /// Create `dir`, the settings folder or a folder in it, with any missing
 /// parents. On Unix only the owner can enter the folders it makes (mode
-/// 0700); a folder that exists keeps its mode. Check `check_outside`
-/// first.
-pub fn create(dir: &Path) -> std::io::Result<()> {
+/// 0700); a folder that exists keeps its mode. It is refused when it is in
+/// the queue root `root`, as `check_outside` says. That is looked at again
+/// afterwards: a part that did not exist at first may be a link by then.
+/// After an error nothing may be written to `dir`, which may exist.
+pub fn create(dir: &Path, root: &Path) -> std::io::Result<()> {
+    let outside = || check_outside(dir, root).map_err(std::io::Error::other);
+    outside()?;
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+    builder.create(dir)?;
+    outside()
 }
 
-/// Refuse `dir`, the settings folder or a folder in it, if it is inside
-/// the queue root `root` or is the root itself. Both are compared as
-/// resolved paths, so a link or a different spelling does not hide it. On
-/// Windows and macOS, whose file systems ignore case by default, the
-/// comparison ignores case too: a root that does not exist yet is not
-/// resolved, so its case may differ from the folder's.
+/// Refuse `dir`, the settings folder or a folder or file in it, if it is
+/// inside the queue root `root` or is the root itself. Both are compared as
+/// resolved paths, so a link or a different spelling does not hide it. A
+/// path that cannot be resolved is refused too. On Windows and macOS, whose
+/// file systems ignore case by default, the comparison ignores case too: a
+/// root that does not exist yet is not resolved, so its case may differ
+/// from the folder's.
 pub fn check_outside(dir: &Path, root: &Path) -> Result<(), String> {
-    let root = resolved(root);
-    if inside(&resolved(dir), &root) {
+    let real = |path: &Path| {
+        resolved(path).map_err(|e| {
+            format!(
+                "cannot tell whether {} is outside the queue root {}: {e}",
+                dir.display(),
+                root.display()
+            )
+        })
+    };
+    if inside(&real(dir)?, &real(root)?) {
         return Err(format!(
-            "the settings folder {} is inside the queue root {}; set {ENV} to a folder outside it",
+            "{} is inside the queue root {}; set {ENV} to a folder outside it",
             dir.display(),
             root.display()
         ));
@@ -76,8 +91,13 @@ pub fn check_outside(dir: &Path, root: &Path) -> Result<(), String> {
 /// `..` going up one. So `root/new/../app` under a linked `root` (macOS
 /// `/var` is a link to `/private/var`) resolves like `root/app`, and a
 /// link after a missing part, as in `t/new/../link/app`, is followed too.
-fn resolved(path: &Path) -> PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+///
+/// Only a part that is really absent goes by name. A link to nothing is an
+/// error, because its target can appear later, and so is a part that
+/// cannot be looked at, because it can be a link.
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let path = std::path::absolute(path).map_err(|e| failed(path, e))?;
     let mut real = PathBuf::new();
     for part in path.components() {
         let next = real.join(part);
@@ -86,16 +106,27 @@ fn resolved(path: &Path) -> PathBuf {
             // the root after it.
             Component::Prefix(_) => real = next,
             Component::CurDir => {}
-            _ => match next.canonicalize() {
+            // No link is left in `real`, so its parent is one name less.
+            Component::ParentDir => {
+                real.pop();
+            }
+            Component::RootDir | Component::Normal(_) => match next.canonicalize() {
                 Ok(path) => real = path,
-                Err(_) if part == Component::ParentDir => {
-                    real.pop();
-                }
-                Err(_) => real = next,
+                Err(e) if e.kind() == ErrorKind::NotFound => match next.symlink_metadata() {
+                    Ok(_) => {
+                        return Err(format!(
+                            "{} is a link to something that does not exist",
+                            next.display()
+                        ));
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => real = next,
+                    Err(e) => return Err(failed(&next, e)),
+                },
+                Err(e) => return Err(failed(&next, e)),
             },
         }
     }
-    real
+    Ok(real)
 }
 
 /// Whether `dir` is `root` or inside it, both resolved. Without case on
@@ -155,9 +186,10 @@ mod tests {
     #[test]
     fn create_makes_the_folder_and_its_parents_and_accepts_one_that_exists() {
         let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
         let dir = t.path().join(".cq").join("state").join("app");
-        create(&dir).unwrap();
-        create(&dir).unwrap();
+        create(&dir, &root).unwrap();
+        create(&dir, &root).unwrap();
         assert!(dir.is_dir());
         #[cfg(unix)]
         {
@@ -167,7 +199,7 @@ mod tests {
             assert_eq!(mode(&dir), 0o700);
             // One that exists keeps its mode.
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
-            create(&dir).unwrap();
+            create(&dir, &root).unwrap();
             assert_eq!(mode(&dir), 0o750);
         }
     }
@@ -199,6 +231,84 @@ mod tests {
         #[cfg(windows)]
         let made = std::os::windows::fs::symlink_dir(target, link);
         made.is_ok()
+    }
+
+    #[test]
+    fn create_makes_nothing_in_the_queue_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let e = create(&root.join(".cq"), &root).unwrap_err().to_string();
+        assert!(e.contains("is inside the queue root"), "{e}");
+        assert!(!root.join(".cq").exists());
+    }
+
+    /// The settings folder is what the queue root would be, once the target
+    /// of its link exists.
+    #[test]
+    fn a_link_to_nothing_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("data");
+        let link = t.path().join("queue");
+        if !link_dir(&data, &link) {
+            eprintln!("skipped: this account cannot make a folder link");
+            return;
+        }
+        let nothing = "is a link to something that does not exist";
+        let dir = data.join(".cq");
+        for (dir, root) in [(&dir, &link), (&link.join(".cq"), &data)] {
+            let e = check_outside(dir, root).unwrap_err();
+            assert!(e.contains(nothing), "{e}");
+            let e = create(dir, root).unwrap_err().to_string();
+            assert!(e.contains(nothing), "{e}");
+        }
+        assert!(!data.exists());
+
+        std::fs::create_dir(&data).unwrap();
+        let e = check_outside(&dir, &link).unwrap_err();
+        assert!(e.contains("is inside the queue root"), "{e}");
+        // The root as it was given, not what the link leads to.
+        assert!(
+            e.contains(&format!("queue root {};", link.display())),
+            "{e}"
+        );
+    }
+
+    /// An error that is not "not found", on every system.
+    #[test]
+    fn links_in_a_circle_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("a"), t.path().join("b"));
+        if !link_dir(&a, &b) || !link_dir(&b, &a) {
+            eprintln!("skipped: this account cannot make a folder link");
+            return;
+        }
+        let e = check_outside(&a.join(".cq"), &t.path().join("root")).unwrap_err();
+        assert!(e.starts_with("cannot tell whether"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_searched_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        let closed = t.path().join("closed");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&closed).unwrap();
+        // It leads into the root, and nobody can see that.
+        assert!(link_dir(&root, &closed.join("link")));
+        let mode = |m| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let hidden = closed.join("link").symlink_metadata().is_err();
+        let result = check_outside(&closed.join("link").join(".cq"), &root);
+        mode(0o700).unwrap();
+        if hidden {
+            let e = result.unwrap_err();
+            assert!(e.starts_with("cannot tell whether"), "{e}");
+        } else {
+            eprintln!("skipped: this account can search every folder");
+        }
     }
 
     #[test]
