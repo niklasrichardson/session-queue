@@ -488,11 +488,16 @@ The present functions in `src/fsutil.rs` cover most steps:
 | Replace a file so that it survives a power cut | `write_durable` |
 | Move without replacing | `move_with_retry` |
 | Move without replacing, so that it survives a power cut | **new:** `move_durable` |
-| Folder made on demand, so that it survives a power cut | **new:** `durable_dir` |
+| Folder that survives a power cut | **new:** `durable_dir` |
 
 `move_with_retry` does not flush the move. A receipt could then leave before the message is safely on the disk. `move_durable` is the same call with `MOVEFILE_WRITE_THROUGH` on Windows, and with a flush of both folders on Unix, the new one first. "Durable" on this page means that `write_durable` or `move_durable` has returned without an error, and that the folder is durable too.
 
-**A folder made on demand** (`inbox/<name>/`, or `<computer>/` and `<registration>/` in `bridge/`) can be lost in a power cut on Unix, with everything in it, until its parent folder is flushed. So one new function, `durable_dir`, creates the folder if it is missing and then **always** flushes the parent. It does that also when the folder exists, because an earlier run or a plain `cq send` may have made it without a flush. Both programs call it each time before they put a file that must be durable into such a folder. For the fixed folders of `bridge/`, the program that makes them calls it once for each. If it fails, the write or move is not tried. Windows documents no such call. There the function only creates the folder, and we assume that NTFS logs the new folder before the move into it.
+**A new folder** can be lost in a power cut on Unix, with everything in it, until its parent folder is flushed. So one new function, `durable_dir`, creates the folder if it is missing and then **always** flushes the parent. It does that also when the folder exists, because a plain `cq send`, or a program that ended too early, may have made it without a flush. Windows documents no such call. There the function only creates the folder, and we assume that NTFS logs the new folder before the move into it.
+
+- **Fixed folders** (`bridge/` and those directly in it, `state/bridge/` and `keys/` in the settings folder): each program calls `durable_dir` once at its start for every one that it will write in, parents first, also when they exist. The bridge does it again when it gets another `queue_root`. `cq` does this only in a command that writes in `bridge/`, so a queue without the bridge never gets that folder.
+- **Folders made on demand** (`inbox/<name>/`, or `<computer>/` and `<registration>/` in `bridge/`): both programs call it each time before they put a file that must be durable into one.
+
+If it fails, the program does not use that folder, and a step that needs it counts as a failed write. When a fixed folder fails, `cq-bridge run` does not start, or ends, with exit 70.
 
 **A rename is one change.** After a power cut, a file is at its old place or at its new one, never at both and never at neither. This is an assumption about the disk of the queue root, which must be a local NTFS or APFS volume. Version 1 does not check that:
 
@@ -500,7 +505,7 @@ The present functions in `src/fsutil.rs` cover most steps:
 - **APFS** always mounts in a state that existed at some point in time, as an Apple engineer wrote [in the developer forum](https://developer.apple.com/forums/thread/849633). That is not formal documentation.
 - **POSIX** says nothing about a power cut in its text on [`rename`](https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html).
 
-Recovery does not depend on it for safety: a file at both places is never published twice, and one at neither place goes to a person ([8.3](#83-recovery)).
+**The promise that a retry never publishes a message twice depends on this.** If a file is at both places all the same, recovery finds the one in the queue first, but only as long as it is still there. A file at neither place goes to a person ([8.3](#83-recovery)).
 
 **An error does not prove that nothing changed.** On Unix the rename can work and the flush of the folder after it can fail. So after an error, the program looks where the file is, while it still holds the lock:
 
@@ -510,7 +515,9 @@ Recovery does not depend on it for safety: a file at both places is never publis
 | The new file is in its place | It happened, but it is not durable yet. Make it durable, as described below. If that fails too, the next rule holds. |
 | The file of a move is at neither place, or the program cannot look | Not known. In an inbox, a session can have claimed the message already. The receiver closes without an answer, and recovery looks in all folders ([8.3](#83-recovery)). `cq` says so, with the ID. For a `task` or `info`, advise a look at `cq list --outgoing` before sending again. A second `result` needs no such care, because it is refused ([10.2](#102-cq-send-to-an-alias)). |
 
-**A file whose own flush failed is never used.** After a failed flush, a second one can succeed although the content is lost. On Linux that is measured for ext4, XFS and Btrfs ([Rebello and others, 2020](https://www.usenix.org/conference/atc20/presentation/rebello)). For macOS, the [PostgreSQL wiki](https://wiki.postgresql.org/wiki/Fsync_Errors) says that the unsaved content is dropped too. So the program deletes such a file and writes the content to a new one. It never flushes it again, and never moves it into place. Every file that is found in its place has therefore passed its own flush.
+**A new file whose own flush failed is never used.** After a failed flush, a second one can succeed although the content is lost. On Linux that is measured for ext4, XFS and Btrfs ([Rebello and others, 2020](https://www.usenix.org/conference/atc20/presentation/rebello)). For macOS, the [PostgreSQL wiki](https://wiki.postgresql.org/wiki/Fsync_Errors) says that the unsaved content is dropped too. So the program deletes such a temporary file and writes the content to a new one. It never flushes it again, and never moves it into place. Every file that these programs put in its place has therefore passed its own flush first.
+
+**That is only for a file that is not in its place yet.** A message in the queue, or a stop flag that exists, is never deleted or written again because a flush of it failed. The program keeps it, and follows the last column of the table below. A repeat may flush it again, because its content was saved before it was moved there.
 
 That leaves the second flush of a **folder**, after the first one failed. We found no source that says whether it can succeed falsely on APFS. If it can, a move that was reported as durable is lost in a power cut. For a message that is the same gap as on Windows, described below. A later version for Linux must look at this again for each file system. On these three file systems, the same study found that a failed write to the journal makes the volume read-only or unavailable, so a second flush does not hide it.
 
@@ -983,7 +990,7 @@ Per computer, control commands go first, then messages. Each group goes in the o
 | After that move, before the ID is printed | `waiting` | The bridge sends it. The session did not see the ID, as can happen with `cq send` today. |
 | In `cq done`, after its move and before the entry is in `outbox/` | The task in `done/`, a file in `bridge/tmp/` | No answer is sent, as after such a crash today. The session sends it with `cq send --type result --reply-to`. If the entry was in `outbox/` after all, that command is refused ([10.2](#102-cq-send-to-an-alias)). |
 | Before step 3 is durable, or its write gave an error | `waiting` or `tried` | Nothing was sent. The next attempt writes `tried` again and sends. If the entry has expired: `waiting` becomes `expired`, which is true, and `tried` becomes `unclear`, which a query clears up. |
-| After step 3, before or during sending | `tried` | Sent again with the same transfer ID. The receiver publishes it once. |
+| After step 3, before or during sending | `tried` | Sent again with the same transfer ID. The receiver does not publish it a second time ([8.3](#83-recovery)). |
 | After the receipt, before step 5 is durable | `tried` | Sent again. The receiver gives the same receipt. |
 | After step 5, before step 6 | A final state in `outbox/` | The bridge moves it at its next start. If `sent/` has the entry already, it deletes the one in `outbox/`. |
 
@@ -1038,27 +1045,32 @@ The message in the inbox is a normal `cq` message:
 
 ### 8.3 Recovery
 
-Recovery runs for all computers at the start, before the bridge listens or dials, and for one computer in step 2 of 8.1. It needs usable rules; without them it waits. **It looks in the queue first, and in `staging/` second.** One rename moves a message from one to the other, so it should never be in both ([3.5](#35-writing-safely)). If it is, the one in the queue counts.
+Recovery runs for all computers at the start, before the bridge listens or dials, and for one computer in step 2 of 8.1. It needs usable rules; without them it waits. **It looks in the queue first, and in `staging/` second.** One rename moves a message from one to the other, so we assume that it is never in both ([3.5](#35-writing-safely)). If it is, the one in the queue counts.
 
 | Found | Meaning | Action |
 | --- | --- | --- |
 | A record in `receipts/`, and leftovers in `staging/` or `prepared/` | Crash in step 10, or during a clean-up | Delete the staging file, then the prepared record |
 | A staging file alone | Crash after step 6. Not published, no answer given. | Delete it. The sender's retry starts again. |
-| Prepared record and staging file, and no such message as in the next row | Crash after step 7. Not published. | If the target is `held`, or the record's registration and rule are still in force: go on from step 8. If not: write the final record `refused`, `no-rule`, durably; then delete the staging file, then the prepared record. |
+| Prepared record and staging file, no such message as in the next row, and the local ID is **less than 13 days** old by this computer's clock | Crash after step 7. Not published. | If the target is `held`, or the record's registration and rule are still in force: go on from step 8. If not: write the final record `refused`, `no-rule`, durably; then delete the staging file, then the prepared record. |
 | Prepared record; a file with the local ID **that can be read and has this transfer ID** is in `inbox/`, `.processing/`, `done/`, `rejected/`, `dlq/` or `held/`; or the task entry already names this result, and not as `unclear` | Crash after step 8. Published. | Make the message durable. Delete the staging file if there is one. Go on from step 9. |
 | Prepared record, no staging file, and no such message | Cannot tell: published and then pruned or deleted, damaged, or the staging file was lost. | For a result with an inbox as target, note it in the task entry as `unclear` ([9.2](#92-accepting-a-result)). Then write the final record `unclear`, `crash`. **For a person.** |
+| The same with a staging file, and the local ID is 13 days old or more | Almost surely not published, but `cq` may soon prune the proof from `done/` or `rejected/`, or has done so. | As in the row above. Then delete the staging file, then the prepared record. **For a person.** |
 | Prepared record of a control command | Cannot tell whether it was carried out. | Write the final record `unclear`, `crash`. |
 
 - Recovery makes each file that it found durable before it goes on ([3.5](#35-writing-safely)). The error that ended the last attempt may have been a failed flush.
 - A session can see a message as soon as step 8 has moved it. After a power cut before the flush, the message can come back as new, as a local message can today.
 - A file that has the local ID but cannot be read is no proof. It counts as not found, and stays where it is.
-- A staging file that cannot be read was never published. The bridge deletes its prepared record, then the file, and the retry starts again.
+- A staging file that cannot be read, less than 13 days after the local ID in the prepared record and with no such message in the queue, was never published. The bridge deletes its prepared record, then the file, and the retry starts again. From 13 days on, the row for that age applies.
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
-- Recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
+- Apart from the 13 days, recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
 
-**Why a retry cannot publish twice.** Only step 8 publishes, and it moves the one staging file of that transfer ID. Recovery repeats step 8 only when no message with this transfer ID is in the queue. A new staging file is made only when there is no staging file, no prepared record and no final record, and `queued_at` is later than everything that was ever pruned. All of this is checked under the lock, on the live connection.
+**Why a retry cannot publish twice.** Only step 8 publishes, and it moves the one staging file of that transfer ID. Recovery repeats step 8 only while the staging file is there, less than 13 days after the local ID was chosen, and when no message with this transfer ID is in the queue. A new staging file is made only when there is no staging file, no prepared record and no final record, and `queued_at` is later than everything that was ever pruned. All of this is checked under the lock, on the live connection.
 
-This holds for a retry of the same entry: the same transfer ID and `queued_at`. It does not hold if files in `bridge/` are deleted or restored from an older backup. A computer that breaks the protocol can always send the same text under a new transfer ID.
+This holds for a retry of the same entry: the same transfer ID and `queued_at`. It does not hold if files in `bridge/` are deleted or restored from an older backup. It also needs a disk that does a rename as one change ([3.5](#35-writing-safely)).
+
+**Why 13 days.** On a disk that left the file at both places, the look in the queue is the only protection, and it proves nothing once the message is gone. `cq` prunes `done/` and `rejected/` after 14 days, by a file time that is never earlier than the local ID. So for 13 days a finished message is still there. That does not cover a message that somebody deleted by hand, or a clock that jumped far ahead and back.
+
+A computer that breaks the protocol can always send the same text under a new transfer ID.
 
 ### 8.4 Pruning receipt records
 
@@ -1119,7 +1131,7 @@ The checks run after recovery and lookup. So a retry of an accepted result is an
 
 - **A result before the receipt** is normal and is accepted. A receipt that comes later changes nothing.
 - **A crash before step 7 is durable** leaves at most a staging file. The result was not accepted yet: the retry is checked again, by the clock and rules of that moment.
-- **A crash after it** leaves a prepared record. Recovery finishes it with the decision that was made, before any other result is looked at, however late that is. So a second result cannot get in between.
+- **A crash after it** leaves a prepared record. Recovery finishes it with the decision that was made, or closes it as `unclear` ([8.3](#83-recovery)), before any other result is looked at, however late that is. So a second result cannot get in between.
 - **A result still needs a `result` rule** on both computers. Without it, the answer is `refused`, `no-rule`.
 
 ### 9.3 What is never sent across
@@ -1575,6 +1587,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | `queued_at` of a message | 1 day in the future | A clock that is further off is broken |
 | `queued_at` of a control command | 1 hour old, 1 hour in the future | The sender drops it after 10 minutes; the rest is room for a clock difference |
 | Finished entries, result window | 14 days | As for `done/` |
+| Publishing by recovery | Less than 13 days after the local ID was chosen | 1 day less than the prune of `done/` ([8.3](#83-recovery)) |
 | Connections that are not open yet, and test connections | 8 in total, 2 per address | Enough for 16 computers that connect at different times. With one live connection per computer, there are never more than 24. |
 | Connections per address | 20 a minute | Room for two runs of `doctor` with 8 addresses and for retries, too few for a flood |
 | Dialling an address | 5 seconds to connect, then 10 seconds for TLS and the `hello` | A silent listener cannot hold the dialler |
@@ -1627,7 +1640,7 @@ An idle session does not poll its outbox. So the bridge publishes a local `info`
 
 - From the reserved name `cq-bridge`, subject `Not delivered: <subject>` or `Delivery unclear: <subject>`, with the ID, the alias, the state, the code and the command that shows more.
 - The usual limits and the pause apply. If it cannot be published, the bridge tries again until it can.
-- The notice comes only after the new state is durable. `noticed` is written after the notice is published. After a crash between the two, the notice can appear twice. It is never lost.
+- The notice comes only after the new state is durable. `noticed` is written after the notice is published and durable. After a crash between the two, the notice can appear twice. A crash does not lose it, apart from the gap on Windows in [3.5](#35-writing-safely).
 - For `unclear` it says plainly: the other session may have the message. Do not send it again without asking.
 
 ### 15.4 What the owner sees
@@ -1746,9 +1759,12 @@ More tests that this page needs:
 | `settle` with a crash or a failed flush, then a different result, then `settle` again: the note of the different result stays, and a third result is held. Also for a result with the target `held` | 9.2, 10.6 | U with the power-cut layer |
 | Every row of the table of durable steps: the flush fails, the step runs again and finds the state in place, then a power cut | 3.5 | U with the power-cut layer |
 | Recovery with the message in `staging/` and in the queue, for each folder of the queue: nothing is published again. With the message in neither: `unclear` | 3.5, 8.3 | U |
+| Recovery with only the prepared record and the staging file, the local ID just under and just over 13 days old: published, and `unclear` with both files gone. The second also after the message was finished and pruned, for a result, and with a crash after each write | 8.3 | U |
 | A new folder for a recipient or a computer, and one that exists but was never flushed: the parent is flushed before the message counts as durable; the flush of the parent fails | 3.5 | U with the power-cut layer, which also undoes new folders |
+| A program ends after it made a fixed folder and before the flush of the parent; another process starts, uses the folder and confirms; then a power cut: the folder and the file are there. The flush fails in the second process: the folder is not used and nothing is confirmed | 3.5 | U with the power-cut layer |
 | A session claims the message between the move and the look after an error: not known, no answer, and recovery finds it | 3.5, 8.3 | U |
-| The flush of a new file fails: the file is not used, and the retry writes a new one | 3.5 | U |
+| The flush of a temporary file fails: the file is not used, and the retry writes a new one | 3.5 | U |
+| The flush of a message in the queue or of an existing stop flag fails: nothing is confirmed, and the file is still there, unchanged | 3.5, 11.2 | U |
 | The bridge runs with `CLAUDE_CODE_SESSION_ID` and `CLAUDE_CODE_HOST_SESSION_ID` set: messages, results and notices have neither ID. The same for an outbox entry of `cq send` | 7.1, 8.2, 15.3 | U, P |
 | A second answer to one task is refused, also after exit 4 | 10.2, 10.3 | U |
 | Recovery with a missing or unreadable message: the task is not answered, a later result is held, `settle` frees it | 8.3, 9.2, 10.6 | U |
