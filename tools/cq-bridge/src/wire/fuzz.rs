@@ -14,7 +14,7 @@ use std::io::{self, Read};
 
 use serde_json::Value;
 
-use super::stream::{ReadError, Reader};
+use super::stream::{Deadline, FRAME_TIME, ReadError, Reader};
 use super::tests::{bytes, frames, raw};
 use super::*;
 
@@ -155,10 +155,11 @@ fn read_all(bytes: &[u8], rng: &mut Rng) -> (Vec<Frame>, Option<Broken>, usize) 
         rest: bytes,
         rng: Rng(rng.next()),
     };
+    let deadline = Deadline::after(FRAME_TIME);
     let mut reader = Reader::new();
     let mut found = Vec::new();
     loop {
-        let (read, memory) = largest(|| reader.read(&mut stream, &Kind::ALL));
+        let (read, memory) = largest(|| reader.read(&mut stream, &Kind::ALL, &deadline));
         let taken = bytes.len() - stream.rest.len();
         // The JSON reader can double a buffer for a text with escapes.
         assert!(memory <= 2 * Kind::Message.limit(), "{memory} bytes");
@@ -169,7 +170,7 @@ fn read_all(bytes: &[u8], rng: &mut Rng) -> (Vec<Frame>, Option<Broken>, usize) 
                 return (found, None, taken);
             }
             Err(ReadError::Broken(broken)) => {
-                match reader.read(&mut stream, &Kind::ALL) {
+                match reader.read(&mut stream, &Kind::ALL, &deadline) {
                     Err(ReadError::Broken(again)) => assert_eq!(again, broken),
                     other => panic!("it went on: {other:?}"),
                 }
@@ -182,6 +183,7 @@ fn read_all(bytes: &[u8], rng: &mut Rng) -> (Vec<Frame>, Option<Broken>, usize) 
             }
             // One of the errors in between.
             Err(ReadError::Io(_)) => {}
+            Err(ReadError::TimedOut) => panic!("one stream took 10 seconds"),
         }
     }
 }
@@ -484,7 +486,8 @@ fn a_refused_header_allocates_nothing() {
         // It never ends, as a side that goes on sending.
         let mut stream = header.chain(io::repeat(b' '));
         let mut reader = Reader::new();
-        let (read, memory) = largest(|| reader.read(&mut stream, expected));
+        let deadline = Deadline::after(FRAME_TIME);
+        let (read, memory) = largest(|| reader.read(&mut stream, expected, &deadline));
         let Err(ReadError::Broken(broken)) = read else {
             panic!("spaces were read as a frame");
         };

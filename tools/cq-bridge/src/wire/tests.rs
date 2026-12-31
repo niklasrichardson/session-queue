@@ -1,11 +1,13 @@
 //! The rules of section 6, one by one. `fuzz` tries many frames at random.
 
-use std::io::{self, Read};
+use std::cell::Cell;
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant};
 
 use cq::bridge::values::Digest;
 use serde_json::{Value, json};
 
-use super::stream::{ReadError, Reader};
+use super::stream::{Deadline, FRAME_TIME, ReadError, Reader, WriteError};
 use super::*;
 
 const TRANSFER: &str = "5b0c1a52e4c94f0d8a6be3b1f9d2c847";
@@ -130,13 +132,24 @@ pub(super) fn raw(kind: u8, payload: &[u8]) -> Vec<u8> {
 
 pub(super) fn bytes(frame: &Frame) -> Vec<u8> {
     let mut bytes = Vec::new();
-    frame.encode().unwrap().write_to(&mut bytes).unwrap();
+    let frame = frame.encode().unwrap();
+    let deadline = Deadline::after(FRAME_TIME);
+    frame.write_to(&mut bytes, &deadline).unwrap();
     bytes
+}
+
+/// The next frame, with the usual time for it.
+fn next(
+    reader: &mut Reader,
+    stream: &mut impl Read,
+    expected: &[Kind],
+) -> Result<Frame, ReadError> {
+    reader.read(stream, expected, &Deadline::after(FRAME_TIME))
 }
 
 fn read(bytes: &[u8]) -> Result<Frame, ReadError> {
     let mut rest = bytes;
-    let frame = Reader::new().read(&mut rest, &Kind::ALL)?;
+    let frame = next(&mut Reader::new(), &mut rest, &Kind::ALL)?;
     assert!(rest.is_empty(), "bytes are left");
     Ok(frame)
 }
@@ -194,10 +207,10 @@ fn every_frame_is_read_as_it_was_written() {
     let mut rest = &stream[..];
     let mut reader = Reader::new();
     for frame in &frames {
-        assert_eq!(reader.read(&mut rest, &Kind::ALL).unwrap(), *frame);
+        assert_eq!(next(&mut reader, &mut rest, &Kind::ALL).unwrap(), *frame);
         assert!(!reader.started());
     }
-    let end = reader.read(&mut rest, &Kind::ALL);
+    let end = next(&mut reader, &mut rest, &Kind::ALL);
     assert!(matches!(end, Err(ReadError::Ended)));
 }
 
@@ -570,17 +583,21 @@ fn bad_names_lengths_and_hops_are_read_and_then_refused() {
         |m| m.hops = -1,
     ];
     for message in [task(), result()] {
-        assert_eq!(message.check_values(), Ok(()));
+        assert_eq!(message.check_values().err(), None);
         for (i, change) in changes.iter().enumerate() {
             let mut bad = message.clone();
             change(&mut bad);
             let Frame::Message(received) = read(&bytes(&Frame::Message(bad))).unwrap() else {
                 panic!("not a message");
             };
-            assert_eq!(received.check_values(), Err(Code::BadValue), "change {i}");
+            assert_eq!(
+                received.check_values().err(),
+                Some(Code::BadValue),
+                "change {i}"
+            );
         }
     }
-    assert_eq!(stop().check_values(), Ok(()));
+    assert_eq!(stop().check_values().err(), None);
     for (from, target) in [("Admin", "builder"), ("admin", "a b"), ("admin", "")] {
         let control = Control {
             from: from.into(),
@@ -590,7 +607,7 @@ fn bad_names_lengths_and_hops_are_read_and_then_refused() {
         let Frame::Control(received) = read(&bytes(&Frame::Control(control))).unwrap() else {
             panic!("not a control command");
         };
-        assert_eq!(received.check_values(), Err(Code::BadValue));
+        assert_eq!(received.check_values().err(), Some(Code::BadValue));
     }
 }
 
@@ -604,7 +621,7 @@ fn the_largest_valid_message_fits() {
         original_id: format!("20261231T101500Z-{}-3f9a", "a".repeat(32)),
         ..result()
     };
-    assert_eq!(message.check_values(), Ok(()));
+    assert_eq!(message.check_values().err(), None);
     let frame = Frame::Message(message);
     assert_eq!(read(&bytes(&frame)).unwrap(), frame);
 }
@@ -631,7 +648,7 @@ fn a_payload_can_be_as_large_as_the_limit_and_no_larger() {
         // Only the header is read, so the payload is left.
         let bytes = raw(kind as u8, &payload);
         let mut rest = &bytes[..];
-        match Reader::new().read(&mut rest, &Kind::ALL) {
+        match next(&mut Reader::new(), &mut rest, &Kind::ALL) {
             Err(ReadError::Broken(b)) => assert_eq!(b.reason, CloseReason::TooLarge),
             other => panic!("{kind:?}: {other:?}"),
         }
@@ -652,19 +669,19 @@ fn an_unknown_or_unexpected_type_is_refused_from_its_header() {
             "frame: the type is not known"
         );
     }
-    let mut rest = &bytes(&Frame::Message(task()))[..];
+    let bytes = bytes(&Frame::Message(task()));
+    let mut rest = &bytes[..];
     let mut reader = Reader::new();
+    // The first call reads the header, and the second one nothing.
     for _ in 0..2 {
-        let len = rest.len();
-        match reader.read(&mut rest, &[Kind::Hello, Kind::Close]) {
+        match next(&mut reader, &mut rest, &[Kind::Hello, Kind::Close]) {
             Err(ReadError::Broken(b)) => {
                 assert_eq!(b.reason, CloseReason::BadOrder);
                 assert_eq!(b.to_string(), "message frame: it is not expected now");
             }
             other => panic!("{other:?}"),
         }
-        // The second call reads nothing.
-        assert!(rest.len() == len || rest.len() == len - 5);
+        assert_eq!(rest.len(), bytes.len() - 5);
     }
 }
 
@@ -696,7 +713,7 @@ fn a_read_goes_on_after_a_time_out() {
     let mut found = Vec::new();
     while found.len() < 2 {
         let started = reader.started();
-        match reader.read(&mut stream, &Kind::ALL) {
+        match next(&mut reader, &mut stream, &Kind::ALL) {
             Ok(frame) => found.push(frame),
             Err(ReadError::Io(e)) => {
                 assert_eq!(e.kind(), io::ErrorKind::TimedOut);
@@ -706,6 +723,250 @@ fn a_read_goes_on_after_a_time_out() {
         }
     }
     assert_eq!(found, [Frame::Message(task()), Frame::Ping]);
+}
+
+/// A clock that only the test moves.
+struct Clock(Cell<Instant>);
+
+impl Clock {
+    fn new() -> Self {
+        Self(Cell::new(Instant::now()))
+    }
+
+    fn pass(&self, time: Duration) {
+        self.0.set(self.0.get() + time);
+    }
+}
+
+/// Reads or takes one byte at a time, and each one takes `step`.
+struct Slow<'a, S> {
+    inner: S,
+    clock: &'a Clock,
+    step: Duration,
+}
+
+impl<S: Read> Read for Slow<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.clock.pass(self.step);
+        let len = buf.len().min(1);
+        self.inner.read(&mut buf[..len])
+    }
+}
+
+impl<S: Write> Write for Slow<'_, S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.clock.pass(self.step);
+        self.inner.write(&buf[..buf.len().min(1)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A `hello`, and a message of exactly 160 KiB.
+fn short_and_long() -> [Frame; 2] {
+    let mut long = task();
+    let rest = Frame::Message(task()).payload().len() - long.body.len();
+    long.body = "x".repeat(Kind::Message.limit() - rest);
+    let long = Frame::Message(long);
+    assert_eq!(bytes(&long).len(), 5 + Kind::Message.limit());
+    [Frame::Hello(hello()), long]
+}
+
+#[test]
+fn one_byte_at_a_time_does_not_extend_the_time_to_read() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    for frame in short_and_long() {
+        let bytes = bytes(&frame);
+        let count = u32::try_from(bytes.len()).unwrap();
+        // The time for the frame starts at its first byte, so the last one is
+        // in time with the first step, and too late with the second.
+        let in_time = FRAME_TIME / count;
+        let too_slow = FRAME_TIME / (count - 1) + Duration::from_nanos(1);
+        // An hour until the deadline does not help, and less time counts.
+        for (step, time, ok) in [
+            (in_time, HOUR, true),
+            (too_slow, HOUR, false),
+            (in_time, FRAME_TIME / 2, false),
+        ] {
+            let clock = Clock::new();
+            let now = || clock.0.get();
+            let start = now();
+            let deadline = Deadline::with_clock(time, &now);
+            let mut stream = Slow {
+                inner: &bytes[..],
+                clock: &clock,
+                step,
+            };
+            let mut reader = Reader::new();
+            assert_eq!(reader.time_left(&deadline), Some(time));
+            match reader.read(&mut stream, &Kind::ALL, &deadline) {
+                Ok(read) => assert!(ok && read == frame, "{step:?}"),
+                Err(ReadError::TimedOut) => {
+                    assert!(!ok && reader.started(), "{step:?}");
+                    assert!(now() - start <= time.min(FRAME_TIME) + 2 * step);
+                    // It stays so, and nothing more is read.
+                    let left = stream.inner.len();
+                    let again = reader.read(&mut stream, &Kind::ALL, &deadline);
+                    assert!(matches!(again, Err(ReadError::TimedOut)));
+                    assert_eq!(stream.inner.len(), left);
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn one_byte_at_a_time_does_not_extend_the_time_to_write() {
+    for frame in short_and_long() {
+        let bytes = bytes(&frame);
+        let count = u32::try_from(bytes.len()).unwrap();
+        for (step, ok) in [
+            (FRAME_TIME / (count + 1), true),
+            (FRAME_TIME / count + Duration::from_nanos(1), false),
+            (FRAME_TIME, false),
+        ] {
+            let clock = Clock::new();
+            let now = || clock.0.get();
+            let start = now();
+            let deadline = Deadline::with_clock(FRAME_TIME, &now);
+            let mut stream = Slow {
+                inner: Vec::new(),
+                clock: &clock,
+                step,
+            };
+            match frame.encode().unwrap().write_to(&mut stream, &deadline) {
+                Ok(()) => assert!(ok && stream.inner == bytes, "{step:?}"),
+                Err(WriteError::TimedOut) => {
+                    assert!(!ok, "{step:?}");
+                    assert!(now() - start <= FRAME_TIME + step);
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+}
+
+/// Without a frame, only the deadline counts. The next frame has its own time.
+#[test]
+fn the_time_for_a_frame_starts_at_its_first_byte() {
+    let clock = Clock::new();
+    let now = || clock.0.get();
+    let idle = Deadline::with_clock(3 * FRAME_TIME, &now);
+    let ping = bytes(&Frame::Ping);
+    let mut reader = Reader::new();
+    for part in [&ping[..3], &ping[3..], &ping[..1]] {
+        assert_eq!(reader.started(), part.len() == 4);
+        clock.pass(FRAME_TIME / 2);
+        let mut stream = Drip {
+            rest: part,
+            ready: true,
+        };
+        while !stream.rest.is_empty() {
+            match reader.read(&mut stream, &Kind::ALL, &idle) {
+                Ok(frame) => assert_eq!(frame, Frame::Ping),
+                Err(ReadError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::TimedOut),
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+    }
+    assert_eq!(reader.time_left(&idle), Some(FRAME_TIME));
+    clock.pass(FRAME_TIME);
+    assert_eq!(reader.time_left(&idle), None);
+    let mut rest = &ping[1..];
+    let late = reader.read(&mut rest, &Kind::ALL, &idle);
+    assert!(matches!(late, Err(ReadError::TimedOut)));
+    assert_eq!(rest.len(), ping.len() - 1);
+
+    // Nothing came at all.
+    clock.pass(FRAME_TIME);
+    let mut reader = Reader::new();
+    let end = reader.read(&mut &ping[..], &Kind::ALL, &idle);
+    assert!(matches!(end, Err(ReadError::TimedOut)));
+    assert!(!reader.started());
+}
+
+/// A stream that always gives this error, after `time`.
+struct Fails<'a>(io::ErrorKind, &'a Clock, Duration);
+
+impl Read for Fails<'_> {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        self.1.pass(self.2);
+        Err(self.0.into())
+    }
+}
+
+impl Write for Fails<'_> {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        self.1.pass(self.2);
+        Err(self.0.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_time_out_of_the_socket_is_not_another_error() {
+    use io::ErrorKind::*;
+    let clock = Clock::new();
+    let now = || clock.0.get();
+    let ping = Frame::Ping.encode().unwrap();
+    for (kind, time, read_late, write_late) in [
+        (WouldBlock, FRAME_TIME / 2, false, true),
+        (TimedOut, FRAME_TIME / 2, false, true),
+        (WouldBlock, FRAME_TIME, true, true),
+        (TimedOut, FRAME_TIME, true, true),
+        (ConnectionReset, FRAME_TIME, false, false),
+        // It is tried again until the time is over.
+        (Interrupted, FRAME_TIME / 2, true, true),
+    ] {
+        let mut stream = Fails(kind, &clock, time);
+        let deadline = Deadline::with_clock(FRAME_TIME, &now);
+        match Reader::new().read(&mut stream, &Kind::ALL, &deadline) {
+            Err(ReadError::TimedOut) => assert!(read_late, "{kind:?}"),
+            Err(ReadError::Io(e)) => assert!(!read_late && e.kind() == kind, "{kind:?}"),
+            other => panic!("{other:?}"),
+        }
+        let deadline = Deadline::with_clock(FRAME_TIME, &now);
+        match ping.write_to(&mut stream, &deadline) {
+            Err(WriteError::TimedOut) => assert!(write_late, "{kind:?}"),
+            Err(WriteError::Io(e)) => assert!(!write_late && e.kind() == kind, "{kind:?}"),
+            Ok(()) => panic!("nothing was written"),
+        }
+    }
+    let mut full = &mut [0; 3][..];
+    match ping.write_to(&mut full, &Deadline::after(FRAME_TIME)) {
+        Err(WriteError::Io(e)) => assert_eq!(e.kind(), WriteZero),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_frame_that_is_no_longer_expected_is_refused() {
+    let bytes = bytes(&Frame::Message(task()));
+    let mut stream = Drip {
+        rest: &bytes,
+        ready: false,
+    };
+    let mut reader = Reader::new();
+    // The header and a part of the payload.
+    while stream.rest.len() > bytes.len() - 10 {
+        let read = next(&mut reader, &mut stream, &Kind::ALL);
+        assert!(matches!(read, Err(ReadError::Io(_))));
+    }
+    let left = stream.rest.len();
+    // It stays refused, also when the type is expected again.
+    for expected in [&[Kind::Close][..], &Kind::ALL] {
+        match next(&mut reader, &mut stream, expected) {
+            Err(ReadError::Broken(b)) => assert_eq!(b.reason, CloseReason::BadOrder),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(stream.rest.len(), left);
+    }
 }
 
 #[test]
