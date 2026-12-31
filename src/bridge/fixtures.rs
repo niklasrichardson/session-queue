@@ -245,6 +245,22 @@ pub fn in_state(mut entry: Entry, state: State) -> Entry {
     entry
 }
 
+/// Make the folder `link` lead to `target`: a junction on Windows, which
+/// needs no right that a link needs there, and a link elsewhere.
+pub fn redirect(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let mut mklink = std::process::Command::new("cmd");
+        mklink.args(["/C", "mklink", "/J"]).arg(link).arg(target);
+        assert!(
+            mklink.output().unwrap().status.success(),
+            "mklink /J failed"
+        );
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 /// A valid receipt for `entry`, with the digest of that entry.
 pub fn receipt_for(entry: &Entry, outcome: Outcome, code: Option<Code>) -> Receipt {
     let digest = match entry.transfer_id.as_str() {

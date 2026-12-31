@@ -827,3 +827,37 @@ fn the_files_of_the_recovery_rows_are_valid_or_damaged_on_purpose() {
         }
     }
 }
+
+/// A link or junction in `bridge/`, or `bridge/` itself. The queue root may
+/// be reached through one.
+#[test]
+fn a_redirected_folder_is_refused() {
+    let fx = fx();
+    let outbox = fx.bridge.folder(Folder::Outbox);
+    let (mac, pc) = (outbox.join("mac"), outbox.join("pc"));
+    fx.bridge
+        .check_not_redirected([mac.clone(), pc.clone()])
+        .unwrap();
+    fs::create_dir(&pc).unwrap();
+    redirect(&mac, &pc);
+    fx.bridge.check_not_redirected([pc.clone()]).unwrap();
+    for path in [mac.clone(), mac.join("x")] {
+        let e = fx.bridge.check_not_redirected([path]).unwrap_err();
+        assert_eq!(e.code, 5, "{e}");
+        assert!(e.message.contains(&mac.display().to_string()), "{e}");
+    }
+
+    let place = tempfile::tempdir().unwrap();
+    let link = place.path().join("queue");
+    redirect(&link, fx.root.path());
+    let through = Bridge::of(&Root::at(link));
+    let pc = through.folder(Folder::Outbox).join("pc");
+    through.check_not_redirected([pc]).unwrap();
+
+    let other = tempfile::tempdir().unwrap();
+    let root = Root::at(other.path().to_owned());
+    let bridge = Bridge::of(&root);
+    redirect(bridge.dir(), fx.bridge.dir());
+    let folder = bridge.folder(Folder::Holds);
+    assert_eq!(bridge.check_not_redirected([folder]).unwrap_err().code, 5);
+}

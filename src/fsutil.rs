@@ -172,6 +172,16 @@ pub fn flush_found(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Make a move durable that was done before, by a plain rename or by a
+/// `move_durable` whose flush failed: `flush_found` for the file at `dst`,
+/// then a flush of the folder `from` that it left. The caller holds a lock
+/// under which nobody moves the file. On Windows the gap of `flush_found`
+/// stays.
+pub fn flush_moved(from: &Path, dst: &Path) -> io::Result<()> {
+    flush_found(dst)?;
+    flush_removals(from)
+}
+
 /// Make a file durable that was found in its place, by writing the same
 /// content again, and return that content. The caller holds the lock under
 /// which every other program writes or removes the file. "Not found" means
@@ -540,6 +550,24 @@ pub fn folders(dir: &Path) -> Vec<String> {
         .collect()
 }
 
+/// `folders`, for a caller that must tell a failed listing from an empty
+/// directory, as `try_json_stems` does for files. A link to a folder is one
+/// of them.
+pub fn try_folders(dir: &Path) -> io::Result<Vec<String>> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let is_dir = |e: &fs::DirEntry| fs::metadata(e.path()).map(|m| m.is_dir());
+    let mut out: Vec<String> = entries_where(rd, is_dir, true)?
+        .into_iter()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 /// The entries of a directory listing for which `wanted` is true. An entry
 /// whose type reads as not found has gone since the listing and is left
 /// out. Any other error fails the listing when `strict`, and otherwise
@@ -593,9 +621,9 @@ pub fn random_u16() -> u16 {
 mod tests {
     use super::DurableMoveError::{NotDurable, NotMoved, Unknown};
     use super::{
-        MoveError, durable_dir, entries_where, flush_found, modified, move_durable,
-        move_with_retry, remove_durable, rewrite_durable, set_modified, try_json_stems,
-        write_atomic, write_durable, write_durable_via, write_tmp,
+        MoveError, durable_dir, entries_where, flush_found, flush_moved, modified, move_durable,
+        move_with_retry, remove_durable, rewrite_durable, set_modified, try_folders,
+        try_json_stems, write_atomic, write_durable, write_durable_via, write_tmp,
     };
     use crate::faults::{Disk, Step};
     use std::fs;
@@ -894,6 +922,35 @@ mod tests {
     }
 
     /// `cq wake` removes a stop flag between the look and the flush.
+    #[test]
+    fn a_plain_move_can_be_made_durable_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let (src, dst) = (from.join("a"), to.join("a"));
+        fs::write(&src, "a").unwrap();
+        let disk = Disk::watch();
+        move_with_retry(&src, &dst).unwrap();
+        disk.fail_flush(&dst);
+        assert!(flush_moved(&from, &dst).is_err());
+        flush_moved(&from, &dst).unwrap();
+        disk.power_cut();
+        assert!(dst.exists() && !src.exists());
+    }
+
+    /// Only a missing folder is empty.
+    #[test]
+    fn a_folder_that_cannot_be_listed_is_not_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a");
+        assert!(try_folders(&path).unwrap().is_empty());
+        fs::create_dir_all(path.join("b")).unwrap();
+        fs::write(path.join("c"), "").unwrap();
+        assert_eq!(try_folders(&path).unwrap(), ["b"]);
+        assert!(try_folders(&path.join("c")).is_err());
+    }
+
     #[test]
     fn flushing_a_file_that_is_gone_does_not_bring_it_back() {
         let m = Moving::new();
