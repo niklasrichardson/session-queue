@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1, 2, 3 and 5 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1 to 6 and 8 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -81,7 +81,7 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | --- | --- | --- | --- |
 | `format` | integer | Must be 1. | required |
 | `name` | string | This computer's name: `^[a-z0-9]{1,15}$`, no hyphen. On every system, not a Windows device name: `con`, `nul`, `aux`, `prn`, `com1` to `com9`, `lpt1` to `lpt9`. | required |
-| `queue_root` | string | Absolute path of the queue root, on a drive of this computer. A network path is an error (`\\host\share`, `//host/share`, `\\?\UNC\...`), also when a link or a drive letter leads to one. It must hold a queue. The settings folder and both rules files must not be inside it, also not through a link. | required |
+| `queue_root` | string | Absolute path of the queue root, on a local volume. A network path is an error (`\\host\share`, `//host/share`, `\\?\UNC\...`). It must hold a queue. The settings folder and both rules files must not be inside it. The limits of these checks are below the table. | required |
 | `listen.addresses` | array of strings | 1 to 8 single addresses of this computer, see [5.1](#51-addresses). | required |
 | `listen.port` | integer | 1024 to 65535. | 47810 |
 | `computers.NAME` | table | A remote computer. `NAME` follows the rule for `name` and must differ from it. At most 16. | none |
@@ -98,6 +98,11 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | `allow` | array of tables | Message rules, [2.2](#22-message-rules). At most 256. | none |
 | `control` | array of tables | Control rules, [2.3](#23-control-rules). At most 256. | none |
 | `scopes.SESSION` | string | A note on where the queue scope of this local session has its rules for remote senders. 1 to 200 characters. Not enforced ([section 16](#16-queue-scope-for-remote-senders)). | none |
+
+**Limits of the checks of `queue_root`:**
+
+- The check for a network path looks at the path as it is written and as the system resolves it. It does not look at the volume. So it does not notice a network volume that is mounted under a local path, for example SMB or NFS in a folder on macOS or Linux. The owner must make sure that the queue root is on a local volume.
+- The check that the settings folder and the rules files are outside the queue root follows links to their end. It does not notice a path that leads through the queue root and out again.
 
 A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`. When one of them cannot be read, nothing is in force, because it could hold the name.
 
@@ -787,8 +792,9 @@ The dialler sends one request and waits for its answer before the next. There is
 ### 6.2 Strict reading
 
 - Each type has its own fixed set of fields. An unknown field, a duplicate field, a missing required field, a wrong JSON type, or data after the object is an error.
+- The payload starts with `{` and ends with `}`; white space is allowed only inside.
 - An optional field that is not used is left out. `null` is an error.
-- A number is a whole number. Strings hold valid UTF-8.
+- A number is an integer: digits with an optional minus, within a signed 64-bit number, without a fraction, an exponent or `-0`. Strings hold valid UTF-8.
 - A time is UTC with seconds and `Z`, for example `2026-12-31T10:15:00Z`, always 20 characters.
 - A frame that breaks a rule of 6.1 or 6.2 closes the connection. The bridge sends `close` with the reason when it can. It answers nothing else and publishes nothing.
 - The sender must not include session IDs (`from_session_id`, `from_host_session_id`), paths or `--parent` links.
@@ -800,7 +806,7 @@ The dialler sends one request and waits for its answer before the next. There is
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `protocol` | integer | 1 |
-| `program` | string, up to 32 characters | The version of `cq-bridge`, for display only |
+| `program` | string, up to 32 characters | The version of `cq-bridge`, for display only. It has no control character and no line or paragraph separator. |
 | `purpose` | `queue` or `test` | Why the dialler connects. The listener repeats it. |
 | `time` | time | The sender's clock, for display and warnings only |
 
@@ -881,12 +887,14 @@ A test that fails **before** login cannot be marked, because the listener does n
 
 Any other pair is an error. A `query` for a message is never answered with `applied`, and one for a control command never with `stored` or `held`. A query over its limit has no answer: the connection is closed with `limit`.
 
+A receipt with another transfer ID, or with an outcome or code that does not fit the request, closes the connection with `bad-frame`.
+
 **When a "no" may be said.** `refused`, `later` and `unknown` promise that no earlier attempt was stored or will be. The receiver may say so only in the order of [8.1](#81-steps-for-a-message): live check, recovery, lookup. If it cannot read a record, or if anything fails after it wrote the first file of a transfer, it **closes the connection without an answer**. The sender then keeps the entry as `tried` and asks again.
 
 | Code | With | Meaning |
 | --- | --- | --- |
 | `no-rule` | `refused` | No rule allows it. Also used for a name that is not registered, so that the answer does not show which names exist. The receiver's log tells them apart. |
-| `bad-value` | `refused` | A value breaks a queue rule: a name, a length or the hop count. |
+| `bad-value` | `refused` | A value breaks a queue rule: `from`, `to`, `target`, the length of `subject` or `body`, or a hop count within the integer range. Every other wrong value closes the connection with `bad-frame`. |
 | `time` | `refused` | A message whose `queued_at` is more than 1 day in the future. A control command whose `queued_at` is more than 1 hour old or 1 hour in the future. Both by the receiver's clock. |
 | `id-reused` | `unclear` | The transfer ID is known with other content or from another computer. Nothing new is stored. The earlier record stays as it is. |
 | `pruned` | `unclear` | There is no record, but one may have been pruned ([8.4](#84-pruning-receipt-records)). |
@@ -913,7 +921,7 @@ After `removed`, `address` or `protocol` the dialler waits 300 seconds before it
 
 ### 6.8 Digest
 
-The receiver uses the digest to see whether a transfer ID comes back with other content. It is the SHA-256 of these fields, in this order. Each field is one byte `00` when it is absent. When it is present, it is one byte `01`, the length in bytes as 4 bytes big-endian, and the UTF-8 bytes. A number is written in decimal.
+The receiver uses the digest to see whether a transfer ID comes back with other content. It is the SHA-256 of these fields, in this order. Each field is one byte `00` when it is absent. When it is present, it is one byte `01`, the length in bytes as 4 bytes big-endian, and the UTF-8 bytes. A number is written in decimal. The text at the start is encoded as a field too.
 
 - Message: the text `cq-bridge/1 message`, then `type`, `from`, `to`, `subject`, `body`, `status`, `hops`, `reply_to`, `original_id`, `created`, `queued_at`.
 - Control: the text `cq-bridge/1 control`, then `command`, `from`, `target`, `queued_at`.
@@ -1583,7 +1591,7 @@ Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3
 | `key.match` | The key and certificate in `bridge.pem` do not belong together. WARN when a next key is waiting |
 | `listen.address` | An address in `listen.addresses` is not on this computer now |
 | `firewall` | A rule blocks the port, or allows it more widely than the listed addresses (WARN). "Could not read" is a WARN, never OK |
-| `queue.root` | The folder is missing, is no queue, or differs from the root that `cq` uses |
+| `queue.root` | The folder is missing, is no queue, is on a network volume where the system tells, or differs from the root that `cq` uses |
 | `queue.format` | The format in `remotes.json` is not supported by `cq-bridge` or by the `cq` on `PATH` |
 | `cq.version` | The `cq` on `PATH` or a running watcher is older than bridge support, or `inbox/<alias>/` exists |
 | `queue.paused` | `PAUSE` or a hold is active (WARN, with the holder and age) |
@@ -1849,7 +1857,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
-| 14 | `doctor` | Setup problems come with a fix | 4, 9 |
+| 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9 |
 | 15 | Setup page with firewall rules, travelling computers and start at login, `docs/TESTING.md`, a job that checks for security advisories, release packaging | Others can install it | 12, 13, 14 |
 | 16 | Live test on two computers, Windows with macOS | Allows use with real queues and the first release | 15 |
 

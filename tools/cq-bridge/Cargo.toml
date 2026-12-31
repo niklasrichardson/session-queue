@@ -18,7 +18,7 @@ cq = { path = "../.." }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# The fingerprint of a certificate. Same version as cq.
+# The digest of a message and the fingerprint of a certificate. Same version as cq.
 sha2 = "0.10.9"
 # Reads the rules files. Same version and features as cq.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }

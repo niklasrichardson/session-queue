@@ -12,8 +12,8 @@ use std::time::Duration;
 use crate::error::{CqError, Result};
 
 pub use imp::{
-    InboxConn, can_add_files, file_id, local_addresses, open_inbox, process_alive,
-    rename_no_replace, stdin_has_input, terminate,
+    InboxConn, can_add_files, file_id, local_addresses, open_inbox, open_without_waiting,
+    process_alive, rename_no_replace, stdin_has_input, terminate,
 };
 
 /// How long `stdin_has_input` waits for the first byte on an open, empty
@@ -109,6 +109,12 @@ mod imp {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(dir)
             .map(drop)
+    }
+
+    /// Open a file to read it. Nothing here waits: Windows has no FIFO in
+    /// a folder, and a pipe that is busy is an error at once.
+    pub fn open_without_waiting(path: &Path) -> std::io::Result<std::fs::File> {
+        std::fs::File::open(path)
     }
 
     /// The volume serial number and file index of an open file. NTFS gives
@@ -652,6 +658,16 @@ mod imp {
         } else {
             Err(io::Error::last_os_error())
         }
+    }
+
+    /// Open a file to read it, without waiting for a writer when it is a
+    /// FIFO.
+    pub fn open_without_waiting(path: &Path) -> io::Result<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)
     }
 
     /// The device and inode of an open file. A removed file's inode can be
