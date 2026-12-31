@@ -14,6 +14,8 @@
 //! - Reading `prepared/` of other computers in the lookup of a transfer. Only
 //!   the bridge writes there, always under the rules lock too, and the lookup
 //!   holds that lock.
+//! - `cq remote list` and `show`, and every check for a hold or a stop flag.
+//!   They only say what is there at this moment.
 //! - Pruning `receipts/`, with `replay.json`, which uses the rules lock.
 //!
 //! Two programs that take them in another order can wait for each other for

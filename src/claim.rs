@@ -5,10 +5,12 @@ use std::time::SystemTime;
 
 use serde_json::json;
 
+use crate::bridge::incoming::Origin;
+use crate::bridge::names::{Aliases, check_owned};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
 use crate::message::{self, Invalid, MsgType, Status};
-use crate::names::{check_id, check_name, id_parts};
+use crate::names::{check_id, id_parts};
 use crate::root::{Root, message_file, reason_file};
 use crate::send::{self, Hops, Outgoing};
 use crate::timefmt;
@@ -16,7 +18,7 @@ use crate::timefmt;
 /// Move `inbox/<name>/<id>.json` into `.processing/`, validate it and return
 /// its bytes. An invalid message goes to `dlq/<name>/`.
 pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
-    check_name("--as", name)?;
+    check_owned(root, "--as", name)?;
     check_id("ID", id)?;
     root.ensure_session_dirs(name)?;
 
@@ -81,7 +83,10 @@ pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
     };
     match message::validate(&bytes, name, id) {
         Ok(_) => Ok(bytes),
-        Err(invalid) => Err(dead_letter(root, name, id, invalid)),
+        Err(invalid) => {
+            let origin = Origin::of(&bytes);
+            Err(dead_letter(root, name, id, invalid, origin))
+        }
     }
 }
 
@@ -103,8 +108,9 @@ fn undo_claim(name: &str, dst: &Path, src: &Path, arrived: Option<SystemTime>) -
 }
 
 /// Move a claimed, invalid message to the DLQ, write the reason file and
-/// tell the sender when `from` is readable. Returns the error to report.
-fn dead_letter(root: &Root, name: &str, id: &str, invalid: Invalid) -> CqError {
+/// tell the sender when `from` is readable. A remote sender is never told.
+/// Returns the error to report.
+fn dead_letter(root: &Root, name: &str, id: &str, invalid: Invalid, origin: Origin) -> CqError {
     let src = message_file(&root.processing(name), id);
     let dlq = root.dlq(name);
     let dst = message_file(&dlq, id);
@@ -134,6 +140,11 @@ fn dead_letter(root: &Root, name: &str, id: &str, invalid: Invalid) -> CqError {
         .or_else(|| id_parts(id).map(|(_, from)| from.to_owned()));
     let sender_note = match &sender {
         None => "; the sender is unknown, so nobody was told".to_owned(),
+        Some(sender)
+            if origin != Origin::Local || Aliases::of(root).may_be_remote(root, sender) =>
+        {
+            format!("; {sender} is not a session on this computer, so nobody was told")
+        }
         Some(sender) => {
             let notice = Outgoing {
                 from: name.to_owned(),

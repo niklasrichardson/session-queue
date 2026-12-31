@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
 
 use cq::agy::AgyTurn;
+use cq::bridge::names::check_local;
 use cq::codex::{CHECK_AFTER, CodexQueue};
 use cq::config::{self, Config};
 use cq::done::{self, DoneRequest};
@@ -26,7 +27,8 @@ use cq::watch::{
     self, DEFAULT_MAX_SECONDS, DEFAULT_RESCAN_SECONDS, Ended, Lines, Sink, WatchOptions,
 };
 use cq::{
-    Root, claim, doctor, idle, list, lock, members, overdue, platform, record, sleep, timefmt,
+    Root, ask, claim, doctor, idle, list, lock, members, overdue, pause, platform, record, remote,
+    sleep, timefmt,
 };
 
 const EXIT_CODES: &str = "\
@@ -37,12 +39,15 @@ Exit codes:
   2   a rename still failed after 3 retries. lock wait: still held at --max
   3   claim: the message is invalid and went to the dead letter queue
   4   done or dispatch: the message is finished, but the reply was not sent
-  5   refused (name, size, hop or send limit, PAUSE, missing parent, a reply
-      to a result or info, watcher running, sleeping another name without
-      being a coordinator, an agy broker job record that needs review or is
-      torn)
+  5   refused (name, size, hop or send limit, PAUSE, a hold of a remote
+      computer, missing parent, a reply to a result or info, watcher running,
+      sleeping another name without being a coordinator, an agy broker job
+      record that needs review or is torn, a name reserved for the bridge, a
+      format of the bridge files that this cq does not support). remote lift:
+      also with no terminal, a wrong answer, or a hold that changed
   6   done: the message is not claimed by this session; requeue: the
-      message is not in this session's rejected/
+      message is not in this session's rejected/. remote: no such computer
+      or transfer
   7   watch: the name is asleep; do not re-arm. status: the name is asleep
   8   watch --to-inbox: the session's inbox cannot be reached (session gone).
       watch --to-agy-session: the session has gone, agentapi failed, or no
@@ -104,7 +109,8 @@ fn lock_help() -> String {
 once exactly one wins. Only the holder releases it; a coordinator may break
 any lock with a reason. The holder \"{}\" is the user's hold: a coordinator
 takes or releases it with --owner, and nobody else can take the lock while it
-is held. take is refused (exit 5) while PAUSE exists.
+is held. take is refused (exit 5) while PAUSE exists or a remote computer
+paused the queue.
 
 A held lock is orphaned when its holder's watcher is stopped and its last
 heartbeat (or the take) is over 90 s old, and stale when its holder's watcher
@@ -119,7 +125,8 @@ Lock exit codes:
   wait     0 free; 2 still held at --max
   break    0 broken; 1 not held
   list     0
-  5        refused (bad name, --owner or break without being a coordinator, PAUSE)
+  5        refused (bad name, --owner or break without being a coordinator, PAUSE,
+           a hold of a remote computer)
 
 {}",
         lock::OWNER,
@@ -143,6 +150,7 @@ fn send_help() -> String {
   recipient        at most {RECIPIENT_LIMIT} messages to one recipient, all senders, per {minutes} minutes
   sender           at most {SENDER_LIMIT} messages from one sender, all recipients, per {minutes} minutes
   PAUSE            while CQ_ROOT/PAUSE exists, every send is refused
+  hold             while a remote computer pauses the queue, every send is refused
 The per-hour counts cover the recipient's inbox, .processing/, done/,
 rejected/ and dlq/, by the time stamp and sender in each file name.
 
@@ -342,7 +350,8 @@ enum Cmd {
         /// Stop and leave the task claimed if Codex exceeds this limit.
         #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_seconds: u64,
-        /// Process the current inbox, then exit. Under PAUSE, exit 5.
+        /// Process the current inbox, then exit. While the queue is paused,
+        /// exit 5.
         #[arg(long)]
         once: bool,
     },
@@ -504,6 +513,15 @@ enum Cmd {
         cmd: LockCmd,
     },
 
+    /// Show what the queue holds of remote computers, which cq-bridge
+    /// connects, and end a pause that one of them set. Works without
+    /// cq-bridge.
+    #[command(after_help = exit_help())]
+    Remote {
+        #[command(subcommand)]
+        cmd: RemoteCmd,
+    },
+
     /// For a Claude Code SessionStart hook (startup|clear|compact|resume). If this
     /// session owns a queue name, print a reminder to rejoin as it; else
     /// print nothing. Always exits 0.
@@ -543,6 +561,45 @@ enum Cmd {
         /// Print the session key, the name and the result to stderr.
         #[arg(long)]
         debug: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteCmd {
+    /// One line per remote computer: its state, how many messages wait, are
+    /// unclear or were held, since when it pauses the queue, and whether a
+    /// bridge runs. Reads only.
+    #[command(after_help = exit_help())]
+    List {
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Everything about COMPUTER: aliases, holds, stop flags, waiting
+    /// messages, unclear records and held results, without their text. With
+    /// TRANSFER_ID, that one with its text. Reads only. Exit 6 when the
+    /// computer or the transfer is not known.
+    #[command(after_help = exit_help())]
+    Show {
+        /// The name of the remote computer.
+        computer: String,
+        /// The ID after "transfer=".
+        #[arg(value_name = "TRANSFER_ID")]
+        transfer: Option<String>,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// For the owner: end the pause of the queue by COMPUTER. It shows the
+    /// holds and asks you to type the computer's name. It needs a terminal;
+    /// without one it exits 5 and changes nothing. It does not wake the
+    /// sessions that COMPUTER stopped: use cq wake.
+    #[command(after_help = exit_help())]
+    Lift {
+        /// The name of the remote computer.
+        computer: String,
     },
 }
 
@@ -912,6 +969,7 @@ fn run_agy_session(name: &str, takeover: bool) -> Result<i32> {
     if let Some(w) = warning {
         eprintln!("cq: warning: {w}");
     }
+    check_local(&root, "--as", name)?;
     config::install(settings);
     let minutes = |m: u64| Duration::from_secs(m * 60);
     let timing = Timing {
@@ -1089,6 +1147,11 @@ fn run(cmd: Cmd) -> Result<i32> {
                 return Err(CqError::usage(
                     "--agy-broker is supported on Windows and macOS only: on other Unix systems the exchange folder needs trust checks that read POSIX ACLs, which cq does not have yet",
                 ));
+            }
+            // `watch` refuses it too, but only after the modes below have
+            // prepared their work.
+            if let Ok(root) = Root::open() {
+                check_local(&root, "--as", &name)?;
             }
             let mode = match (&to_codex, &to_agy, to_inbox) {
                 (Some(_), _, _) => members::Mode::Codex,
@@ -1273,6 +1336,7 @@ fn run(cmd: Cmd) -> Result<i32> {
         Cmd::Leave { name } => {
             cq::names::check_name("--as", &name)?;
             let root = Root::open()?;
+            check_local(&root, "--as", &name)?;
             let removed = members::leave(&root, &name)?;
             if removed.is_empty() {
                 println!("no session recorded for {name}");
@@ -1293,7 +1357,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             let records = members::members(&root);
             let asleep = sleep::asleep(&root);
             let mark = |name: &str| {
-                if asleep.iter().any(|n| n == name) {
+                if sleep::is_asleep(&root, name) {
                     " (asleep)"
                 } else {
                     ""
@@ -1330,6 +1394,9 @@ fn run(cmd: Cmd) -> Result<i32> {
         Cmd::Doctor { name, json } => {
             if let Some(name) = &name {
                 cq::names::check_name("--as", name)?;
+                if let Ok(root) = Root::open() {
+                    check_local(&root, "--as", name)?;
+                }
             }
             let report = doctor::run(&doctor::Facts::from_env(), name.as_deref());
             let text = if json { report.json() } else { report.text() };
@@ -1340,6 +1407,7 @@ fn run(cmd: Cmd) -> Result<i32> {
             }
         }
         Cmd::Lock { cmd } => return lock_cmd(cmd),
+        Cmd::Remote { cmd } => remote_cmd(cmd)?,
         Cmd::SessionStart { debug } => session_start(debug),
         Cmd::IdleAlert {
             every,
@@ -1357,6 +1425,7 @@ fn run(cmd: Cmd) -> Result<i32> {
 fn status(name: &str) -> Result<i32> {
     cq::names::check_name("--as", name)?;
     let root = Root::open()?;
+    check_local(&root, "--as", name)?;
     let live = watch::Liveness::read(&root, name);
     let why = live.why_stopped();
     let mut facts = String::new();
@@ -1400,6 +1469,10 @@ fn status(name: &str) -> Result<i32> {
     if !held.is_empty() {
         tags.push_str(&format!(" locks={}", held.join(",")));
     }
+    let holds = pause::holds(&root);
+    if !holds.is_empty() {
+        tags.push_str(&format!(" holds={}", pause::computers(&holds)));
+    }
     let (line, code) = match sleep::read(&root, name) {
         Some(rec) => {
             let watcher = if why.is_none() { "running" } else { "stopped" };
@@ -1422,6 +1495,27 @@ fn status(name: &str) -> Result<i32> {
     };
     println!("{line}");
     Ok(code)
+}
+
+/// `cq remote`: what it found, on stdout.
+fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
+    let root = Root::open()?;
+    let text = match cmd {
+        RemoteCmd::List { json } => remote::list(&root, json),
+        RemoteCmd::Show {
+            computer,
+            transfer: None,
+            json,
+        } => remote::show(&root, &computer, json)?,
+        RemoteCmd::Show {
+            computer,
+            transfer: Some(id),
+            json,
+        } => remote::show_transfer(&root, &computer, &id, json)?,
+        RemoteCmd::Lift { computer } => remote::lift(&root, &mut ask::Console, &computer)?,
+    };
+    print!("{text}");
+    Ok(())
 }
 
 /// `cq lock`: one line on stdout, and the exit code `lock_help` lists.

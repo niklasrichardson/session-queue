@@ -15,9 +15,27 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Holds, stop flags and cq remote on Windows, 31 December 2026
+
+Slice 3 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq` and `cq-top` read the files in `bridge/`. `cq-bridge` does not exist yet, so the tests write these files themselves.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (755 tests with cq-top, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `tests/remote.rs` (19 tests) runs the real `cq` with temporary queue roots: reserved names in each command, sends to an alias, a damaged alias list and one with another format, answers to a remote task, a computer that was removed or added again, a hold next to `PAUSE`, a hold that cannot be read, a stop flag next to a local sleep, a watcher that cannot look for stop flags for a while and then reports the waiting message, `cq remote list`, `show` and `lift`, and that a queue without a bridge gets no `bridge/` folder.
+- `src/remote/tests.rs`: every kind of line, the JSON, that `show` prints no message text, files that cannot be read, and an entry whose time is over. For `lift`: no terminal, a wrong answer, a hold that is new, gone or replaced while the owner reads, holds of an earlier registration and of another computer, a failed flush, a power cut on the pretend disk, a hold that another program sets while it holds the computer lock, a hold that changes directly before its removal, also together with a failed flush, another file in the folder of the holds, and a queue without a bridge. The lock test fails when `lift` takes no lock, and when it looks again before it takes the lock.
+- `src/pause.rs`, `src/sleep.rs`, `src/bridge/names.rs`, `src/ask.rs` and `src/doctor/tests.rs`: who paused the queue, who put a name to sleep, the reserved names, the question in a terminal with a pretend terminal, and one warning per hold.
+- `tests/dispatch.rs`, `src/broker/tests.rs` and `src/broker/session/tests.rs`: a hold in the same places as `PAUSE`, and a failed look for stop flags in broker and session mode.
+- `src/watch.rs`, `src/inbox.rs`, `src/codex.rs` and `src/agy.rs`: a watcher that stops with lines held back, when its last look finds the name asleep or fails. The lines are dropped, and the next watcher announces them again. The tests use a pretend sink, inbox, `codex` and `agy`.
+- cq-top: a hold and a stop flag on the Overview screen and in the HTML dashboard.
+
+Not verified:
+
+- `cq remote lift` in a real terminal. The tests use a pretend one, and a pipe for the refusal.
+- macOS and Linux: the code was not compiled or run there locally.
+
 ## Files of the bridge on Windows, 31 December 2026
 
-Slice 2 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the formats of the files in `bridge/`, registrations, the locks and their order, `durable_dir`, and test fixtures, all in the library. No command uses them yet, and a queue gets no `bridge/` folder.
+Slice 2 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the formats of the files in `bridge/`, registrations, the locks and their order, `durable_dir`, and test fixtures, all in the library. No command used them then, and a queue gets no `bridge/` folder.
 
 Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (693 tests with cq-top, 0 failed, 1 ignored). Clippy and the tests also ran with `--features cq/faults` (694 tests, 0 failed, 1 ignored). CI has a step for clippy and the library tests with that feature. It has not run yet.
 

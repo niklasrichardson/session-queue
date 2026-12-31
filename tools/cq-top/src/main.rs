@@ -12,6 +12,7 @@ use std::{
 
 use cq::members::Mode;
 use cq::overdue::{Limits, State};
+use cq::pause::{self, Held, PausedBy};
 use ratatui::{
     DefaultTerminal,
     crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
@@ -115,7 +116,8 @@ impl Screen {
 struct Watcher {
     name: String,
     beat_age: Option<i64>,
-    /// `sleep/<name>` exists: the watcher stopped on purpose and is not stale.
+    /// `sleep/<name>` or a stop flag of a remote computer exists: the watcher stopped on
+    /// purpose and is not stale.
     asleep: bool,
     /// The folder key of the watcher's working folder, from line 3 of its `members/` record,
     /// so the Sessions screen can find a sleeping name, whose watcher has no process.
@@ -189,7 +191,10 @@ fn mode_label(m: Mode) -> &'static str {
 
 struct Snapshot {
     now: i64,
-    paused: bool,
+    /// Who paused the queue: `PAUSE`, and each remote computer with a hold.
+    paused: Vec<PausedBy>,
+    /// How the owner ends each hold in `paused`.
+    lifts: Vec<String>,
     watchers: Vec<Watcher>,
     in_flight: Vec<Msg>,
     recent: Vec<Msg>,
@@ -205,7 +210,27 @@ struct Snapshot {
     limits: Limits,
 }
 
+fn holds(paused: &[PausedBy]) -> Vec<Held> {
+    let held = |by: &PausedBy| match by {
+        PausedBy::Owner => None,
+        PausedBy::Remote(held) => Some(held.clone()),
+    };
+    paused.iter().filter_map(held).collect()
+}
+
 impl Snapshot {
+    /// `PAUSED` for `PAUSE`, and the remote computers that hold the queue. None when it runs.
+    fn paused_label(&self) -> Option<String> {
+        let owner = self.paused.contains(&PausedBy::Owner);
+        let by = pause::computers(&holds(&self.paused));
+        Some(match (owner, by.is_empty()) {
+            (false, true) => return None,
+            (true, true) => "PAUSED".to_owned(),
+            (false, false) => format!("PAUSED by {by}"),
+            (true, false) => format!("PAUSED, also by {by}"),
+        })
+    }
+
     /// Tasks in flight that are overdue.
     fn overdue(&self) -> usize {
         self.in_flight.iter().filter(|m| m.overdue).count()
@@ -943,7 +968,8 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
         watchers.push(Watcher {
             name: name.clone(),
             beat_age,
-            asleep: asleep.contains(name),
+            // Not `asleep`, which lacks the names whose stop flag cannot be looked for.
+            asleep: cq::sleep::is_asleep(root, name),
             folder: folders.get(name).cloned(),
             mode: modes.get(name).copied(),
             agent,
@@ -1017,9 +1043,16 @@ fn snapshot_at(root: &cq::Root, beats: &mut Beats, now: i64, limits: &Limits) ->
         .collect();
     recent.sort_by_key(|m| std::cmp::Reverse(m.ts));
 
+    let paused = pause::paused_by(root);
+    let lifts = holds(&paused)
+        .iter()
+        .map(|held| pause::how_to_lift(root, held))
+        .collect();
+
     Snapshot {
         now,
-        paused: cq::pause::is_paused(root),
+        paused,
+        lifts,
         watchers,
         in_flight,
         recent,
@@ -1106,7 +1139,7 @@ mod tests {
         fs::write(root.heartbeat("w1"), "2026-10-27T11:26:32Z\n").unwrap();
 
         let s = snap(&root, &mut Beats::new());
-        assert!(!s.paused);
+        assert_eq!(s.paused_label(), None);
         let w = s.watchers.iter().find(|w| w.name == "w1").unwrap();
         assert_eq!((w.queued, w.claimed, w.done, w.dead), (1, 1, 1, 0));
         assert_eq!(w.beat_age, Some(NOW - 1_793_100_392));
@@ -1115,7 +1148,8 @@ mod tests {
         assert_eq!(s.recent.len(), 1);
 
         fs::write(root.pause(), "").unwrap();
-        assert!(snap(&root, &mut Beats::new()).paused);
+        let s = snap(&root, &mut Beats::new());
+        assert_eq!(s.paused_label().as_deref(), Some("PAUSED"));
         // The snapshot left every message where it was.
         assert_eq!(json_files(&root.inbox("w1")).len(), 1);
         assert_eq!(json_files(&root.processing("w1")).len(), 1);
@@ -1244,7 +1278,8 @@ mod tests {
         };
         Snapshot {
             now: 1_793_100_400,
-            paused: false,
+            paused: Vec::new(),
+            lifts: Vec::new(),
             watchers: vec![
                 Watcher {
                     name: "w1".into(),
@@ -2759,6 +2794,68 @@ mod tests {
         assert_eq!(snap(&root, &mut Beats::new()).overdue(), 2);
         assert_eq!(json_files(&inbox).len(), 3);
         assert_eq!(json_files(&claimed).len(), 2);
+    }
+
+    /// A hold of a remote computer pauses the queue as `PAUSE` does, and its stop flag puts
+    /// a name to sleep. The screens and the page name the computer.
+    #[test]
+    fn a_remote_hold_and_stop_flag_are_shown() {
+        let (_dir, root) = temp_queue();
+        fs::write(root.heartbeat("w1"), "2026-10-27T11:26:32Z\n").unwrap();
+        let mac = "9f3a61c27d0e4b58a1c6f2093be47d15";
+        let bridge = root.path().join("bridge");
+        let set = r#""by":"mac-admin","time":"2026-10-27T11:00:00Z","transfer_id":"5b0c1a52e4c94f0d8a6be3b1f9d2c847""#;
+        fs::create_dir_all(bridge.join("holds")).unwrap();
+        fs::create_dir_all(bridge.join("stops").join(mac)).unwrap();
+        fs::write(
+            bridge.join("holds").join(format!("{mac}.json")),
+            format!(r#"{{"computer":"mac",{set}}}"#),
+        )
+        .unwrap();
+        fs::write(
+            bridge.join("stops").join(mac).join("w1.json"),
+            format!(r#"{{{set},"reason":"asked by mac"}}"#),
+        )
+        .unwrap();
+
+        let screen = |s: &Snapshot| {
+            let mut term = Terminal::new(TestBackend::new(160, 40)).unwrap();
+            term.draw(|f| draw(f, Path::new("/q"), s, false, Screen::Overview, &THEMES[0]))
+                .unwrap();
+            term.backend().to_string()
+        };
+        let s = snap(&root, &mut Beats::new());
+        assert!(s.watchers.iter().any(|w| w.name == "w1" && w.asleep));
+        assert!(screen(&s).contains("PAUSED by mac"), "{}", screen(&s));
+        let page = html::dashboard(Path::new("/q"), &s);
+        assert!(page.contains("PAUSED by mac"));
+        assert!(page.contains("cq remote lift mac"));
+        assert!(!page.contains("until PAUSE is removed"));
+
+        fs::write(root.pause(), "").unwrap();
+        let s = snap(&root, &mut Beats::new());
+        assert!(screen(&s).contains("PAUSED, also by mac"));
+
+        // A hold that cannot be read still counts.
+        fs::remove_file(root.pause()).unwrap();
+        fs::write(bridge.join("holds").join(format!("{mac}.json")), "").unwrap();
+        let s = snap(&root, &mut Beats::new());
+        assert_eq!(s.paused_label().as_deref(), Some("PAUSED by ?"));
+    }
+
+    /// As `cq status` does, a row counts as asleep when nobody can look for its stop flag, so
+    /// an old heartbeat is not reported as stale.
+    #[test]
+    fn a_failed_look_for_stop_flags_counts_as_asleep() {
+        let (_dir, root) = temp_queue();
+        fs::write(root.heartbeat("w1"), "2026-10-27T11:26:32Z\n").unwrap();
+        fs::create_dir_all(root.path().join("bridge")).unwrap();
+        let stale = |s: &Snapshot| html::dashboard(root.path(), s).contains("stale (heartbeat");
+        assert!(stale(&snap(&root, &mut Beats::new())));
+        fs::write(root.path().join("bridge/stops"), "").unwrap();
+        let s = snap(&root, &mut Beats::new());
+        assert!(s.watchers.iter().any(|w| w.name == "w1" && w.asleep));
+        assert!(!stale(&s));
     }
 
     /// Every theme shows an overdue task in its warning colour: the count in the header, the

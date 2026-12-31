@@ -7,6 +7,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::bridge::fixtures::{PAUSES, no_look_for_stops};
 use crate::broker::{JobState, NO_REPLY, default_exchange, read_record};
 use crate::fsutil;
 use crate::inbox::fake_clock::FakeClock;
@@ -925,52 +926,60 @@ fn an_idle_watcher_stops_with_exit_8_after_three_failed_connects() {
     }
 }
 
+/// What holds every wake while the watcher runs on: a pause of either kind,
+/// and a failed look for stop flags, which can end at any moment.
+const DEFERS: [fn(&Root) -> PathBuf; 3] = [PAUSES[0], PAUSES[1], no_look_for_stops];
+
 #[test]
 fn while_paused_after_the_first_wake_no_wake_goes_out_and_no_deadline_runs() {
-    let env = Env::new();
-    let id = env.send(MsgType::Task);
-    let mut b = env.broker();
-    b.tick().unwrap();
-    assert_eq!(env.session.posts().len(), 1);
-    fs::write(env.root.pause(), "").unwrap();
-    // Past both retries and the ack deadline.
-    env.after(&mut b, 2 * MINUTE);
-    env.after(&mut b, 4 * MINUTE);
-    env.after(&mut b, 14 * MINUTE);
-    env.after(&mut b, SECOND);
-    assert_eq!(env.session.posts().len(), 1, "no wake while paused");
-    assert_eq!(env.wake(&id).wakes.len(), 1);
-    assert_eq!(env.state(&id).phase, Phase::Waking);
+    for pause in DEFERS {
+        let env = Env::new();
+        let id = env.send(MsgType::Task);
+        let mut b = env.broker();
+        b.tick().unwrap();
+        assert_eq!(env.session.posts().len(), 1);
+        let file = pause(&env.root);
+        // Past both retries and the ack deadline.
+        env.after(&mut b, 2 * MINUTE);
+        env.after(&mut b, 4 * MINUTE);
+        env.after(&mut b, 14 * MINUTE);
+        env.after(&mut b, SECOND);
+        assert_eq!(env.session.posts().len(), 1, "{file:?}: no wake");
+        assert_eq!(env.wake(&id).wakes.len(), 1);
+        assert_eq!(env.state(&id).phase, Phase::Waking);
 
-    // As after sleep: the ack round that ran out starts again.
-    fs::remove_file(env.root.pause()).unwrap();
-    env.after(&mut b, SECOND);
-    assert_eq!(env.session.posts().len(), 2);
-    assert_eq!(env.wake(&id).wakes.len(), 1);
+        // As after sleep: the ack round that ran out starts again.
+        fs::remove_file(&file).unwrap();
+        env.after(&mut b, SECOND);
+        assert_eq!(env.session.posts().len(), 2, "{file:?}");
+        assert_eq!(env.wake(&id).wakes.len(), 1);
+    }
 }
 
 #[test]
 fn while_paused_across_the_reply_deadline_no_resume_goes_out() {
-    let env = Env::new();
-    env.session.set(|s| s.ack = true);
-    let id = env.send(MsgType::Task);
-    let mut b = env.broker();
-    b.tick().unwrap();
-    env.after(&mut b, SECOND);
-    assert_eq!(env.state(&id).phase, Phase::Woken);
-    fs::write(env.root.pause(), "").unwrap();
-    env.after(&mut b, 61 * MINUTE);
-    env.after(&mut b, 15 * MINUTE);
-    assert_eq!(env.session.posts().len(), 1, "no RESUME while paused");
-    assert!(env.wake(&id).reminder.is_none());
-    assert_eq!(env.state(&id).phase, Phase::Woken);
+    for pause in DEFERS {
+        let env = Env::new();
+        env.session.set(|s| s.ack = true);
+        let id = env.send(MsgType::Task);
+        let mut b = env.broker();
+        b.tick().unwrap();
+        env.after(&mut b, SECOND);
+        assert_eq!(env.state(&id).phase, Phase::Woken);
+        let file = pause(&env.root);
+        env.after(&mut b, 61 * MINUTE);
+        env.after(&mut b, 15 * MINUTE);
+        assert_eq!(env.session.posts().len(), 1, "{file:?}: no RESUME");
+        assert!(env.wake(&id).reminder.is_none());
+        assert_eq!(env.state(&id).phase, Phase::Woken);
 
-    // The due RESUME goes out once PAUSE is gone.
-    fs::remove_file(env.root.pause()).unwrap();
-    env.after(&mut b, SECOND);
-    let posts = env.session.posts();
-    assert_eq!(posts.len(), 2);
-    assert!(posts[1].contains("was already started"), "{}", posts[1]);
+        // The due RESUME goes out once the pause is gone.
+        fs::remove_file(&file).unwrap();
+        env.after(&mut b, SECOND);
+        let posts = env.session.posts();
+        assert_eq!(posts.len(), 2, "{file:?}");
+        assert!(posts[1].contains("was already started"), "{}", posts[1]);
+    }
 }
 
 /// PAUSE and the name's sleep flag.

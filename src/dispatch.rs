@@ -10,6 +10,7 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::bridge::names::check_owned;
 use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
@@ -99,7 +100,7 @@ impl Drop for PidFile {
 
 /// Hold the same name lock as watch, scan once a second, and never replay claimed work.
 pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
-    check_name("--as", &opts.name)?;
+    check_owned(root, "--as", &opts.name)?;
     if opts.allow_from.is_empty() || opts.timeout.is_zero() {
         return Err(CqError::usage(
             "dispatch needs allowed senders and a positive timeout",
@@ -185,7 +186,7 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
         heartbeat.tick();
         if pause::is_paused(root) {
             if opts.once {
-                return Err(CqError::refused("dispatch paused by CQ_ROOT/PAUSE"));
+                return Err(paused(root));
             }
         } else {
             for id in fsutil::json_stems(&root.inbox(&opts.name), is_valid_id) {
@@ -194,7 +195,7 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
                 }
                 if pause::is_paused(root) {
                     if opts.once {
-                        return Err(CqError::refused("dispatch paused by CQ_ROOT/PAUSE"));
+                        return Err(paused(root));
                     }
                     break;
                 }
@@ -206,6 +207,12 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
         }
         sleep(Duration::from_secs(1));
     }
+}
+
+/// The refusal of `--once` while the queue is paused.
+fn paused(root: &Root) -> CqError {
+    let by = pause::holders(root).replace("PAUSE", "CQ_ROOT/PAUSE");
+    CqError::refused(format!("dispatch paused by {by}"))
 }
 
 fn handle(
@@ -274,15 +281,16 @@ fn handle(
     while pause::is_paused(root) {
         heartbeat.tick();
         if platform::interrupted() {
+            let by = pause::holders(root);
             state(
                 root,
                 &job,
                 "needs-review",
-                "Interrupted while PAUSE held completion; task remains claimed",
+                &format!("Interrupted while {by} held completion; task remains claimed"),
             )?;
-            return Err(CqError::error(
-                "dispatch interrupted while waiting for PAUSE; task remains claimed",
-            ));
+            return Err(CqError::error(format!(
+                "dispatch interrupted while waiting for {by}; task remains claimed"
+            )));
         }
         sleep(Duration::from_millis(100));
     }

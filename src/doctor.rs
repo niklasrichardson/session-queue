@@ -34,7 +34,7 @@ use crate::message::{
 };
 use crate::names::{is_valid_id, is_valid_name};
 use crate::overdue::{self, Limits, State};
-use crate::pause;
+use crate::pause::{self, PausedBy};
 use crate::platform;
 use crate::record::VERSION;
 use crate::root::{self, Root, Source, message_file};
@@ -1234,15 +1234,29 @@ fn left_in_tmp(r: &mut Report, root: &Root) {
 // --- PAUSE and locks ---
 
 fn pause(r: &mut Report, root: &Root) {
-    if pause::is_paused(root) {
-        r.warn(
-            "queue.pause",
-            None,
-            "the queue is paused: PAUSE exists, so watchers report nothing and sends are refused",
-            "the owner deletes the PAUSE file in the root when the queue may run again",
-        );
-    } else {
-        r.ok("queue.pause", None, "the queue is not paused");
+    const ID: &str = "queue.pause";
+    let paused = pause::paused_by(root);
+    if paused.is_empty() {
+        r.ok(ID, None, "the queue is not paused");
+    }
+    for by in paused {
+        match by {
+            PausedBy::Owner => r.warn(
+                ID,
+                None,
+                "the queue is paused: PAUSE exists, so watchers report nothing and sends are refused",
+                "the owner deletes the PAUSE file in the root when the queue may run again",
+            ),
+            PausedBy::Remote(held) => r.warn(
+                ID,
+                None,
+                format!(
+                    "the queue is paused by a remote computer ({}), so watchers report nothing and sends are refused",
+                    held.describe()
+                ),
+                pause::how_to_lift(root, &held),
+            ),
+        }
     }
 }
 

@@ -43,7 +43,7 @@ use crate::platform::{self, Agent};
 use crate::root::message_file;
 use crate::timefmt::{self, rfc3339};
 use crate::watch::{Ended, Sink};
-use crate::{Root, done, fsutil, members, pause};
+use crate::{Root, done, fsutil, members, pause, sleep};
 
 /// The job record schema of print mode.
 pub const SCHEMA: &str = "cq-agy-job/1";
@@ -883,6 +883,9 @@ impl<R: TurnRunner> Launcher for PrintTurn<R> {
     const KIND: Option<JobKind> = None;
 
     fn launch<C: Clock>(b: &mut AgyBroker<Self, C>, job: &mut Job, now: Instant) -> Result<Step> {
+        if !Self::may_claim(b) {
+            return Ok(Step::Wait);
+        }
         let folder = job.folder.as_ref().expect("prepared");
         let dir = folder.path().to_owned();
         if let Err(why) = b.folder_trusted(folder) {
@@ -982,6 +985,12 @@ impl<R: TurnRunner> Launcher for PrintTurn<R> {
 
     fn recover<C: Clock>(b: &mut AgyBroker<Self, C>, job: &mut Job) -> Result<()> {
         Err(b.hold(job, "the turn may have run, and its verdict is unknown"))
+    }
+
+    /// The watcher ends when the name is asleep. It runs on while nobody can
+    /// tell, and then no turn may start.
+    fn may_claim<C: Clock>(b: &AgyBroker<Self, C>) -> bool {
+        !sleep::is_asleep(&b.root, &b.cfg.name)
     }
 
     /// A running turn is never left behind: look once whether it ended,
@@ -1610,6 +1619,12 @@ impl<L: Launcher, C: Clock> Sink for AgyBroker<L, C> {
             self.advance().map_err(|e| self.fail(e))?;
         }
         Ok(())
+    }
+
+    /// A turn that runs still needs its tick. `Launcher::may_claim` stops
+    /// new ones.
+    fn rest(&mut self) -> io::Result<()> {
+        self.tick()
     }
 
     /// A running job is never left behind: `Launcher::stopped` decides.

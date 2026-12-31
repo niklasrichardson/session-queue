@@ -537,8 +537,16 @@ impl<R: Runner, C: Clock> Sink for AgyTurn<R, C> {
         Ok(())
     }
 
+    fn rest(&mut self) -> io::Result<()> {
+        self.check()
+    }
+
     fn holding(&self) -> bool {
         self.held > 0
+    }
+
+    fn forget(&mut self) -> bool {
+        std::mem::take(&mut self.held) == 0
     }
 
     /// Start a last turn for what is held, unless the name is asleep or a
@@ -740,6 +748,24 @@ mod tests {
     }
 
     #[test]
+    fn rest_ends_a_running_turn_and_starts_none() {
+        let (mut q, r, c, _log) = sink();
+        q.line(NEW).unwrap();
+        c.advance(BATCH_WINDOW);
+        q.tick().unwrap();
+        q.line(NEW).unwrap();
+        r.end(ok());
+        q.rest().unwrap();
+        assert!(!*r.running.borrow(), "the turn that ran was forgotten");
+        c.advance(MIN_GAP + BATCH_WINDOW);
+        q.rest().unwrap();
+        assert_eq!(r.calls(), 1);
+        assert!(q.holding());
+        q.tick().unwrap();
+        assert_eq!(r.calls(), 2);
+    }
+
+    #[test]
     fn wake_and_sleep_lines_start_nothing() {
         let (mut q, r, c, _log) = sink();
         q.line("CQ-WAKE 2026-11-06T10:00:00Z (10:00 UK) to=z from=a type=task id=x subject=\"s\"")
@@ -770,6 +796,17 @@ mod tests {
         );
         assert!(q.stopped("again", Ended::Normal));
         assert_eq!(r.calls(), 1, "started with nothing held");
+    }
+
+    #[test]
+    fn a_stop_starts_no_turn_for_forgotten_lines() {
+        let (mut q, r, _c, _log) = sink();
+        q.line(NEW).unwrap();
+        assert!(!q.forget(), "said that nothing was dropped");
+        assert!(!q.holding());
+        assert!(q.stopped("stopped by a signal", Ended::Normal));
+        assert_eq!(r.calls(), 0);
+        assert!(q.forget());
     }
 
     #[test]

@@ -43,7 +43,7 @@ The details are in [Commands](COMMANDS.md#rejections).
 | Pair | 40 messages per hour from one sender to one recipient |
 | Recipient | 80 messages per hour to one recipient, from all senders together |
 | Sender | 120 messages per hour from one sender, to all recipients together |
-| `PAUSE` | while `CQ_ROOT/PAUSE` exists, every send is refused |
+| `PAUSE` | while `CQ_ROOT/PAUSE` exists, or a [remote computer](COMMANDS.md#remote-computers) holds the queue, every send is refused |
 
 The pair, recipient and sender limits count the messages already sent, then write the new one, with no lock. So they bound a sequential loop: one session that sends again and again. They do not bound parallel senders. Many `cq send` processes that start at the same moment can all pass the count.
 

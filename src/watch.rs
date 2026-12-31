@@ -59,6 +59,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
+use crate::bridge::names::check_owned;
+use crate::bridge::{Bridge, Folder};
 use crate::done;
 use crate::error::{CqError, Result, exit};
 use crate::exitlog::{self, Exit};
@@ -67,7 +69,7 @@ use crate::idle;
 use crate::lock;
 use crate::members;
 use crate::message::{EVENT_SUBJECT_MAX, event_text, header};
-use crate::names::{check_name, is_valid_id};
+use crate::names::is_valid_id;
 use crate::overdue;
 use crate::pause;
 use crate::platform;
@@ -85,7 +87,7 @@ pub const ALIVE_SECS: i64 = 90;
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
 /// Rescan interval when file-system events are not available.
 const FALLBACK_RESCAN: Duration = Duration::from_secs(5);
-/// How often the loop checks the clock and `PAUSE`.
+/// How often the loop checks the clock and for a pause.
 const TICK: Duration = Duration::from_millis(250);
 /// How long `--takeover` waits for the old watcher to release the lock.
 const TAKEOVER_WAIT: Duration = Duration::from_secs(5);
@@ -184,10 +186,22 @@ pub trait Sink {
     fn tick(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Called instead of `tick` while nobody can tell whether the name is
+    /// asleep: deliver and start nothing, but look after what already runs.
+    fn rest(&mut self) -> io::Result<()> {
+        Ok(())
+    }
     /// True while a line given to `line` waits to be delivered. A line the
     /// sink drops by design is not held.
     fn holding(&self) -> bool {
         false
+    }
+    /// Called before `stopped` when a normal stop finds the name asleep, or
+    /// cannot tell: drop what is held back, and begin nothing for it later.
+    /// The messages wait in the queue for the next watcher. True when
+    /// nothing was dropped.
+    fn forget(&mut self) -> bool {
+        true
     }
     /// The watcher is stopping without an error: deliver what is held back
     /// and, where someone can act on it, say why. True when every line given
@@ -221,11 +235,12 @@ impl<W: Write> Sink for Lines<W> {
 /// a signal also stops it.
 pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<Ended> {
     let name = opts.name.as_str();
-    check_name("--as", name)?;
+    check_owned(root, "--as", name)?;
     // Asleep at start: take no lock and record nothing. A session-mode
-    // watcher cannot be restarted from outside, so it runs on, asleep.
+    // watcher cannot be restarted from outside, so it runs on, asleep. When
+    // nobody can tell, the loop looks again.
     let stays = opts.session.is_some();
-    if !stays && let Some(rec) = sleep::read(root, name) {
+    if !stays && let Ok(Some(rec)) = sleep::look(root, name) {
         say_asleep(out, &rec);
         out.stopped("asleep", Ended::Asleep);
         let _ = writeln!(io::stderr(), "cq watch: exiting: asleep");
@@ -297,6 +312,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
     let mut announced: HashMap<String, Option<SystemTime>> = HashMap::new();
     let mut pending = true; // the start scan
     let mut was_paused = false;
+    let mut blind = false;
     let mut next_rescan = started + rescan;
     let mut next_heartbeat = started;
     let mut next_prune = started;
@@ -343,9 +359,25 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             };
             break Ok((reason, Ended::Normal));
         }
-        if !stays && let Some(rec) = sleep::read(root, name) {
-            say_asleep(out, &rec);
-            break Ok(("asleep".to_owned(), Ended::Asleep));
+        match sleep::look(root, name) {
+            Ok(Some(rec)) if !stays => {
+                say_asleep(out, &rec);
+                break Ok(("asleep".to_owned(), Ended::Asleep));
+            }
+            Ok(_) => blind = false,
+            // The look failed, which is not a flag: hold everything, as for
+            // a pause, and look again on the next tick. Said once, as the
+            // session may pay for each line.
+            Err(e) => {
+                if !blind {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "cq watch: cannot tell whether {name} is asleep ({}: {e}); delivering nothing until that works, looking again on every tick",
+                        Bridge::of(root).folder(Folder::Stops).display()
+                    );
+                }
+                blind = true;
+            }
         }
         if now >= next_heartbeat {
             heartbeat(root, name);
@@ -360,7 +392,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
             next_rescan = now + rescan;
         }
 
-        let paused = pause::is_paused(root);
+        let paused = blind || pause::is_paused(root);
         if was_paused && !paused {
             pending = true;
         }
@@ -402,7 +434,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
                 break out.failed(e).map(|r| (r, Ended::Normal));
             }
         }
-        if let Err(e) = out.tick() {
+        if let Err(e) = if blind { out.rest() } else { out.tick() } {
             break out.failed(e).map(|r| (r, Ended::Normal));
         }
         if let Some(at) = out.delivered.take() {
@@ -454,13 +486,27 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
     // `finish` removes the pid file once the exit line is written, and
     // leaves it to a watcher that took over. A line it could not write
     // leaves the pid file, so the next start logs this exit.
-    let (reason, ended) = match end {
+    let (mut reason, mut ended) = match end {
         Ok(v) => v,
         Err(e) => {
             exits.finish(e.code, None, &format!("error: {e}"));
             return Err(e);
         }
     };
+    // The loop stops before it looks for a sleep, and lines can be held from
+    // the time before it. So look again before the last ones go out. A failed
+    // look is not a flag: the stop stays a normal one.
+    let mut dropped = false;
+    if ended == Ended::Normal && !stays {
+        let look = sleep::look(root, name);
+        if !matches!(look, Ok(None)) {
+            dropped = !out.forget();
+        }
+        if let Ok(Some(rec)) = look {
+            say_asleep(out, &rec);
+            (reason, ended) = ("asleep".to_owned(), Ended::Asleep);
+        }
+    }
     let code = match ended {
         Ended::Normal => exit::OK,
         Ended::Asleep => exit::ASLEEP,
@@ -470,7 +516,8 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         .then(platform::signal_name)
         .flatten();
     // The last lines go out only now; save them once they are delivered.
-    if out.stopped(&reason, ended) {
+    // Dropped ones are not saved, so the next watcher reports them again.
+    if out.stopped(&reason, ended) && !dropped {
         if reported != saved {
             save_marker(root, &root.overdue_marker(name), &reported);
         }
@@ -500,6 +547,19 @@ struct Counted<'a, S: Sink> {
     delivered: Option<SystemTime>,
 }
 
+impl<S: Sink> Counted<'_, S> {
+    /// Run a `tick` or `rest` that may deliver held lines.
+    fn timed(&mut self, tick: impl FnOnce(&mut S) -> io::Result<()>) -> io::Result<()> {
+        let held = self.inner.holding();
+        let at = SystemTime::now();
+        tick(self.inner)?;
+        if held && !self.inner.holding() {
+            self.delivered = Some(at);
+        }
+        Ok(())
+    }
+}
+
 impl<S: Sink> Sink for Counted<'_, S> {
     fn line(&mut self, line: &str) -> io::Result<()> {
         let at = SystemTime::now();
@@ -513,16 +573,16 @@ impl<S: Sink> Sink for Counted<'_, S> {
         self.inner.accepts(kind)
     }
     fn tick(&mut self) -> io::Result<()> {
-        let held = self.inner.holding();
-        let at = SystemTime::now();
-        self.inner.tick()?;
-        if held && !self.inner.holding() {
-            self.delivered = Some(at);
-        }
-        Ok(())
+        self.timed(S::tick)
+    }
+    fn rest(&mut self) -> io::Result<()> {
+        self.timed(S::rest)
     }
     fn holding(&self) -> bool {
         self.inner.holding()
+    }
+    fn forget(&mut self) -> bool {
+        self.inner.forget()
     }
     fn stopped(&mut self, reason: &str, ended: Ended) -> bool {
         self.inner.stopped(reason, ended)
@@ -994,6 +1054,8 @@ pub(crate) fn heartbeat(root: &Root, name: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
     use crate::idle::{IdleCheck, Marked, StopInput, mark_turn_end};
 
@@ -1428,5 +1490,110 @@ mod tests {
         assert!(!pid_file.exists());
         let log = fs::read_to_string(root.watch_exits()).unwrap();
         assert!(log.contains("reason=\"--max-seconds 0 reached\""), "{log}");
+    }
+
+    /// A sink that holds every line until the watcher stops. `meanwhile` runs
+    /// once in a tick with a held line, after `--max-seconds` has passed, so
+    /// only the last look can see what it did.
+    struct Batch<'a> {
+        held: Vec<String>,
+        meanwhile: Option<Box<dyn FnOnce() + 'a>>,
+        delivered: Vec<String>,
+        ended: Option<Ended>,
+    }
+
+    impl Sink for Batch<'_> {
+        fn line(&mut self, line: &str) -> io::Result<()> {
+            self.held.push(line.to_owned());
+            Ok(())
+        }
+        fn tick(&mut self) -> io::Result<()> {
+            if self.held.len() == 2
+                && let Some(f) = self.meanwhile.take()
+            {
+                sleep(Duration::from_millis(1100));
+                f();
+            }
+            Ok(())
+        }
+        fn holding(&self) -> bool {
+            !self.held.is_empty()
+        }
+        fn forget(&mut self) -> bool {
+            std::mem::take(&mut self.held).is_empty()
+        }
+        fn stopped(&mut self, _reason: &str, ended: Ended) -> bool {
+            self.delivered.append(&mut self.held);
+            self.ended = Some(ended);
+            true
+        }
+        fn failed(&mut self, e: io::Error) -> Result<String> {
+            Err(CqError::io("batch sink", e))
+        }
+    }
+
+    /// Run the coordinator `lead` for a second with two lines held, and do
+    /// `meanwhile` just before it stops. Returns the kinds of the delivered
+    /// lines and how the run ended.
+    fn stop_with_a_batch(root: &Root, meanwhile: impl FnOnce()) -> (Vec<String>, Ended) {
+        let mut sink = Batch {
+            held: Vec::new(),
+            meanwhile: Some(Box::new(meanwhile)),
+            delivered: Vec::new(),
+            ended: None,
+        };
+        let mut opts = WatchOptions::new("lead");
+        opts.max_seconds = Some(1);
+        opts.fs_events = false;
+        let ended = watch(root, &opts, &mut sink).unwrap();
+        assert!(sink.meanwhile.is_none(), "two lines were never held");
+        assert_eq!(sink.ended, Some(ended));
+        let kinds = sink.delivered.iter().map(|l| event_kind(l).to_owned());
+        (kinds.collect(), ended)
+    }
+
+    /// A stop looks for a sleep once more. When it finds one, or cannot tell,
+    /// the held lines are not delivered and not saved as reported, and the
+    /// next watcher announces them again.
+    #[test]
+    fn a_stop_drops_a_held_batch_when_asleep_or_when_nobody_can_tell() {
+        let _serial = exitlog::TEST_GUARD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (_dir, root, id) = waiting_task();
+        // Awake, so there is no `CQ-WAKE` line: one task overdue, one new.
+        fs::remove_file(root.sleep_file("worker-a")).unwrap();
+        fs::write(root.path().join("coordinators"), "lead\n").unwrap();
+        root.ensure_session_dirs("lead").unwrap();
+        fs::write(
+            message_file(&root.inbox("lead"), "20261028T091000Z-worker-a-ab12"),
+            r#"{"id":"20261028T091000Z-worker-a-ab12","from":"worker-a","to":"lead","type":"info","subject":"s","body":"b"}"#,
+        )
+        .unwrap();
+        let marker = root.overdue_marker("lead");
+
+        let mut stops = PathBuf::new();
+        let (kinds, ended) = stop_with_a_batch(&root, || {
+            stops = crate::bridge::fixtures::no_look_for_stops(&root);
+        });
+        assert_eq!((kinds.len(), ended), (0, Ended::Normal), "{kinds:?}");
+        assert!(!marker.exists(), "saved a dropped line as reported");
+        fs::remove_file(&stops).unwrap();
+
+        let (kinds, ended) = stop_with_a_batch(&root, || {
+            fs::write(root.sleep_file("lead"), "").unwrap();
+        });
+        assert_eq!((kinds, ended), (vec!["CQ-SLEEP".to_owned()], Ended::Asleep));
+        assert!(!marker.exists(), "saved a dropped line as reported");
+        fs::remove_file(root.sleep_file("lead")).unwrap();
+
+        // Nothing was lost, and with a look that works all goes out.
+        let (kinds, ended) = stop_with_a_batch(&root, || ());
+        assert_eq!(kinds, ["CQ-NEW", overdue::EVENT]);
+        assert_eq!(ended, Ended::Normal);
+        assert!(fs::read_to_string(&marker).unwrap().contains(&id));
+        let log = fs::read_to_string(root.watch_exits()).unwrap();
+        assert_eq!(log.matches("reason=\"--max-seconds 1 reached\"").count(), 2);
+        assert_eq!(log.matches("reason=\"asleep\"").count(), 1, "{log}");
     }
 }

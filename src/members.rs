@@ -18,6 +18,7 @@
 use std::fs;
 use std::path::Path;
 
+use crate::bridge::names::check_local;
 use crate::error::{CqError, Result};
 use crate::fsutil;
 use crate::names::is_valid_name;
@@ -141,8 +142,9 @@ pub fn sanitise_key(raw: &str) -> Option<String> {
 }
 
 /// Record that `key` owns `name` with a watcher in `mode`, and remove any
-/// other key's record of `name`.
+/// other key's record of `name`. The name of a remote session is refused.
 pub fn record(root: &Root, key: &str, name: &str, mode: Mode) -> Result<()> {
+    check_local(root, "session name", name)?;
     let dir = root.members();
     fs::create_dir_all(&dir).map_err(|e| CqError::io(format!("create {}", dir.display()), e))?;
     let path = dir.join(key);

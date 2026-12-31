@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::aliases::Command;
 use super::receipt::{Code, Outcome, check_code};
@@ -25,6 +26,27 @@ pub struct Remote {
     /// The message ID and its time there, for display.
     pub original_id: String,
     pub created: Time,
+}
+
+/// Whether a message in the queue came from a remote session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// It has no field `remote`, or is not JSON.
+    Local,
+    Remote(Remote),
+    /// It has the field, but nobody can read it.
+    Unreadable,
+}
+
+impl Origin {
+    /// From the contents of a message file.
+    pub fn of(bytes: &[u8]) -> Self {
+        let value = serde_json::from_slice::<Value>(bytes).ok();
+        match value.as_ref().and_then(|v| v.get("remote")) {
+            None => Origin::Local,
+            Some(remote) => Remote::deserialize(remote).map_or(Origin::Unreadable, Origin::Remote),
+        }
+    }
 }
 
 /// A message from a remote session, in `staging/`, in `held/` and in the

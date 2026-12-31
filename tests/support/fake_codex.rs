@@ -67,12 +67,19 @@ fn main() {
         )
         .unwrap(),
         "empty" => fs::write(answer, "").unwrap(),
-        "pause" => {
-            fs::write(
-                std::path::Path::new(&env::var("CQ_ROOT").unwrap()).join("PAUSE"),
-                "test",
-            )
-            .unwrap();
+        mode @ ("pause" | "hold") => {
+            let root = std::path::PathBuf::from(env::var("CQ_ROOT").unwrap());
+            if mode == "pause" {
+                fs::write(root.join("PAUSE"), "test").unwrap();
+            } else {
+                let holds = root.join("bridge/holds");
+                fs::create_dir_all(&holds).unwrap();
+                fs::write(
+                    holds.join("9f3a61c27d0e4b58a1c6f2093be47d15.json"),
+                    r#"{"computer":"mac","by":"mac-admin","time":"2026-12-31T10:15:00Z","transfer_id":"5b0c1a52e4c94f0d8a6be3b1f9d2c847"}"#,
+                )
+                .unwrap();
+            }
             fs::write(
                 answer,
                 r#"{"status":"ok","reply":"completed before pause"}"#,

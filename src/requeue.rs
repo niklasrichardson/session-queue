@@ -5,16 +5,17 @@
 use std::fs;
 use std::io;
 
+use crate::bridge::names::check_owned;
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
-use crate::names::{check_id, check_name};
+use crate::names::check_id;
 use crate::root::{Root, message_file, reason_file};
 
 /// Move `rejected/<name>/<id>.json` to `inbox/<name>/` and remove its
 /// reason file. Returns a warning when the reason file could not be
 /// removed; the message has moved all the same.
 pub fn requeue(root: &Root, name: &str, id: &str) -> Result<Option<String>> {
-    check_name("--as", name)?;
+    check_owned(root, "--as", name)?;
     check_id("ID", id)?;
     root.ensure_session_dirs(name)?;
 

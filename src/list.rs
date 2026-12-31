@@ -1,5 +1,6 @@
-//! `cq list`: unclaimed, stale claimed and dead-lettered messages, after an
-//! `ASLEEP` line when the name is asleep. `cq list --rejected`: rejected
+//! `cq list`: unclaimed, stale claimed and dead-lettered messages, after a
+//! `HOLD` line for each remote computer that paused the queue and an
+//! `ASLEEP` line for each flag that keeps the name asleep. `cq list --rejected`: rejected
 //! messages, both ways.
 
 use std::fs;
@@ -8,11 +9,13 @@ use std::time::{Duration, SystemTime};
 use jiff::Timestamp;
 use serde_json::Value;
 
+use crate::bridge::names::check_local;
 use crate::error::Result;
 use crate::fsutil;
 use crate::message::{EVENT_SUBJECT_MAX, event_text, header};
-use crate::names::{check_name, id_parts, is_valid_id, is_valid_name};
+use crate::names::{id_parts, is_valid_id, is_valid_name};
 use crate::overdue::{CLAIM_LOCK_WAIT, Settled, settled_age};
+use crate::pause;
 use crate::root::{Root, message_file, reason_file};
 use crate::sleep;
 use crate::timefmt::{self, local_hhmm, parse_rfc3339_z, rfc3339};
@@ -20,8 +23,9 @@ use crate::timefmt::{self, local_hhmm, parse_rfc3339_z, rfc3339};
 /// Reason text in a `DLQ` line, in characters.
 const REASON_MAX: usize = 200;
 
-/// `ASLEEP by=... reason="..."` when the name is asleep, then one line per
-/// message, oldest first (by creation time), then a total. Never prints
+/// `HOLD by=... since=...` for each hold of a remote computer, `ASLEEP
+/// by=... reason="..."` for each sleep and stop flag of the name, then one
+/// line per message, oldest first (by creation time), then a total. Never prints
 /// bodies. A claimed message is checked for STALE under the claim lock, as
 /// in `overdue`; if the lock stays held or cannot be taken, the claimed
 /// messages are skipped and one line on stderr says so.
@@ -50,7 +54,7 @@ fn list_waiting(
     stale_minutes: u64,
     wait: Duration,
 ) -> Result<(Vec<String>, Option<Skipped>)> {
-    check_name("--as", name)?;
+    check_local(root, "--as", name)?;
     let now = SystemTime::now();
     let stale_after = Duration::from_secs(stale_minutes.saturating_mul(60));
     let mut rows: Vec<(Timestamp, String)> = Vec::new();
@@ -148,9 +152,12 @@ fn list_waiting(
     }
 
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let mut out: Vec<String> = sleep::read(root, name)
-        .map(|rec| format!("ASLEEP {}", rec.describe()))
-        .into_iter()
+    let holds = pause::holds(root);
+    let flags = sleep::flags(root, name);
+    let mut out: Vec<String> = holds
+        .iter()
+        .map(|held| format!("HOLD {}", held.describe()))
+        .chain(flags.iter().map(|rec| format!("ASLEEP {}", rec.describe())))
         .chain(rows.into_iter().map(|(_, line)| line))
         .collect();
     out.push(format!(
@@ -185,7 +192,7 @@ pub(crate) fn created_of(id: &str) -> Timestamp {
 /// file name), oldest first (by creation time), then a total. Never prints
 /// bodies.
 pub fn rejected(root: &Root, name: &str) -> Result<Vec<String>> {
-    check_name("--as", name)?;
+    check_local(root, "--as", name)?;
     let mut rows: Vec<(Timestamp, String)> = Vec::new();
     let (mut rejected_in, mut rejected_out) = (0, 0);
 

@@ -1,0 +1,524 @@
+use super::*;
+use crate::ask::Pretend;
+use crate::bridge::fixtures::*;
+use crate::bridge::flags::Hold;
+use crate::bridge::incoming::Target;
+use crate::bridge::receipt::Code;
+use crate::faults::Disk;
+
+/// The registration of an earlier stay of `mac`.
+const OLD: &str = "000102030405060708090a0b0c0d0e0f";
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    root: Root,
+    bridge: Bridge,
+}
+
+/// A queue with the alias list of the fixtures.
+fn fx() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path().to_owned());
+    root.init().unwrap();
+    let bridge = Bridge::of(&root);
+    bridge.make_durable(&Folder::ALL).unwrap();
+    bridge.write(&bridge.remotes(), &alias_list()).unwrap();
+    Fx {
+        _dir: dir,
+        root,
+        bridge,
+    }
+}
+
+impl Fx {
+    /// A hold of `computer` under `registration`. Returns its file.
+    fn hold(&self, registration: &str, computer: &str, time: &str) -> PathBuf {
+        let path = self.bridge.hold(&value(registration));
+        let hold = Hold {
+            computer: value(computer),
+            by: format!("{computer}-admin"),
+            time: value(time),
+            transfer_id: value(CONTROL_IN),
+        };
+        self.bridge.write(&path, &hold).unwrap();
+        path
+    }
+
+    fn outbox(&self, entry: &Entry) {
+        let path = self
+            .bridge
+            .transfer(Folder::Outbox, &entry.computer, &entry.transfer_id);
+        self.bridge.write(&path, entry).unwrap();
+    }
+
+    fn receipt(&self, record: &Finished) {
+        let path = self.bridge.receipt(&record.transfer.transfer_id);
+        self.bridge.write(&path, record).unwrap();
+    }
+
+    fn held(&self) {
+        let received = result_in();
+        let id = &received.remote.transfer_id;
+        let path = self.bridge.transfer(Folder::Held, &value("mac"), id);
+        self.bridge.write(&path, &received).unwrap();
+        self.receipt(&finished(
+            result_in_prepared(Target::Held),
+            Outcome::Held,
+            Some(Code::SecondResult),
+        ));
+    }
+
+    fn lift(&self, terminal: &mut Pretend) -> Result<String> {
+        lift(&self.root, terminal, "mac")
+    }
+}
+
+const NOON: &str = "2026-12-31T12:00:00Z";
+
+#[test]
+fn list_has_one_line_per_computer() {
+    let fx = fx();
+    fx.hold(MAC, "mac", NOON);
+    // Queued until 2027 or 2099: the test does not depend on the day.
+    let mut entry = task_out();
+    entry.expires_at = value("2099-01-01T00:00:00Z");
+    fx.outbox(&entry);
+    fx.outbox(&in_state(result_out(), State::Unclear));
+    fx.receipt(&finished(
+        task_in_prepared(),
+        Outcome::Unclear,
+        Some(Code::Crash),
+    ));
+    fx.held();
+    assert_eq!(
+        list(&fx.root, false),
+        "COMPUTER name=lab state=removed waiting=0 unclear=0 held=0 hold=- bridge=stopped\n\
+         COMPUTER name=mac state=active waiting=1 unclear=2 held=1 hold=2026-12-31T12:00:00Z bridge=stopped\n"
+    );
+    assert!(!fx.bridge.bridge_lock().exists());
+    let json: Value = serde_json::from_str(&list(&fx.root, true)).unwrap();
+    assert_eq!(json["bridge"], "stopped");
+    assert_eq!(json["problem"], Value::Null);
+    assert_eq!(json["computers"][1]["unclear"], 2);
+    assert_eq!(json["computers"][1]["holds"][0]["by"], "mac-admin");
+}
+
+#[test]
+fn list_tells_whether_a_bridge_runs() {
+    let fx = fx();
+    let running = locks::bridge(&fx.bridge).unwrap().unwrap();
+    assert!(list(&fx.root, false).contains("bridge=running"));
+    drop(running);
+    assert!(list(&fx.root, false).contains("bridge=stopped"));
+}
+
+/// Files in `bridge/` that cannot be used are counted and named, never left
+/// out without a word.
+#[test]
+fn a_file_that_cannot_be_read_is_shown() {
+    let fx = fx();
+    let entry = task_out();
+    let path = fx
+        .bridge
+        .transfer(Folder::Outbox, &entry.computer, &entry.transfer_id);
+    fx.outbox(&entry);
+    fs::write(&path, "{").unwrap();
+    fs::write(fx.bridge.folder(Folder::Holds).join("x.json"), "{").unwrap();
+    let out = list(&fx.root, false);
+    assert!(
+        out.contains("name=mac") && out.contains("unreadable=1"),
+        "{out}"
+    );
+    assert!(out.contains("\nHOLD by=? since=- file="), "{out}");
+    let out = show(&fx.root, "mac", false).unwrap();
+    assert!(out.contains("UNREADABLE file="), "{out}");
+    let e = show_transfer(&fx.root, "mac", TASK_OUT, false).unwrap_err();
+    assert_eq!(e.code, exit::ERROR);
+}
+
+/// Without a bridge, an entry whose time is over stays in the file as it was.
+#[test]
+fn an_entry_whose_time_is_over_shows_as_finished() {
+    let now: Time = value("2027-06-01T00:00:00Z");
+    let entry = |state| in_state(task_out(), state);
+    assert_eq!(shown_state(&entry(State::Waiting), now), State::Expired);
+    assert_eq!(shown_state(&entry(State::Tried), now), State::Unclear);
+    assert_eq!(shown_state(&entry(State::Stored), now), State::Stored);
+    let at_the_end = entry(State::Tried).expires_at;
+    assert_eq!(shown_state(&entry(State::Tried), at_the_end), State::Tried);
+}
+
+#[test]
+fn show_has_everything_but_the_texts() {
+    let fx = fx();
+    fx.hold(MAC, "mac", NOON);
+    fx.hold("aa000000000000000000000000000001", "lab", NOON);
+    let stop = Stop {
+        by: "mac-admin".to_owned(),
+        time: value(NOON),
+        transfer_id: value(CONTROL_IN),
+        reason: "asked by mac".to_owned(),
+    };
+    let path = fx.bridge.stop(&mac(), "queue-admin").unwrap();
+    fx.bridge.write(&path, &stop).unwrap();
+    fx.outbox(&task_out());
+    fx.outbox(&control_out());
+    fx.receipt(&finished(
+        control_in_prepared(),
+        Outcome::Unclear,
+        Some(Code::Crash),
+    ));
+    fx.held();
+    let out = show(&fx.root, "mac", false).unwrap();
+    for line in [
+        "ALIAS name=mac-admin state=active remote_name=admin\n",
+        "ALIAS name=mac-writer state=prepared remote_name=writer\n",
+        "HOLD by=mac since=2026-12-31T12:00:00Z\n",
+        "STOP name=queue-admin by=mac-admin since=2026-12-31T12:00:00Z\n",
+        "to=mac-admin type=task state=",
+        "OUTGOING id=- to=mac-builder type=stop state=",
+        "UNCLEAR id=- from=admin to=queue-admin type=stop outcome=unclear code=crash",
+        "type=result code=second-result",
+        r#"subject="Review the diff""#,
+    ] {
+        assert!(out.contains(line), "{line} in {out}");
+    }
+    let json = show(&fx.root, "mac", true).unwrap();
+    let value: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["aliases"]["mac-admin"]["state"], "active");
+    assert_eq!(value["outgoing"].as_array().unwrap().len(), 2);
+    assert_eq!(value["held_results"][0]["code"], "second-result");
+    for text in [out, json] {
+        assert!(!text.contains("by=lab"), "{text}");
+        assert!(!text.contains("Please review"), "{text}");
+        assert!(!text.contains("Two findings."), "{text}");
+    }
+}
+
+#[test]
+fn show_of_one_transfer_has_its_text() {
+    let fx = fx();
+    fx.outbox(&task_out());
+    fx.held();
+    let sent = in_state(result_out(), State::Stored);
+    let path = fx
+        .bridge
+        .transfer(Folder::Sent, &sent.computer, &sent.transfer_id);
+    fx.bridge.write(&path, &sent).unwrap();
+    for (id, text) in [
+        (TASK_OUT, "Please review branch feat/x."),
+        (RESULT_OUT, "All tests pass."),
+        (RESULT_IN, "Two findings."),
+    ] {
+        for as_json in [false, true] {
+            let out = show_transfer(&fx.root, "mac", id, as_json).unwrap();
+            assert!(out.contains(text), "{out}");
+        }
+    }
+    fx.receipt(&finished(
+        task_in_prepared(),
+        Outcome::Unclear,
+        Some(Code::Crash),
+    ));
+    let out = show_transfer(&fx.root, "mac", TASK_IN, false).unwrap();
+    assert!(
+        out.starts_with(&format!("RECORD id={TASK_IN_ID} from=mac-admin")),
+        "{out}"
+    );
+
+    // It belongs to another computer, or nobody has it.
+    for (computer, id) in [
+        ("lab", TASK_OUT),
+        ("lab", TASK_IN),
+        ("mac", CONTROL_OUT),
+        ("mac", "x"),
+        ("pc", TASK_OUT),
+        ("../mac", TASK_OUT),
+    ] {
+        let e = show_transfer(&fx.root, computer, id, false).unwrap_err();
+        assert_eq!(e.code, exit::NOT_FOUND, "{computer} {id}: {e}");
+    }
+    assert_eq!(
+        show(&fx.root, "pc", false).unwrap_err().code,
+        exit::NOT_FOUND
+    );
+}
+
+#[test]
+fn a_text_from_another_computer_cannot_control_the_terminal() {
+    assert_eq!(
+        text("a\r\n\tb\u{1b}[2J\u{7}\u{2028}c\rd"),
+        "a\n\tb\u{fffd}[2J\u{fffd}\u{fffd}c\u{fffd}d"
+    );
+}
+
+#[test]
+fn lift_removes_every_hold_of_the_computer() {
+    let fx = fx();
+    let mine = [fx.hold(MAC, "mac", NOON), fx.hold(OLD, "mac", NOON)];
+    let broken = fx.bridge.folder(Folder::Holds).join("x.json");
+    fs::write(&broken, "").unwrap();
+    let lab = fx.hold("aa000000000000000000000000000001", "lab", NOON);
+    let stop = fx.bridge.stop(&mac(), "queue-admin").unwrap();
+    fs::create_dir_all(stop.parent().unwrap()).unwrap();
+    fs::write(&stop, "{}").unwrap();
+
+    let mut t = Pretend::typing("mac");
+    let disk = Disk::watch();
+    let out = fx.lift(&mut t).unwrap();
+    disk.power_cut();
+    assert_eq!(
+        out,
+        "mac does not pause the queue any more\nThe queue is still paused by lab.\n"
+    );
+    for path in mine.iter().chain([&broken]) {
+        assert!(t.shown.contains(&path.display().to_string()), "{}", t.shown);
+        assert!(!path.exists());
+    }
+    assert!(!t.shown.contains("by=lab"), "{}", t.shown);
+    assert!(lab.exists() && stop.exists());
+
+    // Again: nothing to ask.
+    let mut t = Pretend::typing("mac");
+    assert_eq!(
+        fx.lift(&mut t).unwrap(),
+        "mac does not pause the queue\nThe queue is still paused by lab.\n"
+    );
+    assert_eq!(t.shown, "");
+}
+
+#[test]
+fn lift_changes_nothing_without_the_owner() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let mut away = Pretend::typing("mac");
+    away.there = false;
+    for mut t in [away, Pretend::typing(""), Pretend::typing("lab")] {
+        assert_eq!(fx.lift(&mut t).unwrap_err().code, exit::REFUSED);
+        assert!(hold.exists());
+    }
+    let mut t = Pretend::typing("pc");
+    let e = lift(&fx.root, &mut t, "pc").unwrap_err();
+    assert_eq!(e.code, exit::NOT_FOUND);
+    assert_eq!(t.shown, "");
+}
+
+/// A hold that is new, gone or replaced, also with the same content but for
+/// its time.
+#[test]
+fn lift_changes_nothing_when_a_hold_changed_meanwhile() {
+    type Change = fn(&Fx);
+    let changes: [Change; 4] = [
+        |fx| drop(fx.hold(OLD, "mac", NOON)),
+        |fx| fs::remove_file(fx.bridge.hold(&mac())).unwrap(),
+        |fx| drop(fx.hold(MAC, "mac", "2026-12-31T12:00:01Z")),
+        |fx| fs::write(fx.bridge.folder(Folder::Holds).join("x.json"), "").unwrap(),
+    ];
+    for change in changes {
+        let fx = std::rc::Rc::new(fx());
+        fx.hold(MAC, "mac", NOON);
+        let mut t = Pretend::typing("mac");
+        let inner = fx.clone();
+        t.meanwhile = Box::new(move || change(&inner));
+        let e = fx.lift(&mut t).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.contains("changed while you were reading"), "{e}");
+        let left = fsutil::json_stems(&fx.bridge.folder(Folder::Holds), |_| true);
+        let after = {
+            let other = self::fx();
+            other.hold(MAC, "mac", NOON);
+            change(&other);
+            fsutil::json_stems(&other.bridge.folder(Folder::Holds), |_| true)
+        };
+        assert_eq!(left, after);
+    }
+    // The hold of another computer is none of its business.
+    let fx = std::rc::Rc::new(fx());
+    fx.hold(MAC, "mac", NOON);
+    let mut t = Pretend::typing("mac");
+    let inner = fx.clone();
+    t.meanwhile = Box::new(move || {
+        inner.hold("aa000000000000000000000000000001", "lab", NOON);
+    });
+    fx.lift(&mut t).unwrap();
+}
+
+/// The folder whose flush makes the removal of a hold fail.
+fn flushed_by_a_removal(fx: &Fx) -> PathBuf {
+    fx.bridge.folder(if cfg!(windows) {
+        Folder::Tmp
+    } else {
+        Folder::Holds
+    })
+}
+
+/// After a flush that failed, the owner is asked to run it again. That run
+/// finds no hold, and still flushes the folder.
+#[test]
+fn lift_says_when_the_removal_may_not_last() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let disk = Disk::watch();
+    let folder = flushed_by_a_removal(&fx);
+    let mut t = Pretend::typing("mac");
+    let inner = std::rc::Rc::new(disk);
+    let hook = inner.clone();
+    t.meanwhile = Box::new(move || hook.fail_flush(&folder));
+    let e = fx.lift(&mut t).unwrap_err();
+    assert_eq!(e.code, exit::ERROR);
+    assert!(e.message.contains("run it again"), "{e}");
+    fx.lift(&mut Pretend::typing("mac")).unwrap();
+    inner.power_cut();
+    // Windows has no call that makes up for the failed flush. There the hold
+    // can come back, which is the safe side.
+    assert_eq!(hold.exists(), cfg!(windows));
+}
+
+#[test]
+fn lift_without_a_usable_alias_list() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    for text in [r#"{"format":2,"written_by":"x","reserved":[]}"#, "{"] {
+        fs::write(fx.bridge.remotes(), text).unwrap();
+        let mut t = Pretend::typing("mac");
+        assert_eq!(fx.lift(&mut t).unwrap_err().code, exit::REFUSED);
+        assert_eq!(t.shown, "");
+        assert!(hold.exists());
+    }
+    // Lost: the hold itself names the computer.
+    fs::remove_file(fx.bridge.remotes()).unwrap();
+    fx.lift(&mut Pretend::typing("mac")).unwrap();
+    assert!(!hold.exists());
+    // Nothing names it.
+    fs::write(&hold, "").unwrap();
+    fx.lift(&mut Pretend::typing("mac")).unwrap();
+    assert!(!hold.exists());
+    // Again, as after exit 70.
+    let mut t = Pretend::typing("mac");
+    assert_eq!(fx.lift(&mut t).unwrap(), "mac does not pause the queue\n");
+    assert_eq!(t.shown, "");
+    let e = lift(&fx.root, &mut t, "../mac").unwrap_err();
+    assert_eq!(e.code, exit::NOT_FOUND);
+}
+
+#[test]
+fn lift_on_a_queue_without_the_bridge_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Root::at(dir.path().to_owned());
+    root.init().unwrap();
+    let mut t = Pretend::typing("mac");
+    let out = lift(&root, &mut t, "mac").unwrap();
+    assert_eq!(out, "mac does not pause the queue\n");
+    assert_eq!(t.shown, "");
+    assert!(!Bridge::of(&root).dir().exists());
+}
+
+/// While the owner types, another program takes the lock of the computer and
+/// sets a hold under it. `lift` must wait for the lock, and look only then.
+#[test]
+fn lift_looks_again_under_the_computer_lock() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let newer = fx.bridge.hold(&value(OLD));
+    let mut t = Pretend::typing("mac");
+    let (root, path) = (fx.root.clone(), newer.clone());
+    let writer = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let started = writer.clone();
+    t.meanwhile = Box::new(move || {
+        let (root, path) = (root.clone(), path.clone());
+        let (locked, wait) = std::sync::mpsc::channel();
+        *started.borrow_mut() = Some(std::thread::spawn(move || {
+            let lock = locks::computer(&Bridge::of(&root), &value("mac")).unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            fs::write(&path, "").unwrap();
+            drop(lock);
+        }));
+        wait.recv().unwrap();
+    });
+    let e = fx.lift(&mut t).unwrap_err();
+    writer.borrow_mut().take().unwrap().join().unwrap();
+    assert_eq!(e.code, exit::REFUSED);
+    assert!(e.message.contains("Nothing was changed"), "{e}");
+    assert!(hold.exists() && newer.exists());
+}
+
+/// The bridge of another computer can replace a hold that could not be read
+/// under a lock that `lift` does not hold.
+#[test]
+fn lift_removes_no_hold_that_changed_in_the_last_moment() {
+    let fx = fx();
+    let mine = fx.hold(MAC, "mac", NOON);
+    let broken = fx.bridge.hold(&value("aa000000000000000000000000000001"));
+    fs::write(&broken, "").unwrap();
+    let seen = to_lift(&fx.bridge, &value("mac")).unwrap();
+    assert_eq!(seen.len(), 2);
+    fx.hold("aa000000000000000000000000000001", "lab", NOON);
+    let e = remove(&seen, &fx.bridge.folder(Folder::Tmp)).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
+    assert!(e.message.contains(&broken.display().to_string()), "{e}");
+    assert!(broken.exists() && !mine.exists());
+}
+
+/// One hold changed, and the removal of the other may not last: the owner
+/// learns of both, whichever came first, and is asked to run it again.
+#[test]
+fn lift_reports_a_changed_hold_and_a_removal_that_may_not_last() {
+    const OTHER: &str = "aa000000000000000000000000000001";
+    for (changes, stays) in [(MAC, OTHER), (OTHER, MAC)] {
+        let fx = fx();
+        let changed = fx.hold(changes, "mac", NOON);
+        let removed = fx.hold(stays, "mac", NOON);
+        let seen = to_lift(&fx.bridge, &value("mac")).unwrap();
+        assert_eq!(seen.len(), 2);
+        fs::write(&changed, "").unwrap();
+        let disk = Disk::watch();
+        disk.fail_flush(&flushed_by_a_removal(&fx));
+        let e = remove(&seen, &fx.bridge.folder(Folder::Tmp)).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+        let lines: Vec<&str> = e.message.lines().collect();
+        assert_eq!(lines.len(), 2, "{e}");
+        let says = |hold: &Path, text: &str| {
+            let hold = hold.display().to_string();
+            lines.iter().any(|l| l.contains(&hold) && l.contains(text))
+        };
+        assert!(says(&changed, "changed meanwhile"), "{e}");
+        assert!(says(&removed, "come back after a power cut"), "{e}");
+        assert!(changed.exists());
+    }
+}
+
+/// `lift` removes holds only, and nothing before the owner has typed the
+/// name of a known computer.
+#[test]
+fn lift_leaves_other_files_in_the_folder_of_the_holds() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let other = fx.bridge.folder(Folder::Holds).join("none");
+    fs::write(&other, "x").unwrap();
+    let e = lift(&fx.root, &mut Pretend::typing("mac"), "../mac").unwrap_err();
+    assert_eq!(e.code, exit::NOT_FOUND);
+    assert_eq!(fs::read(&other).unwrap(), b"x");
+    let e = fx.lift(&mut Pretend::typing("lab")).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
+    assert_eq!(fs::read(&other).unwrap(), b"x");
+    assert!(hold.exists());
+    fx.lift(&mut Pretend::typing("mac")).unwrap();
+    assert!(!hold.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"x");
+}
+
+/// A name in a damaged list can hold a line end and more.
+#[test]
+fn only_valid_names_are_on_the_reserved_line() {
+    let fx = fx();
+    let text =
+        r#"{"format":2,"written_by":"x","reserved":["mac-admin","a\nCOMPUTER name=x","A b"]}"#;
+    fs::write(fx.bridge.remotes(), text).unwrap();
+    let out = list(&fx.root, false);
+    assert!(
+        out.lines().any(|l| l == "RESERVED mac-admin cq-bridge"),
+        "{out}"
+    );
+    assert!(!out.contains("name=x"), "{out}");
+}
