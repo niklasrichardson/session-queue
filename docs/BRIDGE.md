@@ -290,7 +290,7 @@ More rules:
 
 1. Read both files and the alias list. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is.
 2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
-3. Bring the alias list up to date ([3.3](#33-alias-list-remotesjson)).
+3. Bring the alias list up to date. If it is damaged or lost, repair it as in [3.3](#33-alias-list-remotesjson), never from the rules alone.
 
 Only then does the command make its own change. So no command can bring back an access that somebody took out by hand before it.
 
@@ -474,6 +474,8 @@ The running bridge updates it after each change. The commands that change rules,
 - Both programs read and replace the file under `remotes.lock`. `cq-bridge` never turns `removed` back into `active` for the same registration; if it finds one, it starts again at step 1 of 2.5.
 - `cq-bridge` is always in `reserved`. The bridge uses it as the sender of its own notices ([15.3](#153-notices-to-a-session)).
 - Names, `cq-bridge` included, are reserved from the moment when this file exists. A `bridge/` folder without it counts as no bridge for names. Its holds and stop flags still count ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)).
+- **History of reserved names.** The list alone cannot be made again from the rules: they no longer have the removed names. So `cq-bridge` keeps every name that was ever in `reserved` in a second durable place outside `remotes.json`. It writes a name there before it publishes a list with that name, and the name stays there after `cq remote clean`.
+- **Repair.** `cq-bridge` repairs a damaged or lost list only from that history and the accepted copy, never from `bridge.toml` alone. If the history is damaged too, it refuses (exit 5), frees no name, changes neither file, and says so. A missing list is a first use only when the history does not exist either. Slice 7 settles the file and its format ([18](#18-build-slices)).
 - **Fixed part.** `format`, `written_by` and `reserved` must keep their place and meaning in every later format. So any version of `cq` can say which names are reserved, even when it cannot use the rest.
 
 ### 3.4 Format version
@@ -487,7 +489,7 @@ The running bridge updates it after each change. The commands that change rules,
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
 - When the file exists but cannot be read, `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
 - `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, all reserved names are known, so only those are refused.
-- In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` writes it again ([2.5](#25-the-accepted-copy-and-what-is-in-force), step 3). For another format, the owner updates the older program. The error that a hold causes names this step.
+- In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` repairs it, or says why it cannot ([3.3](#33-alias-list-remotesjson)). For another format, the owner updates the older program. The error that a hold causes names this step.
 
 ### 3.5 Writing safely
 
@@ -1282,7 +1284,9 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 "Terminal needed": the plan leaves these three to the owner (R7, R10, D2b). Without a terminal they exit 5 at once, change nothing and do not wait for input. In a terminal they show the effect and ask the owner to type the computer's name. After the answer they take the locks and look again. If anything that they showed has changed, or anything new is there, they exit 5 and change nothing. So nobody removes something that the owner did not see. As in [2.6](#26-accepting), this is a guard and not a boundary.
 
-**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is. Such a file can be of another computer, whose bridge writes under another lock. So `cq` compares each file again directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. When the computer has no hold, it says so and exits 0. Without an alias list that holds for every valid computer name, so that the same command can run again after exit 70. With a damaged list, or another format, it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
+**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is. Such a file can be of another computer, whose bridge writes under another lock. So `cq` compares each file again directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. Else it exits 70, also when another file changed, and names both. When the computer has no hold, it says so and exits 0. Without an alias list that holds for every valid computer name, so that the same command can run again after exit 70. With a damaged list, or another format, it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
+
+**Limit of `lift`.** One gap stays: another computer's bridge can replace an unreadable hold between that last look and the deletion. Then the new hold is lost. No program writes holds yet. Before the first one does (slice 13), one lock must cover both replacing and removing a hold file, and both sides must take it.
 
 **`settle`** changes records only. It never sends or publishes.
 
@@ -1312,7 +1316,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 - First it sets the computer and its aliases to `removed`, durably, also when they are marked already. If that write is not durable, it deletes nothing and exits 70. From here no new entry can be made, and a bridge that starts later does not bring the computer back without `accept` ([3.3](#33-alias-list-remotesjson)).
 - Then it removes that computer's files from `outbox/`, `staging/`, `held/`, `holds/`, `stops/` and `limits/`, and its finished entries from `sent/`. A crash leaves the rest for the next run.
 - It never touches `inbox/`, `done/`, `rejected/` or `dlq/`, and never `prepared/`, `receipts/` or `replay.json`. The next recovery closes a prepared record as `stored` if it finds the message, else as `unclear`. So a message cannot be published twice if the computer is added again.
-- The aliases stay reserved for good. This version has no command that frees one, because old messages, locks and logs can still name it.
+- The aliases stay reserved for good, in the list and in the history ([3.3](#33-alias-list-remotesjson)). This version has no command that frees one, because old messages, locks and logs can still name it.
 
 ### 10.7 Holds next to PAUSE, stop flags next to sleep
 
@@ -1819,13 +1823,13 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
 | 6 | Keys: `init`, `fingerprint`, `key new`, `use`, `protect` | Fingerprints can be compared | 5 |
-| 7 | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; registrations; writing the alias list | No hand edits needed; `cq` refuses and allows by the real rules | 3, 5 |
+| 7 | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; registrations; writing the alias list; the history of reserved names and the repair of the list (3.3). To settle first: the file and format of the history, and how a repair keeps a registration out that only `cq remote clean` has marked as removed | No hand edits needed; `cq` refuses and allows by the real rules | 3, 5 |
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
 | 9 | Network part (5.8): listen, dial, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`; `run`, `status`, log, `state.json` | Two computers connect and show it. No message is passed | 6, 7, 8 |
 | 10 | Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7, 9 |
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
-| 13 | Control commands | Pause and stop from the other computer | 11 |
+| 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
 | 14 | `doctor` | Setup problems come with a fix | 4, 9 |
 | 15 | Setup page with firewall rules, travelling computers and start at login, `docs/TESTING.md`, a job that checks for security advisories, release packaging | Others can install it | 12, 13, 14 |
 | 16 | Live test on two computers, Windows with macOS | Allows use with real queues and the first release | 15 |
