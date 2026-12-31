@@ -517,6 +517,17 @@ fn stems(dir: &Path, keep: impl Fn(&str) -> bool, strict: bool) -> io::Result<Ve
     Ok(out)
 }
 
+/// The names of the folders in `dir`.
+pub fn folders(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
+}
+
 /// The entries of a directory listing for which `wanted` is true. An entry
 /// whose type reads as not found has gone since the listing and is left
 /// out. Any other error fails the listing when `strict`, and otherwise

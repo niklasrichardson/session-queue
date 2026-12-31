@@ -156,7 +156,7 @@ fn dead_letter(root: &Root, name: &str, id: &str, invalid: Invalid, origin: Orig
                 status: Some(Status::Failed),
             };
             match send::send(root, notice, Hops::After(invalid.hops.unwrap_or(0))) {
-                Ok(rid) => format!("; sent {sender} a failed result ({rid})"),
+                Ok(sent) => format!("; sent {sender} a failed result ({})", sent.id),
                 Err(e) => format!("; could not tell {sender}: {e}"),
             }
         }

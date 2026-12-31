@@ -204,7 +204,7 @@ impl Env {
             parent: None,
             status: None,
         };
-        send::send(&self.root, out, Hops::Lookup).unwrap()
+        send::send(&self.root, out, Hops::Lookup).unwrap().id
     }
 
     fn record(&self, id: &str) -> PathBuf {

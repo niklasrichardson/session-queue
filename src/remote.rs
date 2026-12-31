@@ -4,7 +4,6 @@
 //! has confirmed it in a terminal. None of them needs `cq-bridge`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -95,17 +94,6 @@ fn read_all<T: Record>(dir: &Path) -> (Vec<(String, T)>, Vec<Broken>) {
     (found, broken)
 }
 
-/// The names of the folders in `dir`.
-fn folders(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
-}
-
 /// The state to show. Nobody changes an entry while no bridge runs, but an
 /// entry whose time is over is not sent any more.
 fn shown_state(entry: &Entry, now: Time) -> State {
@@ -150,7 +138,7 @@ impl View {
         let holding = self.holds.iter().filter_map(|h| h.hold.as_ref());
         let with_files = [Folder::Outbox, Folder::Sent, Folder::Held]
             .into_iter()
-            .flat_map(|f| folders(&self.bridge.folder(f)))
+            .flat_map(|f| fsutil::folders(&self.bridge.folder(f)))
             .filter_map(|name| ComputerName::try_from(name).ok());
         listed
             .cloned()
@@ -197,7 +185,7 @@ impl View {
         let mut broken = Vec::new();
         let mut stops = Vec::new();
         let dir = self.bridge.folder(Folder::Stops);
-        for registration in folders(&dir) {
+        for registration in fsutil::folders(&dir) {
             let (found, bad) = read_all::<Stop>(&dir.join(registration));
             // Nobody can tell whose a broken one is.
             broken.extend(bad);
@@ -273,7 +261,7 @@ impl View {
 }
 
 /// As the JSON files write it.
-fn word(value: impl Serialize) -> String {
+pub(crate) fn word(value: impl Serialize) -> String {
     match serde_json::to_value(value) {
         Ok(Value::String(s)) => s,
         _ => "-".to_owned(),

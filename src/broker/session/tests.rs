@@ -225,7 +225,7 @@ impl Env {
             parent: None,
             status: None,
         };
-        send::send(&self.root, out, Hops::Lookup).unwrap()
+        send::send(&self.root, out, Hops::Lookup).unwrap().id
     }
 
     fn record(&self, id: &str) -> PathBuf {
@@ -1104,7 +1104,7 @@ fn a_sender_outside_allow_from_gets_no_wake() {
         parent: None,
         status: None,
     };
-    let id = send::send(&env.root, out, Hops::Lookup).unwrap();
+    let id = send::send(&env.root, out, Hops::Lookup).unwrap().id;
     let mut b = env.broker();
     b.tick().unwrap();
     assert_eq!(env.state(&id).phase, Phase::Completed);

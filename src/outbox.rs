@@ -1,0 +1,425 @@
+//! The local half of a message or control command to a remote computer: its
+//! entry in `bridge/outbox/<computer>/`, which `cq-bridge` sends later.
+//! `cq send`, `cq done` and `cq remote ask` make it here (docs/BRIDGE.md,
+//! 10.2, 10.3 and 11.1). None of them needs a network or a running bridge.
+//!
+//! ```text
+//! Route          the target and its registration, from the first look
+//! Outbox::open   the computer lock, and the target again
+//! check_*        what the outbox must allow
+//! stage          the entry in bridge/tmp/
+//! Staged::queue  the move into the outbox
+//! ```
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use jiff::Timestamp;
+
+use crate::bridge::aliases::{AliasList, Computer, MessageRule, State as InForce};
+use crate::bridge::locks::{self, Lock};
+use crate::bridge::names::Aliases;
+use crate::bridge::outgoing::{Content, Entry, State};
+use crate::bridge::values::{ComputerName, Registration, TransferId};
+use crate::bridge::{self, Bridge, Folder, ReadError, Record};
+use crate::error::{CqError, Result};
+use crate::fsutil::{self, DurableMoveError, MoveError};
+use crate::message::{Message, MsgType, line_text};
+use crate::remote::word;
+use crate::root::{Root, message_file};
+use crate::timefmt;
+
+/// The most bytes in the entries of one outbox.
+pub const MAX_OUTBOX_BYTES: u64 = 8 * 1024 * 1024;
+/// How long a result may wait. The work is done, so its answer may be late.
+const RESULT_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// How long a control command may wait. An old one would surprise the owner.
+const CONTROL_LIFE: Duration = Duration::from_secs(10 * 60);
+
+/// The target of an entry. The registration is the one of the first look at
+/// the alias list, and the entry gets it, never one from a later look.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// An alias, or the name of the computer.
+    pub target: String,
+    pub computer: ComputerName,
+    pub registration: Registration,
+}
+
+impl Route {
+    /// To the session behind `alias`. Refused unless it is active.
+    pub fn to_session(list: &AliasList, alias: &str) -> Result<Self> {
+        let found = list.aliases.get(alias);
+        let on = found.map(|a| (a.state, &a.computer, a.registration.as_ref()));
+        Self::active(alias, on)
+    }
+
+    /// To the computer `name` itself. Refused unless it is active.
+    pub fn to_computer(list: &AliasList, name: &str) -> Result<Self> {
+        let found = list.computers.iter().find(|(c, _)| c.as_str() == name);
+        let on = found.map(|(c, found)| (found.state, c, found.registration.as_ref()));
+        Self::active(name, on)
+    }
+
+    fn active(
+        target: &str,
+        found: Option<(InForce, &ComputerName, Option<&Registration>)>,
+    ) -> Result<Self> {
+        match found {
+            Some((InForce::Active, computer, Some(registration))) => Ok(Self {
+                target: target.to_owned(),
+                computer: computer.clone(),
+                registration: registration.clone(),
+            }),
+            Some((InForce::Prepared, ..)) => Err(CqError::refused(format!(
+                "{target} waits for the owner to run cq-bridge accept"
+            ))),
+            _ => Err(CqError::refused(format!(
+                "{target} is not registered any more, nothing was sent"
+            ))),
+        }
+    }
+
+    /// `list` still has this target, with this registration.
+    fn is_in(&self, list: &AliasList) -> bool {
+        let now = if self.registration.is_session() {
+            Self::to_session(list, &self.target)
+        } else {
+            Self::to_computer(list, &self.target)
+        };
+        now.is_ok_and(|now| now == *self)
+    }
+}
+
+/// Refuse (exit 5) a message that no rule in force allows.
+pub fn check_rule(list: &AliasList, from: &str, to: &str, kind: MsgType) -> Result<()> {
+    let allowed = |r: &MessageRule| r.from == from && r.to == to && r.types.contains(&kind);
+    if list.outgoing.iter().any(allowed) {
+        return Ok(());
+    }
+    let kind = kind.as_str();
+    Err(CqError::refused(format!(
+        "no rule lets {from} send a {kind} to {to}, nothing was sent. \
+         To prepare one: cq-bridge allow {from} to {to} --types {kind}. The owner then runs cq-bridge accept"
+    )))
+}
+
+/// The content of an entry for `message`: with no session IDs, because they
+/// mean nothing on another computer, and with the hops of the only two links
+/// that a remote message can have. `task` is the transfer that a result
+/// answers.
+pub fn content(message: Message, task: Option<TransferId>) -> Content {
+    Content::Message {
+        message: Box::new(Message {
+            hops: u32::from(message.kind == MsgType::Result),
+            from_session_id: None,
+            from_host_session_id: None,
+            ..message
+        }),
+        reply_to_transfer: task,
+        result: None,
+    }
+}
+
+/// The outbox of one computer, with its lock. Until this is dropped, no
+/// other program makes, changes or moves an entry for that computer.
+#[derive(Debug)]
+pub struct Outbox {
+    bridge: Bridge,
+    route: Route,
+    list: AliasList,
+    lock: Lock,
+}
+
+impl Outbox {
+    /// Take the lock, and look at the target again. Refused (exit 5) when it
+    /// is not the one of `route` any more.
+    pub fn open(root: &Root, route: Route) -> Result<Self> {
+        let bridge = Bridge::of(root);
+        bridge.make_durable(&[Folder::Locks, Folder::Outbox])?;
+        let lock = locks::computer(&bridge, &route.computer)?;
+        let aliases = Aliases::of(root);
+        aliases.usable(root)?;
+        match aliases {
+            Aliases::List(list) if route.is_in(&list) => Ok(Self {
+                bridge,
+                route,
+                list,
+                lock,
+            }),
+            _ => Err(CqError::refused(format!(
+                "{} changed in the meantime, nothing was sent",
+                route.target
+            ))),
+        }
+    }
+
+    /// The alias list, read under the lock.
+    pub fn list(&self) -> &AliasList {
+        &self.list
+    }
+
+    fn computer(&self) -> &Computer {
+        // `open` found the target in the list, which has its computer.
+        &self.list.computers[&self.route.computer]
+    }
+
+    /// A new entry for `content`, which waits from `now` on.
+    pub fn entry(&self, content: Content, now: Timestamp) -> Result<Entry> {
+        let life = match &content {
+            Content::Message { message, .. } if message.kind == MsgType::Result => RESULT_LIFE,
+            Content::Message { .. } => {
+                Duration::from_secs(u64::from(self.computer().expire_hours) * 3600)
+            }
+            Content::Control { .. } => CONTROL_LIFE,
+        };
+        Ok(Entry {
+            transfer_id: TransferId::new()?,
+            computer: self.route.computer.clone(),
+            registration: self.route.registration.clone(),
+            content,
+            state: State::Waiting,
+            queued_at: now.into(),
+            expires_at: (now + life).into(),
+            tries: 0,
+            last_try: None,
+            next_try: None,
+            code: None,
+            finished_at: None,
+            receipt: None,
+            noticed: false,
+        })
+    }
+
+    fn path(&self, entry: &Entry) -> PathBuf {
+        self.bridge
+            .transfer(Folder::Outbox, &entry.computer, &entry.transfer_id)
+    }
+
+    /// Refuse (exit 5) an entry for which the outbox has no room.
+    pub fn check_room(&self, entry: &Entry) -> Result<()> {
+        let dir = folder(&self.path(entry));
+        let failed = |e| CqError::io(format!("read {}", dir.display()), e);
+        let stems = fsutil::try_json_stems(&dir, |_| true).map_err(failed)?;
+        let mut bytes = bridge::file_bytes(entry).len() as u64;
+        for stem in &stems {
+            bytes += fs::metadata(message_file(&dir, stem))
+                .map_err(failed)?
+                .len();
+        }
+        let most = self.computer().max_waiting as usize;
+        if stems.len() < most && bytes <= MAX_OUTBOX_BYTES {
+            return Ok(());
+        }
+        Err(CqError::refused(format!(
+            "the outbox for {} is full: {} of at most {most} entries wait, and with this one they would have {bytes} of at most {MAX_OUTBOX_BYTES} bytes. \
+             Run the same command again later",
+            self.route.computer,
+            stems.len()
+        )))
+    }
+
+    /// Refuse (exit 5) a second answer to one task. One that is `refused` or
+    /// `expired` was not delivered, so another may follow it, once that state
+    /// is durable. A file that cannot be read may be an answer (exit 70).
+    pub fn check_first_answer(&self, entry: &Entry) -> Result<()> {
+        let Content::Message {
+            reply_to_transfer: Some(task),
+            ..
+        } = &entry.content
+        else {
+            return Ok(());
+        };
+        for folder in [Folder::Outbox, Folder::Sent] {
+            let dir = self.bridge.folder(folder);
+            let dir = dir.join(self.route.computer.as_str());
+            let stems = fsutil::try_json_stems(&dir, |_| true)
+                .map_err(|e| CqError::io(format!("read {}", dir.display()), e))?;
+            for path in stems.iter().map(|stem| message_file(&dir, stem)) {
+                let Some(earlier) = read_entry(&path)? else {
+                    continue;
+                };
+                if let Content::Message {
+                    message,
+                    reply_to_transfer: Some(answered),
+                    ..
+                } = &earlier.content
+                    && answered == task
+                {
+                    if !matches!(earlier.state, State::Refused | State::Expired) {
+                        return Err(CqError::refused(format!(
+                            "an answer to this task was queued or sent already: {}, transfer {}, state {}",
+                            message.id,
+                            earlier.transfer_id,
+                            word(earlier.state)
+                        )));
+                    }
+                    fsutil::rewrite_durable(&path, &self.bridge.folder(Folder::Tmp)).map_err(
+                        |e| {
+                            CqError::io(
+                                format!(
+                                    "nothing was queued: an earlier answer was not delivered, but {} could not be made durable",
+                                    path.display()
+                                ),
+                                e,
+                            )
+                        },
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `entry` to `bridge/tmp/`, so that only a rename is left to do.
+    pub fn stage(self, entry: &Entry) -> Result<Staged> {
+        let path = self.path(entry);
+        entry.check(&path).map_err(|e| {
+            CqError::refused(format!(
+                "this cannot be sent to {}: {}. Nothing was sent",
+                self.route.target,
+                line_text(&e, 200)
+            ))
+        })?;
+        let dir = folder(&path);
+        fsutil::durable_dir(&dir)
+            .map_err(|e| CqError::io(format!("make {} durable", dir.display()), e))?;
+        let tmp_dir = self.bridge.folder(Folder::Tmp);
+        let bytes = bridge::file_bytes(entry);
+        let tmp = fsutil::write_tmp(&tmp_dir, &format!("{}.json", entry.transfer_id), &bytes)
+            .map_err(|e| CqError::io(format!("write to {}", tmp_dir.display()), e))?;
+        Ok(Staged {
+            transfer: entry.transfer_id.clone(),
+            tmp,
+            path,
+            bytes,
+            _lock: self.lock,
+        })
+    }
+}
+
+/// The entry at `path`, or `None` when it is gone.
+fn read_entry(path: &Path) -> Result<Option<Entry>> {
+    let problem = match bridge::read(path) {
+        Ok(entry) => return Ok(Some(entry)),
+        Err(ReadError::Missing) => return Ok(None),
+        Err(ReadError::Failed(e)) => e.to_string(),
+        Err(ReadError::Damaged(e)) => e,
+    };
+    Err(CqError::error(format!(
+        "{} cannot be read, so nobody can tell whether this task has an answer already: {}. Nothing was queued",
+        path.display(),
+        line_text(&problem, 200)
+    )))
+}
+
+fn folder(path: &Path) -> PathBuf {
+    path.parent().expect("an entry is in a folder").to_owned()
+}
+
+/// An entry in `bridge/tmp/`, with the lock of its computer.
+#[derive(Debug)]
+pub struct Staged {
+    pub transfer: TransferId,
+    tmp: PathBuf,
+    path: PathBuf,
+    bytes: Vec<u8>,
+    _lock: Lock,
+}
+
+/// Why an entry is not known to be in the outbox.
+#[derive(Debug)]
+pub struct NotQueued {
+    /// It may be there all the same.
+    pub unknown: bool,
+    pub why: String,
+}
+
+impl Staged {
+    /// Move the entry into the outbox. After an error, look where it is: when
+    /// it is in its place, it counts as queued, and this returns the warning
+    /// to print.
+    pub fn queue(self) -> std::result::Result<Option<String>, NotQueued> {
+        let why = match fsutil::move_durable(&self.tmp, &self.path) {
+            Ok(()) => return Ok(None),
+            Err(DurableMoveError::NotMoved(MoveError::Gone)) => {
+                format!("{} is gone", self.tmp.display())
+            }
+            Err(DurableMoveError::NotMoved(MoveError::Exists)) => {
+                format!("{} exists already", self.path.display())
+            }
+            Err(
+                DurableMoveError::NotMoved(MoveError::Failed(e))
+                | DurableMoveError::NotDurable(e)
+                | DurableMoveError::Unknown(e),
+            ) => format!("move the entry to {}: {e}", self.path.display()),
+        };
+        match fsutil::read_with_retry(&self.path) {
+            Ok(bytes) if bytes == self.bytes => {
+                return Ok(Some(format!(
+                    "warning: a power cut could undo that, because the entry is not safely on the disk ({why})"
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(NotQueued { unknown: true, why }),
+        }
+        let unknown = !matches!(self.tmp.try_exists(), Ok(true));
+        if !unknown {
+            self.discard();
+        }
+        Err(NotQueued { unknown, why })
+    }
+
+    /// The entry will not be queued.
+    pub fn discard(self) {
+        // The bridge deletes what stays there.
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// How to see what became of the messages of `from`, after one was queued.
+pub fn queued_note(computer: &ComputerName, from: &str) -> String {
+    format!(
+        "queued for {computer}, not delivered yet. To follow it: cq list --as {from} --outgoing"
+    )
+}
+
+/// `(to, from)` of every message to a remote session that was queued after
+/// `since`, for the limits of `cq send`. An entry that cannot be read is left
+/// out.
+pub fn queued_since(root: &Root, since: Timestamp) -> Vec<(String, String)> {
+    let bridge = Bridge::of(root);
+    let mut out = Vec::new();
+    for top in [Folder::Outbox, Folder::Sent] {
+        for dir in fsutil::folders(&bridge.folder(top)) {
+            let dir = bridge.folder(top).join(dir);
+            for path in fsutil::json_stems(&dir, |_| true)
+                .iter()
+                .map(|stem| message_file(&dir, stem))
+                // Written when it was queued, or later.
+                .filter(|path| {
+                    fsutil::modified(path)
+                        .and_then(timefmt::from_system_time)
+                        .is_none_or(|t| t > since)
+                })
+            {
+                if let Ok(Entry {
+                    content: Content::Message { message, .. },
+                    queued_at,
+                    ..
+                }) = bridge::read(&path)
+                    && queued_at.get() > since
+                {
+                    out.push((message.to, message.from));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -12,19 +12,23 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 
-use crate::bridge::aliases::State;
+use crate::bridge::MAX_SUBJECT_BYTES;
+use crate::bridge::aliases::{AliasList, State};
 use crate::bridge::incoming::Origin;
 use crate::bridge::locks;
 use crate::bridge::names::{Aliases, check_owned};
+use crate::bridge::values::ComputerName;
 use crate::error::{CqError, Result, exit};
-use crate::fsutil::{self, MoveError};
+use crate::fsutil::{self, DurableMoveError, MoveError};
 use crate::message::{
     DoneInput, EVENT_SUBJECT_MAX, MAX_BODY_BYTES, Message, MsgType, Status, event_text,
 };
 use crate::names::{check_id, id_parts};
+use crate::outbox::{self, NotQueued, Outbox, Route, Staged};
 use crate::pause;
+use crate::remote::word;
 use crate::root::{Root, message_file, reason_file};
-use crate::send::{self, Hops, Outgoing};
+use crate::send::{self, Hops, Outgoing, ToRemote};
 use crate::timefmt;
 
 #[derive(Debug)]
@@ -223,21 +227,75 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
             m.kind.as_str()
         )));
     }
-    let answers = req.reply || req.reject;
-    let origin = bytes.as_deref().map_or(Origin::Local, Origin::of);
-    let remote = answers && is_remote(root, id, original.as_ref(), &origin);
-    if remote {
-        check_answer(root, name, id, original.as_ref(), &origin)?;
-    }
-
     let (dir, moved_to) = if req.reject {
         (root.rejected(name), "rejected")
     } else {
         (root.done(name), "done")
     };
-    let (moved, kept) = move_kept(&src, &message_file(&dir, id), |s, d| {
-        fsutil::move_with_retry(s, d)
+    // The result, when the message is a task and gets an answer.
+    let result = original.as_ref().and_then(|task| {
+        let (prefix, status, body) = if req.reject {
+            (REJECTED_PREFIX, Status::Rejected, reason.clone()?)
+        } else {
+            ("Re: ", req.status.unwrap_or(Status::Ok), reply.clone()?)
+        };
+        (task.kind == MsgType::Task).then(|| Outgoing {
+            from: name.to_owned(),
+            to: task.from.clone(),
+            kind: MsgType::Result,
+            subject: format!("{prefix}{}", task.subject),
+            body,
+            reply_to: Some(id.to_owned()),
+            parent: None,
+            status: Some(status),
+        })
     });
+    let answers = req.reply || req.reject;
+    let origin = bytes.as_deref().map_or(Origin::Local, Origin::of);
+    let remote = answers && is_remote(root, id, original.as_ref(), &origin);
+    // Everything that can stop an answer to a remote task comes before the
+    // move. After it, only a rename into the outbox is left.
+    let mut answer = if remote {
+        let to = check_answer(root, name, id, original.as_ref(), &origin)?;
+        match (to, &result) {
+            (Some(to), Some(out)) => Some(Answer::stage(root, id, to, out.clone(), &dir)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut not_durable = None;
+    let mut unknown = None;
+    let (moved, kept) = move_kept(&src, &message_file(&dir, id), |s, d| {
+        if answer.is_none() {
+            return fsutil::move_with_retry(s, d);
+        }
+        // So that no power cut brings the task back after its answer left.
+        match fsutil::move_durable(s, d) {
+            Ok(()) => Ok(()),
+            Err(DurableMoveError::NotMoved(e)) => Err(e),
+            Err(DurableMoveError::NotDurable(e)) => {
+                not_durable = Some(e);
+                Ok(())
+            }
+            Err(DurableMoveError::Unknown(e)) => {
+                unknown = Some(e.to_string());
+                Err(MoveError::Failed(e))
+            }
+        }
+    });
+    if moved.is_err()
+        && let Some(answer) = answer.take()
+    {
+        answer.staged.discard();
+        if let Some(e) = unknown {
+            return Err(CqError::error(format!(
+                "could not tell whether {id} moved to {moved_to}/{name}/: {e}. No answer was queued. If {id} is not claimed any more, {}",
+                answer.resend
+            )));
+        }
+    }
     if !kept {
         // The message has moved: a closed stderr must not stop the reply.
         let _ = writeln!(
@@ -266,7 +324,19 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         }
     }
 
-    let mut note = None;
+    let mut report = DoneReport {
+        moved_to,
+        reply_id: None,
+        note: not_durable.map(|e| {
+            format!("warning: a power cut could undo the move to {moved_to}/{name}/ ({e})")
+        }),
+    };
+    let queued = answer.map(|answer| {
+        fsutil::step_done("done.moved");
+        let queued = answer.queue(&mut report);
+        fsutil::step_done("done.queued");
+        queued
+    });
     if req.reject {
         let text = json!({
             "id": id,
@@ -277,15 +347,15 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         let mut bytes = serde_json::to_vec_pretty(&text).expect("json value serialises");
         bytes.push(b'\n');
         if let Err(e) = fsutil::write_atomic(&root.tmp(), &reason_file(&dir, id), &bytes) {
-            note = Some(format!("the reason file could not be written: {e}"));
+            add_note(
+                &mut report.note,
+                format!("the reason file could not be written: {e}"),
+            );
         }
     }
-
-    let mut report = DoneReport {
-        moved_to,
-        reply_id: None,
-        note,
-    };
+    if let Some(queued) = queued {
+        return queued.map(|()| report);
+    }
     let Some(original) = original else {
         // The sender and the type are unknown, so nothing can be sent. A
         // session that asked for a reply or a rejection must not see exit 0.
@@ -326,7 +396,7 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         };
         // The reject stands even when the notice cannot be sent.
         match send::send(root, notice, Hops::After(original.hops)) {
-            Ok(nid) => report.reply_id = Some(nid),
+            Ok(sent) => report.reply_id = Some(sent.id),
             Err(e) => add_note(
                 &mut report.note,
                 format!(
@@ -338,32 +408,9 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
         return Ok(report);
     }
 
-    let outgoing = match original.kind {
-        MsgType::Task if req.reject => Some(Outgoing {
-            from: name.to_owned(),
-            to: original.from.clone(),
-            kind: MsgType::Result,
-            subject: format!("{REJECTED_PREFIX}{}", original.subject),
-            body: reason.unwrap_or_default(),
-            reply_to: Some(id.to_owned()),
-            parent: None,
-            status: Some(Status::Rejected),
-        }),
-        MsgType::Task => reply.map(|body| Outgoing {
-            from: name.to_owned(),
-            to: original.from.clone(),
-            kind: MsgType::Result,
-            subject: format!("Re: {}", original.subject),
-            body,
-            reply_to: Some(id.to_owned()),
-            parent: None,
-            status: Some(req.status.unwrap_or(Status::Ok)),
-        }),
-        MsgType::Result | MsgType::Info => None,
-    };
-    if let Some(out) = outgoing {
+    if let Some(out) = result {
         match send::send(root, out, Hops::After(original.hops)) {
-            Ok(rid) => report.reply_id = Some(rid),
+            Ok(sent) => report.reply_id = Some(sent.id),
             Err(e) => {
                 return Err(CqError::new(
                     exit::REPLY_NOT_SENT,
@@ -392,49 +439,73 @@ fn is_remote(root: &Root, id: &str, original: Option<&Message>, origin: &Origin)
             .any(|from| aliases.may_be_remote(root, from))
 }
 
+/// The last line of every refusal of an answer to a remote message.
+const CLAIMED: &str = "Nothing was moved; the message is still claimed.";
+
+/// `e`, for a message that stays claimed.
+fn still_claimed(e: CqError) -> CqError {
+    CqError::new(e.code, format!("{}\n{CLAIMED}", e.message))
+}
+
+/// `still_claimed`, when the same command can hardly ever work.
+fn never(name: &str, id: &str, e: CqError) -> CqError {
+    still_claimed(CqError::new(
+        e.code,
+        format!(
+            "no answer can be sent: {}.\n\
+             To finish the message without an answer: cq done --as {name} {id}",
+            e.message
+        ),
+    ))
+}
+
 /// Refuse (exit 5) an answer to a remote message that cannot be sent, before
-/// anything is moved. The rejection of an info or a result sends nothing, so
-/// it only needs a format that this `cq` supports.
+/// anything is moved. Returns where the answer goes. The rejection of an info
+/// or a result sends nothing (`None`), so it only needs a format that this
+/// `cq` supports.
 fn check_answer(
     root: &Root,
     name: &str,
     id: &str,
     original: Option<&Message>,
     origin: &Origin,
-) -> Result<()> {
-    const CLAIMED: &str = "Nothing was moved; the message is still claimed.";
-    let refuse = |why: String| Err(CqError::refused(format!("{why}\n{CLAIMED}")));
-    let never = |why: String| {
-        refuse(format!(
-            "no answer can be sent: {why}.\n\
-             To finish the message without an answer: cq done --as {name} {id}"
-        ))
-    };
+) -> Result<Option<ToRemote>> {
+    let refuse = |why: String| Err(never(name, id, CqError::refused(why)));
     let aliases = Aliases::of(root);
     let list = match aliases.usable(root) {
         Ok(list) => list,
-        Err(e) if matches!(aliases, Aliases::Format(_)) => return refuse(e.message),
-        Err(e) => return never(e.message),
+        Err(e) if matches!(aliases, Aliases::Format(_)) => return Err(still_claimed(e)),
+        Err(e) => return Err(never(name, id, e)),
     };
     let Some(original) = original else {
-        return never(format!("the file of {id} cannot be read"));
+        return refuse(format!("the file of {id} cannot be read"));
     };
     if original.kind != MsgType::Task {
-        return Ok(());
+        return Ok(None);
     }
     if *origin == Origin::Unreadable {
-        return never(format!("the field `remote` of {id} cannot be read"));
+        return refuse(format!("the field `remote` of {id} cannot be read"));
     }
     let from = &original.from;
     let alias = list.and_then(|l| l.aliases.get(from));
-    match (alias.map(|a| a.state), origin) {
+    let to = match (alias.map(|a| a.state), origin) {
         (Some(State::Active), Origin::Remote(remote))
-            if alias.and_then(|a| a.registration.as_ref()) == Some(&remote.registration) => {}
+            if alias.and_then(|a| a.registration.as_ref()) == Some(&remote.registration) =>
+        {
+            ToRemote {
+                route: Route {
+                    target: from.clone(),
+                    computer: remote.computer.clone(),
+                    registration: remote.registration.clone(),
+                },
+                task: Some(remote.transfer_id.clone()),
+            }
+        }
         (Some(State::Active), _) => {
-            return never(format!("{from} is not the session that sent this task"));
+            return refuse(format!("{from} is not the session that sent this task"));
         }
         (Some(State::Prepared), _) => {
-            return never(format!(
+            return refuse(format!(
                 "{from} waits for the owner to run cq-bridge accept"
             ));
         }
@@ -448,23 +519,133 @@ fn check_answer(
                 list.and_then(|l| l.computers.get(c))
                     .is_none_or(|c| c.state == State::Removed)
             });
-            return never(match on {
+            return refuse(match on {
                 Some(c) => {
                     format!("{from} is on the computer {c}, which was removed from the bridge")
                 }
                 None => format!("{from} was removed from the bridge"),
             });
         }
+    };
+    if let Some(list) = list {
+        check_now(root, name, from, list)?;
     }
+    Ok(Some(to))
+}
+
+/// What can stop an answer now, but not for good: a pause, no rule, a limit.
+fn check_now(root: &Root, name: &str, to: &str, list: &AliasList) -> Result<()> {
     if let Err(e) = pause::check(root, "answer") {
-        return refuse(format!(
+        return Err(still_claimed(CqError::refused(format!(
             "no answer can be sent now: {e}.\nRun the same command again after that."
-        ));
+        ))));
     }
-    // The outbox is the next step of issue #157.
-    never(format!(
-        "{from} is a session on another computer, and this cq cannot send there yet"
-    ))
+    outbox::check_rule(list, name, to, MsgType::Result).map_err(still_claimed)?;
+    send::check_limits(root, name, to, timefmt::now()).map_err(|e| {
+        still_claimed(CqError::refused(format!(
+            "no answer can be sent now: {e}.\nRun the same command again later."
+        )))
+    })
+}
+
+/// The answer to a remote task, ready for the outbox. It holds the lock of
+/// the computer.
+struct Answer {
+    /// Its message ID.
+    id: String,
+    staged: Staged,
+    /// Where the outbox is, for the note after it is queued.
+    computer: ComputerName,
+    from: String,
+    /// `message ID moved to ...`, for an error after the move.
+    moved: String,
+    /// How to send the answer when it is not queued.
+    resend: String,
+}
+
+impl Answer {
+    /// Look at everything again under the lock of the computer, and write the
+    /// entry next to the outbox. `dir` is where the task `id` will go.
+    fn stage(root: &Root, id: &str, to: ToRemote, mut out: Outgoing, dir: &Path) -> Result<Self> {
+        let name = out.from.clone();
+        let computer = to.route.computer.clone();
+        let outbox = Outbox::open(root, to.route).map_err(still_claimed)?;
+        check_now(root, &name, &out.to, outbox.list())?;
+        let resend = format!(
+            "send the answer with: cq send --from {name} --to {} --type result --status {} --reply-to {id}",
+            out.to,
+            word(out.status)
+        );
+        cut(&mut out.subject, MAX_SUBJECT_BYTES);
+        let now = timefmt::now();
+        let message = send::prepare(out, 0, now);
+        let answer = message.id.clone();
+        let entry = outbox
+            .entry(outbox::content(message, to.task), now)
+            .map_err(still_claimed)?;
+        outbox.check_room(&entry).map_err(still_claimed)?;
+        outbox
+            .check_first_answer(&entry)
+            .map_err(|e| never(&name, id, e))?;
+        fsutil::durable_dir(dir).map_err(|e| {
+            still_claimed(CqError::io(format!("make {} durable", dir.display()), e))
+        })?;
+        let staged = outbox.stage(&entry).map_err(still_claimed)?;
+        fsutil::step_done("done.staged");
+        let moved_to = dir.parent().and_then(Path::file_name).unwrap_or_default();
+        Ok(Self {
+            id: answer,
+            staged,
+            computer,
+            moved: format!(
+                "message {id} moved to {}/{name}/",
+                moved_to.to_string_lossy()
+            ),
+            from: name,
+            resend,
+        })
+    }
+
+    /// Put it into the outbox, after the task has moved. An error is exit 4:
+    /// the task is finished and must not run again.
+    fn queue(self, report: &mut DoneReport) -> Result<()> {
+        let transfer = self.staged.transfer.clone();
+        let (what, why, safe) = match self.staged.queue() {
+            Ok(warning) => {
+                report.reply_id = Some(self.id);
+                add_note(
+                    &mut report.note,
+                    outbox::queued_note(&self.computer, &self.from),
+                );
+                if let Some(warning) = warning {
+                    add_note(&mut report.note, warning);
+                }
+                return Ok(());
+            }
+            Err(NotQueued { unknown, why }) if unknown => (
+                "nobody can tell whether the answer is queued",
+                why,
+                ". It is refused if the first answer is queued",
+            ),
+            Err(NotQueued { why, .. }) => ("the answer was not queued", why, ""),
+        };
+        Err(CqError::new(
+            exit::REPLY_NOT_SENT,
+            format!(
+                "{}, but {what} (transfer {transfer}): {why}. The task is finished, so do not run it again. To finish, {}{safe}",
+                self.moved, self.resend
+            ),
+        ))
+    }
+}
+
+/// Cut `text` to at most `max` bytes, between two characters.
+fn cut(text: &mut String, max: usize) {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
 }
 
 /// True for a message that reports a rejection: a `rejected` result, or a
@@ -492,13 +673,7 @@ fn notice_body(name: &str, id: &str, original: &Message, reason: &str) -> String
         original.kind.as_str(),
         event_text(&original.subject, EVENT_SUBJECT_MAX)
     );
-    if body.len() > MAX_BODY_BYTES {
-        let mut end = MAX_BODY_BYTES;
-        while !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-    }
+    cut(&mut body, MAX_BODY_BYTES);
     body
 }
 
@@ -512,8 +687,12 @@ fn add_note(note: &mut Option<String>, text: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kept, MoveError, PRUNE_AFTER, keep_after_done, move_kept};
+    use super::{Answer, Kept, MoveError, PRUNE_AFTER, check_answer, keep_after_done, move_kept};
+    use crate::bridge::fixtures::{TASK_IN_ID, task_in};
+    use crate::bridge::incoming::Origin;
     use crate::fsutil;
+    use crate::message::MsgType;
+    use crate::outbox;
     use std::fs;
     use std::path::Path;
     use std::time::{Duration, SystemTime};
@@ -606,5 +785,30 @@ mod tests {
         });
         assert!(moved.is_ok());
         assert!(!kept);
+    }
+
+    /// The alias gets another session, or a pause starts, after the first
+    /// look and before the lock.
+    #[test]
+    fn a_change_before_the_lock_queues_no_answer() {
+        for (change, text) in outbox::tests::CHANGES {
+            let fx = outbox::tests::fx();
+            let task = task_in();
+            let origin = Origin::Remote(task.remote);
+            let name = "queue-admin";
+            let to = check_answer(&fx.root, name, TASK_IN_ID, Some(&task.message), &origin)
+                .unwrap()
+                .unwrap();
+            change(&fx);
+            let out = outbox::tests::out(MsgType::Result);
+            let dir = fx.root.done(name);
+            let Err(e) = Answer::stage(&fx.root, TASK_IN_ID, to, out, &dir) else {
+                panic!("the answer is staged");
+            };
+            assert_eq!(e.code, 5, "{e}");
+            assert!(e.message.contains(text), "{e}");
+            assert!(e.message.ends_with(super::CLAIMED), "{e}");
+            assert!(fx.queued().is_empty());
+        }
     }
 }
