@@ -22,6 +22,8 @@ Out of scope: what an agent does with a message it receives. `cq` treats every m
 
 Not a boundary: the control files in the queue root (`coordinators`, `idle-alerts`, `sleep/`, `PAUSE` and `config.toml`). `cq` does not authenticate who writes them. Any process with write access to the root can edit them, so they have the same trust level as a message. Sessions without a sandbox run as the same OS user, so each of them can edit these files. An OS or agent sandbox still applies: for example, Antigravity broker and session mode keep their turns from writing the root or `config.toml`. A process with write access that edits these files is not a vulnerability in `cq`.
 
+On macOS, Antigravity's Seatbelt sandbox runs as the same OS user (same UID), so `cq`'s uid, mode and extended ACL checks defend against other local users only. Keeping the queue root and `cq` out of the sandbox's reach is carried by setup rules (keep them outside agent workspaces and trusted workspaces, and check with a sandboxed shell at setup and after each Antigravity update). For installed programs (`cq` and `agentapi`), macOS session mode accepts `admin` group (gid 80) write on ancestor folders such as `/Applications` and `/opt/homebrew/Caskroom` (never `staff`, gid 20), so other local `admin` users are inside the trust boundary for those paths.
+
 ## cq-tray
 
 [cq-tray](docs/TRAY.md) starts programs. Its config, `watchers.json`, names the `cq`, `codex` and `agy` executables that it runs, also at every logon if **Start at Windows logon** is on. Anyone who can write that file can run code as you.

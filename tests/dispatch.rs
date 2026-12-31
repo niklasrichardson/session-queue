@@ -3,31 +3,38 @@ mod common;
 use common::*;
 use cq::message::RATE_LIMIT;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 // Startup waits are not latency assertions; allow concurrent compiler/AV work.
 const STARTUP_WAIT: Duration = Duration::from_secs(15);
 
-fn agent(env: &Env) -> PathBuf {
-    // Env owns the directory and removes the executable with its test queue.
-    let path = env.path(if cfg!(windows) {
-        "fake-codex.exe"
-    } else {
-        "fake-codex"
-    });
-    if !path.exists() {
+/// The fake Codex executable, built and run once per test binary so macOS
+/// first-run verification and antivirus checks do not eat into a test's
+/// timeout.
+fn agent() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(if cfg!(windows) {
+            "fake-codex.exe"
+        } else {
+            "fake-codex"
+        });
         let out = Command::new("rustc")
             .args(["--edition=2024", "tests/support/fake_codex.rs", "-o"])
             .arg(&path)
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
-    }
-    path
+        let warm = Command::new(&path).arg("--exit").output().unwrap();
+        assert!(warm.status.success(), "{}", stderr(&warm));
+        path
+    })
 }
-fn command(env: &Env, mode: &str) -> Command {
+
+fn command_with_timeout(env: &Env, mode: &str, timeout_seconds: &str) -> Command {
     fs::write(
         env.path("scope.md"),
         "Only summarise source files. Never change settings.",
@@ -40,10 +47,10 @@ fn command(env: &Env, mode: &str) -> Command {
         "--allow-from",
         "a",
         "--timeout-seconds",
-        "1",
+        timeout_seconds,
     ]);
     c.arg("--codex")
-        .arg(agent(env))
+        .arg(agent())
         .arg("--workspace")
         .arg(env.root())
         .arg("--instructions")
@@ -58,6 +65,10 @@ fn command(env: &Env, mode: &str) -> Command {
         .env("CLAUDE_CODE_MESSAGING_SOCKET", env.path("no-inbox"))
         .env("CLAUDE_CODE_MESSAGING_TOKEN", "parent-token");
     c
+}
+
+fn command(env: &Env, mode: &str) -> Command {
+    command_with_timeout(env, mode, "15")
 }
 fn dispatch(env: &Env, mode: &str) -> Output {
     command(env, mode).arg("--once").output().unwrap()
@@ -182,7 +193,10 @@ fn agent_can_reject_a_task() {
 fn timeout_kills_the_agent_tree_and_requires_manual_review() {
     let env = Env::new();
     let id = env.send("a", "b", "task", "review", "data");
-    let out = dispatch(&env, "timeout");
+    let out = command_with_timeout(&env, "timeout", "1")
+        .arg("--once")
+        .output()
+        .unwrap();
     assert_eq!(code(&out), 70, "{}", stderr(&out));
     assert!(stderr(&out).contains("timed out"));
     assert!(env.path(&format!("inbox/b/.processing/{id}.json")).exists());
@@ -312,7 +326,7 @@ fn unlisted_flood_past_the_rate_limit_keeps_the_dispatcher_running() {
 fn watcher_lock_pause_and_missing_scope_prevent_agent_start() {
     let env = Env::new();
     env.send("a", "b", "task", "review", "data");
-    let _fixture = agent(&env); // Compile before the timed lock holder starts.
+    let _fixture = agent(); // Compile before the timed lock holder starts.
     let _watcher = env.watch("b", &["--max-seconds", "60"]);
     assert!(wait_until(STARTUP_WAIT, || env
         .pid_of_watcher("b")
@@ -464,10 +478,9 @@ fn dispatcher_death_stops_the_agent_and_descendant() {
 
 #[test]
 fn stopping_an_agent_that_is_exiting_is_successful() {
-    let env = Env::new();
-    let executable = agent(&env);
+    let executable = agent();
     for _ in 0..12 {
-        let mut command = Command::new(&executable);
+        let mut command = Command::new(executable);
         command.arg("--exit");
         let mut agent = cq::platform::spawn_agent(&mut command).unwrap();
         std::thread::yield_now();

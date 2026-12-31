@@ -15,6 +15,54 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Unix watcher launcher script on macOS, 30 December 2026
+
+Phase 4 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): added `examples/start-watchers.sh` (reading v1 `watchers.json` with built-in `/usr/bin/osascript -l JavaScript` on macOS and `python3` on Linux, no auto-restart, refusing `sandbox_sid` off Windows) and updated `skills/cq-start` and `skills/cq-stop` for macOS.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (0 failed).
+
+- `tests/start_watchers_sh.rs` (3 tests, macOS and Linux, fake `cq` script): prints `Starting watchers with cq 1.18.4 (...)`, runs enabled `codex` and `agy` (with `broker`, `allow_from`, `exchange`) watchers with `--takeover`, skips `enabled: false`, prefixes output with `[NAME]`, prints `[NAME] exited with code N`, warns and still starts watchers when `cq --version` fails, and refuses bad JSON, unknown fields, duplicate names, `sandbox_sid` on Unix, relative `exchange` and configs with no enabled watchers.
+
+Not verified: `examples/start-watchers.sh` has not been run against real Codex or Antigravity watchers yet.
+
+## Session mode on macOS, 30 December 2026
+
+Phase 3 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `cq watch --to-agy-session` is enabled on macOS, with macOS start checks, `libproc` process lookup (`proc_listallpids`, `proc_pidinfo`, `proc_pidpath`), `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` listener ownership checks, `(dev, ino, size, ctime)` tamper detection on `agentapi`, macOS `CHILD_ENV`, optional `exchange` key in `[agy-session.NAME]`, and `sandbox_sids` refused with exit 64 off Windows.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (556 tests with cq-top, 0 failed).
+
+- `src/session.rs` (4 cross-platform tests + 3 macOS tests): `parse_lsof_listeners` (IPv4, IPv6, wildcards, zone IDs, unknown family, fail-closed on malformed lines); `Policy::parse` (`exchange` must be absolute; `sandbox_sids` refused off Windows); `SessionInputs::build` accepts `language_server`, `antigravity` and `agy` launchers, catches in-place `agentapi` edits via `(dev, ino, size, ctime)`, refuses a symlink `cq` (exit 64), and refuses a hard-linked `config.toml` (`st_nlink == 2`, exit 64); live `Os` test verifies `Os::processes()`, `Os::open()` and `Os::listeners()` against a real bound `127.0.0.1:0` socket.
+- **Live discovery note (macOS 27.2.1):** `/usr/sbin/netstat -anv -p tcp` silently produces empty output when spawned by an ad-hoc-signed binary (such as a source-built `cq` or Homebrew Python), whereas `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` succeeds in ~50 ms and reports listening sockets with PIDs.
+- **Live gates on macOS 27.2.1:** M-S1 (sandboxed shell blocked from `~/Library/Application Support/` and `~/.cargo/bin/`), M-L1 (no reparenting to PID 1; `/Applications` `0775 root:admin` and `/opt/homebrew/Caskroom` `0775 user:admin`), M-L2 (all four `ANTIGRAVITY_*` env vars present in App; `ANTIGRAVITY_LS_ADDRESS` uses `localhost` while `language_server` binds `127.0.0.1` only), M-L3 (`agentapi get-conversation-metadata` works with `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and `TMPDIR`), M-A6 (cancelling a background task cleanly kills the watcher).
+- **Live end-to-end session-mode job on macOS 27.2.1 (31 December 2026, Antigravity App):** built a throwaway `cq` with `CQ_DEFAULT_ROOT` set to a temporary `0700` root under `/private/tmp`, installed in a `0700` folder (`/private/tmp/cq-live-bin/cq`), and started `cq watch --as mac-live-test --to-agy-session` as a background command inside the App conversation. All macOS start checks passed (`running mode=agy-session`, M-A5). Sent a task from `lead` at `04:35:52Z`; `language_server agentapi send-message` delivered the wake to the conversation within the same second (`04:35:52Z`); the session created `started` (`04:36:10Z`), read `request.json` and wrote `reply.json` (`04:36:14Z`); the watcher validated the reply, finished the job (`status=ok`), removed the job folder and delivered the `ok` result to `inbox/lead` (22 s round trip). Temporary test root and binary were deleted afterwards.
+
+Not verified: live end-to-end session-mode run in Antigravity CLI (`agy`) on macOS, or a wake arriving mid-turn during a long-running command (M-A8).
+
+## Broker mode and macOS ACL checks on macOS, 30 December 2026
+
+Phase 2 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `cq watch --to-agy --agy-broker` is enabled on macOS, with macOS extended ACL (`acl_get_fd_np`, `mbr_uid_to_uuid`) and volume ownership (`MNT_IGNORE_OWNERSHIP`) checks in `src/exchange.rs`, and `--agy-sandbox-sid` is refused with exit 64 off Windows.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (549 tests with cq-top, 0 failed).
+
+- `src/exchange.rs` (5 new macOS tests using real `chmod +a` ACLs on temporary folders): mutating/security `ALLOW` entries on an ancestor are refused; a sticky ancestor with `delete_child` `ALLOW` is refused before the sticky exception; `everyone deny delete` (as on `~` and `~/Library`) is accepted and does not cancel an `ALLOW`; inheritable read-only `ALLOW` entries on an ancestor are refused while a non-inheriting `list` is accepted; read-only `ALLOW` entries on the exchange or job folder (including inherited on `create_job`) are refused.
+- `tests/agy_broker.rs` (6 tests on macOS, fake `agy` binary): reply, reject, read, no reply and wrong nonce end to end; another sender's task is rejected without a turn; a held record stops the next start with exit 5; bad flags exit 64, including `--agy-sandbox-sid` on macOS ("Windows only").
+- **Live gate M-B0 (real `agy --sandbox -p` on macOS 27.2.1):** `cq claim` inside `agy --sandbox -p` exited 70 (Seatbelt blocked `~/Library/Application Support/`), confirming broker mode is needed on macOS; `agy --sandbox --add-dir JOBDIR -p` then read `request.json` and wrote `reply.json` in a `0700` job folder under `~/Library/Application Support/` in 12 s.
+
+Not verified: a volume mounted with `MNT_IGNORE_OWNERSHIP` was not mounted during tests; a full live `cq watch --to-agy --agy-broker` run with real `agy` on macOS is still to be checked.
+
+## cq-top macOS session matching, 26 December 2026
+
+cq-top 0.7.1, Phase 1 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#17](https://github.com/niklasrichardson/session-queue/issues/17)): updated `tools/cq-top/src/sessions.rs` for macOS app bundles, Homebrew's `agy` binary (`antigravity` outside `Antigravity.app`), and APFS case-insensitive / `/private/var` / `/private/tmp` folder matching. Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` (541 tests with cq-top, 0 failed).
+
+- Unit tests in `tools/cq-top/src/sessions.rs` (all run on every OS): `Claude.app` helper ownership (and non-bundle path rejected); `session_agent` excludes `/Applications/Claude.app/Contents/MacOS/Claude` and `Antigravity.app` / Windows `Antigravity.exe` while matching Claude Desktop's bundled `claude-code/<version>/[<hash>/]claude.app/Contents/MacOS/claude` sessions and Homebrew macOS `antigravity` CLI (skipping `-p` turns); `key_for` folds case on Windows/macOS and normalises `/private/tmp` and `/private/var` on macOS without touching `/private/variable`.
+- Smoke-checked live on macOS: confirmed the real Claude Desktop session bundle path (`~/Library/Application Support/Claude/claude-code/2.1.358/2e91923ba1d1/claude.app/Contents/MacOS/claude`); `cq-top --html-screens` against an empty temporary queue root wrote all four screens cleanly; standard database paths (`~/.claude/projects`, `~/.codex/state_5.sqlite`, `~/.codex/queue_1.sqlite`, `~/.gemini/antigravity/conversation_summaries.db`) exist as expected; `tools/setup.sh` dry-run ran cleanly under macOS bash 3.2; core `cq` (`init`, `send`, `list`, `claim`, `done --reply`, `lock`) passed in a temporary root with spaces. Not checked live: interactive terminal UI by eye in Terminal.app / iTerm2, and CPU/memory on an active Claude Desktop session row.
+
+## Dispatch test fixture on macOS, 26 December 2026
+
+Phase 0 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `tests/dispatch.rs` builds and runs `fake-codex` once per test binary (`OnceLock`), and keeps `--timeout-seconds 1` only for the explicit timeout test (`15` for the other tests).
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked` (539 tests with cq-top, 0 failed). `cargo test --locked --test dispatch` passed 5 of 5 consecutive runs (15 of 15 tests each). Nothing was run live.
+
 ## cq-top git checks on Windows, 21 December 2026
 
 cq-top 0.7.0: the git thread for the last change column runs `git` for a folder only on a sign of change, instead of every 60 seconds (see [Background work](CQ-TOP.md#background-work)). Checked on Windows 11 with `cargo build`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (576 tests with cq-top, 0 failed, 1 ignored).

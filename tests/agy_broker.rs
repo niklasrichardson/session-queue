@@ -1,9 +1,12 @@
 //! `cq watch --to-agy --agy-broker` (experimental), end to end, with the
 //! fake `agy` (`tests/support/fake_agy.rs`) in its broker modes. No test
-//! runs the real Antigravity CLI, and the sandbox SID is made up: the
-//! release gates with the real token run live. Broker mode is Windows
-//! only, so elsewhere one test checks that it is refused.
-#![cfg_attr(not(windows), allow(dead_code, unused_imports))]
+//! runs the real Antigravity CLI, and on Windows the sandbox SID is made up:
+//! the release gates with the real token run live. Broker mode is Windows
+//! and macOS only, so elsewhere one test checks that it is refused.
+#![cfg_attr(
+    not(any(windows, target_os = "macos")),
+    allow(dead_code, unused_imports)
+)]
 
 mod common;
 
@@ -50,9 +53,10 @@ fn broker_cmd(env: &Env, mode: &str, flags: &[&str]) -> Command {
         "--to-agy",
         CONVERSATION,
         "--agy-broker",
-        "--agy-sandbox-sid",
-        SID,
     ];
+    if cfg!(windows) {
+        args.extend(["--agy-sandbox-sid", SID]);
+    }
     args.extend_from_slice(flags);
     let mut c = env.cmd(&args);
     c.arg("--agy-bin")
@@ -101,7 +105,7 @@ fn reply(env: &Env) -> serde_json::Value {
     env.read_json(&format!("inbox/boss/{}.json", ids[0]))
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_task_gets_the_reply_agy_wrote_and_agy_never_sees_message_text() {
     let env = Env::new();
@@ -137,7 +141,7 @@ fn a_task_gets_the_reply_agy_wrote_and_agy_never_sees_message_text() {
     assert!(lines.iter().all(|l| !l.contains("MARK")), "{lines:?}");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn info_is_read_and_a_reject_rejects_the_task() {
     let env = Env::new();
@@ -159,7 +163,7 @@ fn info_is_read_and_a_reject_rejects_the_task() {
     assert_eq!(reply(&env)["body"], "BROKER-NO");
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn no_reply_or_a_reply_for_another_nonce_fails_the_task() {
     for mode in ["broker-none", "broker-bad"] {
@@ -188,7 +192,7 @@ fn no_reply_or_a_reply_for_another_nonce_fails_the_task() {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_task_from_another_sender_is_rejected_without_a_turn() {
     let env = Env::new();
@@ -201,7 +205,7 @@ fn a_task_from_another_sender_is_rejected_without_a_turn() {
     assert_eq!(replies.len(), 1);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn a_record_that_needs_review_stops_the_next_start() {
     let env = Env::new();
@@ -226,7 +230,7 @@ fn a_record_that_needs_review_stops_the_next_start() {
     assert!(stderr(&out).contains("needs review"), "{}", stderr(&out));
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn bad_broker_flags_are_usage_errors() {
     let env = Env::new();
@@ -240,33 +244,32 @@ fn bad_broker_flags_are_usage_errors() {
             .unwrap()
     };
     // No allow list.
-    let out = run(&[
-        "--to-agy",
-        CONVERSATION,
-        "--agy-broker",
-        "--agy-sandbox-sid",
-        SID,
-    ]);
+    let mut no_allow = vec!["--to-agy", CONVERSATION, "--agy-broker"];
+    if cfg!(windows) {
+        no_allow.extend(["--agy-sandbox-sid", SID]);
+    }
+    let out = run(&no_allow);
     assert_eq!(code(&out), 64, "{}", stderr(&out));
     // A relative exchange folder, or the queue root itself.
-    let base = [
+    let mut base = vec![
         "--to-agy",
         CONVERSATION,
         "--agy-broker",
-        "--agy-sandbox-sid",
-        SID,
         "--agy-allow-from",
         "boss",
     ];
+    if cfg!(windows) {
+        base.extend(["--agy-sandbox-sid", SID]);
+    }
     let root = env.root().display().to_string();
     for ex in ["ex", root.as_str()] {
-        let mut flags = base.to_vec();
+        let mut flags = base.clone();
         flags.extend(["--agy-exchange", ex]);
         let out = run(&flags);
         assert_eq!(code(&out), 64, "{ex}: {}", stderr(&out));
     }
     // A template without the two paths.
-    let mut flags = base.to_vec();
+    let mut flags = base.clone();
     flags.extend(["--agy-prompt", "check the queue"]);
     assert_eq!(code(&run(&flags)), 64);
     // Broker flags without --agy-broker.
@@ -282,13 +285,25 @@ fn bad_broker_flags_are_usage_errors() {
         ]);
         assert_eq!(code(&out), 64, "{}", stderr(&out));
         assert!(stderr(&out).contains("--agy-sandbox-sid"));
+    } else {
+        let out = run(&[
+            "--to-agy",
+            CONVERSATION,
+            "--agy-broker",
+            "--agy-allow-from",
+            "boss",
+            "--agy-sandbox-sid",
+            SID,
+        ]);
+        assert_eq!(code(&out), 64, "{}", stderr(&out));
+        assert!(stderr(&out).contains("Windows only"), "{}", stderr(&out));
     }
     assert!(calls(&env).is_empty());
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 #[test]
-fn broker_mode_is_refused_off_windows() {
+fn broker_mode_is_refused_off_windows_and_macos() {
     let env = Env::new();
     let out = env
         .cmd(&[
@@ -304,6 +319,10 @@ fn broker_mode_is_refused_off_windows() {
         .output()
         .unwrap();
     assert_eq!(code(&out), 64, "{}", stderr(&out));
-    assert!(stderr(&out).contains("Windows only"), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Windows and macOS only"),
+        "{}",
+        stderr(&out)
+    );
     assert!(!env.path("agy-exchange").exists());
 }

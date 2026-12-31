@@ -2,10 +2,10 @@
 name: cq-start
 description: Start or wake this session's cq queue watcher - clear its sleep flag, reload its handoff, check its queue scope and arm the watcher. Use when the user says start cq, join the queue, wake up, or when a coordinator's wake message asks this session to rejoin. A coordinator can give another session's queue name to wake that session.
 license: MIT
-compatibility: Needs the cq CLI and a shell. Written for Claude Code, Codex and Antigravity session mode (Windows); other agents can follow the general steps.
+compatibility: Needs the cq CLI and a shell. Written for Claude Code, Codex and Antigravity session mode (Windows and macOS); other agents can follow the general steps.
 ---
 
-Read your session rules first if they are not already in context: the file your setup made from cq's `docs/SESSION-RULES.example.md` (`CQ_RULES` points at it), or the queue rules in your `CLAUDE.md` or `AGENTS.md`. Run `cq` the way your rules say: in Claude Code, with the Bash tool (Git Bash); in Codex, in the chat's shell, with the full path and `CQ_ROOT` from your `AGENTS.md` section; in Antigravity session mode, sandboxed, with the full path to `cq.exe`.
+Read your session rules first if they are not already in context: the file your setup made from cq's `docs/SESSION-RULES.example.md` (`CQ_RULES` points at it), or the queue rules in your `CLAUDE.md` or `AGENTS.md`. Run `cq` the way your rules say: in Claude Code, with the Bash tool (Git Bash on Windows); in Codex, in the chat's shell, with the full path and `CQ_ROOT` from your `AGENTS.md` section; in Antigravity session mode, sandboxed, with the full path to `cq` (`cq.exe` on Windows).
 
 Find out which agent you are and how your name is woken (its wake route), if you do not already know:
 
@@ -63,11 +63,12 @@ The next steps depend on the agent and its wake route.
 
 The watcher runs as a background command of this conversation. An App restart stops it, so run `/cq-start` after every restart. The watcher claims and finishes each message itself, and wakes this conversation with a "cq: queue job" message. The sandbox cannot write the queue root, so do not run `cq claim`, `cq done`, `cq send`, `cq wake` or `cq sleep`.
 
-5. **Check the conversation.** Read `$env:ANTIGRAVITY_CONVERSATION_ID`. The watcher wakes that conversation. If `[agy-session.<name>]` in the queue root's `config.toml` also has `conversation`, the two must match; without the variable, the table's value is used. The watcher checks this and stops with exit 64 on a mismatch, so you do not need to read `config.toml`.
+5. **Check the conversation.** Read `$env:ANTIGRAVITY_CONVERSATION_ID` (Windows PowerShell) or `$ANTIGRAVITY_CONVERSATION_ID` (macOS). The watcher wakes that conversation. If `[agy-session.<name>]` in the queue root's `config.toml` also has `conversation`, the two must match; without the variable, the table's value is used. The watcher checks this and stops with exit 64 on a mismatch, so you do not need to read `config.toml`.
 6. **Start the watcher.** Start this exact line once, as a background command, with `BypassSandbox: true`. Add nothing to it, not even `--takeover` or `2>&1`: the App saved its permission grant for this exact text.
-   `C:\<cq folder>\cq.exe watch --as <name> --to-agy-session`
+   Windows: `C:\<cq folder>\cq.exe watch --as <name> --to-agy-session`
+   macOS: `/<cq folder>/cq watch --as <name> --to-agy-session`
    Use the real path from your rules. Read the command's output after a few seconds, and tell the user its first output line. If the command has already ended, read its last line, the stop line `cq watch (<name>) stopped: REASON. WHAT TO DO`, and do what it says. "already running for this conversation; nothing to do" means the watcher runs: do not start another.
-7. **Check the sleep flag.** Run `C:\<cq folder>\cq.exe status --as <name>` sandboxed: it only reads. A session-mode watcher does not stop while the name sleeps. It keeps running, but claims nothing and wakes nothing. If the line starts with `asleep`, tell the user that `<name>` is asleep, and that the user or a coordinator must run `cq wake --as <their name> <name>` outside the App. Do not try it yourself. If the command cannot read the queue root, tell the user that you could not check the flag.
+7. **Check the sleep flag.** Run `<full path to cq> status --as <name>` sandboxed: it only reads. A session-mode watcher does not stop while the name sleeps. It keeps running, but claims nothing and wakes nothing. If the line starts with `asleep`, tell the user that `<name>` is asleep, and that the user or a coordinator must run `cq wake --as <their name> <name>` outside the App. Do not try it yourself. If the command cannot read the queue root, tell the user that you could not check the flag.
 8. **Handle queue jobs** as the "Antigravity session mode" section of your rules says, also when a job message arrives in the middle of other work.
 9. **When the watcher command ends,** read its last line. Start it again with the same line only when that line says "Start the watcher again with the same line". Otherwise tell the user the line, and do not restart.
 

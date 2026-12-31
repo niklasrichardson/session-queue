@@ -2,11 +2,11 @@
 
 This page holds only what differs for Antigravity: the Antigravity CLI (`agy`) and the Antigravity desktop app (the App). Before this page, do the [shared install steps](../SETUP.md#install): install, `PATH` and `cq init`. After this page, [send a test message](../SETUP.md#send-a-test-message). Other agents are in [Other agents](OTHER-AGENTS.md). Back to the [README](../../README.md).
 
-**Session mode is in daily use in the App.** [Session mode](#session-mode) (`cq watch --as NAME --to-agy-session`, Windows only) has been in daily use in the App since about 19 Nov 2026. The user starts it with the `/cq-start` skill in the App conversation. From 19 to 30 Nov 2026, two App sessions finished 82 of 82 jobs ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)).
+**Session mode is in daily use in the App.** [Session mode](#session-mode) (`cq watch --as NAME --to-agy-session`, Windows and macOS) has been in daily use in the App on Windows since about 19 Nov 2026. The user starts it with the `/cq-start` skill in the App conversation. From 19 to 30 Nov 2026, two App sessions finished 82 of 82 jobs ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)).
 
 **The CLI watcher and broker mode are experimental.** `cq watch --as NAME --to-agy CONVERSATION_ID` wakes an Antigravity CLI conversation. On 6 Nov 2026, the watcher woke a real `agy` conversation on Windows 11, and the turn claimed and finished a message ([Test status](../TESTING.md#antigravity-cli-live-use-on-windows-6-november-2026)). The `agy` command that it runs was also tested by hand, and the watcher has automated tests with a fake `agy` ([Test status](../TESTING.md#antigravity-cli-wake-on-windows-6-november-2026)). A long run of the CLI watcher is not tested. Options, output and exit codes are in [Commands](../COMMANDS.md#wake-an-antigravity-cli-conversation).
 
-**Which mode.** In the App on Windows, use [session mode](#session-mode): the open session starts the watcher itself when you run `/cq-start`. Print mode without broker (the quick start below) is for the sandbox off, or for macOS and Linux only: on Windows a sandboxed turn cannot write the queue root. In the CLI on Windows with the sandbox on, use [broker mode](#broker-mode) (a watcher outside the conversation) or session mode (CLI or App).
+**Which mode.** In the App on Windows or macOS, use [session mode](#session-mode): the open session starts the watcher itself when you run `/cq-start`. Print mode without broker (the quick start below) is for the sandbox off, or for Linux: on Windows and macOS a sandboxed turn cannot write the queue root. In the CLI on Windows or macOS with the sandbox on, use [broker mode](#broker-mode) (a watcher outside the conversation) or session mode (CLI or App).
 
 ## Quick start
 
@@ -57,17 +57,25 @@ The conversation calls its built-in `schedule` tool with a `CronExpression` (for
 
 ## Broker mode
 
-Experimental, cq 1.15.0, Windows only. On macOS and Linux `--agy-broker` exits 64: the problem it fixes (Low integrity) is Windows only, and the Unix exchange folder would need trust checks that read ACLs (macOS extended ACLs, POSIX ACLs), which cq does not have yet. On Windows, an `agy` turn runs at Low integrity, so it cannot write the queue root, which is Medium. In broker mode the watcher claims and finishes each message itself, and the turn only reads one request file and writes one reply file. The turn needs no write access to the queue root.
+Experimental, Windows and macOS (cq 1.15.0 on Windows; Linux exits 64, because the exchange folder there needs trust checks that read POSIX ACLs, which cq does not have yet). On Windows an `agy` turn runs at Low integrity, and on macOS `agy --sandbox` runs under Seatbelt, so neither can write the queue root. In broker mode the watcher claims and finishes each message itself, and the turn only reads one request file and writes one reply file. The turn needs no write access to the queue root.
+
+Windows:
 
 ```sh
 cq watch --as NAME --to-agy CONVERSATION_ID --agy-broker --agy-allow-from LEAD --agy-sandbox-sid SID
 ```
 
+macOS:
+
+```sh
+cq watch --as NAME --to-agy CONVERSATION_ID --agy-broker --agy-allow-from LEAD
+```
+
 - **One turn per message**, oldest first: `agy --conversation ID --add-dir JOBDIR -p PROMPT --output-format json`. The prompt holds only the queue name and two paths, never message text.
 - **Allow list.** Repeat `--agy-allow-from NAME` for each sender whose messages get a turn. A task from any other sender is rejected unread; other types are finished unread. Sender names are policy, not authentication.
-- **Exchange folder.** `--agy-exchange DIR`, an absolute path. Default: `CQ_ROOT/agy-exchange/NAME`. It must not be or contain the queue root, and inside the queue root it must be under `agy-exchange/`. The watcher creates it with a Low label and a protected DACL: you and SYSTEM get Full control, the sandbox SID gets Modify. An existing folder must have exactly that access, or the watcher exits 64; its owner may be you or, in an elevated watcher, BUILTIN\Administrators. On Windows the watcher refuses a junction anywhere in the path. At start the watcher resolves the path and the queue root (symlinks on Unix, such as `/var` on macOS; 8.3 names, case and `subst` drives on Windows), applies the rules above to the result, and gives agy only the resolved path. If the job folder path leads elsewhere before a turn, the job is held.
-- **Unix (not supported yet).** The Unix exchange code keeps this rule, for a later release: every folder from `/` down to the job folder must be owned by root or you, and not writable by group or others; a sticky folder such as `/tmp` may be, when the folder in it is yours or root's. Otherwise another user could swap a folder of the path before agy opens the request. The rule reads only owners and mode bits, so an ACL that lets another user add or delete entries in a folder of the path is not caught; that is why broker mode is refused on Unix. Windows does not need the rule, because the watcher's open handles stop any folder of the path being renamed.
-- **Sandbox SID.** `--agy-sandbox-sid` is required on Windows. cq does not derive it. Whether it stays the same across `agy` versions is not known.
+- **Exchange folder.** `--agy-exchange DIR`, an absolute path. Default: `CQ_ROOT/agy-exchange/NAME`. It must not be or contain the queue root, and inside the queue root it must be under `agy-exchange/`. On Windows the watcher creates it with a Low label and a protected DACL: you and SYSTEM get Full control, the sandbox SID gets Modify; an existing folder must have exactly that access, or the watcher exits 64 (its owner may be you or, in an elevated watcher, BUILTIN\Administrators), and a junction anywhere in the path is refused. On macOS the watcher creates the exchange and job folders with mode `0700` owned by you. At start the watcher resolves the path and the queue root (symlinks on Unix, such as `/var` on macOS; 8.3 names, case and `subst` drives on Windows), applies the rules above to the result, and gives agy only the resolved path. If the job folder path leads elsewhere before a turn, the job is held.
+- **macOS trust checks.** Every folder from `/` down to the job folder must be on a volume that enforces ownership (not mounted with `MNT_IGNORE_OWNERSHIP`), owned by root or you, and not writable by group or others; a sticky folder such as `/tmp` may be, when the folder in it is yours or root's. Before the sticky-folder check, cq also reads macOS extended ACLs: `DENY` entries (such as `everyone deny delete` on `~` and `~/Library`) are ignored; on parent folders, any `ALLOW` entry for another user or group that grants write, delete, metadata/security change or ownership change, or carries an inherit flag, is refused; on the exchange and job folders, any `ALLOW` entry for another user or group (including read-only) is refused. Linux lacks POSIX ACL checks, which is why broker mode is refused there. Windows does not need the ancestor rule, because the watcher's open handles stop any folder of the path being renamed.
+- **Sandbox SID.** `--agy-sandbox-sid` is Windows only (required on Windows; exit 64 on macOS). cq does not derive it. Whether it stays the same across `agy` versions is not known.
 - **Files.** The job folder `JOBDIR/ID` holds `request.json` ([schema](../../schema/agy-request.v2.json); cq 1.15 and 1.16 wrote [/1](../../schema/agy-request.v1.json)). The turn writes `reply.json` ([schema](../../schema/agy-reply.v1.json)) as UTF-8, with its shell or its file tool, with the request's `id` and `nonce`, and writes no other file in that folder. `request.json` gives the exact shape of each offered outcome in `reply_format`. The watcher reads it only after every process of the turn has stopped.
 - **Shell.** When agy's sandboxed shell starts, it adds an entry to the job folder and to each folder above it, so that the sandbox SID can traverse them. In the live test it added nothing to the exchange and job folders, where the sandbox SID already has Modify. It opens each folder without delete sharing, so the watcher's held handles have no delete access. They still deny delete sharing, so no folder of the path can be renamed during a turn. The entry stays on the folders above the exchange folder, as it does for any `--add-dir` path. An existing exchange folder with that entry (traverse and synchronize, not inherited, for the sandbox SID) is still accepted.
 - **Outcome.** A valid reply or reject finishes a task with that text. A turn that succeeded without a valid reply gets a `failed` reply that says the task may have partly run. A failed turn without a reply gets a `failed` reply with agy's status. Info and results are finished without a reply.
@@ -87,10 +95,18 @@ Live test, 11 Nov 2026, Windows 11, real `agy`, 2 turns: the turn could use the 
 
 ## Session mode
 
-cq 1.17.0, Windows only (exit 64 elsewhere). In daily use in the App since about 19 Nov 2026 ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)). The user starts it by running `/cq-start` in the conversation. The open Antigravity session (CLI or App) starts the watcher itself, once, as a background command that bypasses the sandbox. For each message the watcher wakes that same session with `agentapi send-message`, through the exchange folder of [broker mode](#broker-mode). A wake from inside the session works; the agentapi call needs the token that Antigravity gives only to processes that it starts. For the live test results, see [Live gates](#live-gates).
+Windows (cq 1.17.0) and macOS (exit 64 on Linux). In daily use in the App on Windows since about 19 Nov 2026 ([Test status](../TESTING.md#antigravity-app-session-mode-in-daily-use-on-windows-19-to-30-november-2026)). The user starts it by running `/cq-start` in the conversation. The open Antigravity session (CLI or App) starts the watcher itself, once, as a background command that bypasses the sandbox. For each message the watcher wakes that same session with `agentapi send-message`, through the exchange folder of [broker mode](#broker-mode). A wake from inside the session works; the agentapi call needs the token that Antigravity gives only to processes that it starts. For the live test results, see [Live gates](#live-gates).
+
+Windows:
 
 ```text
 C:\<cq folder>\cq.exe watch --as NAME --to-agy-session
+```
+
+macOS:
+
+```text
+/Users/<you>/.cargo/bin/cq watch --as NAME --to-agy-session
 ```
 
 ### Setup
@@ -128,7 +144,8 @@ reply_minutes = 60
 | --- | --- | --- |
 | `conversation` | no | A fallback conversation ID. Each wake goes to `ANTIGRAVITY_CONVERSATION_ID`, which Antigravity sets in the session's shell. If both are set and differ: exit 64. If the variable is missing, this value is used; if both are missing: exit 64. |
 | `allow_from` | yes | The senders whose messages wake the session. A task from any other sender is rejected unread; other types are finished unread. |
-| `sandbox_sids` | yes | Exactly one SID in this version: the sandbox SID that gets Modify on the exchange folder. The root checks also refuse a write grant to it. CLI and App may differ. |
+| `sandbox_sids` | Windows: yes; macOS: forbidden | Windows only: exactly one SID in this version, the sandbox SID that gets Modify on the exchange folder. The root checks also refuse a write grant to it. CLI and App may differ. On macOS, omit this key (setting it is exit 64). |
+| `exchange` | no | An optional absolute exchange folder path. Default: `CQ_ROOT/agy-exchange/NAME`. |
 | `ack_minutes` | no, 15 | No `started` this long after the first wake: exit 8. |
 | `reply_minutes` | no, 60 | No reply this long after `started`: one RESUME wake. |
 | `resume_minutes` | no, 10 | No reply this long after the RESUME wake: the job needs review, exit 11. |
@@ -139,13 +156,15 @@ The table is strict: an unknown key or a bad value is exit 64. Minutes are 1 to 
 
 All before any queue write; each failure is exit 64.
 
-- The root is the build's `CQ_DEFAULT_ROOT`. The root, `config.toml` and `cq.exe`: no junction or link anywhere in the path, no Low label, and no write grant, direct or inheritable, on the object or any folder above it, to any app-container or capability SID (`S-1-15-2-...`, `S-1-15-3-...`, listed in `sandbox_sids` or not), the Low label SID, RESTRICTED (`S-1-5-12`), WRITE RESTRICTED (`S-1-5-33`) or a `sandbox_sids` entry. The owner, users, Authenticated Users, administrators and SYSTEM may write: that is ordinary user trust. The root folders stay held open for the watcher's life.
-- **If the root check fails.** In a live test the sandboxed shell could create files in the queue root and its folders, because the root's DACL had an inheritable Modify entry for a capability SID (`S-1-15-3-1024-...`). The start check refuses such a root. Remove the entry (and any like it on the folders above) before you use session mode; cq never changes the root's ACL itself.
+- The root is the build's `CQ_DEFAULT_ROOT`.
+  - **Windows:** the root, `config.toml` and `cq.exe` must have no junction or link anywhere in the path, no Low label, and no write grant, direct or inheritable, on the object or any folder above it, to any app-container or capability SID (`S-1-15-2-...`, `S-1-15-3-...`, listed in `sandbox_sids` or not), the Low label SID, RESTRICTED (`S-1-5-12`), WRITE RESTRICTED (`S-1-5-33`) or a `sandbox_sids` entry. The owner, users, Authenticated Users, administrators and SYSTEM may write: that is ordinary user trust. The root folders stay held open for the watcher's life.
+  - **macOS:** every folder and file must be on a volume that enforces ownership (not `MNT_IGNORE_OWNERSHIP`), with no symbolic links anywhere in the path (except the root-owned system links `/var`, `/tmp` and `/etc` pointing to `private/...`; a symlink `cq` is refused with exit 64), `st_nlink == 1` on `config.toml` and program binaries, owned by root or you, and passing the macOS extended ACL checks. For program paths (`cq` and `agentapi`), ancestor folders may be group-writable by `admin` (gid 80, such as `/Applications` and `/opt/homebrew/Caskroom`), never `staff` (gid 20) or others. Because Seatbelt runs as your UID, verify after setup and after each Antigravity update that a sandboxed shell cannot write a test file in the queue root or the `cq` folder.
+- **If the root check fails.** In a live test on Windows the sandboxed shell could create files in the queue root and its folders, because the root's DACL had an inheritable Modify entry for a capability SID (`S-1-15-3-1024-...`). The start check refuses such a root. Remove the entry (and any like it on the folders above) before you use session mode; cq never changes the root's ACL itself.
 - The conversation: `ANTIGRAVITY_CONVERSATION_ID`, which Antigravity sets and the session cannot change (each run-command call is a fresh process with no environment parameter). With `conversation` in the table as well, the two must match. Without the variable, the table's value is used. Neither, or a value that is not one line: exit 64.
-- The launching session: the nearest `agy.exe` (CLI) or `language_server.exe` (App) above the watcher in the process tree, where each parent started before its child.
-- The agentapi binary: that process's own image, run as `IMAGE agentapi send-message ID TEXT`. `PATH` is not searched. If `ANTIGRAVITY_AGENTAPI_EXE` names another file: exit 64. The image and every folder above it get the same checks as `cq.exe`. The watcher holds the image and its folders open for its life, so while it runs, the image cannot be changed, renamed, replaced or deleted, and its folders cannot be renamed. Before each wake it checks that the path still opens the same file (volume serial and file index); if not, it sends nothing and stops with exit 8, and the next start checks the program again.
-- The address: `ANTIGRAVITY_LS_ADDRESS` must be a loopback host and port, and every listening socket a connect could reach must belong to the launching process. Checked again before each wake.
-- The agentapi child gets only `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `SystemRoot`, `TEMP` and `TMP`. cq never prints, logs or records the token or the address.
+- The launching session: the nearest `agy.exe` or `language_server.exe` (Windows), or `language_server`, `antigravity` or `agy` (macOS), above the watcher in the process tree, where each parent started before its child.
+- The agentapi binary: that process's own image, run as `IMAGE agentapi send-message ID TEXT`. `PATH` is not searched. If `ANTIGRAVITY_AGENTAPI_EXE` names another file: exit 64. The image and every folder above it get the program path checks. Before each wake it checks that the path still opens the same file (Windows: volume serial and file index while held open without write/delete sharing; macOS: `(dev, ino, size, ctime)` and `st_nlink == 1`); if not, it sends nothing and stops with exit 8, and the next start checks the program again.
+- The address: `ANTIGRAVITY_LS_ADDRESS` must be a loopback host and port, and every listening socket a connect could reach must belong to the launching process (Windows: `GetExtendedTcpTable`; macOS: `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` for same-user sockets, plus a `ConnectionRefused` probe on any uncovered IP of `localhost` so another user's socket is also refused). Checked again before each wake.
+- The agentapi child gets only `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `SystemRoot`, `TEMP` and `TMP` (Windows), or `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN` and `TMPDIR` (macOS). cq never prints, logs or records the token or the address.
 
 ### Per message
 

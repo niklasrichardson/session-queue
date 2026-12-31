@@ -844,6 +844,8 @@ impl<R: TurnRunner, C: Clock> AgyBroker<PrintTurn<R>, C> {
                 }
                 Some(_) => {}
             }
+        } else if cfg.sandbox_sid.is_some() {
+            return Err(CqError::usage("--agy-sandbox-sid is Windows only"));
         }
         let launcher = PrintTurn {
             runner,

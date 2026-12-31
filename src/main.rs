@@ -201,7 +201,7 @@ enum Cmd {
     /// name. Experimental: --to-inbox posts the lines into this Claude Code
     /// session's inbox instead, --to-codex wakes a Codex chat, --to-agy
     /// wakes an Antigravity CLI conversation, and --to-agy-session (Windows
-    /// only) wakes the open Antigravity session that started it. When your
+    /// and macOS) wakes the open Antigravity session that started it. When your
     /// name is listed in CQ_ROOT/idle-alerts, it also sends the idle alert
     /// after a turn end recorded by `cq turn-end`, if the session stays idle.
     #[command(after_help = exit_help())]
@@ -268,10 +268,10 @@ enum Cmd {
         /// check prompt. It must not contain anything a queue message wrote.
         #[arg(long, value_name = "TEXT", requires = "to_agy")]
         agy_prompt: Option<String>,
-        /// Experimental, Windows only. With --to-agy: the watcher claims and
-        /// finishes each message itself, and each agy turn only reads a
-        /// request file and writes a reply file in the exchange folder. One
-        /// turn per message.
+        /// Experimental, Windows and macOS. With --to-agy: the watcher
+        /// claims and finishes each message itself, and each agy turn only
+        /// reads a request file and writes a reply file in the exchange
+        /// folder. One turn per message.
         #[arg(long, requires = "to_agy")]
         agy_broker: bool,
         /// With --agy-broker: a sender whose messages get an agy turn. Repeat
@@ -286,8 +286,8 @@ enum Cmd {
         /// Modify access to the exchange folder.
         #[arg(long, value_name = "SID", requires = "agy_broker")]
         agy_sandbox_sid: Option<String>,
-        /// Experimental, Windows only. Run inside an Antigravity session (CLI
-        /// or App) as one fixed background command, and wake that session
+        /// Experimental, Windows and macOS. Run inside an Antigravity session
+        /// (CLI or App) as one fixed background command, and wake that session
         /// with `agentapi send-message` for each message, through the
         /// exchange folder. The root is the build's CQ_DEFAULT_ROOT and the
         /// policy is [agy-session.NAME] in its config.toml; no setting comes
@@ -841,26 +841,26 @@ fn same_session_holds(name: &str) -> bool {
     matches!((policy, holder), (Some(c), Some(h)) if c == h.conversation)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn policy_conversation(text: &str, name: &str) -> Option<String> {
     let policy = cq::session::Policy::parse(text, name).ok()?;
     cq::session::conversation_of(&policy, &|var: &str| std::env::var_os(var)).ok()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn policy_conversation(_text: &str, _name: &str) -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn run_agy_session(_name: &str, _takeover: bool) -> Result<i32> {
     Err(CqError::usage(
-        "--to-agy-session is supported on Windows only",
+        "--to-agy-session is supported on Windows and macOS only",
     ))
 }
 
 /// Build the trusted inputs, then run the broker with session wakes.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn run_agy_session(name: &str, takeover: bool) -> Result<i32> {
     use cq::broker::{AgyBroker, SessionWake, Timing, default_exchange};
     use cq::session::{Os, SessionInputs, Sources};
@@ -872,7 +872,7 @@ fn run_agy_session(name: &str, takeover: bool) -> Result<i32> {
         name,
         Sources {
             build_root: Root::build_default().map(|r| r.path().to_owned()),
-            exe: std::env::current_exe().map_err(|e| CqError::io("find this cq.exe", e))?,
+            exe: std::env::current_exe().map_err(|e| CqError::io("find this cq binary", e))?,
             pid: std::process::id(),
             env: &env,
             system: Box::new(Os),
@@ -900,11 +900,14 @@ fn run_agy_session(name: &str, takeover: bool) -> Result<i32> {
         resume: minutes(policy.resume_minutes),
     };
     let wake = AgentApi::new(agentapi.clone(), conversation.clone(), env);
+    let exchange = policy
+        .exchange
+        .unwrap_or_else(|| default_exchange(&root, name));
     let cfg = cq::broker::Config {
         name: name.to_owned(),
         conversation: conversation.clone(),
         allow_from: policy.allow_from,
-        exchange: default_exchange(&root, name),
+        exchange,
         sandbox_sid: policy.sandbox_sids.into_iter().next(),
         bin: agentapi.clone().into_os_string(),
         prompt: None,
@@ -1056,12 +1059,15 @@ fn run(cmd: Cmd) -> Result<i32> {
                     "--agy-broker needs --to-agy, and --agy-allow-from, --agy-exchange and --agy-sandbox-sid need --agy-broker",
                 ));
             }
-            // The Unix trust rule reads only owners and mode bits, so an ACL
-            // (macOS extended ACLs, POSIX ACLs) could still let another user
-            // swap a folder of the exchange path.
-            if agy_broker && !cfg!(windows) {
+            if agy_sandbox_sid.is_some() && !cfg!(windows) {
+                return Err(CqError::usage("--agy-sandbox-sid is Windows only"));
+            }
+            // Outside Windows and macOS, the Unix trust rule reads only owners
+            // and mode bits, so a POSIX ACL could still let another user swap
+            // a folder of the exchange path.
+            if agy_broker && !cfg!(any(windows, target_os = "macos")) {
                 return Err(CqError::usage(
-                    "--agy-broker is supported on Windows only: on Unix the exchange folder needs trust checks that read ACLs (macOS extended ACLs, POSIX ACLs), which cq does not have yet",
+                    "--agy-broker is supported on Windows and macOS only: on other Unix systems the exchange folder needs trust checks that read POSIX ACLs, which cq does not have yet",
                 ));
             }
             let mode = match (&to_codex, &to_agy, to_inbox) {
