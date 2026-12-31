@@ -78,14 +78,18 @@ pub fn write_tmp(dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     })
 }
 
-/// Read a file of at most `max` bytes, unless others have access to it.
-/// Errors other than "not found" are tried again.
+/// Read a file of at most `max` bytes, unless others have access to it. A
+/// larger one is `InvalidData`. Other errors than that and "not found" are
+/// tried again.
 pub fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut attempt = 0;
     loop {
         match read_once(path, max) {
             Err(PrivateError::Io(e))
-                if e.kind() != io::ErrorKind::NotFound && attempt < RETRIES =>
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) && attempt < RETRIES =>
             {
                 attempt += 1;
                 sleep(RETRY_DELAY);
@@ -107,7 +111,8 @@ fn read_once(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     f.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
-        return Err(io::Error::other(format!("larger than {max} bytes")).into());
+        let why = format!("larger than {max} bytes");
+        return Err(io::Error::new(io::ErrorKind::InvalidData, why).into());
     }
     Ok(bytes)
 }
