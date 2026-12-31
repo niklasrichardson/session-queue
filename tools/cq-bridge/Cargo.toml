@@ -11,6 +11,8 @@ clap = { version = "4.6.7", features = ["derive"] }
 cq = { path = "../.." }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# The digest of a message or control command. Same version as cq.
+sha2 = "0.10.9"
 # Reads the rules files. Same version and features as cq.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 
@@ -20,5 +22,4 @@ toml = { version = "1.1.8", default-features = false, features = ["parse", "serd
 [dev-dependencies]
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
-sha2 = "0.10.9"
 tempfile = "3.27.0"

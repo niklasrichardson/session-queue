@@ -10,6 +10,9 @@ mod fixtures;
 mod force;
 mod rules;
 mod values;
+// Nothing connects yet: the network part is the first to use it.
+#[allow(dead_code)]
+mod wire;
 
 use std::process::ExitCode;
 

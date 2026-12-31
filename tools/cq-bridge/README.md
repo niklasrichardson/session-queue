@@ -26,8 +26,15 @@ Nothing is in force either when a rules file is really inside a queue root (also
 cargo test -p cq-bridge
 ```
 
+For a longer fuzz run, or to run one failed case again with the seed that it printed:
+
+```bash
+CQ_BRIDGE_FUZZ_SEED=7 CQ_BRIDGE_FUZZ_CASES=1000000 cargo test -p cq-bridge fuzz
+```
+
 A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 
+- `src/wire/` reads and writes the frames of [section 6](../../docs/BRIDGE.md#6-wire-format), and works out the digest. No command uses it yet. `src/wire/fuzz.rs` tries many valid and broken frames, the same ones each time.
 - `tests/cli.rs` runs the program with temporary folders.
 - `tests/handshake.rs` does TLS handshakes in memory, with the settings of the specification and keys that it makes itself.
 - `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. It also checks that there are only the agreed features in `rustls`.

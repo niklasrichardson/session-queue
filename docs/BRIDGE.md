@@ -792,8 +792,9 @@ The dialler sends one request and waits for its answer before the next. There is
 ### 6.2 Strict reading
 
 - Each type has its own fixed set of fields. An unknown field, a duplicate field, a missing required field, a wrong JSON type, or data after the object is an error.
+- The payload starts with `{` and ends with `}`; white space is allowed only inside.
 - An optional field that is not used is left out. `null` is an error.
-- A number is a whole number. Strings hold valid UTF-8.
+- A number is an integer: digits with an optional minus, within a signed 64-bit number, without a fraction, an exponent or `-0`. Strings hold valid UTF-8.
 - A time is UTC with seconds and `Z`, for example `2026-12-31T10:15:00Z`, always 20 characters.
 - A frame that breaks a rule of 6.1 or 6.2 closes the connection. The bridge sends `close` with the reason when it can. It answers nothing else and publishes nothing.
 - The sender must not include session IDs (`from_session_id`, `from_host_session_id`), paths or `--parent` links.
@@ -805,7 +806,7 @@ The dialler sends one request and waits for its answer before the next. There is
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `protocol` | integer | 1 |
-| `program` | string, up to 32 characters | The version of `cq-bridge`, for display only |
+| `program` | string, up to 32 characters | The version of `cq-bridge`, for display only. It has no control character and no line or paragraph separator. |
 | `purpose` | `queue` or `test` | Why the dialler connects. The listener repeats it. |
 | `time` | time | The sender's clock, for display and warnings only |
 
@@ -886,12 +887,14 @@ A test that fails **before** login cannot be marked, because the listener does n
 
 Any other pair is an error. A `query` for a message is never answered with `applied`, and one for a control command never with `stored` or `held`. A query over its limit has no answer: the connection is closed with `limit`.
 
+A receipt with another transfer ID, or with an outcome or code that does not fit the request, closes the connection with `bad-frame`.
+
 **When a "no" may be said.** `refused`, `later` and `unknown` promise that no earlier attempt was stored or will be. The receiver may say so only in the order of [8.1](#81-steps-for-a-message): live check, recovery, lookup. If it cannot read a record, or if anything fails after it wrote the first file of a transfer, it **closes the connection without an answer**. The sender then keeps the entry as `tried` and asks again.
 
 | Code | With | Meaning |
 | --- | --- | --- |
 | `no-rule` | `refused` | No rule allows it. Also used for a name that is not registered, so that the answer does not show which names exist. The receiver's log tells them apart. |
-| `bad-value` | `refused` | A value breaks a queue rule: a name, a length or the hop count. |
+| `bad-value` | `refused` | A value breaks a queue rule: `from`, `to`, `target`, the length of `subject` or `body`, or a hop count within the integer range. Every other wrong value closes the connection with `bad-frame`. |
 | `time` | `refused` | A message whose `queued_at` is more than 1 day in the future. A control command whose `queued_at` is more than 1 hour old or 1 hour in the future. Both by the receiver's clock. |
 | `id-reused` | `unclear` | The transfer ID is known with other content or from another computer. Nothing new is stored. The earlier record stays as it is. |
 | `pruned` | `unclear` | There is no record, but one may have been pruned ([8.4](#84-pruning-receipt-records)). |
@@ -918,7 +921,7 @@ After `removed`, `address` or `protocol` the dialler waits 300 seconds before it
 
 ### 6.8 Digest
 
-The receiver uses the digest to see whether a transfer ID comes back with other content. It is the SHA-256 of these fields, in this order. Each field is one byte `00` when it is absent. When it is present, it is one byte `01`, the length in bytes as 4 bytes big-endian, and the UTF-8 bytes. A number is written in decimal.
+The receiver uses the digest to see whether a transfer ID comes back with other content. It is the SHA-256 of these fields, in this order. Each field is one byte `00` when it is absent. When it is present, it is one byte `01`, the length in bytes as 4 bytes big-endian, and the UTF-8 bytes. A number is written in decimal. The text at the start is encoded as a field too.
 
 - Message: the text `cq-bridge/1 message`, then `type`, `from`, `to`, `subject`, `body`, `status`, `hops`, `reply_to`, `original_id`, `created`, `queued_at`.
 - Control: the text `cq-bridge/1 control`, then `command`, `from`, `target`, `queued_at`.
