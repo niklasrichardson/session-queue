@@ -224,6 +224,19 @@ Stage 1 of [issue #7](https://github.com/niklasrichardson/session-queue/issues/7
 - **`PAUSE` refuses takes only.** Taking a lock starts new work, like `cq send`. Release, break, status, list and wait finish work or only read, so they still work.
 - **`locks.log`** uses the same append and rotation as `watch-exits.log`, so lines from processes that end at the same time are kept whole.
 
+## Bridge between computers
+
+**Design, not built.** `cq-bridge` will pass messages between computers of one owner ([#157](https://github.com/niklasrichardson/session-queue/issues/157)). The full text is in the [cq-bridge specification](BRIDGE.md), the threat model in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model). The main decisions:
+
+- **A separate, optional program.** `cq` stays free of network code and works fully without the bridge. Each computer keeps its own queue root; a root is never shared.
+- **An alias per remote session.** `mac-admin` stands for the session `admin` on the computer `mac`. Aliases are reserved, so a message for one never lands in a local inbox.
+- **Outbox and receipts.** `cq send` to an alias stores the message in an outbox. The other computer records each transfer ID before one rename publishes the message, so a retry of the same outbox entry does not publish twice. That needs a disk that does a rename as one change. It says "not stored" only when that is certain. A case that no program can decide is shown as unclear and goes to a person.
+- **Mutual TLS 1.3 with pinned certificates.** No public CA and no trust on first use. The key exchange is post-quantum (`X25519MLKEM768` only). Certificates are Ed25519, which is not post-quantum.
+- **Simple rules, default deny.** One rule names a sender, a recipient and the message types. Both computers check their own rules. No roles, no wildcards.
+- **Prepare and accept.** AI sessions may run every `cq-bridge` command. A change that widens access waits until the owner accepts it in a terminal. A change that narrows access works at once. This guards against mistakes; it is not a security boundary.
+- **Registrations.** Each stay of a remote computer or session has an ID that is never used again. Outbox entries, remote tasks, holds and stop flags store it. So nothing old can reach another session that gets the same alias later.
+- **Holds next to `PAUSE`, stop flags next to sleep.** A remote computer pauses the queue or stops a session with a file of its own. It can never lift the owner's `PAUSE` or end a sleep that it did not start. A remote `wake` only removes that file: it starts no session, because `/cq-start` would end every other sleep too.
+
 ## Dependencies
 
 - clap, serde, serde_json, jiff (time zones; the bundled database on Windows), notify, sha2 (the token hash in the watcher record), windows-sys (Windows), libc (macOS and Linux). Tests: jsonschema (without default features, to avoid a network client build) and tempfile.
