@@ -712,9 +712,10 @@ fn see(path: PathBuf) -> Option<Seen> {
 /// whose bridge may replace it under a lock that nobody can name. So each file
 /// is compared again directly before its removal. What stays is the moment
 /// between that look and the removal: a hold that another computer sets in it
-/// is lost, and that computer must pause again.
+/// is lost, and that computer must pause again. An error names every hold that
+/// is left or may come back. Exit 70 wins over exit 5: it asks for another run.
 fn remove(seen: &[Seen], tmp: &Path) -> Result<()> {
-    let mut failed = None;
+    let mut failed: Option<CqError> = None;
     for old in seen {
         let path = &old.held.path;
         let error = if see(path.clone()).as_ref() != Some(old) {
@@ -727,7 +728,17 @@ fn remove(seen: &[Seen], tmp: &Path) -> Result<()> {
         } else {
             continue;
         };
-        failed.get_or_insert(error);
+        failed = Some(match failed {
+            Some(first) => CqError::new(
+                if first.code == error.code {
+                    error.code
+                } else {
+                    exit::ERROR
+                },
+                format!("{}\n{}", first.message, error.message),
+            ),
+            None => error,
+        });
     }
     failed.map_or(Ok(()), Err)
 }
@@ -742,14 +753,6 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     let bridge = Bridge::of(root);
     Aliases::of(root).usable(root)?;
     let tmp = bridge.folder(Folder::Tmp);
-    let holds = bridge.folder(Folder::Holds);
-    // An earlier run may have removed a hold and then failed to flush the
-    // folder. It asked for another run, which finds no hold to remove. So the
-    // folder is flushed here, by removing a file that is not there: no hold
-    // has this name.
-    if holds.is_dir() {
-        fsutil::remove_durable(&holds.join("none"), &tmp).map_err(|e| not_lasting(&holds, e))?;
-    }
     let view = View::of(root);
     let computer = known(&view, name).or_else(|e| {
         // Without an alias list, nobody can tell which computers are known.
@@ -760,6 +763,10 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
             _ => Err(e),
         }
     })?;
+    // An earlier run may have removed a hold and then failed to flush the
+    // folder. It asked for another run, which finds no hold to remove.
+    let holds = bridge.folder(Folder::Holds);
+    fsutil::flush_removals(&holds).map_err(|e| not_lasting(&holds, e))?;
     let seen = to_lift(&bridge, &computer)?;
     if seen.is_empty() {
         return Ok(format!(

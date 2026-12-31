@@ -189,12 +189,7 @@ pub fn remove_durable(path: &Path, tmp_dir: &Path) -> io::Result<()> {
             let _ = fs::remove_file(&tmp);
             Ok(())
         }
-        Err(DurableMoveError::NotMoved(MoveError::Gone)) if cfg!(windows) => Ok(()),
-        Err(DurableMoveError::NotMoved(MoveError::Gone)) => match flush_dir(parent(path)?) {
-            // No folder, so no file in it.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            res => res,
-        },
+        Err(DurableMoveError::NotMoved(MoveError::Gone)) => flush_removals(parent(path)?),
         Err(DurableMoveError::NotMoved(MoveError::Exists)) => {
             Err(io::ErrorKind::AlreadyExists.into())
         }
@@ -395,6 +390,20 @@ fn flush_file(f: &File, path: &Path) -> io::Result<()> {
     #[cfg(not(any(test, feature = "faults")))]
     let _ = path;
     f.sync_all()
+}
+
+/// Make the removal of files from `dir` last when an earlier run removed them
+/// and could not flush the folder. A folder that is not there holds no file,
+/// so that is no error. Windows has no documented call for this: there it does
+/// nothing, and such a file can come back after a power cut.
+pub fn flush_removals(dir: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match flush_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        res => res,
+    }
 }
 
 /// Flush a folder, so that the renames in it survive a power cut. Windows

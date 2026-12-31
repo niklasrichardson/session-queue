@@ -343,6 +343,15 @@ fn lift_changes_nothing_when_a_hold_changed_meanwhile() {
     fx.lift(&mut t).unwrap();
 }
 
+/// The folder whose flush makes the removal of a hold fail.
+fn flushed_by_a_removal(fx: &Fx) -> PathBuf {
+    fx.bridge.folder(if cfg!(windows) {
+        Folder::Tmp
+    } else {
+        Folder::Holds
+    })
+}
+
 /// After a flush that failed, the owner is asked to run it again. That run
 /// finds no hold, and still flushes the folder.
 #[test]
@@ -350,12 +359,7 @@ fn lift_says_when_the_removal_may_not_last() {
     let fx = fx();
     let hold = fx.hold(MAC, "mac", NOON);
     let disk = Disk::watch();
-    // Reached after the check for an earlier run and after the owner's answer.
-    let folder = if cfg!(windows) {
-        fx.bridge.folder(Folder::Tmp)
-    } else {
-        fx.bridge.folder(Folder::Holds)
-    };
+    let folder = flushed_by_a_removal(&fx);
     let mut t = Pretend::typing("mac");
     let inner = std::rc::Rc::new(disk);
     let hook = inner.clone();
@@ -454,6 +458,54 @@ fn lift_removes_no_hold_that_changed_in_the_last_moment() {
     assert_eq!(e.code, exit::REFUSED);
     assert!(e.message.contains(&broken.display().to_string()), "{e}");
     assert!(broken.exists() && !mine.exists());
+}
+
+/// One hold changed, and the removal of the other may not last: the owner
+/// learns of both, whichever came first, and is asked to run it again.
+#[test]
+fn lift_reports_a_changed_hold_and_a_removal_that_may_not_last() {
+    const OTHER: &str = "aa000000000000000000000000000001";
+    for (changes, stays) in [(MAC, OTHER), (OTHER, MAC)] {
+        let fx = fx();
+        let changed = fx.hold(changes, "mac", NOON);
+        let removed = fx.hold(stays, "mac", NOON);
+        let seen = to_lift(&fx.bridge, &value("mac")).unwrap();
+        assert_eq!(seen.len(), 2);
+        fs::write(&changed, "").unwrap();
+        let disk = Disk::watch();
+        disk.fail_flush(&flushed_by_a_removal(&fx));
+        let e = remove(&seen, &fx.bridge.folder(Folder::Tmp)).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+        let lines: Vec<&str> = e.message.lines().collect();
+        assert_eq!(lines.len(), 2, "{e}");
+        let says = |hold: &Path, text: &str| {
+            let hold = hold.display().to_string();
+            lines.iter().any(|l| l.contains(&hold) && l.contains(text))
+        };
+        assert!(says(&changed, "changed meanwhile"), "{e}");
+        assert!(says(&removed, "come back after a power cut"), "{e}");
+        assert!(changed.exists());
+    }
+}
+
+/// `lift` removes holds only, and nothing before the owner has typed the
+/// name of a known computer.
+#[test]
+fn lift_leaves_other_files_in_the_folder_of_the_holds() {
+    let fx = fx();
+    let hold = fx.hold(MAC, "mac", NOON);
+    let other = fx.bridge.folder(Folder::Holds).join("none");
+    fs::write(&other, "x").unwrap();
+    let e = lift(&fx.root, &mut Pretend::typing("mac"), "../mac").unwrap_err();
+    assert_eq!(e.code, exit::NOT_FOUND);
+    assert_eq!(fs::read(&other).unwrap(), b"x");
+    let e = fx.lift(&mut Pretend::typing("lab")).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
+    assert_eq!(fs::read(&other).unwrap(), b"x");
+    assert!(hold.exists());
+    fx.lift(&mut Pretend::typing("mac")).unwrap();
+    assert!(!hold.exists());
+    assert_eq!(fs::read(&other).unwrap(), b"x");
 }
 
 /// A name in a damaged list can hold a line end and more.
