@@ -36,20 +36,21 @@ impl State {
         !matches!(self, State::Waiting | State::Tried | State::Unclear)
     }
 
-    /// An entry in this state can have `code`. One that waits, is tried again
-    /// or expired can still say why it had to wait. `refused` always has a
-    /// code.
+    /// An entry in this state can have `code`. The code belongs to the state:
+    /// a change to another state sets or clears it. Only an entry that expires
+    /// while it waits keeps it, to say why it had to wait. `refused` always
+    /// has a code.
     fn allows(self, code: Option<Code>) -> bool {
         let Some(code) = code else {
             return self != State::Refused;
         };
         let of = code.outcome();
         match self {
-            State::Waiting | State::Tried | State::Expired => {
+            State::Waiting | State::Expired => {
                 of == Some(Outcome::Later) || matches!(code, Code::NoRule | Code::Removed)
             }
             State::Unclear => of == Some(Outcome::Unclear),
-            State::Stored => false,
+            State::Tried | State::Stored => false,
             State::Applied => of == Some(Outcome::Applied),
             State::Held => of == Some(Outcome::Held),
             State::Refused => of == Some(Outcome::Refused),

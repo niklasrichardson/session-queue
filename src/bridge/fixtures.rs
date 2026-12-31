@@ -299,7 +299,7 @@ pub struct StateRow {
     pub now: Time,
     /// The state after it, which says the folder in the same way.
     pub state: State,
-    /// The code after it, if the row names one.
+    /// The code after it. `None`: the entry has none, also when it had one.
     pub code: Option<Code>,
 }
 
@@ -428,6 +428,26 @@ pub fn state_rows() -> Vec<StateRow> {
         Expired,
         None,
     );
+
+    // The code goes with the state. Only an entry that expires while it waits
+    // keeps it.
+    let paused = Some(Code::Paused);
+    let mut waited = task.clone();
+    waited.code = paused;
+    row("sent after a pause", &waited, Sending, Tried, None);
+    row("expired in a pause", &waited, TimePassed, Expired, paused);
+    let mut crashed = unclear.clone();
+    crashed.code = Some(Code::Crash);
+    let event = answer(&crashed, Outcome::Unknown, None);
+    row(
+        "unclear after a crash: unknown",
+        &crashed,
+        event,
+        Expired,
+        None,
+    );
+    let event = Settled("not-stored");
+    row("settled after a crash", &crashed, event, Expired, None);
 
     let stored = in_state(task, Stored);
     let event = answer(&stored, Outcome::Refused, Some(Code::NoRule));

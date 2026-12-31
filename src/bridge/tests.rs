@@ -432,12 +432,14 @@ fn the_code_of_an_entry_fits_its_state() {
         (State::Waiting, Some(Code::NoRule), true),
         (State::Waiting, Some(Code::Paused), true),
         (State::Waiting, Some(Code::Crash), false),
-        (State::Tried, Some(Code::Limit), true),
+        (State::Tried, Some(Code::Limit), false),
         (State::Expired, Some(Code::Paused), true),
         (State::Expired, Some(Code::BadValue), false),
         (State::Unclear, Some(Code::IdReused), true),
         (State::Unclear, Some(Code::Paused), false),
         (State::Stored, Some(Code::Already), false),
+        // After `settle`, which has no receipt.
+        (State::Expired, None, true),
         (State::Refused, Some(Code::NoRule), true),
         (State::Refused, Some(Code::Removed), false),
         (State::Refused, None, false),
@@ -661,6 +663,46 @@ fn a_received_message() {
     assert!(message.check(&root_file(&fx, "inbox", TASK_IN_ID)).is_err());
     let read = message::validate(&file_bytes(&message), "queue-admin", stem(&inbox)).unwrap();
     assert_eq!(read, message.message);
+}
+
+/// A new field in the messages of `cq` must not get into the files of the
+/// bridge by itself: a program of the same format that does not know it calls
+/// the file damaged (docs/BRIDGE.md, 3.4). When this test does not compile or
+/// fails, leave the field out of `outbox/`, `staging/` and `held/`, or give
+/// the format a new number. Then add the field here.
+#[test]
+fn the_message_in_a_file_of_the_bridge_has_these_fields() {
+    let received = result_in();
+    let v = serde_json::to_value(&received).unwrap();
+    // No `..`, so that a field that is only written when it has a value is
+    // found too.
+    let Message {
+        schema_version: _,
+        id: _,
+        from: _,
+        to: _,
+        kind: _,
+        subject: _,
+        body: _,
+        reply_to: _,
+        parent: _,
+        status: _,
+        hops: _,
+        created: _,
+        from_session_id: _,
+        from_host_session_id: _,
+    } = received.message;
+    let fields = "body created from from_host_session_id from_session_id hops id parent \
+                  reply_to schema_version status subject to type";
+    let names = |v: &Value| {
+        let mut names: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        names.retain(|name| name != "remote");
+        names.sort_unstable();
+        names.join(" ")
+    };
+    assert_eq!(names(&v), fields);
+    let entry = serde_json::to_value(task_out()).unwrap();
+    assert_eq!(names(&entry["message"]), fields);
 }
 
 fn root_file(fx: &Fx, folder: &str, id: &str) -> PathBuf {

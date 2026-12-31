@@ -164,7 +164,8 @@ pub fn flush_found(path: &Path) -> io::Result<()> {
 /// content again, and return that content. The caller holds the lock under
 /// which every other program writes or removes the file. "Not found" means
 /// that there is no such file. Not for `keys/`, as for `write_durable`. The
-/// temporary file goes in `tmp_dir`, as for `write_durable_via`.
+/// temporary file goes in `tmp_dir`, as for `write_durable_via`. That can be
+/// the folder of `path`, as for `write_durable`.
 pub fn rewrite_durable(path: &Path, tmp_dir: &Path) -> io::Result<Vec<u8>> {
     let bytes = read_with_retry(path)?;
     write_durable_via(tmp_dir, path, &bytes)?;
@@ -284,30 +285,24 @@ pub fn write_atomic(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> 
 /// The new file gets default access rights, not those of the old one, so
 /// this must not write a file in `keys/`.
 pub fn write_durable(dst: &Path, bytes: &[u8]) -> io::Result<()> {
-    let name = dst.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = write_tmp(parent(dst)?, &format!(".{name}"), bytes)?;
-    put_durable(&tmp, dst)
+    write_durable_via(parent(dst)?, dst, bytes)
 }
 
-/// `write_durable` with the temporary file in `tmp_dir`, on the same volume.
+/// `write_durable` with the temporary file in `tmp_dir`, on the same volume,
+/// with the name `.NAME.PID.RANDOM.tmp`.
 /// A crash can leave it there, so `tmp_dir` must be a folder that is swept,
 /// as for `remove_durable`.
 pub fn write_durable_via(tmp_dir: &Path, dst: &Path, bytes: &[u8]) -> io::Result<()> {
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = write_tmp(tmp_dir, &name, bytes)?;
-    put_durable(&tmp, dst)
-}
-
-/// Move the new file `tmp` over `dst`, or delete it.
-fn put_durable(tmp: &Path, dst: &Path) -> io::Result<()> {
+    let tmp = write_tmp(tmp_dir, &format!(".{name}"), bytes)?;
     let mut attempt = 0;
     loop {
-        match replace_durable(tmp, dst) {
+        match replace_durable(&tmp, dst) {
             Ok(()) => return Ok(()),
             // Without `tmp` the file is in its place and only the flush
             // failed, so another try would find nothing to move.
             Err(e) if attempt >= RETRIES || matches!(tmp.try_exists(), Ok(false)) => {
-                let _ = fs::remove_file(tmp);
+                let _ = fs::remove_file(&tmp);
                 return Err(e);
             }
             Err(_) => {
