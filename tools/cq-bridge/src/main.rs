@@ -14,6 +14,7 @@ mod values;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use cq::check::Report;
 use cq::error::{CqError, Result, exit};
 use cq::message::MsgType;
 use cq::names::is_valid_name;
@@ -80,6 +81,14 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
+            // The other arguments are not known, but this one is easy to find.
+            if e.use_stderr() && std::env::args_os().any(|a| a == "--json") {
+                let text = e.to_string();
+                let first = text.split("\n\n").next().unwrap_or_default();
+                let first = first.strip_prefix("error: ").unwrap_or(first);
+                let words: Vec<&str> = first.split_whitespace().collect();
+                return failure(&CqError::usage(words.join(" ")), true);
+            }
             let _ = e.print();
             // clap uses exit 2 for usage errors, which `cq` uses for another
             // error.
@@ -104,19 +113,23 @@ fn main() -> ExitCode {
             (json, result)
         }
     };
-    let code = result.unwrap_or_else(|e| {
-        if json {
-            print_json(&Failure {
-                schema: JSON_SCHEMA,
-                error: &e.message,
-                code: e.code,
-            });
-        } else {
-            eprintln!("cq-bridge: {e}");
-        }
-        e.code
-    });
-    ExitCode::from(code as u8)
+    match result {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(e) => failure(&e, json),
+    }
+}
+
+fn failure(e: &CqError, json: bool) -> ExitCode {
+    if json {
+        print_json(&Failure {
+            schema: JSON_SCHEMA,
+            error: &e.message,
+            code: e.code,
+        });
+    } else {
+        eprintln!("cq-bridge: {e}");
+    }
+    ExitCode::from(e.code as u8)
 }
 
 #[derive(Serialize)]
@@ -137,9 +150,19 @@ fn read_files() -> Result<Files> {
 }
 
 fn run_check(json: bool) -> Result<i32> {
+    /// The object of `cq doctor`, with the version of the format first.
+    #[derive(Serialize)]
+    struct Out<'a> {
+        schema: u32,
+        #[serde(flatten)]
+        report: &'a Report,
+    }
     let report = check::report(&read_files()?);
     if json {
-        print!("{}", report.json());
+        print_json(&Out {
+            schema: JSON_SCHEMA,
+            report: &report,
+        });
     } else {
         print!("{}", report.text());
     }
@@ -190,6 +213,7 @@ fn run_can(question: &Question, json: bool) -> Result<i32> {
         allowed: bool,
         reason: &'a str,
         line: Option<usize>,
+        note: Option<&'a str>,
     }
     let answer = can::answer(&read_files()?, question);
     if json {
@@ -198,6 +222,7 @@ fn run_can(question: &Question, json: bool) -> Result<i32> {
             allowed: answer.allowed,
             reason: &answer.reason,
             line: answer.line,
+            note: answer.note.as_deref(),
         });
     } else if answer.allowed {
         let line = answer
@@ -206,6 +231,9 @@ fn run_can(question: &Question, json: bool) -> Result<i32> {
         println!("yes: {}{line}", answer.reason);
         if let Some(other) = &answer.other {
             println!("This is what this computer allows. {other} has its own rules.");
+        }
+        if let Some(note) = &answer.note {
+            println!("Note: {note}.");
         }
     } else {
         println!("no: {}", answer.reason);
