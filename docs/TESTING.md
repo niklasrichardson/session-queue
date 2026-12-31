@@ -15,6 +15,16 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Unix watcher launcher script on macOS, 30 December 2026
+
+Phase 4 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): added `examples/start-watchers.sh` (reading v1 `watchers.json` with built-in `/usr/bin/osascript -l JavaScript` on macOS and `python3` on Linux, no auto-restart, refusing `sandbox_sid` off Windows) and updated `skills/cq-start` and `skills/cq-stop` for macOS.
+
+Checked on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) with `cargo build --locked`, `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked --workspace` (0 failed).
+
+- `tests/start_watchers_sh.rs` (3 tests, macOS and Linux, fake `cq` script): prints `Starting watchers with cq 1.18.4 (...)`, runs enabled `codex` and `agy` (with `broker`, `allow_from`, `exchange`) watchers with `--takeover`, skips `enabled: false`, prefixes output with `[NAME]`, prints `[NAME] exited with code N`, warns and still starts watchers when `cq --version` fails, and refuses bad JSON, unknown fields, duplicate names, `sandbox_sid` on Unix, relative `exchange` and configs with no enabled watchers.
+
+Not verified: `examples/start-watchers.sh` has not been run against real Codex or Antigravity watchers yet.
+
 ## Session mode on macOS, 30 December 2026
 
 Phase 3 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): `cq watch --to-agy-session` is enabled on macOS, with macOS start checks, `libproc` process lookup (`proc_listallpids`, `proc_pidinfo`, `proc_pidpath`), `/usr/sbin/lsof -nP -iTCP -sTCP:LISTEN -F pnt` listener ownership checks, `(dev, ino, size, ctime)` tamper detection on `agentapi`, macOS `CHILD_ENV`, optional `exchange` key in `[agy-session.NAME]`, and `sandbox_sids` refused with exit 64 off Windows.

@@ -2,10 +2,10 @@
 name: cq-stop
 description: Put this session's cq queue watcher to sleep - save a handoff, set the sleep flag, stop the watcher, and clear the conversation so an idle session costs nothing. Use when the user says stop cq, sleep, pause this session's queue, or when the watcher prints CQ-SLEEP. A coordinator can give another session's queue name to put that session to sleep.
 license: MIT
-compatibility: Needs the cq CLI and a shell. Written for Claude Code, Codex and Antigravity session mode (Windows); other agents can follow the general steps.
+compatibility: Needs the cq CLI and a shell. Written for Claude Code, Codex and Antigravity session mode (Windows and macOS); other agents can follow the general steps.
 ---
 
-Read your session rules first if they are not already in context: the file your setup made from cq's `docs/SESSION-RULES.example.md` (`CQ_RULES` points at it), or the queue rules in your `CLAUDE.md` or `AGENTS.md`. Run `cq` the way your rules say: in Claude Code, with the Bash tool (Git Bash); in Codex, in the chat's shell, with the full path and `CQ_ROOT` from your `AGENTS.md` section; in Antigravity session mode, sandboxed, with the full path to `cq.exe`.
+Read your session rules first if they are not already in context: the file your setup made from cq's `docs/SESSION-RULES.example.md` (`CQ_RULES` points at it), or the queue rules in your `CLAUDE.md` or `AGENTS.md`. Run `cq` the way your rules say: in Claude Code, with the Bash tool (Git Bash on Windows); in Codex, in the chat's shell, with the full path and `CQ_ROOT` from your `AGENTS.md` section; in Antigravity session mode, sandboxed, with the full path to `cq` (`cq.exe` on Windows).
 
 Find out which agent you are and how your name is woken (its wake route), if you do not already know:
 
@@ -66,7 +66,7 @@ After the clear, the SessionStart hook runs `cq session-start`. It sees the slee
 
 The watcher runs as a background command of this conversation, and the sandbox cannot set the sleep flag. So this skill stops the watcher and leaves the flag to the user or a coordinator.
 
-5. **Stop the watcher** only after step 2: no job may be between `reply.json` and its `agy job <id> status=...` line. End the background command `C:\<cq folder>\cq.exe watch --as <name> --to-agy-session`. Ending it ends the watcher. Sleep alone does not stop a session-mode watcher. Do not start it again, and do not restart it when its stop line comes.
+5. **Stop the watcher** only after step 2: no job may be between `reply.json` and its `agy job <id> status=...` line. End the background command (`<full path to cq> watch --as <name> --to-agy-session`). Ending it ends the watcher. Sleep alone does not stop a session-mode watcher. Do not start it again, and do not restart it when its stop line comes.
 6. **Do not clear.** With its watcher stopped, the conversation gets no queue jobs, so it takes no turns for cq.
 7. **Reply** in one short block:
    - the queue name, and that its watcher is stopped;
