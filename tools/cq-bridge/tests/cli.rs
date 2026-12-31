@@ -4,8 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use cq::faults::{CRASHED, ENV_CRASH_AFTER};
 use cq::root::Root;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 struct Setup {
@@ -78,9 +80,15 @@ types = [{types}]
     }
 
     fn run_with(&self, settings: &Path, args: &[&str]) -> Run {
+        self.run_until(settings, args, "")
+    }
+
+    /// End the program after the durable step `step`, unless it is empty.
+    fn run_until(&self, settings: &Path, args: &[&str], step: &str) -> Run {
         let home = self.path("home");
         let out = Command::new(env!("CARGO_BIN_EXE_cq-bridge"))
             .args(args)
+            .env(ENV_CRASH_AFTER, step)
             .env("CQ_CONFIG_DIR", settings)
             // Not used, but never the real ones.
             .env("CQ_ROOT", self.path("queue"))
@@ -111,6 +119,13 @@ types = [{types}]
         }
         out.sort();
         out
+    }
+
+    /// The content of the files in `settings/`. Do not print it: it has keys.
+    fn content(&self) -> Vec<Option<Vec<u8>>> {
+        let files = ["bridge.toml", "keys/bridge.pem", "keys/bridge-next.pem"];
+        let read = |f| std::fs::read(self.path("settings").join(f)).ok();
+        files.into_iter().map(read).collect()
     }
 }
 
@@ -325,4 +340,182 @@ fn help_says_that_it_is_not_finished() {
     let r = Setup::new().run(&["--help"]);
     assert_eq!(r.code, 0);
     assert!(r.stdout.contains("In development"), "{}", r.stdout);
+}
+
+const INIT: [&str; 5] = ["init", "--name", "pc", "--listen", "192.168.1.10"];
+
+/// The fingerprint of the certificate in a key file, worked out again.
+fn fingerprint_in(pem: &[u8]) -> String {
+    let text = std::str::from_utf8(pem).unwrap();
+    let (_, rest) = text.split_once("-----BEGIN CERTIFICATE-----").unwrap();
+    let (base64, _) = rest.split_once("-----END CERTIFICATE-----").unwrap();
+    let (mut der, mut bits, mut n) = (Vec::new(), 0_u32, 0);
+    for c in base64.bytes().filter(u8::is_ascii_graphic) {
+        let six = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => break,
+        };
+        bits = bits << 6 | u32::from(six);
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            der.push((bits >> n) as u8);
+        }
+    }
+    let hex: Vec<String> = Sha256::digest(der)
+        .chunks(2)
+        .map(|c| format!("{:02X}{:02X}", c[0], c[1]))
+        .collect();
+    format!("SHA256:{}", hex.join("-"))
+}
+
+#[test]
+fn init_makes_the_settings_folder_and_a_second_one_changes_nothing() {
+    let t = Setup::new();
+    std::fs::remove_dir_all(t.path("settings")).unwrap();
+    let r = t.run(&INIT);
+    assert_eq!((r.code, r.stderr.as_str()), (0, ""));
+    let before = t.content();
+    let own = fingerprint_in(before[1].as_ref().unwrap());
+    // Not a terminal, so it is on one line.
+    assert!(r.stdout.contains(&format!("\n{own}\n")), "{}", r.stdout);
+    assert!(r.stdout.contains("\nPrepared. "), "{}", r.stdout);
+
+    let listing = t.listing();
+    let r = t.run(&INIT);
+    assert_eq!((r.code, r.stdout.as_str()), (5, ""));
+    assert!(r.stderr.contains("Nothing was changed"), "{}", r.stderr);
+    assert!(t.content() == before);
+    assert_eq!(t.listing(), listing);
+
+    let r = t.run(&["fingerprint"]);
+    assert_eq!((r.code, r.stdout), (0, format!("{own}\n")));
+    let r = t.run(&["check"]);
+    assert_eq!(r.code, 0, "{}", r.stdout);
+}
+
+#[test]
+fn init_without_an_address_names_the_private_ones() {
+    let t = Setup::new();
+    let before = t.listing();
+    let r = t.run(&["init", "--name", "pc"]);
+    assert_eq!((r.code, r.stdout.as_str()), (64, ""));
+    assert!(
+        r.stderr.contains("--listen needs an address"),
+        "{}",
+        r.stderr
+    );
+    let r = t.run(&["init", "--listen", "192.168.1.10"]);
+    assert_eq!(r.code, 64);
+    assert_eq!(t.listing(), before);
+}
+
+#[test]
+fn a_key_is_made_compared_and_used() {
+    let t = Setup::new();
+    let json = |args: &[&str]| -> (i32, Value) {
+        let r = t.run(&with_json(args));
+        (r.code, serde_json::from_str(&r.stdout).unwrap())
+    };
+    for args in [
+        &["fingerprint"][..],
+        &["key", "new"],
+        &["key", "use"],
+        &["key", "protect"],
+    ] {
+        let (code, v) = json(args);
+        assert_eq!((code, &v["code"]), (3, &json!(3)), "{args:?}");
+    }
+    let (code, v) = json(&INIT);
+    assert_eq!((code, &v["result"]), (0, &json!("prepared")));
+    assert_eq!(v["file_changed"], json!(true));
+    let old = v["fingerprint"].clone();
+
+    let (code, v) = json(&["key", "new"]);
+    assert_eq!((code, &v["result"]), (0, &json!("applied")));
+    assert_eq!(v["file_changed"], json!(false));
+    let new = v["fingerprint"].clone();
+    assert!(old != new);
+    let made = t.content();
+    assert_eq!(new, json!(fingerprint_in(made[2].as_ref().unwrap())));
+    let (code, v) = json(&["key", "new"]);
+    assert_eq!((code, &v["code"]), (5, &json!(5)));
+    assert!(t.content() == made);
+
+    let fingerprints = || {
+        let read = |args| json(args).1["fingerprint"].clone();
+        (read(&["fingerprint"]), read(&["fingerprint", "--next"]))
+    };
+    assert_eq!(fingerprints(), (old.clone(), new.clone()));
+    let (code, v) = json(&["key", "use"]);
+    assert_eq!((code, &v["fingerprint"]), (0, &new));
+    let step = v["next"][0].as_str().unwrap();
+    assert!(step.contains(&format!("--remove {}", old.as_str().unwrap())));
+    // The file of the next key is the one in use now, byte for byte.
+    let used = t.content();
+    assert!(used[1] == made[2] && used[2].is_none());
+    assert_eq!(fingerprints(), (new, Value::Null));
+
+    let (code, v) = json(&["key", "protect"]);
+    assert_eq!((code, &v["result"]), (0, &json!("unchanged")));
+}
+
+#[test]
+fn no_output_has_a_private_key() {
+    let t = Setup::new();
+    let mut said = String::new();
+    for args in [
+        &INIT[..],
+        &["key", "new"],
+        &["fingerprint"],
+        &["check"],
+        &["key", "protect"],
+    ] {
+        for args in [args.to_vec(), with_json(args)] {
+            let r = t.run(&args);
+            said += &(r.stdout + &r.stderr);
+        }
+    }
+    for pem in t.content().into_iter().skip(1).flatten() {
+        let text = String::from_utf8(pem).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        // Not `assert_eq` or a message: neither may print it.
+        assert!(line.len() == 64 && !said.contains(line));
+    }
+    assert!(!said.contains("PRIVATE KEY"));
+}
+
+/// The real program ends at each step. What it leaves is complete, and the
+/// owner can go on.
+#[test]
+fn a_program_that_ends_early_leaves_a_whole_key() {
+    let settings = |t: &Setup| t.path("settings");
+    for step in ["init.key-written", "init.rules", "init.key"] {
+        let t = Setup::new();
+        assert_eq!(t.run_until(&settings(&t), &INIT, step).code, CRASHED);
+        if t.run(&INIT).code == 5 && t.run(&["fingerprint"]).code == 3 {
+            assert_eq!(step, "init.rules");
+            assert_eq!(t.run(&["key", "new"]).code, 0);
+            assert_eq!(t.run(&["key", "use"]).code, 0);
+        }
+        assert_eq!(t.run(&["fingerprint"]).code, 0, "{step}");
+        assert_eq!(t.run(&["check"]).code, 0, "{step}");
+    }
+    let t = Setup::new();
+    assert_eq!(t.run(&INIT).code, 0);
+    let old = t.run(&["fingerprint"]).stdout;
+    for step in ["key-new.written", "key-new.moved"] {
+        let r = t.run_until(&settings(&t), &["key", "new"], step);
+        assert_eq!(r.code, CRASHED);
+        assert_eq!(t.run(&["fingerprint"]).stdout, old, "{step}");
+    }
+    let new = t.run(&["fingerprint", "--next"]).stdout;
+    let r = t.run_until(&settings(&t), &["key", "use"], "key-use.moved");
+    assert_eq!(r.code, CRASHED);
+    assert_eq!(t.run(&["fingerprint"]).stdout, new);
+    assert_eq!(t.run(&["fingerprint", "--next"]).code, 3);
 }

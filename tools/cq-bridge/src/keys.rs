@@ -1,0 +1,683 @@
+//! The keys of this computer (`docs/BRIDGE.md`, section 4): the key in use,
+//! `keys/bridge.pem`, and during a key change the next one,
+//! `keys/bridge-next.pem`. Each file holds the private key and its
+//! certificate, so one replace changes both. No output, error or `Debug`
+//! text has anything of a private key.
+
+use std::path::{Path, PathBuf};
+
+use cq::error::{CqError, Result, exit};
+use cq::fsutil::{self, DurableMoveError, MoveError, step_done};
+use cq::private::{self, PrivateError};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519, PublicKeyData};
+
+use crate::check;
+use crate::files::{EDITED, Files};
+use crate::folders::{Folders, roots};
+use crate::output::{Done, Outcome};
+use crate::pem;
+use crate::values::Fingerprint;
+
+pub const FOLDER: &str = "keys";
+/// The key in use.
+pub const CURRENT: &str = "bridge.pem";
+/// The key that `key use` takes into use.
+pub const NEXT: &str = "bridge-next.pem";
+
+const MAX_BYTES: u64 = 16 * 1024;
+const NOT_YET: &str = "not in this version yet";
+
+/// A key and its certificate that belong together.
+pub struct KeyFile {
+    /// The whole file, with the private key.
+    pub bytes: Vec<u8>,
+    pub fingerprint: Fingerprint,
+}
+
+impl KeyFile {
+    /// A new Ed25519 key and its certificate. Nothing is written.
+    pub fn make() -> Result<Self> {
+        let failed = |e: rcgen::Error| CqError::error(format!("cannot make a key: {e}"));
+        let key = KeyPair::generate_for(&PKCS_ED25519).map_err(failed)?;
+        let mut params = CertificateParams::new(Vec::new()).map_err(failed)?;
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "cq-bridge");
+        let certificate = params.self_signed(&key).map_err(failed)?;
+        let text = pem::write(&key.serialize_der(), certificate.der());
+        // The check of every later read, before the file is used.
+        Self::parse(text.into_bytes())
+            .map_err(|why| CqError::error(format!("cannot make a key: the new file {why}")))
+    }
+
+    fn parse(bytes: Vec<u8>) -> std::result::Result<Self, String> {
+        let text = std::str::from_utf8(&bytes).map_err(|_| "is not text")?;
+        let (key, certificate) = pem::read(text)?;
+        let key = KeyPair::try_from(key)
+            .ok()
+            .filter(|key| key.algorithm() == &PKCS_ED25519)
+            .ok_or("has a private key that is not a valid Ed25519 key")?;
+        let public = public_key(&certificate).ok_or("has a certificate that cannot be read")?;
+        if public != key.subject_public_key_info() {
+            return Err("has a certificate that belongs to another key".to_owned());
+        }
+        let fingerprint = Fingerprint::of(&certificate);
+        Ok(Self { bytes, fingerprint })
+    }
+
+    /// The key file `name`, or `None` when it does not exist. Its access
+    /// rights are checked first, and those of its folder.
+    pub fn read(settings: &Path, name: &str) -> Result<Option<Self>> {
+        let folder = settings.join(FOLDER);
+        let path = folder.join(name);
+        let invalid =
+            |why: String| CqError::new(exit::INVALID, format!("{} {why}", path.display()));
+        match private::check(&folder).and_then(|()| private::read(&path, MAX_BYTES)) {
+            Ok(bytes) => Self::parse(bytes).map(Some).map_err(invalid),
+            Err(e) if e.is_missing() => Ok(None),
+            Err(PrivateError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                Err(invalid(format!("is {e}")))
+            }
+            Err(e) => Err(refused(&path, e)),
+        }
+    }
+}
+
+/// The error for a key file or its folder that cannot be used.
+pub fn refused(path: &Path, e: PrivateError) -> CqError {
+    match e {
+        PrivateError::Open(why) => CqError::refused(format!(
+            "{why}. Only the owner may have access to the keys. To repair that: cq-bridge key protect. If somebody may have read the key, change it then"
+        )),
+        PrivateError::Io(e) => CqError::io(path.display(), e),
+    }
+}
+
+/// The public key in a certificate, as its `SubjectPublicKeyInfo` in DER. It
+/// follows only the outer structure (RFC 5280, section 4.1).
+fn public_key(certificate: &[u8]) -> Option<&[u8]> {
+    const SEQUENCE: u8 = 0x30;
+    const INTEGER: u8 = 0x02;
+    const VERSION: u8 = 0xA0;
+    let (certificate, rest) = element(certificate, SEQUENCE)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (mut fields, _) = element(certificate, SEQUENCE)?;
+    if let Some((_, rest)) = element(fields, VERSION) {
+        fields = rest;
+    }
+    // Serial number, signature algorithm, issuer, dates and subject.
+    for tag in [INTEGER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE] {
+        (_, fields) = element(fields, tag)?;
+    }
+    let (_, rest) = element(fields, SEQUENCE)?;
+    Some(&fields[..fields.len() - rest.len()])
+}
+
+/// The content of the DER element with this tag at the start of `der`, and
+/// what follows it.
+fn element(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+    let [found, len, rest @ ..] = der else {
+        return None;
+    };
+    if *found != tag {
+        return None;
+    }
+    let (len, rest) = match len {
+        0..=0x7F => (usize::from(*len), rest),
+        0x81 | 0x82 => {
+            let (len, rest) = rest.split_at_checked(usize::from(len - 0x80))?;
+            let len = len.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+            (len, rest)
+        }
+        _ => return None,
+    };
+    rest.split_at_checked(len)
+}
+
+/// The fingerprints of this computer: of the key in use, and of the next one
+/// when it can be read. No other computer may have one of them (section 2.1).
+pub fn own(settings: &Path) -> Result<Vec<Fingerprint>> {
+    let current = KeyFile::read(settings, CURRENT)?;
+    let next = KeyFile::read(settings, NEXT).ok().flatten();
+    let both = current.into_iter().chain(next);
+    Ok(both.map(|key| key.fingerprint).collect())
+}
+
+/// `cq-bridge fingerprint`.
+pub fn fingerprint(settings: &Path, next: bool) -> Result<Fingerprint> {
+    let name = if next { NEXT } else { CURRENT };
+    let Some(key) = KeyFile::read(settings, name)? else {
+        let path = settings.join(FOLDER).join(name);
+        let fix = if next {
+            "cq-bridge key new makes the next key"
+        } else if settings.join(EDITED).exists() {
+            "to make a key: cq-bridge key new, then cq-bridge key use"
+        } else {
+            "cq-bridge init makes the first key"
+        };
+        return Err(missing(&path, fix));
+    };
+    Ok(key.fingerprint)
+}
+
+fn missing(path: &Path, fix: &str) -> CqError {
+    CqError::new(
+        exit::INVALID,
+        format!("{} does not exist; {fix}", path.display()),
+    )
+}
+
+/// Say what is really there after the move of `key` to `path` (section 3.5).
+/// `Ok` means that it is there and durable.
+pub fn moved(
+    result: std::result::Result<(), DurableMoveError>,
+    path: &Path,
+    key: &KeyFile,
+) -> Result<()> {
+    let path_text = path.display();
+    match result {
+        Ok(()) => Ok(()),
+        Err(DurableMoveError::NotDurable(e)) => {
+            private::rewrite_durable(path, &key.bytes).map_err(|_| {
+                CqError::error(format!(
+                    "{path_text} is in its place, but a power cut could undo that: {e}"
+                ))
+            })
+        }
+        Err(DurableMoveError::NotMoved(MoveError::Exists)) => Err(CqError::refused(format!(
+            "{path_text} exists already, and it is never replaced"
+        ))),
+        Err(DurableMoveError::NotMoved(MoveError::Gone)) => Err(CqError::error(format!(
+            "the new file for {path_text} is gone; nothing changed there"
+        ))),
+        Err(DurableMoveError::NotMoved(MoveError::Failed(e))) => Err(CqError::error(format!(
+            "nothing changed: cannot write {path_text}: {e}"
+        ))),
+        Err(DurableMoveError::Unknown(e)) => Err(CqError::error(format!(
+            "cannot tell whether {path_text} changed: {e}"
+        ))),
+    }
+}
+
+/// The start of `key new` and `key use`: the folders, and both rules files
+/// read under the lock. `own` is the queue root of `cq`.
+fn start(settings: &Path, own: Option<&Path>) -> Result<(Folders, Files)> {
+    // Before a folder is made. Without this file, a new key would only stop
+    // `init` from working.
+    let edited = settings.join(EDITED);
+    if let Err(e) = edited.symlink_metadata() {
+        return Err(if e.kind() == std::io::ErrorKind::NotFound {
+            missing(&edited, "cq-bridge init makes it, with the first key")
+        } else {
+            CqError::io(edited.display(), e)
+        });
+    }
+    let folders = Folders::open(settings, &roots(&Files::read(settings), own))?;
+    Ok((folders, Files::read(settings)))
+}
+
+/// How the other computers name this one.
+fn name(files: &Files) -> &str {
+    files.edited.as_ref().map_or("NAME", |r| r.name.as_str())
+}
+
+/// `cq-bridge key new`: make the next key. The key in use stays.
+pub fn new(settings: &Path, own: Option<&Path>) -> Result<Done> {
+    let (folders, files) = start(settings, own)?;
+    let path = folders.keys.join(NEXT);
+    if path.symlink_metadata().is_ok() {
+        return Err(CqError::refused(format!(
+            "{} exists already, so a key change has started. To see its fingerprint: cq-bridge fingerprint --next. To finish the change: cq-bridge key use. To start again, delete that file first",
+            path.display()
+        )));
+    }
+    let key = KeyFile::make()?;
+    put_new(&key, &path)?;
+    step_done("key-new.moved");
+
+    let mut done = Done::new(Outcome::Applied);
+    done.changes.push(format!("Made {}", path.display()));
+    done.waiting = check::waiting(&Files::read(settings));
+    done.fingerprint = Some(key.fingerprint);
+    if folders.keys.join(CURRENT).symlink_metadata().is_ok() {
+        done.notes
+            .push("the old key stays in use until cq-bridge key use".to_owned());
+        done.next.push(format!(
+            "on each other computer: cq-bridge computer key {} --add {}, then the owner runs cq-bridge accept there ({NOT_YET})",
+            name(&files),
+            key.fingerprint
+        ));
+        done.next
+            .push("after that, here: cq-bridge key use".to_owned());
+    } else {
+        done.notes
+            .push("this computer has no key in use yet".to_owned());
+        done.next.push("cq-bridge key use".to_owned());
+    }
+    Ok(done)
+}
+
+/// Write `key` to `path`, where no file is, in one durable move.
+fn put_new(key: &KeyFile, path: &Path) -> Result<()> {
+    let tmp = write_tmp(key, path)?;
+    step_done("key-new.written");
+    moved(fsutil::move_durable(&tmp, path), path, key).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// A temporary file next to `path`, for the owner only from the start.
+pub fn write_tmp(key: &KeyFile, path: &Path) -> Result<PathBuf> {
+    let folder = path.parent().unwrap_or(path);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    private::write_tmp(folder, &format!(".{name}"), &key.bytes)
+        .map_err(|e| CqError::io(format!("write a key in {}", folder.display()), e))
+}
+
+/// `cq-bridge key use`: the next key replaces the key in use, in one step.
+pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
+    let (folders, files) = start(settings, own)?;
+    let path = folders.keys.join(CURRENT);
+    let next = folders.keys.join(NEXT);
+    // An old key that cannot be used stops nothing: it is replaced.
+    let old = KeyFile::read(settings, CURRENT);
+    let Some(key) = KeyFile::read(settings, NEXT)? else {
+        // An earlier call can have done the replace and then failed to save
+        // it (exit 70).
+        let Some(key) = old? else {
+            return Err(missing(&next, "cq-bridge key new makes it"));
+        };
+        private::rewrite_durable(&path, &key.bytes)
+            .map_err(|e| CqError::io(format!("save {}", path.display()), e))?;
+        return Err(missing(
+            &next,
+            &format!(
+                "cq-bridge key new makes it. The key in use is {}, and it is saved",
+                key.fingerprint
+            ),
+        ));
+    };
+    moved(fsutil::replace_with(&next, &path), &path, &key)?;
+    step_done("key-use.moved");
+
+    let mut done = Done::new(Outcome::Applied);
+    done.changes
+        .push(format!("{} has the next key now", path.display()));
+    done.waiting = check::waiting(&Files::read(settings));
+    done.fingerprint = Some(key.fingerprint);
+    done.in_force = true;
+    let remove = |old: &str| {
+        format!(
+            "on each other computer: cq-bridge computer key {} --remove {old} ({NOT_YET})",
+            name(&files)
+        )
+    };
+    match old {
+        Ok(Some(old)) => done.next.push(remove(&old.fingerprint.to_string())),
+        Ok(None) => {}
+        Err(_) => {
+            done.notes.push(
+                "the old key could not be read, so its fingerprint is not known here".to_owned(),
+            );
+            done.next.push(remove("OLD"));
+        }
+    }
+    Ok(done)
+}
+
+/// `cq-bridge key protect`: take the access of others to `keys/` away. It
+/// goes on after an error, so that it protects as much as it can.
+pub fn protect(settings: &Path) -> Result<Done> {
+    let folder = settings.join(FOLDER);
+    let mut done = Done::new(Outcome::Unchanged);
+    let mut errors: Vec<CqError> = Vec::new();
+    let mut one = |path: &Path, errors: &mut Vec<CqError>| match private::protect(path) {
+        Ok(true) => done.changes.push(format!(
+            "Only the owner has access to {} now",
+            path.display()
+        )),
+        Ok(false) => {}
+        // Moved by another command since the folder was read.
+        Err(e) if e.is_missing() => {}
+        Err(PrivateError::Open(why)) => errors.push(CqError::refused(why)),
+        Err(PrivateError::Io(e)) => errors.push(CqError::io(path.display(), e)),
+    };
+    if let Err(e) = folder.symlink_metadata()
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Err(missing(&folder, "there is no key to protect"));
+    }
+    // The folder first: after it, nobody else can put a file in.
+    one(&folder, &mut errors);
+    let mut others = Vec::new();
+    if errors.is_empty() {
+        let failed = |e| CqError::io(format!("read {}", folder.display()), e);
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            // A temporary file can hold a key too.
+            if entry.file_type().map_err(failed)?.is_file() {
+                one(&entry.path(), &mut errors);
+            } else {
+                others.push(entry.path());
+            }
+        }
+    }
+    if let Some(first) = errors.first() {
+        let all: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+        return Err(CqError::new(
+            first.code,
+            format!("not everything is protected: {}", all.join("; ")),
+        ));
+    }
+    if !done.changes.is_empty() {
+        done.result = Outcome::Applied;
+        done.in_force = true;
+        done.notes.push(
+            "somebody else may have read the key before this. If that is possible, change it: cq-bridge key new"
+                .to_owned(),
+        );
+    } else {
+        done.notes
+            .push("only the owner has access already".to_owned());
+    }
+    for path in others {
+        done.notes.push(format!(
+            "{} is not a file, so it was left as it is",
+            path.display()
+        ));
+    }
+    done.waiting = check::waiting(&Files::read(settings));
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use cq::faults::Disk;
+    use rcgen::PKCS_ECDSA_P256_SHA256;
+
+    use super::*;
+    use crate::fixtures::{Setup, edit};
+    use crate::init;
+
+    /// A certificate that OpenSSL 3 made (`openssl req -x509 -newkey ed25519
+    /// -subj /CN=cq-bridge`). Its key was deleted.
+    const CERTIFICATE: &str = "\
+        MIIBPjCB8aADAgECAhRORVfB5prYtUgu7gm6Bt5uys/MMzAFBgMrZXAwFDESMBAG\
+        A1UEAwwJY3EtYnJpZGdlMCAXDTI2MTIzMTIzMjE1NFoYDzIxMjYxMjA3MjMyMTU0\
+        WjAUMRIwEAYDVQQDDAljcS1icmlkZ2UwKjAFBgMrZXADIQB0J9YqM3Q/3WyT1vy7\
+        YUUiUcdnbeyoUYcmNTfWYbZwX6NTMFEwHQYDVR0OBBYEFBxE0TshMvL5KNLd1i/h\
+        npncLJK2MB8GA1UdIwQYMBaAFBxE0TshMvL5KNLd1i/hnpncLJK2MA8GA1UdEwEB\
+        /wQFMAMBAf8wBQYDK2VwA0EA4/RNMz5oLoyRuWE95kXPpCSafWhP0tJ8hpsHfhbe\
+        skrqhYsrDxifAqO9CLV/LEJuY4fGPXBINbtGfHRF3ckACQ==";
+    /// What `openssl x509 -fingerprint -sha256` says about it, and Python's
+    /// `hashlib`, in groups of 4.
+    const ITS_FINGERPRINT: &str =
+        "SHA256:5E61-CCDC-425C-AC92-F660-E4B4-5966-87DA-18B8-7502-7EFF-0CF3-CACC-369F-06BF-716A";
+    /// What `openssl x509 -pubkey` says.
+    const ITS_PUBLIC_KEY: &str = "MCowBQYDK2VwAyEAdCfWKjN0P91sk9b8u2FFIlHHZ23sqFGHJjU31mG2cF8=";
+
+    #[test]
+    fn the_fingerprint_and_the_public_key_are_those_of_openssl() {
+        let der = pem::from_base64(CERTIFICATE).unwrap();
+        let fingerprint = Fingerprint::of(&der);
+        assert_eq!(fingerprint.to_string(), ITS_FINGERPRINT);
+        assert_eq!(Fingerprint::parse(ITS_FINGERPRINT).unwrap(), fingerprint);
+        assert_eq!(
+            fingerprint.on_two_lines(),
+            "SHA256:5E61-CCDC-425C-AC92-F660-E4B4-5966-87DA-\n       \
+             18B8-7502-7EFF-0CF3-CACC-369F-06BF-716A"
+        );
+        let public = pem::from_base64(ITS_PUBLIC_KEY).unwrap();
+        assert_eq!(public_key(&der).unwrap(), public);
+        // Cut off anywhere, or with more after it, it is no certificate.
+        for len in 0..der.len() {
+            assert_eq!(public_key(&der[..len]), None, "{len}");
+        }
+        assert_eq!(public_key(&[&der[..], &[0]].concat()), None);
+    }
+
+    /// The DER of a new key and its certificate.
+    fn pair() -> (Vec<u8>, Vec<u8>) {
+        let key = KeyFile::make().unwrap();
+        pem::read(std::str::from_utf8(&key.bytes).unwrap()).unwrap()
+    }
+
+    /// Not the file itself, so a failed test prints no key.
+    fn why(key: &[u8], certificate: &[u8]) -> String {
+        let text = pem::write(key, certificate);
+        KeyFile::parse(text.into_bytes())
+            .err()
+            .expect("it is refused")
+    }
+
+    #[test]
+    fn a_key_and_a_certificate_must_belong_together() {
+        let ((key, certificate), (other, _)) = (pair(), pair());
+        assert!(key != other);
+        assert_eq!(
+            why(&other, &certificate),
+            "has a certificate that belongs to another key"
+        );
+        // A certificate that names the same subject, from elsewhere.
+        let openssl = pem::from_base64(CERTIFICATE).unwrap();
+        assert_eq!(
+            why(&key, &openssl),
+            "has a certificate that belongs to another key"
+        );
+        assert_eq!(
+            why(&key, &certificate[1..]),
+            "has a certificate that cannot be read"
+        );
+        let no_key = "has a private key that is not a valid Ed25519 key";
+        assert_eq!(why(&key[1..], &certificate), no_key);
+        // Another algorithm, in a pair that belongs together.
+        let p256 = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = CertificateParams::new(Vec::new()).unwrap();
+        let certificate = params.self_signed(&p256).unwrap();
+        assert_eq!(why(&p256.serialize_der(), certificate.der()), no_key);
+        assert_eq!(KeyFile::parse(vec![0xFF]).err().unwrap(), "is not text");
+    }
+
+    /// A computer after `init`, and the fingerprint of its key.
+    fn setup() -> (Setup, Fingerprint) {
+        let t = Setup::new();
+        let done = init::run(&t.settings(), &t.init()).unwrap();
+        (t, done.fingerprint.unwrap())
+    }
+
+    fn current(t: &Setup) -> Option<Fingerprint> {
+        let key = KeyFile::read(&t.settings(), CURRENT);
+        key.unwrap().map(|k| k.fingerprint)
+    }
+
+    fn next(t: &Setup) -> Option<Fingerprint> {
+        let key = KeyFile::read(&t.settings(), NEXT);
+        key.unwrap().map(|k| k.fingerprint)
+    }
+
+    fn new_key(t: &Setup) -> Result<Done> {
+        new(&t.settings(), None)
+    }
+
+    fn use_key(t: &Setup) -> Result<Done> {
+        use_next(&t.settings(), None)
+    }
+
+    #[test]
+    fn the_old_key_stays_in_use_until_key_use() {
+        let (t, old) = setup();
+        let done = new_key(&t).unwrap();
+        let new = done.fingerprint.unwrap();
+        assert!(new != old);
+        assert_eq!((done.result, done.file_changed), (Outcome::Applied, false));
+        assert!(done.next[0].contains(&format!("computer key pc --add {new}")));
+        assert_eq!((current(&t), next(&t)), (Some(old), Some(new)));
+
+        // A second one is refused, and changes nothing.
+        let e = new_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert_eq!((current(&t), next(&t)), (Some(old), Some(new)));
+
+        let done = use_key(&t).unwrap();
+        assert_eq!(done.fingerprint, Some(new));
+        assert!(done.next[0].contains(&format!("computer key pc --remove {old}")));
+        assert_eq!((current(&t), next(&t)), (Some(new), None));
+
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::INVALID);
+        assert!(e.message.contains(&new.to_string()), "{e}");
+        assert_eq!((current(&t), next(&t)), (Some(new), None));
+        assert_eq!(t.temporary_files(), 0);
+    }
+
+    #[test]
+    fn a_crash_leaves_the_old_key_or_the_new_one() {
+        for step in ["key-new.written", "key-new.moved"] {
+            let (t, old) = setup();
+            let disk = Disk::watch();
+            assert!(disk.crash_after(step, || new_key(&t)).is_none());
+            disk.power_cut();
+            assert_eq!(current(&t), Some(old), "{step}");
+            // The next key is not there at all, or it is complete.
+            let made = next(&t).is_some();
+            assert_eq!(made, step == "key-new.moved");
+            if !made {
+                new_key(&t).unwrap();
+            }
+            let new = use_key(&t).unwrap().fingerprint;
+            assert_eq!(current(&t), new);
+        }
+        let (t, _) = setup();
+        let new = new_key(&t).unwrap().fingerprint;
+        let disk = Disk::watch();
+        assert!(disk.crash_after("key-use.moved", || use_key(&t)).is_none());
+        disk.power_cut();
+        assert_eq!((current(&t), next(&t)), (new, None));
+    }
+
+    #[test]
+    fn a_change_that_is_not_durable_is_no_success() {
+        let (t, old) = setup();
+        let new = new_key(&t).unwrap().fingerprint;
+        let disk = Disk::watch();
+        // The replace is not saved, and neither is the repair of that.
+        disk.fail_flush(&t.settings().join(FOLDER));
+        disk.fail_flush(&t.settings().join(FOLDER));
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::ERROR);
+        assert!(e.message.contains("a power cut could undo that"), "{e}");
+        assert_eq!((current(&t), next(&t)), (new, None));
+        disk.power_cut();
+        drop(disk);
+        // The pretend disk makes the file again without its access rights.
+        protect(&t.settings()).unwrap();
+        assert_eq!((current(&t), next(&t)), (Some(old), new));
+        // Run it again.
+        let disk = Disk::watch();
+        assert_eq!(use_key(&t).unwrap().fingerprint, new);
+        disk.power_cut();
+        assert_eq!(current(&t), new);
+    }
+
+    #[test]
+    fn an_old_key_that_cannot_be_used_is_replaced_and_a_next_one_is_not_used() {
+        let (t, old) = setup();
+        let keys = t.settings().join(FOLDER);
+        let new = new_key(&t).unwrap().fingerprint;
+        let good = std::fs::read(keys.join(NEXT)).unwrap();
+        t.replace_key(NEXT, b"not a key");
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::INVALID);
+        assert_eq!(current(&t), Some(old));
+        // Open to others, although its content is right.
+        std::fs::write(keys.join("copy"), &good).unwrap();
+        std::fs::rename(keys.join("copy"), keys.join(NEXT)).unwrap();
+        t.open_up(&keys.join(NEXT));
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.contains("cq-bridge key protect"), "{e}");
+        assert_eq!(current(&t), Some(old));
+
+        assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Applied);
+        t.replace_key(CURRENT, b"not a key");
+        let done = use_key(&t).unwrap();
+        assert_eq!(done.fingerprint, new);
+        assert!(done.next[0].contains("--remove OLD"));
+        assert_eq!(current(&t), new);
+    }
+
+    #[test]
+    fn without_bridge_toml_no_key_is_made() {
+        let t = Setup::new();
+        for result in [new_key(&t), use_key(&t)] {
+            assert_eq!(result.unwrap_err().code, exit::INVALID);
+        }
+        assert!(!t.settings().join(FOLDER).exists());
+        init::run(&t.settings(), &t.init()).unwrap();
+    }
+
+    #[test]
+    fn protect_takes_the_access_of_others_away() {
+        let (t, old) = setup();
+        let keys = t.settings().join(FOLDER);
+        new_key(&t).unwrap();
+        assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
+
+        // Also a temporary file, which can hold a key.
+        std::fs::write(keys.join(".bridge.pem.1.2.tmp"), "a key").unwrap();
+        std::fs::create_dir(keys.join("folder")).unwrap();
+        for path in [
+            &keys,
+            &keys.join(CURRENT),
+            &keys.join(".bridge.pem.1.2.tmp"),
+        ] {
+            t.open_up(path);
+        }
+        let e = fingerprint(&t.settings(), false).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        // No key is made in a folder that others can use.
+        std::fs::remove_file(keys.join(NEXT)).unwrap();
+        assert_eq!(new_key(&t).unwrap_err().code, exit::REFUSED);
+        assert!(!keys.join(NEXT).exists());
+
+        let done = protect(&t.settings()).unwrap();
+        assert_eq!(done.result, Outcome::Applied);
+        assert_eq!(done.changes.len(), 3, "{done:?}");
+        assert!(done.notes[0].contains("cq-bridge key new"));
+        assert!(done.notes[1].contains("is not a file"));
+        assert_eq!(fingerprint(&t.settings(), false).unwrap(), old);
+        assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
+    }
+
+    #[test]
+    fn no_computer_may_have_a_fingerprint_of_this_one() {
+        let (t, old) = setup();
+        let new = new_key(&t).unwrap().fingerprint.unwrap();
+        let mac = "SHA256:6342-E78E-BCBC-30A5-F9F7-AB86-91BE-C794-3069-4973-7177-B54F-BF93-27D0-0349-DE2F";
+        t.write_edited(&t.pc());
+        t.write_accepted(&t.pc());
+        assert!(t.read().in_force.is_some());
+        for own in [old, new] {
+            t.write_edited(&edit(&t.pc(), mac, &own.to_string()));
+            let files = t.read();
+            let problems = files.edited.unwrap_err();
+            assert_eq!(
+                problems[0].to_string(),
+                "computers.mac.fingerprints must not have the fingerprint of this computer itself"
+            );
+            assert!(files.in_force.is_none());
+        }
+        // Without a readable key, nothing shows that it is another one.
+        t.write_edited(&t.pc());
+        t.replace_key(NEXT, b"not a key");
+        assert!(t.read().in_force.is_some());
+        t.open_up(&t.settings().join(FOLDER).join(CURRENT));
+        let files = t.read();
+        let problems = files.edited.unwrap_err();
+        assert!(problems[0].rule.contains("cq-bridge key protect"));
+        assert!(files.in_force.is_none());
+    }
+}

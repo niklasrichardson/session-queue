@@ -412,6 +412,7 @@ dependencies = [
 name = "cq-bridge"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "clap",
  "cq",
  "rcgen",

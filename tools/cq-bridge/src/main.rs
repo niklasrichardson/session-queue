@@ -1,16 +1,23 @@
 //! `cq-bridge`: the bridge between the queues of two computers
-//! (`docs/BRIDGE.md`). So far it only reads the rules files: `check` and
-//! `can`. It has no network code and changes nothing.
+//! (`docs/BRIDGE.md`). So far it makes the first rules file and the keys of
+//! this computer, and reads the rules files: `check` and `can`. It has no
+//! network code.
 
 mod can;
 mod check;
 mod files;
 #[cfg(test)]
 mod fixtures;
+mod folders;
 mod force;
+mod init;
+mod keys;
+mod output;
+mod pem;
 mod rules;
 mod values;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -18,11 +25,13 @@ use cq::check::Report;
 use cq::error::{CqError, Result, exit};
 use cq::message::MsgType;
 use cq::names::is_valid_name;
+use cq::root::Root;
 use cq::settings_dir;
 use serde::Serialize;
 
 use can::Question;
 use files::Files;
+use output::{Done, shown};
 use rules::{COMMANDS, command_name};
 
 /// Goes up when a field of the JSON output changes its meaning.
@@ -41,6 +50,41 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Make bridge.toml and the first key of this computer, and print its
+    /// fingerprint. It never replaces a file
+    Init {
+        /// This computer's name in the rules of the other computers: 1 to 15
+        /// lowercase letters and digits
+        #[arg(long)]
+        name: String,
+        /// One or more addresses of this computer to listen on. Without
+        /// this, it lists them
+        #[arg(long, value_name = "ADDRESS", num_args = 1..)]
+        listen: Vec<String>,
+        /// The port to listen on [default: 47810]
+        #[arg(long)]
+        port: Option<u16>,
+        /// The queue root [default: the one that cq uses]
+        #[arg(long, value_name = "PATH")]
+        root: Option<PathBuf>,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the fingerprint of this computer's key
+    Fingerprint {
+        /// The one of the next key, which key new made
+        #[arg(long)]
+        next: bool,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change this computer's key, or repair who can read it
+    Key {
+        #[command(subcommand)]
+        cmd: KeyCmd,
+    },
     /// Check the rules files and show what each rule allows. Exit 3 when
     /// one of the files has an error
     Check {
@@ -65,6 +109,28 @@ enum Cmd {
         /// resume, a session for stop and wake
         #[arg(value_name = "TYPE|TARGET")]
         fourth: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Make the next key and print its fingerprint. The key in use stays
+    New {
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replace the key in use with the next key
+    Use {
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take the access of other users to the keys away
+    Protect {
         /// Print one JSON object
         #[arg(long)]
         json: bool,
@@ -101,6 +167,15 @@ fn main() -> ExitCode {
         }
     };
     let (json, result) = match cli.cmd {
+        Cmd::Init {
+            name,
+            listen,
+            port,
+            root,
+            json,
+        } => (json, run_init(name, listen, port, root, json)),
+        Cmd::Fingerprint { next, json } => (json, run_fingerprint(next, json)),
+        Cmd::Key { cmd } => run_key(&cmd),
         Cmd::Check { json } => (json, run_check(json)),
         Cmd::Can {
             from,
@@ -144,9 +219,80 @@ fn print_json(value: &impl Serialize) {
     println!("{text}");
 }
 
+fn settings() -> Result<PathBuf> {
+    settings_dir::find().map_err(CqError::error)
+}
+
 fn read_files() -> Result<Files> {
-    let settings = settings_dir::find().map_err(CqError::error)?;
-    Ok(Files::read(&settings))
+    Ok(Files::read(&settings()?))
+}
+
+fn run_init(
+    name: String,
+    listen: Vec<String>,
+    port: Option<u16>,
+    root: Option<PathBuf>,
+    json: bool,
+) -> Result<i32> {
+    let root = match root {
+        Some(root) => root,
+        None => Root::from_env()?.path().to_owned(),
+    };
+    let args = init::Args {
+        name,
+        listen,
+        port,
+        root,
+    };
+    print_done(&init::run(&settings()?, &args)?, json);
+    Ok(exit::OK)
+}
+
+fn run_fingerprint(next: bool, json: bool) -> Result<i32> {
+    #[derive(Serialize)]
+    struct Out {
+        schema: u32,
+        fingerprint: String,
+        next: bool,
+    }
+    let fingerprint = keys::fingerprint(&settings()?, next)?;
+    if json {
+        print_json(&Out {
+            schema: JSON_SCHEMA,
+            fingerprint: fingerprint.to_string(),
+            next,
+        });
+    } else {
+        println!("{}", shown(&fingerprint));
+    }
+    Ok(exit::OK)
+}
+
+fn run_key(cmd: &KeyCmd) -> (bool, Result<i32>) {
+    let (KeyCmd::New { json } | KeyCmd::Use { json } | KeyCmd::Protect { json }) = *cmd;
+    let done = settings().and_then(|settings| {
+        // Only to keep the keys out of it, so it is no error without one.
+        let root = Root::from_env().ok();
+        let root = root.as_ref().map(Root::path);
+        match cmd {
+            KeyCmd::New { .. } => keys::new(&settings, root),
+            KeyCmd::Use { .. } => keys::use_next(&settings, root),
+            KeyCmd::Protect { .. } => keys::protect(&settings),
+        }
+    });
+    let result = done.map(|done| {
+        print_done(&done, json);
+        exit::OK
+    });
+    (json, result)
+}
+
+fn print_done(done: &Done, json: bool) {
+    if json {
+        print_json(done);
+    } else {
+        print!("{}", done.text());
+    }
 }
 
 fn run_check(json: bool) -> Result<i32> {

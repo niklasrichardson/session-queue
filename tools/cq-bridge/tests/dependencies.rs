@@ -153,11 +153,39 @@ fn the_default_build_has_no_tls_library() {
     }
 }
 
-/// `cq-bridge` has no network code before slice 9. When it gets it, this
-/// test goes, and the libraries move to `[dependencies]`.
+/// What `cq-bridge` has more than `cq`: `rcgen`, which makes the
+/// certificates, and what it needs.
+const BRIDGE: &[&str] = &[
+    "aws-lc-rs",
+    "aws-lc-sys",
+    "cmake",
+    "cq-bridge",
+    "deranged",
+    "dunce",
+    "jobserver",
+    "num-conv",
+    "powerfmt",
+    "rcgen",
+    "rustls-pki-types",
+    "time",
+    "time-core",
+    "yasna",
+    "zeroize",
+];
+
+/// `cq-bridge` has no network code before slice 9, so it has no `rustls`.
 #[test]
-fn the_program_itself_has_no_crate_that_cq_has_not() {
-    assert_eq!(others(&["-p", "cq-bridge"]), ["cq-bridge"]);
+fn the_program_itself_has_only_the_crates_of_this_list() {
+    assert_eq!(others(&["-p", "cq-bridge"]), BRIDGE);
+}
+
+/// A build on Windows needs no NASM (section 5.7). `rustls` turns that on
+/// too, but the program itself does not use it yet.
+#[test]
+fn the_program_itself_has_the_prebuilt_objects() {
+    let all = crates(&["-p", "cq-bridge", "--edges", "normal,build"]);
+    assert!(all["aws-lc-rs"].contains(&"prebuilt-nasm".to_owned()));
+    assert_eq!(all["rcgen"], ["aws_lc_rs", "crypto"]);
 }
 
 #[test]

@@ -4,6 +4,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use sha2::{Digest, Sha256};
+
 /// The networks whose addresses are accepted, without `fe80::/10`, which
 /// needs an interface too.
 const NETWORKS: [(IpAddr, u8); 7] = [
@@ -159,6 +161,20 @@ impl fmt::Display for Subnet {
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
+    /// Of a certificate in DER form.
+    pub fn of(certificate: &[u8]) -> Self {
+        Self(Sha256::digest(certificate).into())
+    }
+
+    /// On two lines, to compare by eye. The second one starts below the
+    /// first group.
+    pub fn on_two_lines(&self) -> String {
+        const HALF: usize = "SHA256:".len() + 8 * 5;
+        let text = self.to_string();
+        let (first, second) = text.split_at(HALF);
+        format!("{first}\n       {second}")
+    }
+
     /// Lowercase and no hyphens are fine, a short form is not.
     pub fn parse(s: &str) -> Result<Self, String> {
         let form = || {
