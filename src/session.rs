@@ -214,6 +214,10 @@ pub struct SessionInputs {
     pub agentapi: PathBuf,
     /// The launching session's process ID.
     pub launcher: u32,
+    /// Optional rewritten `ANTIGRAVITY_LS_ADDRESS` pinned to the checked IP
+    /// (for example `127.0.0.1:PORT` when `localhost` resolves to both IPv4
+    /// and IPv6 and the launcher binds IPv4 only). Never printed or logged.
+    pub wake_address: Option<String>,
     pub link: SessionLink,
     /// The root, `config.toml`, `cq` and agentapi program folders, held
     /// open for the watcher's life.
@@ -293,7 +297,7 @@ impl SessionInputs {
             ))
         })?;
         pins.extend(more);
-        let address = (src.env)(crate::wake::ADDRESS_VAR)
+        let raw_address = (src.env)(crate::wake::ADDRESS_VAR)
             .and_then(|v| v.into_string().ok())
             .ok_or_else(|| {
                 CqError::usage(format!(
@@ -301,7 +305,7 @@ impl SessionInputs {
                     crate::wake::ADDRESS_VAR
                 ))
             })?;
-        let address = Address::parse(&address).ok_or_else(|| {
+        let address = Address::parse(&raw_address).ok_or_else(|| {
             CqError::usage(format!(
                 "{} is not a loopback host and port",
                 crate::wake::ADDRESS_VAR
@@ -317,6 +321,7 @@ impl SessionInputs {
                 crate::wake::ADDRESS_VAR
             )));
         }
+        let wake_address = address.pinned_localhost(&raw_address, &listeners, launcher);
 
         let (settings, warning) = Config::from_bytes(&first, root.path());
         Ok(SessionInputs {
@@ -325,6 +330,7 @@ impl SessionInputs {
             settings,
             warning,
             conversation,
+            wake_address,
             link: SessionLink {
                 process,
                 pid: launcher,
@@ -496,6 +502,58 @@ impl Address {
             _ => return None,
         };
         Some(Address { ips, port })
+    }
+
+    /// When `raw` uses `localhost` and `listeners` shows `pid` owns only one
+    /// loopback family (`127.0.0.1` or `::1`), rewrite `localhost` in `raw` to
+    /// that checked literal IP so `agentapi` connects directly to it without
+    /// re-resolving `localhost`.
+    fn pinned_localhost(
+        &self,
+        raw: &str,
+        listeners: &[(SocketAddr, u32)],
+        pid: u32,
+    ) -> Option<String> {
+        if self.ips.len() != 2 {
+            return None;
+        }
+        let mut has_v4 = false;
+        let mut has_v6 = false;
+        for (at, owner) in listeners {
+            if *owner != pid || at.port() != self.port {
+                continue;
+            }
+            if at.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)
+                || at.ip() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            {
+                has_v4 = true;
+            } else if at.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+                || at.ip() == IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            {
+                has_v6 = true;
+            }
+        }
+        let literal = match (has_v4, has_v6) {
+            (true, false) => "127.0.0.1",
+            (false, true) => "[::1]",
+            _ => return None,
+        };
+        let (scheme, rest) = match raw.split_once("://") {
+            Some((s, r)) => (Some(s), r),
+            None => (None, raw),
+        };
+        let (host_port, suffix) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let (host, port) = host_port.rsplit_once(':')?;
+        if !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        Some(match scheme {
+            Some(s) => format!("{s}://{literal}:{port}{suffix}"),
+            None => format!("{literal}:{port}{suffix}"),
+        })
     }
 
     /// Why `listeners` show the address is not `pid`'s: another process
@@ -1156,6 +1214,19 @@ n*:8080
         // When another user holds [::1]:59047 (hidden from unprivileged lsof), refused.
         let why = addr.problem_with_probe(&v4_only, 25208, |a| !a.is_ipv6());
         assert_eq!(why, Some("another process listens on it"));
+        // Pinning localhost to the checked IPv4 literal avoids re-resolving localhost.
+        assert_eq!(
+            addr.pinned_localhost("http://localhost:59047", &v4_only, 25208)
+                .as_deref(),
+            Some("http://127.0.0.1:59047")
+        );
+        let addr_bare = Address::parse("localhost:59047").unwrap();
+        assert_eq!(
+            addr_bare
+                .pinned_localhost("localhost:59047", &v4_only, 25208)
+                .as_deref(),
+            Some("127.0.0.1:59047")
+        );
     }
 
     #[test]

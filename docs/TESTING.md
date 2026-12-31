@@ -15,6 +15,28 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Live macOS checklist verification and review follow-ups, 31 December 2026
+
+Verified on macOS 27.2.1 (Apple silicon, `arm64`, Rust 1.98.1) against `main` (`ba35558`, `cq 1.18.4`, `cq-top 0.7.1`, `agy 1.5.25`, `codex-cli 0.172.0`, `claude 2.1.330`), using throwaway queue roots under `/private/tmp`:
+
+- **Operations:**
+  - `cq lock` contention (`sess-a` took `desktop`, `sess-b` exited 1 with `held`, `sess-a` released -> `free`) and `cq status` passed.
+  - `watch-exits.log` recorded `SIGTERM`, `SIGINT` and `SIGHUP` exits cleanly in `--to-codex` mode (`signal=SIGTERM|SIGINT|SIGHUP`, `exit=0`).
+  - `--takeover` with `started=` token (`1798694703015864` in `heartbeat/tok-test.watcher`) stopped the old watcher and logged `stopped by --takeover` in `watch-exits.log`.
+  - `examples/start-watchers.sh` started two real `cq` watchers (`--to-codex` and `--to-agy`), prefixed their output with `[NAME]`, and stopped both `cq` processes cleanly on `SIGTERM` with zero leftover processes.
+- **Antigravity (CLI and App):**
+  - `--to-agy --agy-broker` with real `agy 1.5.25`: full job ran in 59 s (`agy` read `request.json` via `--add-dir`, checked `AGENTS.md`, wrote a valid schema-v1 `reply.json` with `outcome: "reject"`, and `cq` delivered the rejected result to `inbox/lead`).
+  - `--to-agy` print mode without broker: `agy -p` (sandbox off) ran `cq list` against a throwaway root in 7.8 s (`TOTAL unclaimed=0 stale=0 dlq=0`). With `--sandbox` on, live gate M-B0 showed Seatbelt blocks `~/Library/Application Support/` with exit 70, so sandboxed turns on macOS require `--agy-broker`.
+  - `MNT_IGNORE_OWNERSHIP`: mounted a real HFS+ disk image with `hdiutil attach -owners off` (`noowners`); `cq watch --to-agy --agy-broker --agy-exchange <mnt>/ex` refused it with exit 64 (`MNT_IGNORE_OWNERSHIP`).
+  - `agentapi get-conversation-metadata` accepted `127.0.0.1:PORT` in `ANTIGRAVITY_LS_ADDRESS` (`rc=0`, 4,938 bytes), confirming `cq` can pin `localhost` to the checked literal IP.
+- **Setup & `cq-top`:**
+  - `tools/setup.sh`: dry-run plan, `--apply --link-dir`, and idempotent second run all passed in a throwaway `HOME` (installed `cq 1.18.4` and `cq-top 0.7.1`, linked both, initialized root, copied skills, updated `settings.json`).
+  - `cq-top 0.7.1`: `--html` and `--report` wrote valid reports; live HTML matched running `claude` and `gemini` (Antigravity App) sessions with git-check timestamps; 120x35 PTY run cycled `2`, `3`, `4`, `1`, `q` and exited 0.
+- **Codex:** `cq dispatch --once` spawned real `codex-cli 0.172.0` (`codex exec --sandbox read-only`) and cleanly delivered the result to `inbox/lead`, but the Codex account was at its usage limit at test time.
+- **Review follow-ups fixed here:** pinned `localhost` in `ANTIGRAVITY_LS_ADDRESS` to the checked IPv4/IPv6 literal for `agentapi`; repeated `folder_trusted` on every wake retry in `src/broker/session.rs::post`; closed the `cq_pid` signal race in `examples/start-watchers.sh` and returned standard signal exit codes (`130` INT, `143` TERM, `129` HUP).
+
+Not verified here (need interactive desktop/CLI sessions or fresh Codex quota): live Claude Desktop/CLI two-session `--to-inbox`, Monitor fallback, `/clear` hook, `Stop` hook idle alert, `/cq-start`/`/cq-stop` in Claude, live Codex Desktop/CLI wake + `--codex-resume` + `writable_roots`, `--to-agy-session` in `agy` CLI, App session-mode sleep/`PAUSE`/restart/M-A8 mid-command wake, and interactive `cq-top` in Terminal.app/iTerm2.
+
 ## Unix watcher launcher script on macOS, 30 December 2026
 
 Phase 4 of [#149](https://github.com/niklasrichardson/session-queue/issues/149) (for [#1](https://github.com/niklasrichardson/session-queue/issues/1)): added `examples/start-watchers.sh` (reading v1 `watchers.json` with built-in `/usr/bin/osascript -l JavaScript` on macOS and `python3` on Linux, no auto-restart, refusing `sandbox_sid` off Windows) and updated `skills/cq-start` and `skills/cq-stop` for macOS.

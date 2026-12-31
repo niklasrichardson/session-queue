@@ -884,6 +884,7 @@ fn run_agy_session(name: &str, takeover: bool) -> Result<i32> {
         settings,
         warning,
         conversation,
+        wake_address,
         agentapi,
         link,
         pins: _pins,
@@ -899,7 +900,15 @@ fn run_agy_session(name: &str, takeover: bool) -> Result<i32> {
         reply: minutes(policy.reply_minutes),
         resume: minutes(policy.resume_minutes),
     };
-    let wake = AgentApi::new(agentapi.clone(), conversation.clone(), env);
+    let wake_env = |var: &str| {
+        if var == cq::wake::ADDRESS_VAR
+            && let Some(ref addr) = wake_address
+        {
+            return Some(OsString::from(addr));
+        }
+        env(var)
+    };
+    let wake = AgentApi::new(agentapi.clone(), conversation.clone(), wake_env);
     let exchange = policy
         .exchange
         .unwrap_or_else(|| default_exchange(&root, name));
