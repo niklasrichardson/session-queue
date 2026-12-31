@@ -19,16 +19,17 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 5 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the new program [`cq-bridge`](../tools/cq-bridge/README.md) with `check` and `can`. It has no network code and is not ready for use.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (835 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (853 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
-- Unit tests in `tools/cq-bridge/src/` (54): the two examples of the specification, each rule for a value, unknown fields in every table, and each row of the table in section 2.5: an addition waits, a removal works at once, also when one edit does both. Also a missing or damaged file, and the reasons that `can` gives.
-- `tests/cli.rs` (7) runs the real program with a temporary settings folder and queue: exit codes, text, JSON, and that no file is added or removed.
-- `tests/handshake.rs` (7) does TLS handshakes in memory, with no socket and with keys made in the test. Both sides use TLS 1.3 with `X25519MLKEM768` and see the pinned certificate. These are refused: a wrong certificate on each side, no certificate, a certificate without its key, and a side that offers only classic groups, before any certificate is sent.
-- `tests/dependencies.rs` (3): no TLS or network library in `cq` or in the default build, and in `rustls` only the features of section 5.7.
+- Unit tests in `tools/cq-bridge/src/` (64): the two examples of the specification, each rule for a value, unknown fields in every table, and each row of the table in section 2.5: an addition waits, a removal works at once, also when one edit does both. Also a missing or damaged file, and the reasons that `can` gives. A test compares every yes of `can` with the rules in force that `check` lists, for many sets of rules, also with local names that look remote. Nothing is in force with a rules file that is a link into a queue root, a record in `members/` that cannot be read, or a network path as queue root.
+- `tests/cli.rs` (8) runs the real program with a temporary settings folder and queue: exit codes, text, JSON, also for a usage error, and that no file is added or removed.
+- `tests/handshake.rs` (9) does TLS handshakes in memory, with no socket and with keys made in the test. Both sides use TLS 1.3 with `X25519MLKEM768` and see the pinned certificate. These are refused: a wrong certificate, a certificate without its key, a pinned certificate that is not Ed25519 and an extra certificate, each on both sides; no certificate; and a side that offers only classic groups, before any certificate is sent.
+- `tests/dependencies.rs` (4): the crates of `cq` are those of a fixed list, no TLS library in the default build, and in `rustls` only the features of section 5.7.
 
 Not verified:
 
-- macOS and Linux: the code and the TLS libraries were not compiled or run there locally. The new CI step does that. It has not run yet.
+- macOS and Linux: the code and the TLS libraries were not compiled or run there locally. The new CI step does that.
+- A mapped network drive or a link to a share as queue root. The tests cover only the forms of the path.
 - A connection between two computers. The settings of the handshake are in the test, because the program has no network code yet.
 
 ## Holds, stop flags and cq remote on Windows, 31 December 2026
