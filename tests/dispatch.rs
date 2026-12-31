@@ -330,6 +330,62 @@ fn unlisted_flood_past_the_rate_limit_keeps_the_dispatcher_running() {
     assert_eq!(calls(), 2);
 }
 
+/// A remote sender outside `--allow-from`. Its rejection waits in the outbox.
+/// When it cannot be stored there, the task stays claimed and the job is kept
+/// for review (docs/BRIDGE.md, 10.3).
+#[test]
+fn a_remote_sender_outside_the_allowlist_is_rejected_through_the_outbox() {
+    const MAC: &str = "9f3a61c27d0e4b58a1c6f2093be47d15";
+    let session = format!("{MAC}-04be77d1c85a4f3e92b06ad7135ce8f4");
+    for rule in [true, false] {
+        let env = Env::new();
+        let types: &[&str] = if rule { &["result"] } else { &["task"] };
+        let list = serde_json::json!({
+            "format": 1,
+            "written_by": "cq-bridge 0.1.0",
+            "reserved": ["cq-bridge", "mac-admin"],
+            "computers": {
+                "mac": {"registration": MAC, "state": "active", "expire_hours": 24, "max_waiting": 200}
+            },
+            "aliases": {
+                "mac-admin": {"computer": "mac", "registration": session, "remote_name": "admin", "state": "active"}
+            },
+            "outgoing": [{"from": "b", "to": "mac-admin", "types": types}],
+            "outgoing_control": []
+        });
+        fs::create_dir_all(env.path("bridge")).unwrap();
+        fs::write(env.path("bridge/remotes.json"), list.to_string()).unwrap();
+        let id = fake_id("mac-admin", "3f9a");
+        let mut task = v1(&id, "mac-admin", "b", "task", 0);
+        task["remote"] = serde_json::json!({
+            "computer": "mac",
+            "registration": session,
+            "transfer_id": "5b0c1a52e4c94f0d8a6be3b1f9d2c847",
+            "from": "admin",
+            "original_id": fake_id("admin", "c04d"),
+            "created": "2026-10-24T00:06:15Z"
+        });
+        env.plant("b", &id, task.to_string().as_bytes());
+        let out = dispatch(&env, "ok");
+        let state = env.read_json(&format!("dispatch/b/{id}/state.json"));
+        let queued = env.ids("bridge/outbox/mac");
+        if rule {
+            assert_eq!(code(&out), 0, "{}", stderr(&out));
+            assert_eq!(state["phase"], "completed");
+            assert_eq!(env.ids("rejected/b"), [id]);
+            assert_eq!(queued.len(), 1);
+            let entry = env.read_json(&format!("bridge/outbox/mac/{}.json", queued[0]));
+            assert_eq!(entry["message"]["status"], "rejected");
+        } else {
+            assert_eq!(code(&out), 5, "{}", stderr(&out));
+            assert_eq!(state["phase"], "needs-review");
+            assert_eq!(env.ids("inbox/b/.processing"), [id]);
+            assert!(queued.is_empty());
+        }
+        assert!(!env.path("calls.txt").exists());
+    }
+}
+
 #[test]
 fn watcher_lock_pause_and_missing_scope_prevent_agent_start() {
     let env = Env::new();
