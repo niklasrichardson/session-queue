@@ -327,6 +327,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-bridge"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "cq",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "cq-top"
 version = "0.7.1"
 dependencies = [

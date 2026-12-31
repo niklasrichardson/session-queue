@@ -1,0 +1,18 @@
+[package]
+name = "cq-bridge"
+version = "0.1.0"
+edition = "2024"
+description = "Bridge between the cq queues of two computers (in development, not ready for use)"
+license = "MIT"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.7", features = ["derive"] }
+cq = { path = "../.." }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Reads the rules files. Same version and features as cq.
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
