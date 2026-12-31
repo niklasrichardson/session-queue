@@ -7,8 +7,9 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = ["tools/cq-top"]
+members = ["tools/cq-top", "tools/cq-tray"]
 # A plain `cargo build`, `cargo test` and `cargo clippy` cover cq-top too.
+# cq-tray is left out: Windows only for now.
 default-members = [".", "tools/cq-top"]
 
 [dependencies]

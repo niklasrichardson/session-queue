@@ -237,6 +237,8 @@ On macOS or Linux, `export CQ_ROOT=...` in `~/.zshrc` or `~/.bashrc` reaches onl
 | `CQ_OVERDUE_UNCLAIMED_MINUTES` | Minutes before an unclaimed task counts as overdue (see [Overdue tasks](COMMANDS.md#overdue-tasks)). Whole number, 1 or more. | 30 |
 | `CQ_OVERDUE_CLAIMED_MINUTES` | Minutes before a claimed task with no `cq done` counts as overdue. Whole number, 1 or more. | 120 |
 
+`cq-tray` keeps its settings outside the queue root, in one settings folder: `.cq` in your home folder. `CQ_CONFIG_DIR` (an absolute path) replaces that folder. `cq` and `cq-top` do not read it. See [cq-tray](TRAY.md#settings-folder).
+
 How each agent's session key is chosen is in [Claude Code setup](agents/CLAUDE-CODE.md#session-identity) and [Codex setup](agents/CODEX.md#session-identity).
 
 ### Which value cq uses
@@ -295,7 +297,7 @@ To move a queue root into the default location, or to another drive:
 6. Remove `CQ_ROOT`, or set it to the new root. Restart the agent apps and open new terminals.
 7. Delete `PAUSE` in the new root. Start the watchers again, and check each one with `cq status --as NAME`. When the new root works, delete the old one.
 
-To run Codex and Antigravity CLI watchers from one window, see [Watchers](WATCHERS.md).
+To run Codex and Antigravity CLI watchers from one window, see [Watchers](WATCHERS.md). To keep them running from the tray on Windows, and start them at logon, see [cq-tray](TRAY.md) (not released yet).
 
 ## Upgrading while watchers run
 

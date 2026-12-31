@@ -206,24 +206,73 @@ pub fn leave(root: &Root, name: &str) -> Result<Vec<String>> {
 /// Every `(key, name)` record, sorted by key. A missing `members/` gives an
 /// empty list; unreadable records are skipped.
 pub fn members(root: &Root) -> Vec<(String, String)> {
-    let Ok(rd) = fs::read_dir(root.members()) else {
-        return Vec::new();
+    members_checked(root).map(|m| m.records).unwrap_or_default()
+}
+
+/// The records in `members/`, and how many entries could not be read.
+#[derive(Debug, Default)]
+pub struct Members {
+    /// Every `(key, name)` record, sorted by key.
+    pub records: Vec<(String, String)>,
+    /// Entries that are not a readable record: not a file, a key that is
+    /// not UTF-8, a read error, or no valid name on line 1. A record
+    /// removed while it is listed is not counted.
+    pub unreadable: usize,
+}
+
+/// Like `members`, but a reader can tell a short list from a complete one:
+/// it counts the entries it skips, and returns an error listing
+/// `members/`. A missing `members/` gives no records.
+pub fn members_checked(root: &Root) -> std::io::Result<Members> {
+    let rd = match fs::read_dir(root.members()) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Members::default()),
+        Err(e) => return Err(e),
     };
-    let mut out: Vec<(String, String)> = rd
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .filter_map(|e| {
-            let key = e.file_name().into_string().ok()?;
-            let name = read_name(&e.path())?;
-            Some((key, name))
-        })
-        .collect();
-    out.sort();
-    out
+    let mut out = Members::default();
+    for entry in rd {
+        match read_entry(entry) {
+            Entry::Record(key, name) => out.records.push((key, name)),
+            Entry::Gone => {}
+            Entry::Unreadable => out.unreadable += 1,
+        }
+    }
+    out.records.sort();
+    Ok(out)
+}
+
+enum Entry {
+    Record(String, String),
+    Gone,
+    Unreadable,
+}
+
+fn read_entry(entry: std::io::Result<fs::DirEntry>) -> Entry {
+    let Ok(entry) = entry else {
+        return Entry::Unreadable;
+    };
+    if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+        return Entry::Unreadable;
+    }
+    let Ok(key) = entry.file_name().into_string() else {
+        return Entry::Unreadable;
+    };
+    match fs::read_to_string(entry.path()) {
+        Ok(text) => match parse_name(&text) {
+            Some(name) => Entry::Record(key, name),
+            None => Entry::Unreadable,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Entry::Gone,
+        Err(_) => Entry::Unreadable,
+    }
 }
 
 fn read_name(path: &Path) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
+    parse_name(&fs::read_to_string(path).ok()?)
+}
+
+/// The valid name on line 1 of a record.
+fn parse_name(text: &str) -> Option<String> {
     let name = text.lines().next()?.trim();
     is_valid_name(name).then(|| name.to_owned())
 }
@@ -258,5 +307,53 @@ mod tests {
         assert_eq!(Mode::parse(Some(" codex ")), Mode::Codex);
         assert_eq!(Mode::parse(Some("other")), Mode::Monitor);
         assert_eq!(Mode::parse(None), Mode::Monitor);
+    }
+
+    fn temp_root() -> (tempfile::TempDir, Root) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_path_buf());
+        root.init().unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn checked_listing_counts_unreadable_records() {
+        let (_dir, root) = temp_root();
+        let dir = root.members();
+        fs::write(dir.join("k1"), "web\n2026-12-14T10:00:00Z\nD:/x\ninbox\n").unwrap();
+        fs::write(dir.join("k0"), "api\n").unwrap();
+        // A folder with a record's name cannot be read as a record.
+        fs::create_dir(dir.join("k2")).unwrap();
+        // No valid name on line 1.
+        fs::write(dir.join("k3"), "not a name!\n").unwrap();
+        fs::write(dir.join("k4"), "").unwrap();
+
+        let m = members_checked(&root).unwrap();
+        assert_eq!(
+            m.records,
+            [("k0".into(), "api".into()), ("k1".into(), "web".into())]
+        );
+        assert_eq!(m.unreadable, 3);
+        // The plain listing skips them, as before.
+        assert_eq!(members(&root), m.records);
+    }
+
+    #[test]
+    fn checked_listing_of_a_missing_folder_is_empty() {
+        let (_dir, root) = temp_root();
+        fs::remove_dir(root.members()).unwrap();
+        let m = members_checked(&root).unwrap();
+        assert!(m.records.is_empty());
+        assert_eq!(m.unreadable, 0);
+    }
+
+    #[test]
+    fn checked_listing_returns_a_listing_error() {
+        let (_dir, root) = temp_root();
+        // A file where the folder should be: listing it fails.
+        fs::remove_dir(root.members()).unwrap();
+        fs::write(root.members(), "not a folder").unwrap();
+        assert!(members_checked(&root).is_err());
+        assert!(members(&root).is_empty());
     }
 }

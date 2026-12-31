@@ -138,27 +138,9 @@ fn hex((r, g, b): (u8, u8, u8)) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// The 16 named colours, as Windows Terminal's default scheme (Campbell) shows them.
-const ANSI: [(u8, u8, u8); 16] = [
-    (12, 12, 12),
-    (197, 15, 31),
-    (19, 161, 14),
-    (193, 156, 0),
-    (0, 55, 218),
-    (136, 23, 152),
-    (58, 150, 221),
-    (204, 204, 204),
-    (118, 118, 118),
-    (231, 72, 86),
-    (22, 198, 12),
-    (249, 241, 165),
-    (59, 120, 255),
-    (180, 0, 158),
-    (97, 214, 214),
-    (242, 242, 242),
-];
-
+/// A cell colour as RGB, through the table in `cq::theme`, which cq-tray shares.
 fn rgb(c: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
+    use cq::theme::ANSI;
     match c {
         Color::Reset => default,
         Color::Black => ANSI[0],
@@ -178,17 +160,6 @@ fn rgb(c: Color, default: (u8, u8, u8)) -> (u8, u8, u8) {
         Color::LightCyan => ANSI[14],
         Color::White => ANSI[15],
         Color::Rgb(r, g, b) => (r, g, b),
-        Color::Indexed(i) => match i {
-            0..=15 => ANSI[usize::from(i)],
-            16..=231 => {
-                let step = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-                let i = i - 16;
-                (step(i / 36), step(i / 6 % 6), step(i % 6))
-            }
-            _ => {
-                let v = 8 + (i - 232) * 10;
-                (v, v, v)
-            }
-        },
+        Color::Indexed(i) => cq::theme::indexed(i),
     }
 }

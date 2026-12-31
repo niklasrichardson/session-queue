@@ -809,8 +809,8 @@ mod agent_windows {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread,
@@ -859,17 +859,28 @@ mod agent_windows {
         Err(io::Error::other("could not find suspended agent thread"))
     }
 
+    /// `breakaway`: processes that the child starts are not in its job
+    /// (`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`), so the job's end does not
+    /// end them.
     pub fn spawn(
         command: &mut std::process::Command,
         kill_on_close: bool,
+        breakaway: bool,
     ) -> io::Result<super::Agent> {
         // SAFETY: null security attributes make the job non-inheritable;
         // null name prevents any other process opening it by name.
         let job = owned(unsafe { CreateJobObjectW(null(), null()) })?;
+        let mut flags = 0;
         if kill_on_close {
+            flags |= JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        }
+        if breakaway {
+            flags |= JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+        }
+        if flags != 0 {
             // SAFETY: plain Win32 configuration structure, zero is valid initially.
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            limits.BasicLimitInformation.LimitFlags = flags;
             // SAFETY: live job and correctly sized configuration buffer.
             if unsafe {
                 SetInformationJobObject(
@@ -919,7 +930,7 @@ pub fn spawn_tree(command: &mut std::process::Command) -> std::io::Result<Agent>
 fn spawn_group(command: &mut std::process::Command, kill_on_close: bool) -> std::io::Result<Agent> {
     #[cfg(windows)]
     {
-        agent_windows::spawn(command, kill_on_close)
+        agent_windows::spawn(command, kill_on_close, false)
     }
     #[cfg(unix)]
     {
@@ -971,6 +982,163 @@ pub fn stop_agent(agent: &mut Agent) -> Result<()> {
         .wait()
         .map_err(|e| CqError::io("reap agent", e))?;
     Ok(())
+}
+
+/// The job of a watcher that cq-tray started (`spawn_watcher`). Dropping
+/// the last handle to it ends every process in it.
+#[cfg(windows)]
+pub struct Job(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl Job {
+    /// End every process in the job now, with exit code 1. It does not
+    /// wait for them to end.
+    pub fn terminate(&self) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: the job handle stays owned by self throughout this call.
+        if unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0.as_raw_handle(), 1)
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Start a `cq watch` for cq-tray (Windows only). The process starts
+/// suspended, joins its own job, and only then runs, so a crash in between
+/// cannot leave it outside the job. The job ends it when the last handle
+/// to the job closes (`KILL_ON_JOB_CLOSE`), so the watcher ends with
+/// cq-tray, also on a crash. Processes the watcher starts, such as `agy`
+/// turns and `codex queue` calls, are not in the job
+/// (`JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK`) and run on as they do today.
+/// The process is in a new process group with no console window, so
+/// `send_break` can stop it.
+#[cfg(windows)]
+pub fn spawn_watcher(
+    command: &mut std::process::Command,
+) -> std::io::Result<(std::process::Child, Job)> {
+    let agent = agent_windows::spawn(command, true, true)?;
+    Ok((agent.child, Job(agent.job)))
+}
+
+/// Send Ctrl+Break to the process group `pid` on its console, as
+/// cq-tray's helper process does (`cq-tray --send-break PID`), never to
+/// group 0. This process leaves its own console, attaches to that of
+/// `pid`, and ignores the event itself. Windows only.
+#[cfg(windows)]
+pub fn send_break(pid: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+        SetConsoleCtrlHandler,
+    };
+    /// Keeps this process alive if the event reaches it too.
+    unsafe extern "system" fn ignore(_kind: u32) -> i32 {
+        1
+    }
+    if pid == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "process group 0 would signal every process on the console",
+        ));
+    }
+    // SAFETY: plain FFI calls; failure of FreeConsole (no console) is fine.
+    unsafe {
+        FreeConsole();
+        if AttachConsole(pid) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if SetConsoleCtrlHandler(Some(ignore), 1) == 0 {
+            let error = std::io::Error::last_os_error();
+            FreeConsole();
+            return Err(error);
+        }
+        let sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid);
+        let error = std::io::Error::last_os_error();
+        FreeConsole();
+        if sent == 0 {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// The first running instance of a program, held by a named mutex
+/// (Windows only). See `single_instance`.
+#[cfg(windows)]
+pub struct Instance {
+    _mutex: std::os::windows::io::OwnedHandle,
+    open: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl Instance {
+    /// Wait until a second start asks this instance to show its window,
+    /// or until `timeout` passes (`None`: no limit). True if asked.
+    pub fn wait_open(&self, timeout: Option<Duration>) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+        let ms = timeout.map_or(INFINITE, |t| {
+            u32::try_from(t.as_millis()).unwrap_or(INFINITE - 1)
+        });
+        // SAFETY: the event handle stays owned by self throughout this call.
+        unsafe { WaitForSingleObject(self.open.as_raw_handle(), ms) == WAIT_OBJECT_0 }
+    }
+}
+
+/// Take the named mutex `Local\NAME` (Windows only). `Some` if this is
+/// the first instance; keep it for the life of the program. `None` if
+/// another instance holds it: this call has then asked that instance to
+/// show its window (through the event `Local\NAME-open`), and the caller
+/// should exit.
+#[cfg(windows)]
+pub fn single_instance(name: &str) -> std::io::Result<Option<Instance>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent,
+    };
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let mutex_name = wide(&format!("Local\\{name}"));
+    let open_name = wide(&format!("Local\\{name}-open"));
+    // SAFETY: a valid, NUL-terminated name; the handle is owned at once.
+    let (mutex, existed) = unsafe {
+        let raw = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        let existed = GetLastError() == ERROR_ALREADY_EXISTS;
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        (OwnedHandle::from_raw_handle(raw), existed)
+    };
+    if existed {
+        drop(mutex);
+        // SAFETY: as above. The first instance may not have made its event
+        // yet; then it shows nothing, which is harmless.
+        unsafe {
+            let raw = OpenEventW(EVENT_MODIFY_STATE, 0, open_name.as_ptr());
+            if !raw.is_null() {
+                let event = OwnedHandle::from_raw_handle(raw);
+                use std::os::windows::io::AsRawHandle;
+                SetEvent(event.as_raw_handle());
+            }
+        }
+        return Ok(None);
+    }
+    // SAFETY: as above; an auto-reset event, not set.
+    let raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, open_name.as_ptr()) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a new handle from a successful call.
+    let open = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(Some(Instance {
+        _mutex: mutex,
+        open,
+    }))
 }
 
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1143,6 +1311,31 @@ mod tests {
     #[test]
     fn a_pid_that_cannot_be_opened_is_not_alive() {
         assert_eq!(process_alive(0xFFFF_FFFC), Some(false));
+    }
+
+    /// The first `single_instance` holds the name; a second gets `None`
+    /// and asks the first to show its window. The name is this test's own.
+    #[cfg(windows)]
+    #[test]
+    fn a_second_instance_wakes_the_first() {
+        use std::time::Duration;
+        let name = format!("cq-test-instance-{}", std::process::id());
+        let first = super::single_instance(&name).unwrap().expect("first");
+        assert!(!first.wait_open(Some(Duration::ZERO)));
+        assert!(super::single_instance(&name).unwrap().is_none());
+        assert!(first.wait_open(Some(Duration::from_secs(5))));
+        // The event resets after one wait.
+        assert!(!first.wait_open(Some(Duration::ZERO)));
+        drop(first);
+        assert!(super::single_instance(&name).unwrap().is_some());
+    }
+
+    /// `send_break` refuses group 0, which would signal this process too.
+    #[cfg(windows)]
+    #[test]
+    fn send_break_refuses_group_zero() {
+        let e = super::send_break(0).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     fn ok(theirs: &str, mine: &str) -> bool {
