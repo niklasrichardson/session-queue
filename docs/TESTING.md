@@ -15,6 +15,30 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## The connection of cq-bridge on Windows, 1 January 2027
+
+Slice 9a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the network part in `tools/cq-bridge/src/net/`. No command starts it yet, so the tests call it.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1238 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The 85 tests of the network part take about 4 seconds. They ran 20 times in a row, and 30 times with 6 runs at once, without a failure.
+
+All of them connect over 127.0.0.1 with ports that the system chooses, or in memory. The waits are shorter than the real ones.
+
+- `net/tests/login.rs` (28 tests), the listener. Refused: a certificate that is not in the rules, none, one from another address, only classic groups, a TLS 1.2 client, no protocol name, other bytes in place of TLS, another protocol number, a frame before the `hello`, a second `hello`, and a frame that is too large or broken. An old date is accepted. A peer that says nothing, or sends one byte after the other, before the login or inside a TLS record, is closed when the time is over. A peer may leave at each step. The third connection of one address at a time and the 21st in a minute are refused, and 221 refusals make two lines. A new connection replaces the one before it, also when many come at once. A test connection replaces nothing, and has its own limits. A request gets no answer.
+- `net/tests/dialling.rs` (16 tests), the dialler: both directions at once, a listener with another certificate or only classic groups, one that does not accept our certificate, one that says nothing before or after the handshake, one with a wrong `hello`, and one that does not answer a `ping`. Each wait, the next address, the own address, pings and the idle close.
+- `net/tests/listening.rs` (10 tests): only the addresses in the rules are open, a taken port is tried again, and no other program can share it. A connection ends with the right reason when the computer, its fingerprint, its address, all rules, the own address or the own key go, also in the middle of a login. Everything ends when the network part stops. A panic gives its place back, and the listener goes on.
+- `net/tls/tests.rs` (13 tests): the handshake tests of slice 5 (from `tests/handshake.rs`), now with the settings of the program, and that the private key is in no debug output.
+- `net/limits.rs`, `net/socket.rs` and `net/dial.rs` have tests of the limits with the real values, without waiting: 8 connections in total, 20 and 16 a minute, the lines for the log, 64 KiB, and the waits of the dialler.
+
+These tests found one real fault on Windows: a read with a time-out fails with error 997 when bytes arrive at that moment, and that ended a good connection. The program now waits with `WSAPoll`.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- **Two computers, and two real programs.** Everything ran in one process.
+- IPv6, also with a link-local address. The tests use 127.0.0.1 only.
+- An own address that goes away while the bridge listens on it, such as that of a VPN, and a computer that sleeps.
+- The real times: no test waits 10 seconds or 5 minutes.
+
 ## Commands that change the rules of cq-bridge, and accept, on Windows, 1 January 2027
 
 Slice 7b of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `computer`, `session`, `allow`, `deny`, `listen`, `set` and `accept`. There is no network code yet.
