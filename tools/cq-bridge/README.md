@@ -31,11 +31,11 @@
 
 All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can` and the two `list` commands write nothing.
 
-Every command except `accept` takes `--json`. The commands that change a rule also exit 3 when `bridge.toml` is invalid or missing, and 5 when an editor changed it in the meantime or when the queue follows another accepted copy. After exit 70, run the command again: it finishes what was left.
+Every command except `accept` takes `--json`. The commands that change a rule also exit 3 when `bridge.toml` is invalid or missing, and 5 when an editor changed it in the meantime or when the queue follows another accepted copy. A removal also exits 5 when the accepted queue root cannot be used: it is saved, but `cq` may not know of it yet. After exit 70, run the command again: it finishes what was left.
 
 **What widens access waits for `accept`. What narrows it works at once.** `accept` is the only command that puts a wider rule in force. It needs a terminal, and no flag or variable skips that. This guards against mistakes; it is not a security boundary ([section 2.6](../../docs/BRIDGE.md#26-accepting)).
 
-The forms that only remove something also work while `bridge.toml` is broken. They save the removal in the accepted copy and the alias list, exit 0, and say on stderr that the file could not be changed.
+The forms that only remove something also work while `bridge.toml` is broken. They save the removal in the accepted copy and the alias list, exit 0, and say on stderr that the file could not be changed. When `bridge.toml` is a link, a command puts a file in its place and says so.
 
 `can` adds a note when the answer is yes but the other computer has no fingerprint or no address in force, so it cannot connect yet. The exit code stays 0.
 
@@ -43,7 +43,7 @@ The rules are in `bridge.toml` in the settings folder: `~/.cq`, or the folder in
 
 What `cq remote clean` has removed is not in force, also when both files still have it. `check` and `can` read that from `bridge/remotes.json` and `bridge/names.json` in the accepted queue root. When these cannot be used, nothing is in force, and `check` says why ([section 3.3](../../docs/BRIDGE.md#33-alias-list-remotesjson)). `check` also warns of a rule with a local name that is reserved for a remote session, and `can` says no to it.
 
-A queue follows one accepted copy. Nothing is in force when `names.json` has the `id` of another copy (another settings folder manages the queue) or a higher `revision` (the accepted copy is an old one, for example from a backup). `check` shows both as an error. `accept` gets out of both: it takes the queue over, or starts from an empty copy, and shows that to the owner first ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)).
+A queue follows one accepted copy. Nothing is in force when `names.json` has the `id` of another copy (another settings folder manages the queue) or a higher `revision` (the accepted copy is an old one, for example from a backup). `check` shows both as an error. `accept` gets out of both: it takes the queue over, or starts from an empty copy. In both cases it shows that to the owner first, and then all of `bridge.toml` as new ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)).
 
 Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a session record in `members/` cannot be read. A network volume that is mounted under a local path is not noticed: keep the queue root on a local volume ([limits](../../docs/BRIDGE.md#21-fields)).
 

@@ -260,7 +260,7 @@ The two files need not use the same names for the computers. The certificate say
 AI sessions may run all commands and edit the file. So the bridge does not work from `bridge.toml` alone (R19). There are two files:
 
 - **`bridge.toml`**, the edited file: what someone wants.
-- **`state/bridge/accepted.toml`** in the settings folder, the accepted copy: what the owner has accepted. Only programs write it. It has the same fields, without comments, plus a `registration` for each computer and session, and an `id` and a `revision` of its own (see "Which copy the queue follows" below). Its lists may be empty: an empty list grants nothing. The limit of 8 for `allow_from` does not apply to it, because the overlap of two lists can have more parts than each list.
+- **`state/bridge/accepted.toml`** in the settings folder, the accepted copy: what the owner has accepted. Only programs write it. It has the same fields, without comments, plus a `registration` for each computer and session, and an `id` and a `revision` of its own, and sometimes the mark `uncompared = true` (see "Which copy the queue follows" below). Its lists may be empty: an empty list grants nothing. The limit of 8 for `allow_from` does not apply to it, because the overlap of two lists can have more parts than each list.
 
 **What is in force is the overlap of both.** Something is in force only if the accepted copy has it **and** `bridge.toml` still has it. So:
 
@@ -333,7 +333,7 @@ Only after these steps does a command make its own change. So no command can bri
 **A removal counts once it is saved.** If step 2 fails, for example on a full disk, or if the new copy is in its place but not durable:
 
 - The running bridge has nothing in force and stands still. It keeps the removal in memory and tries every second to save it. A line that comes back in the meantime does not cancel it.
-- A command changes nothing else and exits 70.
+- A command changes nothing else and exits 70. It says which content the accepted copy has now. With the old content nothing was taken out, and what was in force still is. With the new content, nothing shows that it is saved. In both cases, run the same command again.
 - The log, `status` and `doctor` (FAIL `rules.saved`) say: `A removal is not saved yet. Do not restart the bridge or put the old text back until it is.`
 
 **Limits.** Two kinds of removal by hand are not kept if the old text then comes back:
@@ -365,7 +365,11 @@ bridge.toml has an error in line 12, so it could not be changed, and the bridge 
 Repair the file and take mac out of it. If mac stays in it, it shows as a prepared change. Do not accept that one.
 ```
 
-If nothing in the accepted copy matches, the command writes the copy again as it is, says `mac is not in the accepted copy, and that is saved`, and exits 3.
+When the alias list or its history was repaired on the way, a `Note:` line for each repair follows, as after every other command.
+
+If nothing in the accepted copy matches, the command writes the copy again as it is, says `mac is not in the accepted copy, and that is saved`, and exits 3. That is also so for `session remove` with the name of a session on this computer, and for `computer remove` with the name of this computer: the rules that have these names stay.
+
+**While the accepted copy cannot be used**, a removal with a good `bridge.toml` changes nothing and exits 3. When `bridge.toml` still has what the command names, the text says to take it out by hand first, because `accept` then shows everything in the file as new.
 
 On this path the command works with the accepted copy alone, in the same order as above, under the rules lock:
 
@@ -735,6 +739,8 @@ The new fingerprint is approved before the old one is removed, so there is no ga
 2. On each other computer: `cq-bridge computer key pc --add SHA256:NEW`, then the owner runs `cq-bridge accept` there. Both keys are accepted now.
 3. On the PC: `cq-bridge key use`. The next key replaces the old one, durably; without that it exits 70. The running bridge sees this within a second and opens its connections again with the new key.
 4. On each other computer: `cq-bridge computer key pc --remove SHA256:OLD`.
+
+**After a stolen or lost key** there is no new fingerprint to add first. `computer key pc --remove` refuses to take the only fingerprint away and exits 5. Run `cq-bridge computer remove pc` on each other computer: that takes all access of `pc` away at once. Then make a new key on the PC, and add the PC again with its new fingerprint.
 
 `key new` and `key use` need a `bridge.toml`; without it they exit 3. `key use` changes nothing and exits 5 when the next key has the fingerprint of the key in use, for example because the file is a copy. Nobody may remove that fingerprint then.
 
@@ -1593,7 +1599,7 @@ The owner and AI sessions may run every command (R19). One style, which `cq` wil
 
 ### 12.2 Changing the file
 
-- Commands keep comments, blank lines and the order of `bridge.toml`, with the `toml_edit` crate. New tables go after the last table of the same kind. When `bridge.toml` is a link to a file, the new file takes the place of the link.
+- Commands keep comments, blank lines and the order of `bridge.toml`, with the `toml_edit` crate. New tables go after the last table of the same kind. When `bridge.toml` is a link to a file, the new file takes the place of the link. The command says so in a note, and the file that the link pointed to stays as it was.
 - A command takes the rules lock, reads both files, checks the whole result, reads `bridge.toml` again to see that no editor changed it in the meantime (exit 5 if so), and writes with `write_durable`.
 - A command that adds something refuses (exit 3) when `bridge.toml` is invalid before the change. A command that removes something works on the accepted copy then ([2.5](#25-the-accepted-copy-and-what-is-in-force)).
 - After the change it says what comes next: `Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal. 3 changes wait.`, or `In force now.` One `set` can do both, for example when a change of `allow_from` adds one network and leaves another out. Then it says both.
@@ -1668,7 +1674,7 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
 | 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. `check` uses this code for every FAIL, so also for an alias list or a history that cannot be used, and for an accepted copy that the queue does not follow. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL. A removal with a broken `bridge.toml` exits 0 when the accepted copy had what it removes, and that is saved |
-| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown; an editor changed `bridge.toml` during a command; `init` and `key new`: it exists already; `computer add` and `session add`: it exists with other values; the last address, fingerprint or listen address; a bridge runs already, format mismatch; an alias list or a history that cannot be used or repaired, an accepted copy that the queue does not follow, and a link in the place of `bridge/` or `bridge/tmp/`, in every command that starts with the steps of 2.5; key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
+| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown; an editor changed `bridge.toml` during a command; `init` and `key new`: it exists already; `computer add` and `session add`: it exists with other values; the last address, fingerprint or listen address; a removal while the accepted queue root cannot be used: it is saved, and `cq` may not know of it yet, so every repeat gives 5 too; a bridge runs already, format mismatch; an alias list or a history that cannot be used or repaired, an accepted copy that the queue does not follow, and a link in the place of `bridge/` or `bridge/tmp/`, in every command that starts with the steps of 2.5; key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered. An address or a rule that is not there gives 0, because nothing was left to do |
 | 10 | `status`: no bridge runs |
 | 12 | `doctor`: at least one FAIL |
