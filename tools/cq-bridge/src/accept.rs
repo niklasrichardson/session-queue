@@ -13,10 +13,10 @@ use cq::bridge::Bridge;
 use cq::bridge::history::Stamp;
 use cq::bridge::values::{ComputerName, CopyId, Registration};
 use cq::error::{CqError, Result, exit};
-use cq::fsutil::{self, step_done};
+use cq::fsutil::step_done;
 use cq::root::Root;
 
-use crate::accepted::{same_access, write};
+use crate::accepted::{Left, replace, same_access};
 use crate::aliases::Known;
 use crate::check;
 use crate::files::{Accepted, Files, root_problems, trouble};
@@ -26,7 +26,7 @@ use crate::force::{
     prepared_settings, taken_away,
 };
 use crate::keys;
-use crate::rules::{Computer, Control, Limits, MAX_BYTES, Rules};
+use crate::rules::{Computer, Control, Limits, Rules};
 use crate::update::{Updated, leave, take_over, update};
 use crate::values::Fingerprint;
 
@@ -589,14 +589,13 @@ impl Plan {
     /// is there.
     fn save(&self, new: &Rules) -> Result<()> {
         let path = &self.files.accepted_path;
-        let Err(e) = write(path, new) else {
+        let Err((e, left)) = replace(path, new) else {
             return Ok(());
         };
-        let now = fsutil::read_regular(path, MAX_BYTES).unwrap_or_default();
-        let result = if now == self.files.accepted_bytes {
-            self.not_accepted()
-        } else {
-            "The new rules are in the file, but nothing shows that they are saved. Run accept again, which saves them".to_owned()
+        let result = match left {
+            Left::Old => self.not_accepted(),
+            Left::New => "The new rules are in the file, but nothing shows that they are saved. Run accept again, which saves them".to_owned(),
+            Left::Unknown => "Nothing shows which rules the file has now. Run accept again".to_owned(),
         };
         Err(CqError::error(format!(
             "write {}: {e}. {result}",

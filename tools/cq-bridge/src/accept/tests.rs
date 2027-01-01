@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use cq::bridge::aliases::{AliasList, State};
 use cq::bridge::history::History;
 use cq::faults::{Disk, Step};
+use cq::fsutil;
 use cq::message::MsgType;
 
 use super::*;

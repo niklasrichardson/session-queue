@@ -13,7 +13,8 @@ use cq::bridge::values::Registration;
 use cq::fsutil;
 
 use crate::rules::{
-    Allow, Computer, Control, File, Limits, Listen, QueueRoot, Rules, Session, command_name, parse,
+    Allow, Computer, Control, File, Limits, Listen, MAX_BYTES, QueueRoot, Rules, Session,
+    command_name, parse,
 };
 
 /// Write `rules` as the accepted copy at `path`, so that it survives a power
@@ -31,6 +32,31 @@ pub fn write(path: &Path, rules: &Rules) -> io::Result<()> {
         return Err(invalid("it would not say the same when it is read".into()));
     }
     fsutil::write_durable(path, text.as_bytes())
+}
+
+/// What the file has after a write that failed.
+pub enum Left {
+    Old,
+    New,
+    /// It cannot be read, or has neither of the two.
+    Unknown,
+}
+
+/// `write`, which after an error also says what the file has now.
+pub fn replace(path: &Path, rules: &Rules) -> Result<(), (io::Error, Left)> {
+    let read = || match fsutil::read_regular(path, MAX_BYTES) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        bytes => bytes.map(Some),
+    };
+    let before = read();
+    write(path, rules).map_err(|e| {
+        let left = match (read(), before, text(rules)) {
+            (Ok(now), Ok(before), _) if now == before => Left::Old,
+            (Ok(Some(now)), _, Ok(new)) if now == new.as_bytes() => Left::New,
+            _ => Left::Unknown,
+        };
+        (e, left)
+    })
 }
 
 fn invalid(problem: String) -> io::Error {

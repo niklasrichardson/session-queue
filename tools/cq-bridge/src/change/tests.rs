@@ -1225,6 +1225,45 @@ fn a_clean_in_the_middle_of_a_removal_with_a_broken_file() {
     let setup = published();
     setup.write_edited(&broken(&setup));
     let disk = Disk::watch();
+/// Something was taken out of `bridge.toml` by hand before, so the same run
+/// saves that first. Its own removal is not in the file then.
+#[test]
+fn a_failed_write_after_another_removal_says_which_content_is_there() {
+    for unreadable in [false, true] {
+        let setup = published();
+        setup.write_edited(&edit(
+            &setup.pc(),
+            "\"task\", \"result\"]\n\n[[control]]",
+            "\"task\"]\n\n[[control]]",
+        ));
+        let (path, disk) = (setup.accepted_path(), Disk::watch());
+        if unreadable {
+            let gone = path.clone();
+            disk.at(Step::Renamed, &path, || Ok(()));
+            disk.at(Step::Renamed, &path, move || {
+                std::fs::remove_file(gone)?;
+                Err(std::io::Error::other("the drive is away"))
+            });
+        } else {
+            hold(&setup, &disk, 1);
+        }
+        let e = run_in(&setup, &remove_computer("mac")).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e:?}");
+        let words = if unreadable {
+            "Nothing shows which content it has now, so what should be taken out may still have access. Run the same command again"
+        } else {
+            "It has the old content, so nothing was taken out of it. Run the same command again"
+        };
+        assert!(e.message.ends_with(words), "{e:?}");
+        if !unreadable {
+            let accepted = setup.read_accepted();
+            assert!(accepted.computers.contains_key(&name("mac")));
+            let done = run_in(&setup, &remove_computer("mac")).unwrap();
+            assert!(done.in_force);
+        }
+    }
+}
+
     let (bridge, mut list) = (setup.bridge(), setup.list());
     disk.at(Step::Renamed, &setup.accepted_path(), move || {
         list.aliases.get_mut("mac-admin").unwrap().state = State::Removed;

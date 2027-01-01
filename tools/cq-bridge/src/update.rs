@@ -21,12 +21,12 @@ use cq::fsutil::{self, step_done};
 use cq::root::Root;
 
 use crate::accept::LEFT;
-use crate::accepted::{same_access, write};
+use crate::accepted::{Left, replace, same_access};
 use crate::aliases::{Known, THIS_BRIDGE};
 use crate::files::{Accepted, Files, local_aliases, root_problems};
 use crate::folders::Folders;
 use crate::force::{in_force, taken_away};
-use crate::rules::{MAX_BYTES, Rules};
+use crate::rules::Rules;
 
 /// What `status` and `doctor` say too (section 2.5).
 pub const NOT_SAVED: &str =
@@ -242,20 +242,20 @@ pub fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
         unreachable!("the overlap is that of two usable files");
     };
     let same = same_access(overlap, accepted);
-    let failed = |e| {
-        let now = fsutil::read_regular(path, MAX_BYTES).unwrap_or_default();
-        let result = if same {
-            "Nothing shows that the last removal in it is saved"
-        } else if now == files.accepted_bytes {
-            "It has the old content, so nothing was taken out of it"
-        } else {
-            "It has the new content, but nothing shows that it is saved"
+    let failed = |(e, left)| {
+        let result = match left {
+            _ if same => "Nothing shows that the last removal in it is saved",
+            Left::Old => "It has the old content, so nothing was taken out of it",
+            Left::New => "It has the new content, but nothing shows that it is saved",
+            Left::Unknown => {
+                "Nothing shows which content it has now, so what should be taken out may still have access"
+            }
         };
         CqError::error(format!("write {}: {e}. {result}", path.display()))
     };
     if same && !(compared && accepted.uncompared) {
         let folder = path.parent().expect("the path has a folder");
-        fsutil::rewrite_durable(path, folder).map_err(failed)?;
+        fsutil::rewrite_durable(path, folder).map_err(|e| failed((e, Left::Old)))?;
         Ok(overlap.clone())
     } else {
         let stamp = overlap.stamp.as_ref();
@@ -264,7 +264,7 @@ pub fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
             uncompared: !compared,
             ..overlap.clone()
         };
-        write(path, &saved).map_err(failed)?;
+        replace(path, &saved).map_err(failed)?;
         Ok(saved)
     }
 }
@@ -319,7 +319,7 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
     };
     let failed = |path: &Path, e| {
         CqError::error(format!(
-            "write {}: {e}. The removals are saved, but cq may not know of the last change yet. Nothing is in force now",
+            "write {}: {e}. The removals are saved, but cq may not know of the last change yet",
             path.display()
         ))
     };
