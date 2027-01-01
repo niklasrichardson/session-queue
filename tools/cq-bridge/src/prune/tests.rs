@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use cq::bridge::file_bytes;
 use cq::bridge::fixtures::{finished, task_in_prepared, value};
 use cq::bridge::receipt::Code;
@@ -39,7 +41,7 @@ fn put(bridge: &Bridge, n: usize, queued_at: &str, stored_at: &str, outcome: Out
 
 fn at(setup: &Setup, now: &str) -> Result<usize> {
     let now = value::<Time>(now).get();
-    prune(&setup.settings(), &setup.bridge(), now, &|| false)
+    prune(&setup.settings(), &setup.bridge(), now, &|_| false)
 }
 
 /// The transfers that have a record.
@@ -183,20 +185,45 @@ fn the_rules_lock_is_held() {
     assert_eq!(at(&setup, NOW).unwrap(), 1);
 }
 
-/// The rules lock is free in between, and a stop ends it there.
+/// The rules lock is free for a while in between, and a stop ends it there.
 #[test]
 fn many_records_go_in_parts() {
     let (setup, bridge) = setup();
     for n in 0..=IN_A_ROW {
         put(&bridge, n, OLD, OLD, Outcome::Stored);
     }
-    let looks = std::cell::Cell::new(0);
-    let is_stopping = || looks.replace(looks.get() + 1) == 1;
+    let path = setup.settings().join("state/bridge/rules.lock");
+    let pauses = Cell::new(0);
+    let is_stopping = |time: Duration| {
+        if !time.is_zero() {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.try_lock().unwrap();
+            pauses.set(pauses.get() + 1);
+        }
+        !time.is_zero()
+    };
     let now = value::<Time>(NOW).get();
     let count = prune(&setup.settings(), &bridge, now, &is_stopping).unwrap();
-    assert_eq!(count, IN_A_ROW);
+    assert_eq!((count, pauses.get()), (IN_A_ROW, 1));
     assert_eq!(left(&bridge).len(), 1);
     assert_eq!(at(&setup, NOW).unwrap(), 1);
+}
+
+#[test]
+fn a_stop_ends_the_look_for_old_records() {
+    let (setup, bridge) = setup();
+    for n in 0..5 {
+        put(&bridge, n, OLD, OLD, Outcome::Stored);
+    }
+    let looks = Cell::new(0);
+    let is_stopping = |_| looks.replace(looks.get() + 1) >= 2;
+    let now = value::<Time>(NOW).get();
+    assert_eq!(old(&bridge, now, &is_stopping).unwrap().len(), 2);
+    assert_eq!(looks.get(), 3);
+    // And nothing is removed then.
+    looks.set(0);
+    let count = prune(&setup.settings(), &bridge, now, &is_stopping).unwrap();
+    assert_eq!((count, left(&bridge).len()), (0, 5));
 }
 
 #[test]

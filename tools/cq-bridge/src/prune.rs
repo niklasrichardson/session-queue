@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -26,6 +26,9 @@ const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP: i64 = 30 * 24 * 60 * 60;
 /// How many are removed before the rules lock is free again.
 const IN_A_ROW: usize = 500;
+/// How long it is free then. On some systems a thread that takes a lock again
+/// at once gets it before those that wait.
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// Ends the thread when it is dropped, after the records that are being
 /// removed.
@@ -40,14 +43,14 @@ impl Pruner {
         let settings = settings.to_owned();
         let bridge = Bridge::of(root);
         let work = move || {
+            let is_stopping = |time| stopped.recv_timeout(time) != Err(RecvTimeoutError::Timeout);
             loop {
-                let is_stopping = || stopped.try_recv() == Err(TryRecvError::Disconnected);
                 match prune(&settings, &bridge, timefmt::now(), &is_stopping) {
                     Ok(0) => {}
                     Ok(count) => log.line(&format!("receipts pruned count={count}")),
                     Err(e) => log.problem("receipts not pruned", &e.message),
                 }
-                if stopped.recv_timeout(EVERY) != Err(RecvTimeoutError::Timeout) {
+                if is_stopping(EVERY) {
                     break;
                 }
             }
@@ -70,11 +73,12 @@ impl Drop for Pruner {
 }
 
 /// Remove the records that are old at `now`, and give their number.
+/// `is_stopping` waits that long for a stop.
 fn prune(
     settings: &Path,
     bridge: &Bridge,
     now: Timestamp,
-    is_stopping: &dyn Fn() -> bool,
+    is_stopping: &dyn Fn(Duration) -> bool,
 ) -> Result<usize> {
     let replay = bridge.replay();
     bridge.check_not_redirected([
@@ -84,8 +88,9 @@ fn prune(
     ])?;
     let mut count = 0;
     let mut problem = None;
-    for records in old(bridge, now)?.chunks(IN_A_ROW) {
-        if is_stopping() {
+    let old = old(bridge, now, is_stopping)?;
+    for (n, records) in old.chunks(IN_A_ROW).enumerate() {
+        if is_stopping(if n == 0 { Duration::ZERO } else { PAUSE }) {
             break;
         }
         let _lock = rules_lock(settings)?;
@@ -122,13 +127,18 @@ fn prune(
 
 /// The records that are old at `now`, by the time when they were queued. This
 /// needs no lock, because a record that is not `unclear` never gets other
-/// content. One that cannot be read stays.
-fn old(bridge: &Bridge, now: Timestamp) -> Result<Vec<(Time, TransferId)>> {
+/// content. One that cannot be read stays. A stop ends it early.
+fn old(
+    bridge: &Bridge,
+    now: Timestamp,
+    is_stopping: &dyn Fn(Duration) -> bool,
+) -> Result<Vec<(Time, TransferId)>> {
     let dir = bridge.folder(Folder::Receipts);
     let stems = fsutil::try_json_stems(&dir, |_| true)
         .map_err(|e| CqError::io(format!("list {}", dir.display()), e))?;
     let ids = stems.into_iter().flat_map(TransferId::try_from);
     let mut old: Vec<_> = ids
+        .take_while(|_| !is_stopping(Duration::ZERO))
         .filter_map(|id| {
             let record = bridge::read::<Finished>(&bridge.receipt(&id)).ok()?;
             let age = now.as_second() - record.stored_at.get().as_second();
