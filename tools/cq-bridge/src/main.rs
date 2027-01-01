@@ -3,6 +3,7 @@
 //! computer, changes and shows the rules, and lets the owner accept them. It
 //! has no network code.
 
+mod accept;
 mod accepted;
 mod aliases;
 mod can;
@@ -31,6 +32,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use cq::ask::Console;
 use cq::bridge::values::ComputerName;
 use cq::check::Report;
 use cq::error::{CqError, Result, exit};
@@ -175,6 +177,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show the owner what waits, and accept all of it. It needs a terminal,
+    /// and nothing skips its questions
+    Accept,
     /// Is this allowed on this computer now, and why? Exit 0 for yes, 5
     /// for no
     #[command(override_usage = "cq-bridge can [--json] FROM to TO TYPE
@@ -396,6 +401,7 @@ fn main() -> ExitCode {
             json,
         } => (json, run_change(rule.allow(types, both_ways, scope), json)),
         Cmd::Deny { rule, types, json } => (json, run_change(rule.deny(types), json)),
+        Cmd::Accept => (false, run_accept()),
         Cmd::Can {
             from,
             kind,
@@ -622,6 +628,14 @@ fn run_change(change: Result<Change>, json: bool) -> Result<i32> {
     let root = Root::from_env().ok();
     let done = change::run(&settings()?, root.as_ref().map(Root::path), &change)?;
     print_done(&done, json);
+    Ok(exit::OK)
+}
+
+fn run_accept() -> Result<i32> {
+    // Only to keep the files out of it, so it is no error without one.
+    let root = Root::from_env().ok();
+    let root = root.as_ref().map(Root::path);
+    print!("{}", accept::run(&settings()?, root, &mut Console)?);
     Ok(exit::OK)
 }
 

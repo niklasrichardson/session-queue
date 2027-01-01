@@ -221,7 +221,6 @@ fn a_wrong_question_is_a_usage_error_and_not_a_no() {
         &["can", "mac-admin", "to", "Queue-Admin", "task"],
         &["can", "mac-admin", "control", "halt", "pc"],
         &["can", "mac-admin", "control", "pause", "../pc"],
-        &["accept"],
         &["run"],
         &[],
     ] {
@@ -240,7 +239,11 @@ fn a_wrong_question_is_a_usage_error_and_not_a_no() {
             &["can", "--json", "mac-admin", "to"],
             "the following required arguments were not provided: <TO|COMMAND> <TYPE|TARGET>",
         ),
-        (&["accept", "--json"], "unrecognized subcommand 'accept'"),
+        (&["accept", "--json"], "unexpected argument '--json' found"),
+        (
+            &["accept", "--yes", "--json"],
+            "unexpected argument '--yes' found",
+        ),
     ] {
         let r = t.run(args);
         assert_eq!((r.code, r.stderr.as_str()), (64, ""), "{args:?}");
@@ -256,6 +259,21 @@ fn a_wrong_question_is_a_usage_error_and_not_a_no() {
         json!({"schema": 1, "code": 64,
                "error": "\"tasks\" is not a type: task, info or result"})
     );
+}
+
+/// The tests give it no terminal.
+#[test]
+fn accept_without_a_terminal_changes_nothing() {
+    let t = Setup::new();
+    t.write_edited("\"task\"");
+    let before = t.listing();
+    let r = t.run(&["accept"]);
+    assert_eq!((r.code, r.stdout.as_str()), (5, ""));
+    assert_eq!(
+        r.stderr,
+        "cq-bridge: cq-bridge accept asks the owner first, so it needs a terminal; run it yourself in one. Nothing was changed.\n"
+    );
+    assert_eq!(t.listing(), before);
 }
 
 #[test]

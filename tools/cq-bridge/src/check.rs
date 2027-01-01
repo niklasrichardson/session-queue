@@ -1,6 +1,8 @@
 //! `cq-bridge check`: what is wrong in the rules files, what each rule
 //! allows, and what looks unfinished.
 
+use std::collections::BTreeSet;
+
 use cq::bridge::aliases::Command;
 use cq::check::Report;
 use cq::message::MsgType;
@@ -80,7 +82,7 @@ pub fn report(files: &Files) -> Report {
             let detail = format!("{what} prepared and not in force");
             r.warn("rules.waiting", None, detail, ACCEPT);
         }
-        reserved_names(&mut r, rules, files);
+        reserved_names(&mut r, rules, &files.reserved);
         warn(&mut r, rules, files.in_force.as_ref());
     }
     r
@@ -143,9 +145,22 @@ fn list(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) -> usize {
     count
 }
 
-fn reserved_names(r: &mut Report, rules: &Rules, files: &Files) {
+/// What looks unfinished in `rules` once all of it is in force. `reserved` has
+/// the names of old and present remote sessions.
+pub fn notes(rules: &Rules, reserved: &BTreeSet<String>) -> Vec<String> {
+    let mut r = Report::new("cq-bridge", env!("CARGO_PKG_VERSION"));
+    reserved_names(&mut r, rules, reserved);
+    warn(&mut r, rules, Some(rules));
+    let notes = r.checks().iter().map(|c| match &c.subject {
+        Some(subject) => format!("{subject}: {}", c.detail),
+        None => c.detail.clone(),
+    });
+    notes.collect()
+}
+
+fn reserved_names(r: &mut Report, rules: &Rules, reserved: &BTreeSet<String>) {
     for name in rules.local_names() {
-        if files.reserved.contains(name) {
+        if reserved.contains(name) {
             r.warn(
                 "rule.reserved",
                 Some(name),

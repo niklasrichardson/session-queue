@@ -104,7 +104,7 @@ fn published() -> Setup {
 
 /// One right each, in words that two rule sets share only when it is the same
 /// right. Written without the functions that the program decides with.
-fn rights(rules: &Rules) -> BTreeSet<String> {
+pub(crate) fn rights(rules: &Rules) -> BTreeSet<String> {
     let mut out = BTreeSet::from([
         format!("name {}", rules.name),
         format!("root {}", rules.queue_root.path.display()),
@@ -823,7 +823,7 @@ fn a_write_that_fails_is_finished_by_a_second_run() {
         });
         let change = remove_session("mac-builder");
         let what = format!("{} {before}", path(&setup).display());
-        let e = run_in(&setup, &change).err().expect(&what);
+        let e = run_in(&setup, &change).expect_err(&what);
         assert_eq!(e.code, exit::ERROR, "{what}: {e:?}");
         match run_in(&setup, &change) {
             Ok(_) => {}

@@ -806,4 +806,4 @@ fn take_session(rules: &mut Rules, alias: &str) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
