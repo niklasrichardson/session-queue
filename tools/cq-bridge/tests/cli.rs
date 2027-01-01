@@ -462,6 +462,21 @@ fn a_key_is_made_compared_and_used() {
 
     let (code, v) = json(&["key", "protect"]);
     assert_eq!((code, &v["result"]), (0, &json!("unchanged")));
+
+    // An error says what was done before it. Others can read a file that is
+    // made in the usual way, or it takes over the rights of its folder.
+    let keys = t.path("settings").join("keys");
+    std::fs::create_dir(keys.join("folder")).unwrap();
+    std::fs::write(keys.join("file"), "").unwrap();
+    for done in [true, false] {
+        let (code, v) = json(&["key", "protect"]);
+        assert_eq!((code, &v["code"]), (5, &json!(5)));
+        let text = v["error"].as_str().unwrap();
+        assert!(text.contains("is a folder"), "{text}");
+        for part in ["Only the owner has access to", "read or replaced"] {
+            assert_eq!(text.contains(part), done, "{text}");
+        }
+    }
 }
 
 #[test]
