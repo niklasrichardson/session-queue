@@ -883,3 +883,131 @@ fn a_new_registration_is_named_as_new() {
     list.aliases.get_mut("mac-builder").unwrap().registration = other;
     assert_eq!(new_in(&list), "New here are: mac-builder");
 }
+
+/// What the running bridge does, with what it still knows.
+fn again(setup: &Setup, unsaved: &mut Option<Unsaved>) -> Result<Updated> {
+    let settings = setup.settings();
+    let lock = Folders::open(&settings, &[setup.root()]).unwrap();
+    update_again(&settings, &lock, unsaved)
+}
+
+/// A removal that the running bridge could not save.
+fn unsaved_removal() -> (Setup, String, Option<Unsaved>) {
+    let (setup, builder) = removal();
+    let mut unsaved = None;
+    let disk = Disk::watch();
+    fail_every_try(&disk, &setup.accepted_path());
+    let e = again(&setup, &mut unsaved).err().expect("the write failed");
+    assert!(
+        e.code == exit::ERROR && e.message.ends_with(NOT_SAVED),
+        "{e:?}"
+    );
+    assert!(unsaved.is_some());
+    assert!(setup.read_accepted().sessions.contains_key("mac-builder"));
+    (setup, builder, unsaved)
+}
+
+/// The line of the removed session is back, and waits for the owner.
+fn assert_only_prepared(setup: &Setup, builder: &str) {
+    setup.update().unwrap();
+    assert_eq!(in_force(setup), ["mac-admin"]);
+    assert_eq!(state(setup, "mac-builder"), State::Prepared);
+    setup.write_edited(&without_builder(&setup.pc()));
+    assert_finished(setup, builder);
+}
+
+#[test]
+fn a_line_that_comes_back_does_not_cancel_an_unsaved_removal() {
+    let (setup, builder, mut unsaved) = unsaved_removal();
+    setup.write_edited(&setup.pc());
+    // Nor after one more failure.
+    let disk = Disk::watch();
+    fail_every_try(&disk, &setup.accepted_path());
+    let e = again(&setup, &mut unsaved).err().expect("the write failed");
+    assert!(e.message.ends_with(NOT_SAVED), "{e:?}");
+    drop(disk);
+    let files = again(&setup, &mut unsaved).unwrap().files;
+    assert!(unsaved.is_none());
+    let rules = files.in_force.expect("the rest is in force");
+    assert!(!rules.sessions.contains_key("mac-builder"));
+    // The line waits for the owner now.
+    assert!(files.edited.unwrap().sessions.contains_key("mac-builder"));
+    assert_only_prepared(&setup, &builder);
+}
+
+/// While the rules lock could not be had.
+#[test]
+fn a_removal_that_was_only_read_is_not_forgotten() {
+    let (setup, builder) = removal();
+    let mut unsaved = None;
+    remember(&mut setup.read(), &mut unsaved);
+    setup.write_edited(&setup.pc());
+    let mut files = setup.read();
+    remember(&mut files, &mut unsaved);
+    assert!(!files.overlap.unwrap().sessions.contains_key("mac-builder"));
+    again(&setup, &mut unsaved).unwrap();
+    assert!(unsaved.is_none());
+    assert_only_prepared(&setup, &builder);
+
+    // With nothing taken out, nothing is unsaved.
+    remember(&mut setup.read(), &mut unsaved);
+    assert!(unsaved.is_none());
+}
+
+#[test]
+fn an_unsaved_removal_is_saved_also_when_the_rules_file_is_broken() {
+    for text in ["format = ", "missing"] {
+        let (setup, builder, mut unsaved) = unsaved_removal();
+        setup.write_edited(text);
+        if text == "missing" {
+            std::fs::remove_file(setup.settings().join("bridge.toml")).unwrap();
+        }
+        let disk = Disk::watch();
+        fail_every_try(&disk, &setup.accepted_path());
+        let e = again(&setup, &mut unsaved).err().expect("the write failed");
+        assert!(e.message.ends_with(NOT_SAVED) && unsaved.is_some(), "{e:?}");
+        drop(disk);
+        let files = again(&setup, &mut unsaved).unwrap().files;
+        assert!(files.in_force.is_none() && unsaved.is_none());
+        assert!(!setup.read_accepted().sessions.contains_key("mac-builder"));
+        assert_eq!(stamp(&setup), (1, true));
+
+        setup.write_edited(&setup.pc());
+        assert_only_prepared(&setup, &builder);
+        assert_eq!(stamp(&setup), (2, false));
+    }
+}
+
+/// Only `accept` gives a registration, so the owner has confirmed it.
+#[test]
+fn what_the_owner_accepts_cancels_an_unsaved_removal() {
+    let (setup, builder, mut unsaved) = unsaved_removal();
+    let text = std::fs::read_to_string(setup.accepted_path()).unwrap();
+    let end = if builder.ends_with('0') { "1" } else { "0" };
+    let new = format!("{}{end}", &builder[..builder.len() - 1]);
+    setup.write_accepted_raw(&edit(&text, &builder, &new));
+    setup.write_edited(&setup.pc());
+    again(&setup, &mut unsaved).unwrap();
+    assert!(unsaved.is_none());
+    assert_eq!(in_force(&setup), ["mac-admin", "mac-builder"]);
+}
+
+/// Also when the file shows the removal, and may not last.
+#[test]
+fn a_removal_that_may_not_last_stays_unsaved() {
+    let (setup, builder) = removal();
+    let mut unsaved = None;
+    let path = setup.accepted_path();
+    for _ in 0..2 {
+        let disk = Disk::watch();
+        disk.at(Step::Renamed, &path, || {
+            Err(io::Error::other("flush failed"))
+        });
+        again(&setup, &mut unsaved).err().expect("it may not last");
+        assert!(unsaved.is_some());
+        assert!(!setup.read_accepted().sessions.contains_key("mac-builder"));
+    }
+    again(&setup, &mut unsaved).unwrap();
+    assert!(unsaved.is_none());
+    assert_finished(&setup, &builder);
+}
