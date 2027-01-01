@@ -52,9 +52,19 @@ pub fn need(terminal: &dyn Terminal, command: &str) -> Result<()> {
 /// Show `text`, then go on only when the owner types `expected`. Anything
 /// else is refused (exit 5). The caller holds no lock while this waits.
 pub fn expect(terminal: &mut dyn Terminal, text: &str, expected: &str) -> Result<()> {
+    expect_to(terminal, text, expected, "go on")
+}
+
+/// The same, with what the answer does in the place of "go on".
+pub fn expect_to(
+    terminal: &mut dyn Terminal,
+    text: &str,
+    expected: &str,
+    what: &str,
+) -> Result<()> {
     let failed = |e| CqError::io("ask in the terminal", e);
     terminal
-        .show(&format!("{text}Type {expected} to go on: "))
+        .show(&format!("{text}Type {expected} to {what}: "))
         .map_err(failed)?;
     if terminal.read_line().map_err(failed)?.trim() == expected {
         return Ok(());
@@ -124,6 +134,9 @@ mod tests {
         let mut t = Pretend::typing("mac");
         expect(&mut t, "Effect.\n", "mac").unwrap();
         assert_eq!(t.shown, "Effect.\nType mac to go on: ");
+        t.shown.clear();
+        expect_to(&mut t, "", "mac", "remove it").unwrap();
+        assert_eq!(t.shown, "Type mac to remove it: ");
         for answer in ["", "MAC", "yes", "mac lab"] {
             let e = expect(&mut Pretend::typing(answer), "", "mac").unwrap_err();
             assert_eq!(e.code, exit::REFUSED, "{answer}");

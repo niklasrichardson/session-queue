@@ -87,6 +87,12 @@ impl Known {
         })
     }
 
+    /// The queue follows the same copy as in `seen`, and nothing more was
+    /// removed. The sessions in the list follow from these two.
+    pub fn is_as_in(&self, seen: &History) -> bool {
+        self.history.accepted == seen.accepted && self.history.removed == seen.removed
+    }
+
     /// Exit 5 when `accepted` is not the copy that this queue follows: it is
     /// that of another settings folder, or an older one.
     pub fn check_followed(&self, accepted: &Rules) -> Result<()> {
