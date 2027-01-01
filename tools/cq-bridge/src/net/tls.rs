@@ -99,7 +99,7 @@ impl fmt::Debug for Identity {
 pub struct Pins {
     allowed: Vec<Fingerprint>,
     schemes: WebPkiSupportedAlgorithms,
-    refused: OnceLock<Fingerprint>,
+    refused: OnceLock<Problem>,
 }
 
 impl Pins {
@@ -111,17 +111,21 @@ impl Pins {
         })
     }
 
-    /// The certificate that was not accepted, for the log.
-    pub fn refused(&self) -> Option<Fingerprint> {
+    /// What was not accepted, for the log.
+    pub fn refused(&self) -> Option<Problem> {
         self.refused.get().copied()
     }
 
     fn check(&self, cert: &CertificateDer, others: &[CertificateDer]) -> Result<(), Error> {
         let fingerprint = Fingerprint::of(cert);
-        if others.is_empty() && self.allowed.contains(&fingerprint) {
+        let problem = if !others.is_empty() {
+            Problem::MoreThanOneCertificate
+        } else if self.allowed.contains(&fingerprint) {
             return Ok(());
-        }
-        let _ = self.refused.set(fingerprint);
+        } else {
+            Problem::UnknownCertificate(fingerprint)
+        };
+        let _ = self.refused.set(problem);
         // The other side gets the alert `access_denied`.
         Err(CertificateError::ApplicationVerificationFailure.into())
     }
@@ -307,7 +311,9 @@ pub enum Problem {
     /// No common protocol name.
     NoCommonProtocol,
     NoCertificate,
-    /// Its fingerprint.
+    /// Also when the first one is in the rules.
+    MoreThanOneCertificate,
+    /// Its fingerprint. The other side has not proved yet that it has the key.
     UnknownCertificate(Fingerprint),
     /// The certificate is right, but the other side does not have its key.
     BadProof,
@@ -319,9 +325,9 @@ pub enum Problem {
 impl Problem {
     pub fn of(error: &Error, pins: &Pins) -> Self {
         match error {
-            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure) => pins
-                .refused()
-                .map_or(Problem::Other, Problem::UnknownCertificate),
+            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure) => {
+                pins.refused().unwrap_or(Problem::Other)
+            }
             Error::InvalidCertificate(CertificateError::BadSignature) => Problem::BadProof,
             Error::InvalidMessage(_) | Error::PeerSentOversizedRecord => Problem::NotTls,
             Error::NoCertificatesPresented => Problem::NoCertificate,
@@ -358,6 +364,7 @@ impl fmt::Display for Problem {
             Problem::NoCommonGroup => "no-common-group",
             Problem::NoCommonProtocol => "no-common-protocol",
             Problem::NoCertificate => "no-certificate",
+            Problem::MoreThanOneCertificate => "more-than-one-certificate",
             Problem::UnknownCertificate(fingerprint) => {
                 return write!(f, "unknown-certificate fingerprint={fingerprint}");
             }

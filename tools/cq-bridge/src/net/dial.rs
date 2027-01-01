@@ -246,7 +246,7 @@ fn dial(
     let called = call(own, &job.identity, &target, purpose, &me.ending, times)?;
     let Called {
         session,
-        theirs,
+        greeting,
         own,
         other,
     } = called;
@@ -260,7 +260,6 @@ fn dial(
         purpose,
         address: other.ip(),
     };
-    let greeting = Greeting::of(&theirs, &session);
     let program = greeting.program.clone();
     let link = Link {
         about: about.clone(),
@@ -290,7 +289,7 @@ pub struct Target<'a> {
 /// A connection that the other side has accepted.
 pub struct Called {
     pub session: Session,
-    pub theirs: Hello,
+    pub greeting: Greeting,
     pub own: SocketAddr,
     pub other: SocketAddr,
 }
@@ -330,8 +329,8 @@ pub fn call(
     };
     session.logged_in();
     Ok(Called {
+        greeting: Greeting::of(&theirs, &session),
         session,
-        theirs,
         own,
         other,
     })

@@ -227,7 +227,7 @@ fn a_certificate_after_the_pinned_one_is_refused_on_each_side() {
     let pair = connect(config, listener(&mac, own.pinned()));
     assert_eq!((pair.client_error, pair.server_error), (None, None));
 
-    let refused = (refused(), Problem::UnknownCertificate(own.pin()));
+    let refused = (refused(), Problem::MoreThanOneCertificate);
     for second in [&extra, &own] {
         let chain = || vec![own.cert.clone(), second.cert.clone()];
         assert_eq!(dial_showing(&own, chain()), refused);

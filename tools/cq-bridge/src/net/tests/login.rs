@@ -35,7 +35,7 @@ fn for_mac(times: Times) -> (Node, Side) {
 fn a_computer_in_the_rules_is_let_in() {
     let (pc, mac) = for_mac(times());
     let called = pc.call(&mac, Purpose::Queue).ok().unwrap();
-    assert_eq!(called.theirs.program, env!("CARGO_PKG_VERSION"));
+    assert_eq!(called.greeting.program, env!("CARGO_PKG_VERSION"));
     until(|| pc.contacts("mac").has_incoming);
     let contacts = pc.contacts("mac");
     assert!(!contacts.has_outgoing && contacts.last_contact.is_some());
