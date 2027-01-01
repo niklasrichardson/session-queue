@@ -596,6 +596,7 @@ Locks, always taken in this order, and never held while waiting for the network 
 - `cq-bridge init` makes an Ed25519 key and a self-signed certificate with it.
 - `keys/bridge.pem` holds both: a PKCS#8 `PRIVATE KEY` block, then one `CERTIFICATE` block. One file means that a key change is one durable replace.
 - The certificate's subject is `CN=cq-bridge`. It holds no computer name, user name or address.
+- It is X.509 version 3, its two signature algorithms are both Ed25519, and its own signature is checked at every read. A key file with anything else is not valid.
 - Its dates are not checked. The pin decides, so a certificate does not expire on its own. The owner ends its use by removing the fingerprint.
 - The private key never leaves the computer. No command prints it. Keep `keys/` out of synced folders and shared backups.
 
@@ -636,7 +637,11 @@ The new fingerprint is approved before the old one is removed, so there is no ga
 
 `key new` and `key use` need a `bridge.toml`; without it they exit 3. `key use` changes nothing and exits 5 when the next key has the fingerprint of the key in use, for example because the file is a copy. Nobody may remove that fingerprint then.
 
-After exit 70, run `key use` again. If the next key is still there, it is taken into use as in step 3, and the exit code is 0. If the replace was done, this call saves it, says which key is in use, and exits 3, because there is no next key. It exits 70 again if it cannot save it.
+After exit 70, run `key use` again when its text says so. When a repeat cannot help, the text names the cause, for example a folder in the place of `bridge.pem`. If the next key is still there, it is taken into use as in step 3, and the exit code is 0. If the replace was done, this call saves it, says which key is in use, and exits 3, because there is no next key. It exits 70 again if it cannot save it.
+
+**A key file that is not valid** exits 3, and the text names the repair. For the key in use that is `key new`, then `key use`. A next key that is not valid must be deleted first.
+
+**Keys that were open to others:** `key protect` repairs the access rights. Somebody may have read or replaced the key before that, so compare `cq-bridge fingerprint` with the one that the other computers have, and change the key if in doubt. `key protect` never takes over a file or folder of another user, because the key in it may be theirs. On Windows, one that belongs to the Administrators group (`S-1-5-32-544`, made in an elevated shell) becomes the owner's.
 
 **A stolen key:** do step 4, or `cq-bridge computer remove pc`, on every other computer first. That is what stops the thief, and it needs no `accept`. A new key on the PC alone does not stop anyone.
 
@@ -1481,7 +1486,7 @@ The owner and AI sessions may run every command (R19). One style, which `cq` wil
 { "schema": 1, "result": "prepared", "changes": ["mac-admin may send tasks to queue-admin"], "waiting": 3, "file_changed": true, "notes": ["queue-admin may not send results to mac-admin"] }
 ```
 
-`result` is `applied`, `prepared` or `unchanged`. `waiting` counts all prepared changes. `file_changed` is `false` when a removal could not change a broken `bridge.toml`. `fingerprint` is that of the new key after `init`, `key new` and `key use`, and `null` after any other command. `next` is a list of the next steps in order, and can be empty. `cq-bridge fingerprint` prints `{"schema":1,"fingerprint":"SHA256:...","next":false}`, where `next` is `true` for the next key. An error prints `{"schema":1,"error":"...","code":5}` and uses the exit code.
+`result` is `applied`, `prepared` or `unchanged`. `waiting` counts all prepared changes. `file_changed` is `false` when a removal could not change a broken `bridge.toml`. `fingerprint` is that of the new key after `init`, `key new` and `key use`, and `null` after any other command. `next` is a list of the next steps in order, and can be empty. `cq-bridge fingerprint` prints `{"schema":1,"fingerprint":"SHA256:...","next":false}`, where `next` is `true` for the next key. An error prints `{"schema":1,"error":"...","code":5}` and uses the exit code. When `key protect` cannot protect everything, `error` also says what it did protect, and that the key was open.
 
 ### 12.2 Changing the file
 
@@ -1555,7 +1560,7 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
 | 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
-| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link) or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
+| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered |
 | 10 | `status`: no bridge runs |
 | 12 | `doctor`: at least one FAIL |
