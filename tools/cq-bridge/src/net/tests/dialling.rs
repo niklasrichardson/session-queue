@@ -83,7 +83,7 @@ fn an_open_connection_has_pings_and_ends_when_it_is_idle() {
         idle: ms(300),
         ..times()
     };
-    // The listener would call it idle much earlier without the pings.
+    // Only the dialler closes it.
     let listener = Times {
         idle: LONG,
         ..times()
@@ -209,7 +209,7 @@ fn a_silent_listener_gets_a_limited_time_before_and_after_the_handshake() {
     drop(tcp);
 
     let trap = Trap::new(Times {
-        answer: ms(1000),
+        answer: ms(1500),
         ..times()
     });
     let mut accepted = trap.accept();

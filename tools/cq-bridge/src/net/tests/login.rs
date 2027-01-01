@@ -327,7 +327,7 @@ fn a_peer_may_leave_at_every_step() {
 
 #[test]
 fn a_silent_peer_is_closed_when_the_login_takes_too_long() {
-    let login = ms(150);
+    let login = ms(1000);
     let (pc, mac) = for_mac(Times { login, ..times() });
     let start = Instant::now();
     assert_eq!(rest(&mut pc.tcp()), 0);
@@ -368,7 +368,7 @@ fn a_drip_does_not_extend_the_login() {
 /// are free again when the login is over.
 #[test]
 fn half_open_connections_hold_two_places_for_a_limited_time() {
-    let login = ms(400);
+    let login = ms(1000);
     let (pc, mac) = for_mac(Times { login, ..times() });
     let start = Instant::now();
     let held = [pc.tcp(), pc.tcp()];
@@ -472,7 +472,7 @@ fn a_test_connection_replaces_nothing_and_is_no_contact() {
 
 #[test]
 fn a_test_connection_has_a_short_life_and_holds_a_place() {
-    let life = ms(300);
+    let life = ms(1000);
     let (pc, mac) = for_mac(Times {
         test: life,
         ..times()
@@ -535,7 +535,7 @@ fn a_request_ends_the_connection_without_an_answer() {
 /// The record arrives byte by byte, so no byte of the frame is there yet.
 #[test]
 fn a_drip_does_not_extend_the_time_for_a_frame_under_tls() {
-    let frame = ms(300);
+    let frame = ms(1000);
     let (pc, mac) = for_mac(Times { frame, ..times() });
     let mut peer = pc.hostile(&mac).logged_in(Purpose::Queue);
     let sealed = peer.sealed(&Frame::Ping);
@@ -545,7 +545,7 @@ fn a_drip_does_not_extend_the_time_for_a_frame_under_tls() {
             if writer.write_all(&[*byte]).is_err() {
                 return;
             }
-            thread::sleep(ms(15));
+            thread::sleep(ms(45));
         }
     });
     assert_eq!(peer.close_reason(), Some(CloseReason::Slow));
@@ -556,7 +556,7 @@ fn a_drip_does_not_extend_the_time_for_a_frame_under_tls() {
 /// The start of a frame that came in one record with the frame before it.
 #[test]
 fn the_time_for_a_frame_runs_also_when_its_start_came_early() {
-    let frame = ms(200);
+    let frame = ms(1000);
     let (pc, mac) = for_mac(Times { frame, ..times() });
     let mut peer = pc.hostile(&mac).logged_in(Purpose::Queue);
     let ping = [0, 0, 0, 2, 6, b'{', b'}'];

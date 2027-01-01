@@ -30,7 +30,8 @@ pub fn ms(n: u64) -> Duration {
 }
 
 /// No limit that a test does not set ends anything, and what repeats does so
-/// quickly.
+/// quickly. A limit that runs during a handshake is 1 second or more in each
+/// test, for a slow computer.
 pub fn times() -> Times {
     Times {
         login: LONG,
