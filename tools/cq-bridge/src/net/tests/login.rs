@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::net::Shutdown;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use super::setup::*;
 use crate::net::fixtures::{CLASSIC, Side, anonymous};
 use crate::net::session::End;
 use crate::net::tls::{self, Problem};
-use crate::net::{About, Event, Failure, Greeting, Refusal, Times, hello};
+use crate::net::{About, Event, Failure, Greeting, Refusal, State, Times, hello};
 use crate::values::Subnet;
 use crate::wire::{CloseReason, Frame, Hello, Purpose};
 
@@ -94,6 +95,21 @@ fn a_peer_with_only_classic_groups_is_refused() {
     assert!(peer.tls.write_all(b"x").is_err());
     assert!(peer.tls.conn.peer_certificates().is_none());
     let refused = refused_login(End::Tls(Problem::NoCommonGroup));
+    assert_eq!(pc.notes.refusal(), refused);
+}
+
+/// A wrong setting in our own code, on both sides (section 5.6).
+#[test]
+fn a_connection_with_another_group_is_closed_after_the_handshake() {
+    let (pc, mac) = (Node::new(times()), Side::new());
+    let classic = Arc::new(pc.side.offering(CLASSIC));
+    let rules = access(&[("mac", peer(&mac, 1))]);
+    pc.network.apply(Some(rules), Some(classic));
+    let config = tls::dialler(&mac.offering(CLASSIC), pc.side.pinned()).unwrap();
+    let mut peer = pc.hostile_with(config);
+    peer.send(&Frame::Hello(hello(Purpose::Queue)));
+    assert_eq!(peer.close_reason(), Some(CloseReason::Protocol));
+    let refused = refused_login(End::Ours(CloseReason::Protocol));
     assert_eq!(pc.notes.refusal(), refused);
 }
 
@@ -193,6 +209,34 @@ fn the_address_of_another_computer_is_refused_after_the_handshake() {
     assert_eq!(failure, told);
     assert_eq!(pc.notes.refusal(), refused_mac(CloseReason::Address));
     pc.lets_in(&nas);
+}
+
+/// Step 5 comes before step 6: nothing of it is read.
+#[test]
+fn a_computer_at_a_wrong_address_is_refused_before_its_hello() {
+    let (mac, nas) = (Side::new(), Side::new());
+    let mut elsewhere = peer(&mac, 1);
+    elsewhere.addresses = vec![address("10.1.2.3")];
+    let pc = Node::listening(times(), &[("mac", elsewhere), ("nas", peer(&nas, 1))]);
+    let mut silent = pc.hostile(&mac);
+    assert_eq!(silent.close_reason(), Some(CloseReason::Address));
+    assert_eq!(pc.notes.refusal(), refused_mac(CloseReason::Address));
+}
+
+/// The length of its frame is allowed. But each byte of it has a TLS record of
+/// its own, of 23 bytes, so the total is over 64 KiB before the end of it.
+#[test]
+fn a_computer_that_sends_too_much_before_its_hello_is_refused() {
+    let (pc, mac) = for_mac(times());
+    let mut peer = pc.hostile(&mac);
+    let hello = [&[0, 0, 0x0F, 0xA0, 1][..], &[b' '; 2850]].concat();
+    for byte in hello {
+        if peer.tls.write_all(&[byte]).is_err() {
+            break;
+        }
+    }
+    assert_eq!(peer.close_reason(), Some(CloseReason::TooLarge));
+    assert_eq!(pc.notes.refusal(), refused_mac(CloseReason::TooLarge));
 }
 
 #[test]
@@ -424,6 +468,21 @@ fn a_new_connection_replaces_the_one_before_it() {
     assert_eq!(pc.notes.end(), End::Ours(CloseReason::Replaced));
     second.is_alive();
     assert!(pc.contacts("mac").has_incoming);
+}
+
+/// The live check of section 5.4, when nobody has told the connection that it
+/// has ended.
+#[test]
+fn a_connection_that_is_not_the_live_one_gets_no_answer() {
+    let (pc, mac) = for_mac(times());
+    let mut old = pc.hostile(&mac).logged_in(Purpose::Queue);
+    old.is_alive();
+    let other = Some(u64::MAX);
+    let set = |state: &mut State| state.computers.get_mut(&name("mac")).unwrap().incoming = other;
+    set(&mut pc.network.0.state());
+    old.send(&Frame::Ping);
+    assert_eq!(old.close_reason(), Some(CloseReason::Replaced));
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Replaced));
 }
 
 /// Also when one comes after the other at once, from several threads.

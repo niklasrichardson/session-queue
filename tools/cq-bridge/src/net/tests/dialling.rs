@@ -190,6 +190,27 @@ fn a_listener_with_another_certificate_is_not_trusted() {
     assert_eq!(trap.pc.notes.failure(), Failure::Login(End::Tls(unknown)));
 }
 
+/// Its certificate is in the rules, but it is the one of `nas`.
+#[test]
+fn a_listener_that_is_another_computer_is_not_trusted() {
+    let mut trap = Trap::new(times());
+    let port = trap.listener.local_addr().unwrap().port();
+    let nas = Side::new();
+    let rules = [("mac", peer(&trap.mac, port)), ("nas", peer(&nas, 1))];
+    let pc = Node::new(times());
+    pc.apply(access(&rules));
+    pc.network.wake(&name("mac"));
+    // The one that `Trap` has started.
+    let _other = trap.tcp();
+    trap.pc = pc;
+    trap.mac = nas;
+    let tls = ServerConnection::new(Arc::new(trap.config())).unwrap();
+    let mut tls = StreamOwned::new(tls, trap.tcp());
+    assert!(tls.conn.complete_io(&mut tls.sock).is_err());
+    let unknown = Problem::UnknownCertificate(trap.mac.pin());
+    assert_eq!(trap.pc.notes.failure(), Failure::Login(End::Tls(unknown)));
+}
+
 #[test]
 fn a_listener_with_only_classic_groups_is_not_used() {
     let trap = Trap::new(times());
@@ -428,6 +449,26 @@ fn a_failure_is_tried_again_after_its_wait_and_logged_once() {
     let stopping = Failure::Login(End::Theirs(CloseReason::Stopping));
     assert_eq!(trap.pc.notes.failures(), [stopping]);
     send(&mut accepted, &Frame::Close(CloseReason::Stopping));
+}
+
+/// Section 5.4: only a change ends the wait, and the rules are applied again
+/// without one.
+#[test]
+fn the_same_rules_again_do_not_end_the_wait_after_a_failure() {
+    let trap = Trap::new(times());
+    let mut accepted = trap.accept();
+    send(&mut accepted, &Frame::Close(CloseReason::Stopping));
+    trap.pc.notes.failure();
+    let port = trap.listener.local_addr().unwrap().port();
+    let rules = || access(&[("mac", peer(&trap.mac, port))]);
+    trap.pc.apply(rules());
+    trap.pc.network.wake(&name("mac"));
+    trap.stays_quiet();
+
+    let mut changed = rules();
+    changed.own.push(address("10.255.254.253"));
+    trap.pc.apply(changed);
+    trap.open();
 }
 
 #[test]

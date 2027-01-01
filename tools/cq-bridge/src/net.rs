@@ -27,6 +27,7 @@ mod socket;
 mod tests {
     mod dialling;
     mod listening;
+    mod live;
     mod login;
     mod setup;
 }

@@ -5,6 +5,7 @@
 use std::io::{Read, Write};
 
 use rustls::pki_types::CertificateDer;
+use rustls::server::ServerSessionMemoryCache;
 use rustls::{HandshakeKind, PeerMisbehaved};
 
 use super::super::fixtures::{CLASSIC, HYBRID, Side, anonymous};
@@ -270,6 +271,50 @@ fn a_missing_protocol_name_shows_only_after_the_handshake() {
     assert_eq!((&pair.client_error, &pair.server_error), (&None, &None));
     assert_eq!(pair.server.alpn_protocol(), None);
     assert!(!agreed(&pair.server) && !agreed(&pair.client));
+}
+
+/// Each side must look at the group itself too. Here both have the same
+/// wrong setting, so the handshake works.
+#[test]
+fn another_group_shows_only_after_the_handshake() {
+    let (pc, mac) = (Side::new(), Side::new());
+    let pair = connect(
+        super::dialler(&pc.offering(CLASSIC), mac.pinned()).unwrap(),
+        super::listener(&mac.offering(CLASSIC), pc.pinned()).unwrap(),
+    );
+    assert_eq!((&pair.client_error, &pair.server_error), (&None, &None));
+    assert_eq!(pair.server.alpn_protocol(), Some(ALPN));
+    assert!(!agreed(&pair.server) && !agreed(&pair.client));
+}
+
+/// A dialler that keeps tickets and offers one. Only another listener gives
+/// it one.
+#[test]
+fn a_dialler_that_offers_resumption_gets_a_full_handshake() {
+    let (pc, mac) = (Side::new(), Side::new());
+    let mut client = dialler(&pc, mac.pinned());
+    client.resumption = Resumption::in_memory_sessions(8);
+    client.enable_early_data = true;
+    let client = Arc::new(client);
+    let mut giving = listener(&mac, pc.pinned());
+    giving.session_storage = ServerSessionMemoryCache::new(8);
+    giving.send_tls13_tickets = 4;
+    giving.max_tls13_tickets = 4;
+    let giving = Arc::new(giving);
+    let kind = |server: &Arc<ServerConfig>| {
+        let pair = connect_shared(client.clone(), server.clone());
+        assert_eq!((pair.client_error, pair.server_error), (None, None));
+        assert!(!pair.client.is_early_data_accepted());
+        assert_eq!(pair.client.handshake_kind(), pair.server.handshake_kind());
+        pair.client.handshake_kind().unwrap()
+    };
+    assert_eq!(kind(&giving), HandshakeKind::Full);
+    // So it has a ticket, and offers it.
+    assert_eq!(kind(&giving), HandshakeKind::Resumed);
+    assert_eq!(
+        kind(&Arc::new(listener(&mac, pc.pinned()))),
+        HandshakeKind::Full
+    );
 }
 
 #[test]
