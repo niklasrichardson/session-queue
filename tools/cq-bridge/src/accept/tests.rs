@@ -9,7 +9,7 @@ use cq::fsutil;
 use cq::message::MsgType;
 
 use super::*;
-use crate::aliases::tests::fill_history;
+use crate::aliases::tests::{fill_history, with_new_sessions};
 use crate::change::tests::rights;
 use crate::change::{self, Change, Removal};
 use crate::fixtures::{COPY, ROOT, Setup, as_accepted, edit, example};
@@ -623,6 +623,35 @@ fn a_queue_root_with_a_full_history_can_be_left() {
         assert!(history.reserved == full.reserved);
         assert!(before.iter().all(|id| history.removed.contains_key(id)));
     }
+}
+
+/// The accepted copy has new sessions that did not fit there. The error of
+/// the move has a way out.
+#[test]
+fn a_full_queue_root_can_be_left_after_new_sessions_did_not_fit() {
+    let setup = published();
+    let before = ids(&setup.read_accepted());
+    fill_history(&setup);
+    setup.write_edited(&with_new_sessions(&setup.pc()));
+    let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+    assert!(e.message.contains("New here are: mac-new0"), "{e}");
+    assert!(setup.read_accepted().sessions.contains_key("mac-new0"));
+
+    let moved = with_new_sessions(&pc_in(&second_root(&setup)));
+    setup.write_edited(&moved);
+    let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+    for part in ["names.json: it is full", "Nothing was accepted. Put the"] {
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+
+    setup.write_edited(&setup.pc());
+    accept(&setup, &[]);
+    setup.write_edited(&moved);
+    accept(&setup, &["accept"]);
+    let in_force = setup.read().in_force.unwrap();
+    assert!(in_force.is_alias("mac-new0"));
+    let history = setup.history();
+    assert!(before.iter().all(|id| history.is_removed(id)));
 }
 
 /// The list there is lost or damaged, and the history is not. What was

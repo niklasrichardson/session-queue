@@ -594,7 +594,7 @@ The running bridge updates it after each change. The commands that change rules,
   The ways out free no name and no registration:
 
   - The list: move only `remotes.json` out of `bridge/`. The next update makes it again from the history, without the removed sessions, as after a loss.
-  - The history, or a list that is full again after that: use a new queue root, which has no old messages and no old names. `accept` marks everything in the old one as removed, which also works when its history is full. Move first, and add new computers and sessions after that. Or use a version of both programs that reads more. Do not move `names.json` away and do not shorten it.
+  - The history, or a list that is full again after that: use a new queue root, which has no old messages and no old names. `accept` marks everything in the old one as removed, which also works when its history is full. When new ones were accepted and did not fit, first take them out of `bridge.toml` and run `accept`, still with the old queue root. Or use a version of both programs that reads more. Do not move `names.json` away and do not shorten it.
 - **Without a backup.** The owner can move a damaged file out of `bridge/`. The error names the file. What only that file had is lost:
 
   | Damaged | Move away | What the next update does | What is lost |

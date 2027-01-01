@@ -222,9 +222,14 @@ pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
     };
     let path = bridge.names();
     let may_be = "the remote sessions in the old queue root may be marked as removed already, and then nothing is in force";
-    bridge
-        .write(&path, &known.history)
-        .map_err(|e| failed(&path, e, may_be))?;
+    bridge.write(&path, &known.history).map_err(|e| match e.kind() {
+        // It has room for all that an update ever wrote.
+        io::ErrorKind::FileTooLarge => CqError::error(format!(
+            "write {}: {e}. The accepted copy has something new that did not fit there. Nothing was accepted. Put the old queue root back in bridge.toml, take out what is new, and run accept. After that, change the queue root",
+            path.display()
+        )),
+        _ => failed(&path, e, may_be),
+    })?;
     step_done("leave.history");
     let path = bridge.remotes();
     bridge

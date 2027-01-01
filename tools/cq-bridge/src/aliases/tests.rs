@@ -22,7 +22,7 @@ use crate::update::tests::{Owner, STEPS};
 const LIMIT: usize = 4 * 1024 * 1024;
 
 /// `pc` with 20 more sessions. They take more room than `fill` leaves.
-fn with_new_sessions(pc: &str) -> String {
+pub(crate) fn with_new_sessions(pc: &str) -> String {
     let new = (0..20).map(|n| {
         format!("[sessions.mac-new{n}]\ncomputer = \"mac\"\nremote_name = \"new{n}\"\n\n")
     });
