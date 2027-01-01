@@ -173,7 +173,7 @@ fn the_rules_lock_is_held() {
     let path = setup.settings().join("state/bridge/rules.lock");
     let disk = Disk::watch();
     disk.at(cq::faults::Step::Rename, &bridge.replay(), move || {
-        let file = std::fs::File::options().write(true).open(path)?;
+        let file = std::fs::File::options().write(true).open(path).unwrap();
         assert!(matches!(
             file.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)

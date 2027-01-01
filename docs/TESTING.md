@@ -15,6 +15,31 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## The receiver of cq-bridge on Windows, 1 January 2027
+
+Slice 10 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a message from another computer is stored once and gets a receipt, with queries, recovery and the removal of old records. `cq-bridge` sends nothing yet, so the tests are the other side.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (@TOTAL@ tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. @REPEAT@
+
+- `receive/tests/steps.rs` (28 tests) calls the steps of [BRIDGE.md 8.1](BRIDGE.md#81-steps-for-a-message) without a network: the message file, the record and the receipt; the same message again, twice at once and after a restart; a changed digest, an ID of another computer, and a computer with a new name; rules that go before the loop has seen it, also with a removal that is not saved; a connection that is not the live one; a pause, a hold, a full disk, the limits of the computer and those of `cq`; damaged records, and folders that lead elsewhere. No subject, body or unchecked name is in the log.
+- `receive/tests/power.rs` (9 tests): an end after each durable step, with a power cut on the pretend disk, then a retry or a query; a write that fails at each place; a move that fails or may not last; a message that a session has taken; a rule that goes between two attempts; an ID that is taken.
+- `receive/tests/recovering.rs` (7 tests): each row of the recovery table but those for results, also with an end after each step of the recovery itself.
+- `receive/limits.rs` (5 tests): the blocks of 5 minutes, also when the clock goes back.
+- `prune/tests.rs` (10 tests): 30 days, `unclear` records, clocks that jump, a time that cannot be read or written, and an end after each step.
+- `net/tests/requests.rs` (3 tests): the answer on a real connection, the computer lock while a connection becomes the live one, and a request on a connection that was replaced.
+- `run/tests.rs` has 3 new tests: a start finishes what was left and removes old records, a removal that only a request saw is saved, and a state that cannot be removed has one line in the log. `status/tests.rs` has 1 new test, for the line `pruned`.
+- `tests/run.rs` has 2 new tests. They start the real program, and a dialler that is written from the specification, without the code of `cq-bridge`, sends a task over 127.0.0.1. The function behind `cq claim` takes it from the inbox. The second test ends the program after the prepared record, and the next start puts the message in the queue once.
+
+@MUTATIONS@
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The free space of a disk has its own code for these systems. The tests run in CI.
+- **Two computers.** Everything ran on one.
+- **A disk that is really full, and a real power cut.** The tests give the free space, and the power cut is that of the pretend disk.
+- The real day between two removals of old records.
+- Results and commands from another computer. They are refused until slices 12 and 13.
+
 ## The running bridge on Windows, 1 January 2027
 
 Slice 9b of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq-bridge run` and `cq-bridge status`, the log, `state.json`, the rules read again, and the clean-up of temporary files. No message is passed yet.
