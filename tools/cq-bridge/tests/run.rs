@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -88,10 +89,21 @@ mod job {
     }
 }
 
-/// A port that nobody had a moment ago.
+/// A port that nobody had a moment ago, and that no other test here gets: a
+/// bridge that starts again needs the same one. The system gives ports of this
+/// range to nobody who does not ask for one.
 fn free_port() -> u16 {
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..1000 {
+        let next = NEXT.fetch_add(1, SeqCst);
+        // Another run at the same time starts elsewhere.
+        let port = 20_000 + (std::process::id() % 1200 * 10 + next) % 12_000;
+        let port = u16::try_from(port).unwrap();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port is free");
 }
 
 #[track_caller]
