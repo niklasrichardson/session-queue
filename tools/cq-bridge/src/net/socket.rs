@@ -362,9 +362,28 @@ mod tests {
 
     /// Write until the other side must read first.
     fn fill(socket: &mut Socket) {
-        socket.set_until(Instant::now() + ms(300));
-        while socket.write(&[0; 65536]).is_ok() {}
+        loop {
+            socket.set_until(Instant::now() + ms(300));
+            if socket.write(&[0; 65536]).is_err() {
+                break;
+            }
+        }
         socket.set_until(Instant::now() + ms(500));
+    }
+
+    /// Write until an error, and count the writes before it: a system can
+    /// find more room also when the other side reads nothing.
+    fn write_on(socket: &mut Socket) -> (usize, io::ErrorKind) {
+        let mut written = 0;
+        loop {
+            match socket.write(&[0; 65536]) {
+                Ok(n) => {
+                    assert!(n > 0);
+                    written += 1;
+                }
+                Err(e) => return (written, e.kind()),
+            }
+        }
     }
 
     /// It sends nothing more and does not read, and Windows then says at once
@@ -378,8 +397,9 @@ mod tests {
             socket.set_until(Instant::now() + LONG);
         }
         let before = ASKED.get();
-        let error = kind(socket.write(&[0; 9]));
-        let asked = ASKED.get() - before;
+        let (written, error) = write_on(&mut socket);
+        // One for each write, and the others have waited.
+        let asked = ASKED.get() - before - written;
         assert!(asked < 100, "{asked}");
         if cfg!(windows) {
             assert_eq!(error, io::ErrorKind::ConnectionReset);
@@ -393,15 +413,19 @@ mod tests {
     fn another_thread_ends_a_write_that_waits_but_not_the_last_one() {
         let (mut socket, _other, ending) = pair(LONG, LONG, 100);
         fill(&mut socket);
-        ending.end(CloseReason::Removed);
         socket.set_until(Instant::now() + LONG);
         let start = Instant::now();
-        let error = kind(socket.write(&[0; 9]));
+        let end = thread::spawn(move || {
+            thread::sleep(ms(30));
+            ending.end(CloseReason::Removed);
+        });
+        let (_, error) = write_on(&mut socket);
         assert_eq!(error, io::ErrorKind::ConnectionAborted);
         assert!(start.elapsed() < LONG / 2);
+        end.join().unwrap();
         // The other side could still read in time.
         socket.last_words(Instant::now() + ms(100));
-        assert_eq!(kind(socket.write(&[0; 9])), io::ErrorKind::TimedOut);
+        assert_eq!(write_on(&mut socket).1, io::ErrorKind::TimedOut);
     }
 
     #[test]
