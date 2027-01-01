@@ -281,11 +281,11 @@ pub(crate) mod imp {
 
     pub type Dir = OwnedHandle;
 
-    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    pub const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
     const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: u32 = 1;
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-    const INHERIT: u8 = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
+    pub const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    pub const INHERIT: u8 = (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as u8;
     pub const SYSTEM_SID: &str = "S-1-5-18";
     pub const LOW_LABEL_SID: &str = "S-1-16-4096";
     /// Modify: read, write, execute and delete.
@@ -378,8 +378,7 @@ pub(crate) mod imp {
         }
     }
 
-    /// An access-allowed entry, for tests that build other descriptors.
-    #[cfg(test)]
+    /// An access-allowed entry.
     pub fn allow(mask: u32, flags: u8, sid: &str) -> Ace {
         Ace {
             kind: ACCESS_ALLOWED_ACE_TYPE,
@@ -465,6 +464,22 @@ pub(crate) mod imp {
             return Err(io::Error::other(format!("invalid name {name:?}")));
         }
         Ok(wide(name))
+    }
+
+    /// Open what has the name `name` in the folder `dir`, a link itself.
+    pub fn open_entry(dir: &OwnedHandle, name: &str, access: u32) -> io::Result<OwnedHandle> {
+        open_from(dir, &component(name)?, access)
+    }
+
+    /// Open the file or folder `h` itself again, with other access. Not
+    /// `ReOpenFile`, which does not take a folder.
+    pub fn reopen(h: &OwnedHandle, access: u32) -> io::Result<OwnedHandle> {
+        open_from(h, &[], access)
+    }
+
+    fn open_from(h: &OwnedHandle, name: &[u16], access: u32) -> io::Result<OwnedHandle> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        nt_create(Some(h), name, access, 0, share, FILE_OPEN, 0, null()).map_err(nt_error)
     }
 
     fn attributes(h: &OwnedHandle) -> io::Result<u32> {
@@ -686,7 +701,7 @@ pub(crate) mod imp {
         }
     }
 
-    struct LocalSid(PSID);
+    pub struct LocalSid(pub PSID);
     impl Drop for LocalSid {
         fn drop(&mut self) {
             // SAFETY: allocated by ConvertStringSidToSidW.
@@ -694,7 +709,7 @@ pub(crate) mod imp {
         }
     }
 
-    fn parse_sid(sid: &str) -> io::Result<LocalSid> {
+    pub fn parse_sid(sid: &str) -> io::Result<LocalSid> {
         let w: Vec<u16> = wide(sid).into_iter().chain([0]).collect();
         let mut p: PSID = null_mut();
         // SAFETY: `w` is NUL-terminated; `p` receives a LocalAlloc'd SID.
@@ -771,7 +786,7 @@ pub(crate) mod imp {
     }
 
     /// An ACL holding `aces`, in a buffer that must outlive its use.
-    fn build_acl(aces: &[Ace]) -> io::Result<Vec<u64>> {
+    pub fn build_acl(aces: &[Ace]) -> io::Result<Vec<u64>> {
         let mut buf = vec![0u64; 256];
         let acl = buf.as_mut_ptr() as *mut ACL;
         // SAFETY: `buf` is 2048 bytes, aligned for ACL.
@@ -891,7 +906,7 @@ pub(crate) mod imp {
         | 0x1000_0000 // GENERIC_ALL
         | 0x4000_0000; // GENERIC_WRITE
     /// The access-denied ACE types; any other DACL entry may allow.
-    const DENY_TYPES: [u8; 4] = [1, 6, 0xA, 0xC];
+    pub const DENY_TYPES: [u8; 4] = [1, 6, 0xA, 0xC];
     /// Medium integrity (`S-1-16-8192`).
     const MEDIUM_RID: u32 = 8192;
 
@@ -1093,8 +1108,8 @@ pub(crate) mod imp {
         Ok((pins, None))
     }
 
-    /// Set the DACL (and its protection) and the owner of `h`. For tests
-    /// that build a folder with another descriptor.
+    /// Set the DACL (and its protection) of `h`, and what it gives to what
+    /// is in the folder. For tests that build another descriptor.
     #[cfg(test)]
     pub fn set_dacl(h: &OwnedHandle, aces: &[Ace], protected: bool) -> io::Result<()> {
         use windows_sys::Win32::Security::{
@@ -1560,6 +1575,13 @@ pub(crate) mod imp {
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    /// Open what has the name `name` in the folder `dir` to read it. A link
+    /// fails, and the other end of a pipe is not waited for.
+    pub fn open_entry(dir: &OwnedFd, name: &str, _access: u32) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK;
+        open_at(dir.as_raw_fd(), &name_c(name)?, flags, 0)
+    }
+
     fn stat(fd: &OwnedFd) -> io::Result<libc::stat> {
         // SAFETY: an all-zero stat is valid output space.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1579,7 +1601,7 @@ pub(crate) mod imp {
         st.st_mode as u32 & 0o7777
     }
 
-    fn euid() -> u32 {
+    pub fn euid() -> u32 {
         // SAFETY: no arguments.
         unsafe { libc::geteuid() }
     }
@@ -2244,7 +2266,7 @@ pub(crate) mod imp {
     }
 
     #[cfg(target_os = "macos")]
-    mod macos_acl {
+    pub(crate) mod macos_acl {
         use std::ffi::c_void;
         use std::io;
         use std::os::fd::{AsRawFd, OwnedFd};
@@ -2310,13 +2332,16 @@ pub(crate) mod imp {
             fn acl_get_flagset_np(obj_p: *mut c_void, flagset_p: *mut AclFlagsetT) -> libc::c_int;
             fn acl_get_flag_np(flagset_d: AclFlagsetT, flag: libc::c_int) -> libc::c_int;
             fn acl_free(obj_p: *mut c_void) -> libc::c_int;
+            fn acl_init(count: libc::c_int) -> AclT;
+            fn acl_set_fd_np(fd: libc::c_int, acl: AclT, acl_type: libc::c_int) -> libc::c_int;
             fn mbr_uid_to_uuid(uid: libc::uid_t, uu: *mut u8) -> libc::c_int;
         }
 
         struct Acl(AclT);
         impl Drop for Acl {
             fn drop(&mut self) {
-                // SAFETY: `self.0` was returned by `acl_get_fd_np` and is non-null.
+                // SAFETY: `self.0` was returned by `acl_get_fd_np` or `acl_init`
+                // and is non-null.
                 unsafe {
                     acl_free(self.0);
                 }
@@ -2363,6 +2388,21 @@ pub(crate) mod imp {
                     "{} is on a volume that ignores ownership (MNT_IGNORE_OWNERSHIP)",
                     at.display()
                 )));
+            }
+            Ok(())
+        }
+
+        /// Leave no entry in the extended ACL of `fd`.
+        pub fn clear_acl(fd: &OwnedFd) -> io::Result<()> {
+            // SAFETY: no pointers; the result is checked.
+            let raw = unsafe { acl_init(1) };
+            if raw.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let empty = Acl(raw);
+            // SAFETY: `fd` is open and `empty` is a valid ACL.
+            if unsafe { acl_set_fd_np(fd.as_raw_fd(), empty.0, ACL_TYPE_EXTENDED) } != 0 {
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         }
@@ -2515,7 +2555,7 @@ pub fn valid_sid(sid: &str) -> bool {
 }
 
 #[cfg(all(test, unix))]
-mod unix_tests {
+pub(crate) mod unix_tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
@@ -2658,7 +2698,7 @@ mod unix_tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn chmod_acl(path: &Path, args: &[&str]) {
+    pub fn chmod_acl(path: &Path, args: &[&str]) {
         let out = std::process::Command::new("/bin/chmod")
             .args(args)
             .arg(path)

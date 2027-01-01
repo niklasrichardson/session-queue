@@ -1,11 +1,12 @@
 //! Rules files for the unit tests, made from the two examples of
 //! `docs/BRIDGE.md`, section 2.4, so those stay valid too.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cq::root::Root;
 
 use crate::files::Files;
+use crate::init;
 use crate::rules::{File, Rules, parse};
 
 const SPEC: &str = include_str!("../../../docs/BRIDGE.md");
@@ -118,6 +119,69 @@ impl Setup {
 
     pub fn write_accepted_raw(&self, text: &str) {
         std::fs::write(self.settings().join("state/bridge/accepted.toml"), text).unwrap();
+    }
+
+    /// The arguments of `init` for this setup.
+    pub fn init(&self) -> init::Args {
+        init::Args {
+            name: "pc".to_owned(),
+            listen: vec!["192.168.1.10".to_owned()],
+            port: None,
+            root: self.root(),
+        }
+    }
+
+    /// Put `bytes` in the key file `name`, which keeps its access rights.
+    pub fn replace_key(&self, name: &str, bytes: &[u8]) {
+        std::fs::write(self.settings().join("keys").join(name), bytes).unwrap();
+    }
+
+    /// Give everybody read access.
+    pub fn open_up(&self, path: &Path) {
+        assert!(path.starts_with(self.dir.path()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = path.metadata().unwrap().permissions().mode() | 0o055;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", "*S-1-1-0:R"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+    }
+
+    /// Temporary files in the settings folder and in `keys/`.
+    pub fn temporary_files(&self) -> usize {
+        let all = self.content();
+        let is_tmp = |p: &&PathBuf| p.extension().is_some_and(|e| e == "tmp");
+        all.iter().map(|(p, _)| p).filter(is_tmp).count()
+    }
+
+    /// Every file and folder of the setup, with the content of the files. Do
+    /// not print it: it has keys.
+    pub fn content(&self) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut open = vec![self.dir.path().to_owned()];
+        while let Some(dir) = open.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    open.push(path.clone());
+                    out.push((path, Vec::new()));
+                } else {
+                    let bytes = std::fs::read(&path).unwrap();
+                    out.push((path, bytes));
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     pub fn read(&self) -> Files {

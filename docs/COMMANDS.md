@@ -326,7 +326,7 @@ Windows (cq 1.17.0) and macOS (exit 64 on Linux). `cq watch --as B --to-agy-sess
 
 ## Remote computers
 
-[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The program `cq-bridge` will pass messages between computers. It is in development and cannot connect yet: its two commands so far, `check` and `can`, are in its [README](../tools/cq-bridge/README.md). So nothing leaves this computer. But `cq` already reads and writes the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
+[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The program `cq-bridge` will pass messages between computers. It is in development and cannot connect yet: its commands so far (`init`, `fingerprint`, `key`, `check` and `can`) are in its [README](../tools/cq-bridge/README.md). So nothing leaves this computer. But `cq` already reads and writes the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
 
 - **Aliases.** `bridge/remotes.json` lists the remote computers and an alias for each remote session: `mac-admin` is the session `admin` on the computer `mac`.
 - **Reserved names.** An alias, also a removed one, and `cq-bridge` are reserved while `bridge/remotes.json` exists. No session here can use such a name: `watch`, `claim`, `done`, `sleep`, `wake`, `dispatch`, `lock`, `requeue`, `leave`, `status`, `list --as`, `doctor --as` and `send --from` refuse it with exit 5.

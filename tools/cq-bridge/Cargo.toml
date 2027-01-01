@@ -7,19 +7,27 @@ license = "MIT"
 publish = false
 
 [dependencies]
+# Checks the signature of a certificate. Its feature: a build on Windows
+# without NASM uses prebuilt objects (docs/BRIDGE.md, section 5.7). rcgen uses
+# this crate too and does not turn the feature on.
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["prebuilt-nasm"] }
 clap = { version = "4.6.7", features = ["derive"] }
 cq = { path = "../.." }
+# Makes the key and its certificate (docs/BRIDGE.md, section 4.1). The features
+# are fixed in section 5.7, and tests/dependencies.rs checks what is built.
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-# The digest of a message or control command. Same version as cq.
+# The digest of a message and the fingerprint of a certificate. Same version as cq.
 sha2 = "0.10.9"
 # Reads the rules files. Same version and features as cq.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 
-# Only the tests use the TLS libraries until the program has network code
-# (docs/BRIDGE.md, section 18, row 9). Their features are fixed in section 5.7,
-# and tests/dependencies.rs checks what is built.
+# Only the tests use the TLS library until the program has network code
+# (docs/BRIDGE.md, section 18, row 9). Its features are fixed in section 5.7
+# too. The feature `faults` of cq is for the crash and power-cut tests
+# (section 17).
 [dev-dependencies]
-rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+cq = { path = "../..", features = ["faults"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 tempfile = "3.27.0"

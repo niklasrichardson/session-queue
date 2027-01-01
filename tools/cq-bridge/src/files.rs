@@ -1,4 +1,5 @@
 //! The two rules files on the disk, and what is in force because of them.
+//! The own keys are read too, to refuse them as the key of another computer.
 //! Nothing here writes or takes a lock: a reader sees the old or the new
 //! content of each file, and every mix of the two allows only what both
 //! allow.
@@ -9,8 +10,8 @@ use std::path::{Path, PathBuf};
 use cq::root::Root;
 use cq::{fsutil, members, settings_dir};
 
-use crate::force;
 use crate::rules::{File, MAX_BYTES, NETWORK_PATH, Problem, Rules, looks_local, parse};
+use crate::{force, keys};
 
 pub const EDITED: &str = "bridge.toml";
 
@@ -78,6 +79,12 @@ impl Files {
         {
             edited = Err(problems);
         }
+        if let Ok(rules) = &edited {
+            let problems = own_key_problems(rules, settings);
+            if !problems.is_empty() {
+                edited = Err(problems);
+            }
+        }
         // Also when there is no copy, because a link to nothing is no
         // absent file.
         if !matches!(accepted, Accepted::Unusable(_))
@@ -110,7 +117,7 @@ impl Files {
 /// Refuse a file that is really in the queue root, or in a folder that is,
 /// because every session can write there. A link that leads out of the root
 /// again is resolved in one step, so it is not seen.
-fn outside(file: &Path, root: &Path) -> Result<(), String> {
+pub fn outside(file: &Path, root: &Path) -> Result<(), String> {
     file.ancestors()
         .try_for_each(|part| settings_dir::check_outside(part, root))
 }
@@ -128,10 +135,39 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, Problem> {
     }
 }
 
+/// No other computer may have a fingerprint of this one (section 2.1): it
+/// would be this computer, or somebody with its key. When the key cannot be
+/// read, nothing shows that no computer has it.
+fn own_key_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
+    if rules.computers.is_empty() {
+        return Vec::new();
+    }
+    let own = match keys::own(settings) {
+        Ok(own) => own,
+        Err(e) => {
+            return vec![Problem::file(format!(
+                "cannot be compared with this computer's own key: {}",
+                e.message
+            ))];
+        }
+    };
+    let with_own = rules
+        .computers
+        .iter()
+        .filter(|(_, c)| c.fingerprints.iter().any(|f| own.contains(f)));
+    with_own
+        .map(|(name, _)| Problem {
+            line: None,
+            field: format!("computers.{name}.fingerprints"),
+            rule: "must not have the fingerprint of this computer itself".to_owned(),
+        })
+        .collect()
+}
+
 /// The rules of section 2.1 that need a look at the disk: the queue root
 /// holds a queue, the settings folder is outside it, and no alias is the
 /// name of a session on this computer.
-fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
+pub fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
     let at_root = |rule: String| Problem {
         line: Some(rules.queue_root.line),
         field: "queue_root".to_owned(),

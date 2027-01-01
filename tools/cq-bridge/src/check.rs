@@ -72,6 +72,16 @@ pub fn report(files: &Files) -> Report {
     r
 }
 
+/// How many prepared changes wait for `accept`. None when `bridge.toml` has
+/// an error, because nothing can be accepted then.
+pub fn waiting(files: &Files) -> usize {
+    let mut unused = Report::new("cq-bridge", env!("CARGO_PKG_VERSION"));
+    files
+        .edited
+        .as_ref()
+        .map_or(0, |rules| list(&mut unused, rules, files.in_force.as_ref()))
+}
+
 fn fail_each(r: &mut Report, id: &'static str, file: &str, problems: &[Problem], fix: &str) {
     for p in problems {
         r.fail(id, Some(file), p.to_string(), fix);

@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1 to 5 and 8 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1 to 6 and 8 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -88,7 +88,7 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 | `computers.NAME.addresses` | array of strings | 1 to 8 single addresses. The bridge dials them in this order, and accepts connections from them. | required |
 | `computers.NAME.allow_from` | array of strings | Up to 8 small subnets that it also accepts connections from, see [5.1](#51-addresses). IPv4 `/24` or smaller, IPv6 `/64` or smaller. Never dialled. | empty |
 | `computers.NAME.port` | integer | The port to dial, 1024 to 65535. | 47810 |
-| `computers.NAME.fingerprints` | array of strings | 1 or 2 fingerprints ([4.2](#42-fingerprint)). Two only during a key change. No fingerprint may appear twice in the file or be this computer's own. | required |
+| `computers.NAME.fingerprints` | array of strings | 1 or 2 fingerprints ([4.2](#42-fingerprint)). Two only during a key change. No fingerprint may appear twice in the file or be this computer's own: that of the key in use or of the next key. When `computers` is not empty, a key file that is there but cannot be read or is not valid is an error too. A missing one is not. | required |
 | `computers.NAME.limits.expire_hours` | integer | 1 to 168. How long a message may wait. | 24 |
 | `computers.NAME.limits.max_waiting` | integer | 1 to 1000 outbox entries. | 200 |
 | `computers.NAME.limits.messages_per_hour` | integer | 1 to 600 incoming messages, with refused ones. | 120 |
@@ -401,7 +401,7 @@ All prepared changes are accepted together. To leave one out, take it back first
 | `keys/bridge.pem` | The private key and the certificate, in one file | `init`, `key use` |
 | `keys/bridge-next.pem` | The next key, during a key change | `key new` |
 
-The folder comes from `src/settings_dir.rs` of [#159](https://github.com/niklasrichardson/session-queue/issues/159). It must be outside the queue root. `keys/` and its files are for the owner only: mode 0700 and 0600 with no extended ACL on macOS, a protected DACL with the owner and SYSTEM on Windows. `cq-bridge run` refuses to start (exit 5) when anyone else has access to the key file.
+The folder comes from `src/settings_dir.rs` of [#159](https://github.com/niklasrichardson/session-queue/issues/159). It must be outside the queue root. `keys/` and its files are for the owner only: no rights for group and others on macOS and Linux (made with mode 0700 and 0600, but an owner's own `x` bit is no error), on macOS also no entry in the extended ACL that allows another user or group (an entry for root is accepted), and a protected DACL with the owner and SYSTEM on Windows. `cq-bridge run` refuses to start (exit 5) when anyone else has access to the key file.
 
 ### 3.2 Queue root
 
@@ -596,6 +596,7 @@ Locks, always taken in this order, and never held while waiting for the network 
 - `cq-bridge init` makes an Ed25519 key and a self-signed certificate with it.
 - `keys/bridge.pem` holds both: a PKCS#8 `PRIVATE KEY` block, then one `CERTIFICATE` block. One file means that a key change is one durable replace.
 - The certificate's subject is `CN=cq-bridge`. It holds no computer name, user name or address.
+- It is X.509 version 3, its two signature algorithms are both Ed25519, and its own signature is checked at every read. A key file with anything else is not valid.
 - Its dates are not checked. The pin decides, so a certificate does not expire on its own. The owner ends its use by removing the fingerprint.
 - The private key never leaves the computer. No command prints it. Keep `keys/` out of synced folders and shared backups.
 
@@ -633,6 +634,14 @@ The new fingerprint is approved before the old one is removed, so there is no ga
 2. On each other computer: `cq-bridge computer key pc --add SHA256:NEW`, then the owner runs `cq-bridge accept` there. Both keys are accepted now.
 3. On the PC: `cq-bridge key use`. The next key replaces the old one, durably; without that it exits 70. The running bridge sees this within a second and opens its connections again with the new key.
 4. On each other computer: `cq-bridge computer key pc --remove SHA256:OLD`.
+
+`key new` and `key use` need a `bridge.toml`; without it they exit 3. `key use` changes nothing and exits 5 when the next key has the fingerprint of the key in use, for example because the file is a copy. Nobody may remove that fingerprint then.
+
+After exit 70, run `key use` again when its text says so. When a repeat cannot help, the text names the cause, for example a folder in the place of `bridge.pem`. If the next key is still there, it is taken into use as in step 3, and the exit code is 0. If the replace was done, this call saves it, says which key is in use, and exits 3, because there is no next key. It exits 70 again if it cannot save it.
+
+**A key file that is not valid** exits 3, and the text names the repair. For the key in use that is `key new`, then `key use`. A next key that is not valid must be deleted first.
+
+**Keys that were open to others:** `key protect` repairs the access rights. Somebody may have read or replaced the key before that, so compare `cq-bridge fingerprint` with the one that the other computers have, and change the key if in doubt. `key protect` never takes over a file or folder of another user, because the key in it may be theirs. On Windows, one that belongs to the Administrators group (`S-1-5-32-544`, made in an elevated shell) becomes the owner's.
 
 **A stolen key:** do step 4, or `cq-bridge computer remove pc`, on every other computer first. That is what stops the thief, and it needs no `accept`. A new key on the PC alone does not stop anyone.
 
@@ -1477,7 +1486,7 @@ The owner and AI sessions may run every command (R19). One style, which `cq` wil
 { "schema": 1, "result": "prepared", "changes": ["mac-admin may send tasks to queue-admin"], "waiting": 3, "file_changed": true, "notes": ["queue-admin may not send results to mac-admin"] }
 ```
 
-`result` is `applied`, `prepared` or `unchanged`. `waiting` counts all prepared changes. `file_changed` is `false` when a removal could not change a broken `bridge.toml`. An error prints `{"schema":1,"error":"...","code":5}` and uses the exit code.
+`result` is `applied`, `prepared` or `unchanged`. `waiting` counts all prepared changes. `file_changed` is `false` when a removal could not change a broken `bridge.toml`. `fingerprint` is that of the new key after `init`, `key new` and `key use`, and `null` after any other command. `next` is a list of the next steps in order, and can be empty. `cq-bridge fingerprint` prints `{"schema":1,"fingerprint":"SHA256:...","next":false}`, where `next` is `true` for the next key. An error prints `{"schema":1,"error":"...","code":5}` and uses the exit code. When `key protect` cannot protect everything, `error` also says what it did protect, and that the key was open.
 
 ### 12.2 Changing the file
 
@@ -1528,7 +1537,7 @@ Other reasons: `prepared, but not accepted yet`, `bridge.toml has an error, so n
 - When the answer is yes but the other computer has no fingerprint or no address in force, a note says so: `Note: mac has no address in force, so it cannot connect yet.` The exit code stays 0.
 - `--json` prints `{"schema":1,"allowed":true,"reason":"...","line":21,"note":null}`. `line` is `null` for a no.
 
-**`check`** and **`can`** read the two rules files. They also look at the queue root of each file: whether it holds a queue, and the names in `inbox/` and `members/` ([2.1](#21-fields)). They read nothing else.
+**`check`** and **`can`** read the two rules files. They also look at the queue root of each file: whether it holds a queue, and the names in `inbox/` and `members/` ([2.1](#21-fields)). When `bridge.toml` has computers, they also read `keys/`, for this computer's own fingerprint. They read nothing else.
 
 **`check`** prints errors, or all rules in plain words with `in force` or `waits for accept` at each, and then warnings: prepared changes that wait, a `task` rule without its `result` rule or the other way round, a session or computer without rules, a local session with incoming rules but no `[scopes]` note, `stop` without `wake`, a loopback address, two fingerprints for one computer. A pair of rules also gives a warning when one is in force and the other only waits for `accept`. Exit 0 with or without warnings, 3 with errors.
 
@@ -1551,7 +1560,7 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
 | 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
-| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `can`: no |
+| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered |
 | 10 | `status`: no bridge runs |
 | 12 | `doctor`: at least one FAIL |
@@ -1762,7 +1771,7 @@ For a crash test, the library has a hook that ends the process after a named dur
 **How each program gets the test layer.** In slice 1 it is `cfg(test)` in the `cq` library, so only the unit tests of that library can use it. Slice 2 puts it and the crash hook behind a Cargo feature:
 
 - The `cq` library gets a feature `faults`, off by default. The test code is built with `cfg(any(test, feature = "faults"))`.
-- `tools/cq-bridge` names `cq` a second time under `[dev-dependencies]`, with `features = ["faults"]`. The first slice with such tests adds this, which is slice 7. The test layer works on the thread of the test, so the steps of the sender, the receiver and recovery are plain functions that a test calls directly.
+- `tools/cq-bridge` names `cq` a second time under `[dev-dependencies]`, with `features = ["faults"]`. The first slice with such tests added this, which was slice 6. The test layer works on the thread of the test, so the steps of the sender, the receiver and recovery are plain functions that a test calls directly.
 - For kind P, the crash hook reads the step from an environment variable, only with this feature. `cargo test` builds the `cq-bridge` that the tests start with it.
 - The tests in `tests/` of `cq` start the real program and do not need the layer. The crash steps of `cq send` and `cq done` are unit tests.
 - **Guard:** the library has a `compile_error!` for `faults` without `debug_assertions`. So no release build can contain it, and `cargo test --release` fails on purpose.
