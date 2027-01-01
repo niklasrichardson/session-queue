@@ -17,13 +17,17 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 
+use crate::exchange::{Entry, imp as handles};
 use crate::fsutil::{self, DurableMoveError, RETRIES, RETRY_DELAY};
 
 #[derive(Debug)]
 pub enum PrivateError {
-    /// Somebody else has access, or it is no plain file or folder. The text
-    /// names it and says why.
+    /// Somebody else has access, and `protect_dir` can change that. The text
+    /// names the file or folder and says why.
     Open(String),
+    /// Refused too, but for the owner to repair: a link, something of another
+    /// kind, or access rights that this program cannot change.
+    Unfit(String),
     Io(io::Error),
 }
 
@@ -42,7 +46,7 @@ impl From<io::Error> for PrivateError {
 impl fmt::Display for PrivateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Open(why) => f.write_str(why),
+            Self::Open(why) | Self::Unfit(why) => f.write_str(why),
             Self::Io(e) => write!(f, "{e}"),
         }
     }
@@ -52,15 +56,15 @@ pub type Result<T> = std::result::Result<T, PrivateError>;
 
 /// `fsutil::durable_dir` for a folder of the owner only. A folder that exists
 /// is never changed: with wider rights it is refused, also when it is new and
-/// got them from its parent folder (macOS). `protect` repairs that.
+/// got them from its parent folder (macOS). `protect_dir` repairs that.
 pub fn durable_dir(dir: &Path) -> Result<()> {
     fsutil::durable_dir_in(dir, imp::create_dir)?;
-    check(dir)
+    check_dir(dir)
 }
 
-/// Refuse a file or folder that others have access to.
-pub fn check(path: &Path) -> Result<()> {
-    imp::check(&open(path, imp::LOOK)?, path)
+/// Refuse a folder that others have access to.
+pub fn check_dir(dir: &Path) -> Result<()> {
+    imp::check(&open(dir, imp::LOOK, Kind::Folder)?, dir)
 }
 
 /// `fsutil::write_tmp` for a file of the owner only.
@@ -100,14 +104,8 @@ pub fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
 }
 
 fn read_once(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let f = open(path, imp::READ)?;
+    let f = open(path, imp::READ, Kind::File)?;
     imp::check(&f, path)?;
-    if !f.metadata()?.is_file() {
-        return Err(PrivateError::Open(format!(
-            "{} is not a file",
-            path.display()
-        )));
-    }
     let mut bytes = Vec::new();
     f.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
@@ -134,31 +132,86 @@ pub fn rewrite_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     })
 }
 
-/// Take the access of others away. True when there was something to do.
-/// Rights that are narrow enough stay as they are.
-pub fn protect(path: &Path) -> Result<bool> {
-    match check(path) {
+/// A folder that only the owner has access to. It is held open, so its files
+/// are found in this folder also when its path leads to another one later.
+pub struct OwnDir {
+    dir: handles::Dir,
+    path: PathBuf,
+}
+
+/// Take the access of others to the folder away, but not to what is in it.
+/// True when there was something to do. Rights that are narrow enough stay
+/// as they are.
+pub fn protect_dir(path: &Path) -> Result<(OwnDir, bool)> {
+    let f = open(path, imp::CHANGE, Kind::Folder)?;
+    let changed = protect(&f, path)?;
+    let own = OwnDir {
+        dir: imp::to_list(f)?,
+        path: path.to_owned(),
+    };
+    Ok((own, changed))
+}
+
+impl OwnDir {
+    pub fn entries(&self) -> io::Result<Vec<Entry>> {
+        handles::list(&self.dir)
+    }
+
+    /// `protect_dir` for a file in this folder.
+    pub fn protect(&self, name: &str) -> Result<bool> {
+        let path = self.path.join(name);
+        let f = handles::open_entry(&self.dir, name, imp::CHANGE).map(File::from);
+        protect(&of_kind(f, &path, Kind::File)?, &path)
+    }
+}
+
+/// Everything is done on the one handle `f`, so nothing else can take the
+/// place of what was checked.
+fn protect(f: &File, path: &Path) -> Result<bool> {
+    match imp::check(f, path) {
         Err(PrivateError::Open(_)) => {}
         other => return other.map(|()| false),
     }
-    imp::protect(path)?;
-    check(path)?;
+    // The rights belong to the file, so they would change at each name.
+    if f.metadata()?.is_file() && imp::links(f)? != 1 {
+        return Err(PrivateError::Unfit(format!(
+            "{} has another name too (a hard link), maybe in another folder, so its access rights were left as they are",
+            path.display()
+        )));
+    }
+    imp::protect(f)?;
+    imp::check(f, path)?;
     Ok(true)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    File,
+    Folder,
+}
+
 /// Open a file or folder, but never what a link leads to.
-fn open(path: &Path, access: u32) -> Result<File> {
-    let refused = || PrivateError::Open(format!("{} is a link", path.display()));
-    if path.symlink_metadata()?.is_symlink() {
-        return Err(refused());
+fn open(path: &Path, access: u32, kind: Kind) -> Result<File> {
+    of_kind(imp::open(path, access), path, kind)
+}
+
+/// Refuse what is not of this kind. For a link, Windows opens the link
+/// itself and Unix fails.
+fn of_kind(opened: io::Result<File>, path: &Path, kind: Kind) -> Result<File> {
+    let unfit = |why: &str| PrivateError::Unfit(format!("{} {why}", path.display()));
+    let f = match opened {
+        Err(e) if imp::is_link(&e) => return Err(unfit("is a link")),
+        other => other?,
+    };
+    let found = f.metadata()?;
+    if found.is_symlink() {
+        return Err(unfit("is a link"));
     }
-    let f = imp::open(path, access)?;
-    // A link that was put there since: Windows opens the link itself, Unix
-    // fails.
-    if f.metadata()?.is_symlink() {
-        return Err(refused());
+    match kind {
+        Kind::File if !found.is_file() => Err(unfit("is not a file")),
+        Kind::Folder if !found.is_dir() => Err(unfit("is not a folder")),
+        _ => Ok(f),
     }
-    Ok(f)
 }
 
 #[cfg(windows)]
@@ -172,28 +225,31 @@ mod imp {
     use std::ptr::null_mut;
 
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
     use windows_sys::Win32::Security::{
-        InitializeSecurityDescriptor, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-        SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        DACL_SECURITY_INFORMATION, InitializeSecurityDescriptor, OBJECT_SECURITY_INFORMATION,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetKernelObjectSecurity,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_NORMAL, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
 
     use super::PrivateError;
     use crate::exchange::imp::{
         ACCESS_ALLOWED_ACE_TYPE, Ace, DENY_TYPES, Descriptor, INHERIT,
         SECURITY_DESCRIPTOR_REVISION, SYSTEM_SID, allow, build_acl, current_user, descriptor,
-        parse_sid, set_dacl,
+        parse_sid, reopen,
     };
 
     /// Enough to see the rights.
     pub const LOOK: u32 = READ_CONTROL | FILE_READ_ATTRIBUTES;
     pub const READ: u32 = GENERIC_READ;
+    /// Enough to see and change the rights.
+    pub const CHANGE: u32 = LOOK | WRITE_DAC;
 
     pub fn open(path: &Path, access: u32) -> io::Result<File> {
         OpenOptions::new()
@@ -201,6 +257,26 @@ mod imp {
             // A folder needs the first one.
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
+    }
+
+    /// The folder `f`, open to see what is in it.
+    pub fn to_list(f: File) -> io::Result<OwnedHandle> {
+        reopen(&f.into(), LOOK | FILE_LIST_DIRECTORY)
+    }
+
+    /// True for the error of a link that was not opened. Windows opens it.
+    pub fn is_link(_: &io::Error) -> bool {
+        false
+    }
+
+    /// How many names the file has.
+    pub fn links(f: &File) -> io::Result<u64> {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `f` is open and `info` is valid output space.
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.nNumberOfLinks.into())
     }
 
     /// The owner `user` and SYSTEM. What is made in a folder gets the same
@@ -310,34 +386,35 @@ mod imp {
         None
     }
 
-    pub fn protect(path: &Path) -> io::Result<()> {
-        let user = current_user()?;
+    pub fn protect(f: &File) -> io::Result<()> {
         // The list first: it can give the right to change the owner.
-        let f = open(path, LOOK | WRITE_DAC)?;
-        let aces = owner_only(&user, f.metadata()?.is_dir());
-        let h = OwnedHandle::from(f);
-        set_dacl(&h, &aces, true)?;
-        if descriptor(&h)?.owner == user {
+        let list = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        set_rights(f, list)?;
+        if descriptor(&f.try_clone()?.into())?.owner == current_user()? {
             return Ok(());
         }
-        let h = open(path, LOOK | WRITE_OWNER)?;
-        let owner = parse_sid(&user)?;
-        // SAFETY: `h` is open and `owner` lives for the call.
-        let err = unsafe {
-            SetSecurityInfo(
-                h.as_raw_handle(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
-                owner.0,
-                null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        };
-        if err != 0 {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
-        Ok(())
+        set_owner(f)
+    }
+
+    pub fn set_owner(f: &File) -> io::Result<()> {
+        let f = reopen(&f.try_clone()?.into(), FILE_READ_ATTRIBUTES | WRITE_OWNER)?;
+        set_rights(&f.into(), OWNER_SECURITY_INFORMATION)
+    }
+
+    /// Set this part of the rights of a new file or folder. `SetSecurityInfo`
+    /// would also change what is in a folder, and so a file there that has
+    /// another name in another folder.
+    fn set_rights(f: &File, part: OBJECT_SECURITY_INFORMATION) -> io::Result<()> {
+        with_rights(f.metadata()?.is_dir(), |rights| {
+            // SAFETY: `f` is open and `rights` is valid.
+            if unsafe {
+                SetKernelObjectSecurity(f.as_raw_handle(), part, rights.lpSecurityDescriptor)
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -345,6 +422,7 @@ mod imp {
 mod imp {
     use std::fs::{DirBuilder, File, OpenOptions, Permissions};
     use std::io;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
@@ -353,10 +431,11 @@ mod imp {
     #[cfg(target_os = "macos")]
     use crate::exchange::imp::macos_acl;
 
-    /// The kind of access is the same for both: a file is only opened to
+    /// The kind of access is the same for each: a file is only opened to
     /// read.
     pub const LOOK: u32 = 0;
     pub const READ: u32 = 0;
+    pub const CHANGE: u32 = 0;
 
     pub fn open(path: &Path, _access: u32) -> io::Result<File> {
         OpenOptions::new()
@@ -364,6 +443,21 @@ mod imp {
             // Not a link, and no wait for the other end of a pipe.
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
+    }
+
+    /// The folder `f`, open to see what is in it.
+    pub fn to_list(f: File) -> io::Result<OwnedFd> {
+        Ok(f.into())
+    }
+
+    /// True for the error of a link that was not opened.
+    pub fn is_link(e: &io::Error) -> bool {
+        e.raw_os_error() == Some(libc::ELOOP)
+    }
+
+    /// How many names the file has.
+    pub fn links(f: &File) -> io::Result<u64> {
+        Ok(f.metadata()?.nlink())
     }
 
     pub fn create_dir(dir: &Path) -> io::Result<()> {
@@ -380,30 +474,35 @@ mod imp {
 
     pub fn check(f: &File, path: &Path) -> Result<(), PrivateError> {
         let m = f.metadata()?;
-        let open = |why: String| Err(PrivateError::Open(format!("{} {why}", path.display())));
+        // Only root can change the owner.
         if m.uid() != euid() {
-            return open(format!("belongs to the user with the number {}", m.uid()));
-        }
-        let mode = m.mode() & 0o7777;
-        if mode & 0o077 != 0 {
-            return open(format!("is open to other users: its mode is {mode:04o}"));
+            return Err(PrivateError::Unfit(format!(
+                "{} belongs to the user with the number {}",
+                path.display(),
+                m.uid()
+            )));
         }
         #[cfg(target_os = "macos")]
-        {
-            let fd = std::os::fd::OwnedFd::from(f.try_clone()?);
-            macos_acl::check_mount(&fd, path)
-                .and_then(|()| macos_acl::check_acl(&fd, path, true))
-                .map_err(|e| PrivateError::Open(e.to_string()))?;
+        let fd = OwnedFd::from(f.try_clone()?);
+        #[cfg(target_os = "macos")]
+        macos_acl::check_mount(&fd, path).map_err(|e| PrivateError::Unfit(e.to_string()))?;
+        let mode = m.mode() & 0o7777;
+        if mode & 0o077 != 0 {
+            return Err(PrivateError::Open(format!(
+                "{} is open to other users: its mode is {mode:04o}",
+                path.display()
+            )));
         }
+        #[cfg(target_os = "macos")]
+        macos_acl::check_acl(&fd, path, true).map_err(|e| PrivateError::Open(e.to_string()))?;
         Ok(())
     }
 
-    pub fn protect(path: &Path) -> io::Result<()> {
-        let f = open(path, LOOK)?;
+    pub fn protect(f: &File) -> io::Result<()> {
         let mode = if f.metadata()?.is_dir() { 0o700 } else { 0o600 };
         f.set_permissions(Permissions::from_mode(mode))?;
         #[cfg(target_os = "macos")]
-        macos_acl::clear_acl(&std::os::fd::OwnedFd::from(f))?;
+        macos_acl::clear_acl(&OwnedFd::from(f.try_clone()?))?;
         Ok(())
     }
 }
@@ -441,8 +540,59 @@ mod tests {
     fn why(result: Result<impl fmt::Debug>) -> String {
         match result {
             Err(PrivateError::Open(why)) => why,
-            other => panic!("not refused: {other:?}"),
+            other => panic!("not open to others: {other:?}"),
         }
+    }
+
+    fn unfit(result: Result<impl fmt::Debug>) -> String {
+        match result {
+            Err(PrivateError::Unfit(why)) => why,
+            other => panic!("not unfit: {other:?}"),
+        }
+    }
+
+    fn open_to_change(path: &Path) -> Result<File> {
+        let folder = path.is_dir();
+        let kind = if folder { Kind::Folder } else { Kind::File };
+        open(path, imp::CHANGE, kind)
+    }
+
+    fn check(path: &Path) -> Result<()> {
+        imp::check(&open_to_change(path)?, path)
+    }
+
+    fn protect(path: &Path) -> Result<bool> {
+        super::protect(&open_to_change(path)?, path)
+    }
+
+    /// A junction needs no special right.
+    #[cfg(windows)]
+    fn link_to(folder: &Path, link: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, folder])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    #[cfg(unix)]
+    fn link_to(folder: &Path, link: &Path) {
+        std::os::unix::fs::symlink(folder, link).unwrap();
+    }
+
+    /// The owner and who has access, to see that nothing changes.
+    #[cfg(windows)]
+    fn rights(path: &Path) -> String {
+        let f = imp::open(path, imp::LOOK).unwrap();
+        format!("{:?}", crate::exchange::imp::descriptor(&f.into()).unwrap())
+    }
+
+    #[cfg(unix)]
+    fn rights(path: &Path) -> String {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let m = path.symlink_metadata().unwrap();
+        format!("{} {:o}", m.uid(), m.permissions().mode())
     }
 
     /// A folder that is open to others, as the parent of the private one.
@@ -485,11 +635,25 @@ mod tests {
         let tmp = write_tmp(&keys, "key", b"key").unwrap();
         let user = acl::current_user().unwrap();
         for (path, flags) in [(&keys, acl::INHERIT), (&tmp, 0)] {
-            let d = acl::descriptor(&open(path, imp::LOOK).unwrap().into()).unwrap();
+            let d = acl::descriptor(&imp::open(path, imp::LOOK).unwrap().into()).unwrap();
             assert_eq!((d.owner.as_str(), d.protected), (user.as_str(), true));
             let want =
                 [user.as_str(), acl::SYSTEM_SID].map(|sid| acl::allow(FILE_ALL_ACCESS, flags, sid));
             assert_eq!(d.dacl.unwrap(), want);
+        }
+    }
+
+    /// A file of somebody else cannot be made here, but the call is the same.
+    #[cfg(windows)]
+    #[test]
+    fn the_owner_is_set_without_a_change_to_the_access_list() {
+        let (_parent, keys) = setup();
+        durable_dir(&keys).unwrap();
+        let path = write_tmp(&keys, "key", b"key").unwrap();
+        for path in [&keys, &path] {
+            let before = rights(path);
+            imp::set_owner(&open_to_change(path).unwrap()).unwrap();
+            assert_eq!(rights(path), before);
         }
     }
 
@@ -537,8 +701,9 @@ mod tests {
         open_up(&keys);
         // The folder is refused as it is, and nothing changes in it.
         why(durable_dir(&keys));
-        why(check(&keys));
-        assert!(protect(&keys).unwrap());
+        why(check_dir(&keys));
+        assert!(protect_dir(&keys).unwrap().1);
+        assert!(!protect_dir(&keys).unwrap().1);
         durable_dir(&keys).unwrap();
         assert_eq!(read(&path, 10).unwrap(), b"key");
     }
@@ -547,37 +712,136 @@ mod tests {
     fn a_missing_file_a_folder_and_a_large_file_are_told_apart() {
         let (_parent, keys) = setup();
         assert!(read(&keys, 10).unwrap_err().is_missing());
-        assert!(protect(&keys).unwrap_err().is_missing());
+        assert!(protect_dir(&keys).err().unwrap().is_missing());
         durable_dir(&keys).unwrap();
-        assert!(why(read(&keys, 10)).ends_with("is not a file"));
+        assert!(unfit(read(&keys, 10)).ends_with("is not a file"));
         let path = write_tmp(&keys, "key", b"0123456789").unwrap();
         assert_eq!(read(&path, 10).unwrap().len(), 10);
         let e = read(&path, 9).unwrap_err();
         assert_eq!(e.to_string(), "larger than 9 bytes");
         // A file in the place of the folder.
         assert!(durable_dir(&path).is_err());
+        open_up(&path);
+        let before = rights(&path);
+        for result in [check_dir(&path), protect_dir(&path).map(drop)] {
+            assert!(unfit(result).ends_with("is not a folder"));
+        }
+        assert_eq!(rights(&path), before);
     }
 
     #[test]
-    fn a_link_is_never_followed() {
+    fn a_link_is_never_followed_and_stays_as_it_is() {
         let (parent, keys) = setup();
         durable_dir(&keys).unwrap();
         let link = parent.path().join("link");
+        link_to(&keys, &link);
+        let inner = keys.join("inner");
+        link_to(parent.path(), &inner);
+        let all = [&link, &inner, &keys, &parent.path().to_owned()];
+        let before = all.map(|p| rights(p));
+        let (own, _) = protect_dir(&keys).unwrap();
+        for result in [
+            check_dir(&link),
+            durable_dir(&link),
+            protect_dir(&link).map(drop),
+            read(&link, 10).map(drop),
+            own.protect("inner").map(drop),
+        ] {
+            assert!(unfit(result).ends_with("is a link"));
+        }
+        assert_eq!(all.map(|p| rights(p)), before);
+    }
+
+    #[test]
+    fn a_file_with_a_name_in_another_folder_keeps_its_rights() {
+        let (parent, keys) = setup();
+        durable_dir(&keys).unwrap();
+        // It has the rights that its own folder gives to each file.
+        let outside = parent.path().join("outside");
+        std::fs::write(&outside, "not a key").unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&keys, &link).unwrap();
-        // A junction needs no special right.
-        #[cfg(windows)]
-        {
-            let out = std::process::Command::new("cmd")
-                .args(["/c", "mklink", "/J"])
-                .args([&link, &keys])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
+        open_up(&outside);
+        open_up(&keys);
+        std::fs::hard_link(&outside, keys.join("key")).unwrap();
+        let before = rights(&outside);
+        // The change to the folder does not reach it either.
+        let (own, changed) = protect_dir(&keys).unwrap();
+        assert!(changed);
+        assert_eq!(rights(&outside), before);
+        assert!(unfit(own.protect("key")).contains("has another name too"));
+        assert_eq!(rights(&outside), before);
+        // With one name left it is a file like any other.
+        std::fs::remove_file(&outside).unwrap();
+        assert!(own.protect("key").unwrap());
+        check(&keys.join("key")).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_takes_the_place_of_the_checked_one_is_not_touched() {
+        let (parent, keys) = setup();
+        let moved = parent.path().join("moved");
+        for folder in [&moved, &keys] {
+            durable_dir(folder).unwrap();
+            std::fs::write(folder.join("key"), "a key").unwrap();
+            open_up(&folder.join("key"));
         }
-        for result in [check(&link), durable_dir(&link), protect(&link).map(drop)] {
-            assert!(why(result).ends_with("is a link"));
+        std::fs::write(keys.join("only here"), "a key").unwrap();
+        let (own, _) = protect_dir(&keys).unwrap();
+        let other = parent.path().join("other");
+        std::fs::rename(&moved, &other).unwrap();
+        std::fs::rename(&keys, &moved).unwrap();
+        std::fs::rename(&other, &keys).unwrap();
+        let before = rights(&keys.join("key"));
+        assert_eq!(own.entries().unwrap().len(), 2);
+        assert!(own.protect("key").unwrap());
+        check(&moved.join("key")).unwrap();
+        assert_eq!(rights(&keys.join("key")), before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_entry_for_another_user_is_refused_until_it_is_protected() {
+        use crate::exchange::unix_tests::chmod_acl;
+        let (_parent, keys) = setup();
+        durable_dir(&keys).unwrap();
+        let path = write_tmp(&keys, "key", b"key").unwrap();
+        for ace in ["everyone allow read", "daemon allow read"] {
+            for path in [&path, &keys] {
+                chmod_acl(path, &["+a", ace]);
+                let text = why(check(path));
+                assert!(text.contains("ACL entry allowing another user"), "{text}");
+                assert!(protect(path).unwrap());
+                check(path).unwrap();
+                // Nothing is left that only looks narrow enough.
+                assert!(!protect(path).unwrap());
+            }
         }
+        chmod_acl(&path, &["+a", "everyone allow read"]);
+        why(read(&path, 10));
+        protect(&path).unwrap();
+        assert_eq!(read(&path, 10).unwrap(), b"key");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_entry_from_the_folder_above_is_refused_before_the_first_byte() {
+        use crate::exchange::unix_tests::chmod_acl;
+        let (parent, keys) = setup();
+        let ace = "everyone allow read,file_inherit,directory_inherit";
+        chmod_acl(parent.path(), &["+a", ace]);
+        let path = parent.path().join("file");
+        let f = imp::create_file(&path).unwrap();
+        assert!(why(imp::check(&f, &path)).contains("ACL"));
+        assert_eq!(f.metadata().unwrap().len(), 0);
+        // Here the check comes between the two steps, and no file is left.
+        let e = write_tmp(parent.path(), "key", b"key").unwrap_err();
+        assert!(e.to_string().contains("ACL"), "{e}");
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
+        // The same for a new folder, which stays.
+        assert!(why(durable_dir(&keys)).contains("ACL"));
+        assert!(protect_dir(&keys).unwrap().1);
+        durable_dir(&keys).unwrap();
+        write_tmp(&keys, "key", b"key").unwrap();
     }
 
     #[test]

@@ -73,7 +73,7 @@ impl KeyFile {
         let path = folder.join(name);
         let invalid =
             |why: String| CqError::new(exit::INVALID, format!("{} {why}", path.display()));
-        match private::check(&folder).and_then(|()| private::read(&path, MAX_BYTES)) {
+        match private::check_dir(&folder).and_then(|()| private::read(&path, MAX_BYTES)) {
             Ok(bytes) => Self::parse(bytes).map(Some).map_err(invalid),
             Err(e) if e.is_missing() => Ok(None),
             Err(PrivateError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -89,6 +89,9 @@ pub fn refused(path: &Path, e: PrivateError) -> CqError {
     match e {
         PrivateError::Open(why) => CqError::refused(format!(
             "{why}. Only the owner may have access to the keys. To repair that: cq-bridge key protect. If somebody may have read the key, change it then"
+        )),
+        PrivateError::Unfit(why) => CqError::refused(format!(
+            "{why}. The keys must be real files of the owner, in a real folder. cq-bridge key protect cannot repair that"
         )),
         PrivateError::Io(e) => CqError::io(path.display(), e),
     }
@@ -329,40 +332,43 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
 }
 
 /// `cq-bridge key protect`: take the access of others to `keys/` away. It
-/// goes on after an error, so that it protects as much as it can.
+/// goes on after an error with a file, so that it protects as much as it can.
 pub fn protect(settings: &Path) -> Result<Done> {
     let folder = settings.join(FOLDER);
     let mut done = Done::new(Outcome::Unchanged);
     let mut errors: Vec<CqError> = Vec::new();
-    let mut one = |path: &Path, errors: &mut Vec<CqError>| match private::protect(path) {
-        Ok(true) => done.changes.push(format!(
-            "Only the owner has access to {} now",
-            path.display()
-        )),
-        Ok(false) => {}
-        // Moved by another command since the folder was read.
-        Err(e) if e.is_missing() => {}
-        Err(PrivateError::Open(why)) => errors.push(CqError::refused(why)),
-        Err(PrivateError::Io(e)) => errors.push(CqError::io(path.display(), e)),
-    };
-    if let Err(e) = folder.symlink_metadata()
-        && e.kind() == std::io::ErrorKind::NotFound
-    {
-        return Err(missing(&folder, "there is no key to protect"));
-    }
-    // The folder first: after it, nobody else can put a file in.
-    one(&folder, &mut errors);
     let mut others = Vec::new();
-    if errors.is_empty() {
-        let failed = |e| CqError::io(format!("read {}", folder.display()), e);
-        for entry in std::fs::read_dir(&folder).map_err(failed)? {
-            let entry = entry.map_err(failed)?;
-            // A temporary file can hold a key too.
-            if entry.file_type().map_err(failed)?.is_file() {
-                one(&entry.path(), &mut errors);
-            } else {
-                others.push(entry.path());
-            }
+    let failed = |path: &Path, e| match e {
+        PrivateError::Open(why) | PrivateError::Unfit(why) => CqError::refused(why),
+        PrivateError::Io(e) => CqError::io(path.display(), e),
+    };
+    let only_owner = |path: &Path| format!("Only the owner has access to {} now", path.display());
+    // The folder first: after it, nobody else can put a file in.
+    let (keys, changed) = private::protect_dir(&folder).map_err(|e| {
+        if e.is_missing() {
+            missing(&folder, "there is no key to protect")
+        } else {
+            failed(&folder, e)
+        }
+    })?;
+    if changed {
+        done.changes.push(only_owner(&folder));
+    }
+    let all = keys.entries().map_err(|e| failed(&folder, e.into()))?;
+    for entry in all {
+        let path = folder.join(&entry.name);
+        if entry.dir && !entry.link {
+            others.push(path);
+            continue;
+        }
+        // A temporary file can hold a key too.
+        match keys.protect(&entry.name) {
+            Ok(true) => done.changes.push(only_owner(&path)),
+            Ok(false) => {}
+            // Moved by another command since the folder was read. A name
+            // that is not valid Unicode is not found either.
+            Err(e) if e.is_missing() && !entry.name.contains('\u{FFFD}') => {}
+            Err(e) => errors.push(failed(&path, e)),
         }
     }
     if let Some(first) = errors.first() {
@@ -385,7 +391,7 @@ pub fn protect(settings: &Path) -> Result<Done> {
     }
     for path in others {
         done.notes.push(format!(
-            "{} is not a file, so it was left as it is",
+            "{} is a folder, so it was left as it is",
             path.display()
         ));
     }
@@ -647,9 +653,34 @@ mod tests {
         assert_eq!(done.result, Outcome::Applied);
         assert_eq!(done.changes.len(), 3, "{done:?}");
         assert!(done.notes[0].contains("cq-bridge key new"));
-        assert!(done.notes[1].contains("is not a file"));
+        assert!(done.notes[1].contains("is a folder"));
         assert_eq!(fingerprint(&t.settings(), false).unwrap(), old);
         assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
+    }
+
+    #[test]
+    fn protect_says_what_it_cannot_repair_and_does_the_rest() {
+        let (t, old) = setup();
+        let keys = t.settings().join(FOLDER);
+        let outside = t.settings().join("outside");
+        std::fs::write(&outside, "not a key").unwrap();
+        t.open_up(&outside);
+        std::fs::hard_link(&outside, keys.join("a file")).unwrap();
+        t.open_up(&keys.join(CURRENT));
+        let e = protect(&t.settings()).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.contains("has another name too"), "{e}");
+        assert_eq!(current(&t), Some(old));
+
+        // A file in the place of the folder: no advice that cannot help.
+        std::fs::rename(&keys, t.settings().join("old keys")).unwrap();
+        std::fs::write(&keys, "not a folder").unwrap();
+        let e = protect(&t.settings()).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.ends_with("is not a folder"), "{e}");
+        let e = fingerprint(&t.settings(), false).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.contains("key protect cannot repair"), "{e}");
     }
 
     #[test]

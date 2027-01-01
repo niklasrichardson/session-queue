@@ -466,6 +466,22 @@ pub(crate) mod imp {
         Ok(wide(name))
     }
 
+    /// Open what has the name `name` in the folder `dir`, a link itself.
+    pub fn open_entry(dir: &OwnedHandle, name: &str, access: u32) -> io::Result<OwnedHandle> {
+        open_from(dir, &component(name)?, access)
+    }
+
+    /// Open the file or folder `h` itself again, with other access. Not
+    /// `ReOpenFile`, which does not take a folder.
+    pub fn reopen(h: &OwnedHandle, access: u32) -> io::Result<OwnedHandle> {
+        open_from(h, &[], access)
+    }
+
+    fn open_from(h: &OwnedHandle, name: &[u16], access: u32) -> io::Result<OwnedHandle> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        nt_create(Some(h), name, access, 0, share, FILE_OPEN, 0, null()).map_err(nt_error)
+    }
+
     fn attributes(h: &OwnedHandle) -> io::Result<u32> {
         let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
         // SAFETY: `info` is the right size for this class.
@@ -1092,7 +1108,9 @@ pub(crate) mod imp {
         Ok((pins, None))
     }
 
-    /// Set the DACL (and its protection) of `h`.
+    /// Set the DACL (and its protection) of `h`, and what it gives to what
+    /// is in the folder. For tests that build another descriptor.
+    #[cfg(test)]
     pub fn set_dacl(h: &OwnedHandle, aces: &[Ace], protected: bool) -> io::Result<()> {
         use windows_sys::Win32::Security::{
             PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION,
@@ -1555,6 +1573,13 @@ pub(crate) mod imp {
         }
         // SAFETY: `fd` is a new descriptor we own.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Open what has the name `name` in the folder `dir` to read it. A link
+    /// fails, and the other end of a pipe is not waited for.
+    pub fn open_entry(dir: &OwnedFd, name: &str, _access: u32) -> io::Result<OwnedFd> {
+        let flags = libc::O_RDONLY | libc::O_NONBLOCK;
+        open_at(dir.as_raw_fd(), &name_c(name)?, flags, 0)
     }
 
     fn stat(fd: &OwnedFd) -> io::Result<libc::stat> {
@@ -2530,7 +2555,7 @@ pub fn valid_sid(sid: &str) -> bool {
 }
 
 #[cfg(all(test, unix))]
-mod unix_tests {
+pub(crate) mod unix_tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::Path;
@@ -2673,7 +2698,7 @@ mod unix_tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn chmod_acl(path: &Path, args: &[&str]) {
+    pub fn chmod_acl(path: &Path, args: &[&str]) {
         let out = std::process::Command::new("/bin/chmod")
             .args(args)
             .arg(path)
