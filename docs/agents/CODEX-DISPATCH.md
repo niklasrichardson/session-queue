@@ -132,7 +132,7 @@ Logs are retained under `CQ_ROOT/dispatch/NAME/ID/`: prompt, schema, JSONL event
 
 The dispatcher refuses to restart while its queue name has claimed messages or any job record whose phase is not `completed`.
 
-A task from a sender outside `--allow-from` is moved to rejected/ without starting Codex. If that rejection cannot be answered, the dispatcher finishes the task without an answer. That is so when the hop or rate limit refuses the reply, and when no answer can be queued for a [remote computer](../COMMANDS.md#answer-a-remote-task), for example because no rule allows it. The task goes to rejected/ with the reason. The dispatcher records the job as `completed` with a note that the reply was not sent and why, prints `CQ-DISPATCH id=ID status=rejected reply=not-sent`, and continues. Otherwise an unlisted sender could stop the dispatcher. A completion error for a task that Codex ran still stops it for review.
+A task from a sender outside `--allow-from` is moved to rejected/ without starting Codex. If that rejection cannot be answered, the dispatcher finishes the task without an answer. That is so when the hop or rate limit refuses the reply, and when no answer can be queued for a [remote computer](../COMMANDS.md#answer-a-remote-task), for example because no rule allows it. After a failure that can be short, the dispatcher tries the answer once more first. The task goes to rejected/ with the reason. The dispatcher records the job as `completed` with a note that the reply was not sent and why, prints `CQ-DISPATCH id=ID status=rejected reply=not-sent`, and continues. Otherwise an unlisted sender could stop the dispatcher. A completion error for a task that Codex ran still stops it for review.
 
 Recovery is an operator action:
 

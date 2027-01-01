@@ -114,22 +114,34 @@ pub enum Rejected {
 /// Reject the claimed message `id` because of its sender, before any agent
 /// ran. No agent did anything, so there is nothing to review, and a sender
 /// that a worker does not work for must not be able to stop it. So when the
-/// answer is refused before the message moves, the message is finished
-/// without one. An error means that the message could not be moved.
+/// answer cannot be sent before the message moves, the message is finished
+/// without one. Before that, the answer is tried once more, unless a rule
+/// refused it: the reason can have been short. An error means that the
+/// message could not be moved.
 pub fn reject_unlisted(root: &Root, name: &str, id: &str, reason: &str) -> Result<Rejected> {
     let text = reason.to_owned();
     let request = || done_request(name, id, &Finish::Reject { text: text.clone() });
     let claimed = || message_file(&root.processing(name), id).is_file();
-    let Err(e) = done::done(root, request()) else {
-        return Ok(Rejected::Told);
-    };
-    if e.code != exit::REPLY_NOT_SENT {
+    let mut tried = false;
+    let e = loop {
+        let Err(e) = done::done(root, request()) else {
+            return Ok(Rejected::Told);
+        };
+        if e.code == exit::REPLY_NOT_SENT {
+            break e;
+        }
         if !claimed() {
             return Err(e);
         }
         if pause::is_paused(root) {
             return Ok(Rejected::Paused);
         }
+        if tried || is_final(&e) {
+            break e;
+        }
+        tried = true;
+    };
+    if e.code != exit::REPLY_NOT_SENT {
         let silent = DoneRequest {
             no_answer: true,
             ..request()
@@ -145,6 +157,11 @@ pub fn reject_unlisted(root: &Root, name: &str, id: &str, reason: &str) -> Resul
     let why = e.to_string();
     let why = why.trim_end_matches(done::CLAIMED).trim_end();
     Ok(Rejected::NotTold(why.to_owned()))
+}
+
+/// The same answer would be refused again at once.
+fn is_final(e: &CqError) -> bool {
+    e.code == exit::REFUSED && !pause::is_refusal(e)
 }
 
 /// `reply` cut to fit a message body, with a note that it was cut.
@@ -165,6 +182,7 @@ pub fn fit_reply(reply: impl Into<String>) -> String {
 mod tests {
     use super::*;
     use crate::bridge::fixtures::unanswerable;
+    use crate::faults::Disk;
     use crate::root::reason_file;
 
     #[test]
@@ -241,6 +259,50 @@ mod tests {
         let rejected = reject_unlisted(&root, "queue-admin", &id, "no").unwrap();
         assert!(matches!(rejected, Rejected::NotTold(_)), "{rejected:?}");
         assert!(message_file(&root.rejected("queue-admin"), &id).exists());
+    }
+
+    /// A failure that is over at the second try does not cost the answer.
+    #[test]
+    fn an_unlisted_sender_is_told_after_a_short_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let id = unanswerable(&root, "queue-admin");
+        claim::claim(&root, "queue-admin", &id).unwrap();
+        let outbox = root.path().join("bridge/outbox");
+        let disk = Disk::watch();
+        disk.fail_flush(&outbox);
+        let request = || done_request("queue-admin", &id, &Finish::Reject { text: "no".into() });
+        assert_eq!(done::done(&root, request()).unwrap_err().code, exit::ERROR);
+
+        disk.fail_flush(&outbox);
+        let rejected = reject_unlisted(&root, "queue-admin", &id, "no").unwrap();
+        assert_eq!(rejected, Rejected::Told);
+        assert!(message_file(&root.rejected("queue-admin"), &id).exists());
+        assert_eq!(std::fs::read_dir(outbox.join("mac")).unwrap().count(), 1);
+    }
+
+    /// Only a refusal by a rule is not worth a second try.
+    #[test]
+    fn a_pause_is_no_final_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Root::at(dir.path().to_owned());
+        root.init().unwrap();
+        let id = unanswerable(&root, "w");
+        claim::claim(&root, "w", &id).unwrap();
+        let refused = || {
+            let finish = Finish::Reject { text: "no".into() };
+            done::done(&root, done_request("w", &id, &finish)).unwrap_err()
+        };
+        assert!(is_final(&refused()));
+        let holds = root.path().join("bridge/holds");
+        for pause in [root.path().join("PAUSE"), holds.join("x.json")] {
+            std::fs::write(&pause, "").unwrap();
+            let e = refused();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(!is_final(&e), "{e}");
+            std::fs::remove_file(pause).unwrap();
+        }
     }
 
     #[test]
