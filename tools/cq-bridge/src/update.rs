@@ -13,7 +13,8 @@ use std::path::Path;
 use cq::bridge::aliases::{
     Alias, AliasList, Computer as Listed, ControlRule, FORMATS, MessageRule, State,
 };
-use cq::bridge::values::Registration;
+use cq::bridge::history::Stamp;
+use cq::bridge::values::{CopyId, Registration};
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
 use cq::fsutil::{self, step_done};
@@ -21,8 +22,9 @@ use cq::root::Root;
 
 use crate::accepted::{same_access, write};
 use crate::aliases::{Known, THIS_BRIDGE};
-use crate::files::{Accepted, Files, local_aliases};
+use crate::files::{Accepted, Files, local_aliases, root_problems};
 use crate::folders::Folders;
+use crate::force::in_force;
 use crate::rules::Rules;
 
 /// What `status` and `doctor` say too (section 2.5).
@@ -68,7 +70,7 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
             if let Some(e) = files.unknown_removals {
                 return Err(e);
             }
-            let Some(published) = publish(edited, &saved)? else {
+            let Some(published) = publish(Some(edited), &saved)? else {
                 continue;
             };
             repairs = published;
@@ -80,6 +82,131 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
     }
 }
 
+/// What `reduce` did.
+pub struct Reduced {
+    /// The accepted copy without what was removed from the queue before.
+    pub before: Rules,
+    pub after: Rules,
+    pub repairs: Vec<String>,
+}
+
+/// The same steps for a removal while `bridge.toml` cannot be used, so they
+/// work with the accepted copy alone (section 2.5). `take` takes out what the
+/// command names. In the alias list, what is only prepared stays as it is.
+///
+/// After an error the removal may be saved, and the text says so. The same
+/// call then does the rest.
+pub fn reduce(
+    settings: &Path,
+    _lock: &Folders,
+    take: impl Fn(&Rules) -> Rules,
+) -> Result<Option<Reduced>> {
+    loop {
+        let files = Files::read(settings);
+        let Accepted::Copy(accepted) = &files.accepted else {
+            return Ok(None);
+        };
+        let root = Root::at(accepted.queue_root.path.clone());
+        let known = match root_problems(accepted, settings).first() {
+            None => Known::read(&Bridge::of(&root)),
+            Some(p) => Err(CqError::refused(format!(
+                "the accepted queue root {} {}",
+                root.path().display(),
+                p.rule
+            ))),
+        };
+        let before = match &known {
+            Ok(known) => {
+                known.check_followed(accepted)?;
+                in_force(accepted, &known.without_removed(accepted))
+            }
+            Err(_) => Rules::clone(accepted),
+        };
+        let after = take(&before);
+        let saved = save(&files, &after, known.is_ok())?;
+        step_done("update.accepted");
+        if let Err(e) = known {
+            return Err(CqError::new(
+                e.code,
+                format!(
+                    "the accepted copy is saved without it, so it has no access. But cq does not know that yet: {}",
+                    e.message
+                ),
+            ));
+        }
+        if let Some(repairs) = publish(None, &saved)? {
+            return Ok(Some(Reduced {
+                before,
+                after,
+                repairs,
+            }));
+        }
+    }
+}
+
+/// Write the stamp of the accepted copy, `own`, into the history in `root`
+/// where the one of `other` is. The owner has confirmed that (section 2.6).
+/// Before it nothing is in force, because the two differ.
+pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
+    let bridge = Bridge::of(&Root::at(root.to_owned()));
+    bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
+    bridge.make_durable(&[])?;
+    let _lock = locks::aliases(&bridge)?;
+    let mut history = Known::read(&bridge)?.history;
+    let now = history.accepted.as_ref().map(|s| &s.id);
+    // Without one, or with the own one, the next update writes it.
+    if now.is_some_and(|id| *id != own.id && id != other) {
+        return Err(CqError::refused(
+            "a third settings folder manages this queue now. Run accept again",
+        ));
+    }
+    history.accepted = Some(own.clone());
+    let path = bridge.names();
+    bridge.write(&path, &history).map_err(|e| {
+        CqError::error(format!(
+            "write {}: {e}. The queue is not taken over yet, so nothing is in force. Run accept again",
+            path.display()
+        ))
+    })?;
+    step_done("take-over.history");
+    Ok(())
+}
+
+/// Mark every computer and session in the alias list of `root` as removed,
+/// because the queue root will be another one. Else `cq` would go on to
+/// accept messages for them there, which nobody sends.
+pub fn leave(root: &Path) -> Result<()> {
+    let bridge = Bridge::of(&Root::at(root.to_owned()));
+    bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
+    bridge.make_durable(&[])?;
+    let _lock = locks::aliases(&bridge)?;
+    let mut known = Known::read(&bridge)?;
+    if let Some(old) = &known.list {
+        known.history.remove(old, |_, _| true);
+    }
+    let list = AliasList {
+        reserved: known.history.reserved.iter().cloned().collect(),
+        outgoing: Vec::new(),
+        outgoing_control: Vec::new(),
+        ..old_list(&known)
+    };
+    let failed = |path: &Path, e| {
+        CqError::error(format!(
+            "write {}: {e}. Nothing was accepted. Run accept again",
+            path.display()
+        ))
+    };
+    let path = bridge.names();
+    bridge
+        .write(&path, &known.history)
+        .map_err(|e| failed(&path, e))?;
+    step_done("leave.history");
+    let path = bridge.remotes();
+    bridge.write(&path, &list).map_err(|e| failed(&path, e))?;
+    step_done("leave.list");
+    Ok(())
+}
+
 /// Step 2: make `overlap` the accepted copy. When it takes nothing out, write
 /// the same content again, because an earlier run may have left it without a
 /// flush. Returns what is saved, with its stamp.
@@ -88,7 +215,7 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
 /// the queue follows, and is about to go into its history. Else an old copy
 /// could take removals until it looks as new as the queue expects. It gets a
 /// mark instead, and rises at the next save after a comparison.
-fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
+pub fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
     let path = &files.accepted_path;
     let Accepted::Copy(accepted) = &files.accepted else {
         unreachable!("the overlap is that of two usable files");
@@ -127,25 +254,37 @@ fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
 /// that the caller starts again: `cq remote clean` has removed something of
 /// it meanwhile, a session on this computer got the name of an alias, or the
 /// queue follows another accepted copy.
-fn publish(edited: &Rules, overlap: &Rules) -> Result<Option<Vec<String>>> {
+///
+/// `edited` is `None` when `bridge.toml` cannot be used. Then nobody knows
+/// what is prepared, and a session here that got the name of an alias is no
+/// reason to start again: that alias is left out of the list, unless its name
+/// is reserved already.
+fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>>> {
     let root = Root::at(overlap.queue_root.path.clone());
     let bridge = Bridge::of(&root);
     bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
     bridge.make_durable(&[])?;
     let _lock = locks::aliases(&bridge)?;
     let mut known = Known::read(&bridge)?;
+    let taken = local_aliases(&root, overlap.sessions.keys())?;
     if known.check_followed(overlap).is_err()
         || !same_access(&known.without_removed(overlap), overlap)
-        || !local_aliases(&root, overlap.sessions.keys())?.is_empty()
+        || (edited.is_some() && !taken.is_empty())
     {
         return Ok(None);
     }
     // When bridge.toml names another queue root, nothing has compared its
     // new aliases with the sessions here. Reserving the name of one would
     // lock it out.
-    let local = local_aliases(&root, edited.sessions.keys())?;
+    let local = match edited {
+        Some(edited) => local_aliases(&root, edited.sessions.keys())?,
+        None => Vec::new(),
+    };
+    let listed = without(overlap, |alias| {
+        taken.iter().any(|name| *name == alias) && !known.history.reserved.contains(alias)
+    });
 
-    let list = new_list(edited, overlap, &known, |alias| {
+    let list = new_list(edited, &listed, &known, |alias| {
         local.iter().any(|name| *name == alias)
     });
     if let Some(old) = &known.list {
@@ -181,27 +320,57 @@ fn registrations(list: &AliasList) -> BTreeSet<&Registration> {
     computers.chain(aliases).flatten().collect()
 }
 
+/// `rules` without the sessions that are `hidden`, and without their rules.
+fn without(rules: &Rules, hidden: impl Fn(&str) -> bool) -> Rules {
+    let mut rest = rules.clone();
+    rest.sessions.retain(|alias, _| !hidden(alias));
+    in_force(rules, &rest)
+}
+
+/// The old alias list with everything removed. A damaged or lost one gives an
+/// empty list: its names are in the history.
+fn old_list(known: &Known) -> AliasList {
+    let mut list = known.list.clone().unwrap_or_else(|| AliasList {
+        format: FORMATS[0],
+        written_by: String::new(),
+        reserved: Vec::new(),
+        computers: BTreeMap::new(),
+        aliases: BTreeMap::new(),
+        outgoing: Vec::new(),
+        outgoing_control: Vec::new(),
+    });
+    THIS_BRIDGE.clone_into(&mut list.written_by);
+    let computers = list.computers.values_mut();
+    computers.for_each(|c| c.state = State::Removed);
+    let aliases = list.aliases.values_mut();
+    aliases.for_each(|a| a.state = State::Removed);
+    list
+}
+
 /// The alias list for `in_force`. What only `bridge.toml` has is prepared,
-/// but for a name that `is_local`. What only the old list has is removed. A
-/// damaged list gives nothing here: its names are in the history.
+/// but for a name that `is_local`. What only the old list has is removed.
+/// Without `edited`, what was prepared in the old list stays prepared.
 fn new_list(
-    edited: &Rules,
+    edited: Option<&Rules>,
     in_force: &Rules,
     known: &Known,
     is_local: impl Fn(&str) -> bool,
 ) -> AliasList {
-    let mut computers = BTreeMap::new();
-    let mut aliases = BTreeMap::new();
-    if let Some(old) = &known.list {
-        computers = old.computers.clone();
-        aliases = old.aliases.clone();
-        computers
-            .values_mut()
-            .for_each(|c| c.state = State::Removed);
-        aliases.values_mut().for_each(|a| a.state = State::Removed);
+    let AliasList {
+        mut computers,
+        mut aliases,
+        ..
+    } = old_list(known);
+    if let (None, Some(old)) = (edited, &known.list) {
+        let prepared = |state| state == State::Prepared;
+        let old_computers = old.computers.iter().filter(|(_, c)| prepared(c.state));
+        computers.extend(old_computers.map(|(name, c)| (name.clone(), c.clone())));
+        let old_aliases = old.aliases.iter().filter(|(_, a)| prepared(a.state));
+        aliases.extend(old_aliases.map(|(alias, a)| (alias.clone(), a.clone())));
     }
     // Those in force last, so that they replace the prepared ones.
-    for (rules, state) in [(edited, State::Prepared), (in_force, State::Active)] {
+    let edited = edited.map(|rules| (rules, State::Prepared));
+    for (rules, state) in edited.into_iter().chain([(in_force, State::Active)]) {
         let active = state == State::Active;
         for (name, c) in &rules.computers {
             let listed = Listed {
