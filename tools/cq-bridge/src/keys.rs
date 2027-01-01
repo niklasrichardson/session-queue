@@ -513,7 +513,7 @@ pub fn protect(settings: &Path) -> Result<Done> {
 
 #[cfg(test)]
 mod tests {
-    use cq::faults::{Disk, Step};
+    use cq::faults::Disk;
     use rcgen::{PKCS_ECDSA_P256_SHA256, SigningKey};
 
     use super::*;
@@ -822,11 +822,7 @@ mod tests {
     fn a_failed_save_of_the_old_key_does_not_make_it_the_new_one() {
         let (t, old) = setup();
         let disk = Disk::watch();
-        disk.at(
-            Step::Rename,
-            &t.settings().join(FOLDER).join(CURRENT),
-            || Err(io::Error::from(io::ErrorKind::StorageFull)),
-        );
+        disk.fail_flush(&t.settings().join(FOLDER));
         assert_eq!(use_key(&t).unwrap_err().code, exit::ERROR);
         let e = use_key(&t).unwrap_err();
         assert_eq!(e.code, exit::INVALID);
