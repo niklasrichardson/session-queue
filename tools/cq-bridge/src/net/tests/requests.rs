@@ -11,13 +11,14 @@ use cq::timefmt;
 use super::setup::{Node, access, name, peer, times, until};
 use crate::net::fixtures::Side;
 use crate::net::session::End;
-use crate::net::{Caller, Queue, Request, locked};
+use crate::net::{Caller, Queue, Refusal, Request, hello, locked};
 use crate::wire::{CloseReason, Frame, Purpose, Query, QueryKind};
 
 #[derive(Default)]
 struct Asked {
     /// A lock waits while this is set.
     locks_wait: AtomicBool,
+    locks_fail: AtomicBool,
     answers_wait: AtomicBool,
     waiting: AtomicUsize,
     held: AtomicUsize,
@@ -50,6 +51,9 @@ impl Queue for Queues {
     fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
         assert_eq!(*computer, name("mac"));
         self.wait(&self.0.locks_wait);
+        if self.0.locks_fail.load(SeqCst) {
+            return Err(End::Failed);
+        }
         self.0.held.fetch_add(1, SeqCst);
         Ok(Box::new(Held(self.0.clone())))
     }
@@ -135,6 +139,25 @@ fn a_connection_becomes_the_live_one_under_the_lock_of_the_computer() {
     assert_eq!(old.close_reason(), Some(CloseReason::Replaced));
     // The answer came after the lock.
     assert_eq!(queues.0.held.load(SeqCst), 0);
+}
+
+/// What failed is in the log of this side only.
+#[test]
+fn a_login_without_the_lock_of_the_computer_gets_no_answer() {
+    let (pc, mac, queues) = for_mac();
+    let mut old = pc.hostile(&mac).logged_in(Purpose::Queue);
+    queues.0.locks_fail.store(true, SeqCst);
+    let mut new = pc.hostile(&mac);
+    new.send(&Frame::Hello(hello(Purpose::Queue)));
+    assert_eq!(new.next(), None);
+    let login = Refusal::Login(Some(name("mac")), End::Failed);
+    assert_eq!(pc.notes.refusal(), login);
+    old.is_alive();
+    assert!(pc.call(&mac, Purpose::Test).is_ok());
+
+    queues.0.locks_fail.store(false, SeqCst);
+    pc.hostile(&mac).logged_in(Purpose::Queue).is_alive();
+    assert_eq!(old.close_reason(), Some(CloseReason::Replaced));
 }
 
 /// The queue part asks again once it has its locks.

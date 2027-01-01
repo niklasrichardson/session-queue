@@ -224,3 +224,30 @@ fn a_taken_id_gives_way_to_a_new_one() {
         assert_eq!(fs::read(&taken).unwrap(), local);
     }
 }
+
+/// The message waits in `staging/` for the next try, and nothing is written
+/// over another one.
+#[test]
+fn without_a_free_id_there_is_no_answer() {
+    let mut pc = Pc::new();
+    not_published().put(&pc.root);
+    let inbox = pc.root.inbox("queue-admin");
+    fs::create_dir_all(&inbox).unwrap();
+    let local = cq::send::file_bytes(&task_in().message);
+    let another = |_: &str, _| "20270101T000000Z-mac-admin-0000".to_owned();
+    let ids = [TASK_IN_ID.to_owned(), another("", pc.now)];
+    for id in &ids {
+        fs::write(message_file(&inbox, id), &local).unwrap();
+    }
+    pc.receiver.new_id = another;
+    for _ in 0..2 {
+        assert_eq!(pc.fail(&task()), "20 message IDs are taken");
+        assert!(pc.messages().is_empty() && pc.record(TASK_IN).is_none());
+        assert_eq!(pc.open(), BTreeSet::from([TASK_IN.to_owned()]));
+    }
+    pc.restart();
+    pc.has_it_once_after_a_retry();
+    for id in &ids {
+        assert_eq!(fs::read(message_file(&inbox, id)).unwrap(), local);
+    }
+}

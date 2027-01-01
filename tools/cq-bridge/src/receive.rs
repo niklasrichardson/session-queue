@@ -63,8 +63,9 @@ pub struct Receiver {
     /// with the loop that saves it. Who needs the rules lock too takes that
     /// first.
     unsaved: Mutex<Option<Unsaved>>,
-    /// Another one in the tests.
+    /// Others in the tests.
     free_space: fn(&Path) -> io::Result<u64>,
+    new_id: fn(&str, Timestamp) -> String,
 }
 
 /// Why there is no answer.
@@ -130,6 +131,7 @@ impl Receiver {
             log,
             unsaved: Mutex::new(None),
             free_space: platform::free_space,
+            new_id: send::new_id,
         }
     }
 
@@ -704,7 +706,7 @@ impl<'a> Step<'a> {
                     return Err(Stop::Failed(format!("move {from} to {to}: {e}")));
                 }
             }
-            received.message.id = send::new_id(&message.from, self.now);
+            received.message.id = (self.of.new_id)(&message.from, self.now);
             self.stage(&received)?;
             fsutil::step_done("receive.restaged");
             set_local_id(&mut record, &received.message.id);

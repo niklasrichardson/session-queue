@@ -135,6 +135,32 @@ fn both_locks_are_held_during_the_step() {
     pc.has_it_once();
 }
 
+#[test]
+fn a_lock_that_cannot_be_had_ends_the_login_and_says_why() {
+    let pc = Pc::new();
+    let mac = value("mac");
+    let path = pc.bridge.computer_lock(&mac);
+    let is_free = || {
+        let file = File::options().write(true).open(&path).unwrap();
+        file.try_lock().is_ok()
+    };
+    let lock = pc.receiver.lock(&mac).unwrap();
+    assert!(!is_free());
+    drop(lock);
+    assert!(is_free());
+    assert!(!pc.bridge.log().exists());
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(pc.receiver.lock(&mac).err(), Some(End::Failed));
+    let log = fs::read_to_string(pc.bridge.log()).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    assert!(
+        log.contains(" in connect failed computer=mac problem="),
+        "{log}"
+    );
+}
+
 /// The network part had looked before.
 #[test]
 fn a_rule_that_has_gone_since_counts_before_the_loop_has_seen_it() {
