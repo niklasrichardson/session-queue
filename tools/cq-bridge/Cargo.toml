@@ -7,30 +7,29 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# Checks the signature of a certificate. Its feature: a build on Windows
-# without NASM uses prebuilt objects (docs/BRIDGE.md, section 5.7). rcgen uses
-# this crate too and does not turn the feature on.
-aws-lc-rs = { version = "1.20.0", default-features = false, features = ["prebuilt-nasm"] }
 clap = { version = "4.6.7", features = ["derive"] }
 cq = { path = "../.." }
 # Makes the key and its certificate (docs/BRIDGE.md, section 4.1). The features
 # are fixed in section 5.7, and tests/dependencies.rs checks what is built.
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+# TLS, with the features of section 5.7. It also turns on the prebuilt objects
+# of aws-lc-rs, so a build on Windows needs no NASM; rcgen does not.
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # The digest of a message and the fingerprint of a certificate. Same version as cq.
 sha2 = "0.10.9"
+# What the standard library cannot do (section 5.2 and 5.4): a port that no other
+# process can share on Windows, and a dial from a chosen address with a time
+# limit. Feature `all`: for the first one.
+socket2 = { version = "0.6.7", features = ["all"] }
 # Reads the rules files. Same version and features as cq.
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
 # Changes bridge.toml, and keeps its comments and its order (docs/BRIDGE.md,
 # section 12.2).
 toml_edit = { version = "0.25.16", default-features = false, features = ["display", "parse"] }
 
-# Only the tests use the TLS library until the program has network code
-# (docs/BRIDGE.md, section 18, row 9). Its features are fixed in section 5.7
-# too. The feature `faults` of cq is for the crash and power-cut tests
-# (section 17).
+# The feature `faults` of cq is for the crash and power-cut tests (section 17).
 [dev-dependencies]
 cq = { path = "../..", features = ["faults"] }
-rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
 tempfile = "3.27.0"

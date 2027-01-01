@@ -2,7 +2,8 @@
 //! (`docs/BRIDGE.md`, sections 4.2 and 5.1).
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 
 use sha2::{Digest, Sha256};
 
@@ -82,6 +83,24 @@ impl Address {
     pub fn is_loopback(&self) -> bool {
         self.ip.is_loopback()
     }
+
+    /// For a socket with this `port`. An error when the system does not know
+    /// the interface now.
+    pub fn socket(&self, port: u16) -> io::Result<SocketAddr> {
+        if self.interface.is_none() {
+            return Ok(SocketAddr::new(self.ip, port));
+        }
+        // The system turns the interface into its number. Nothing is looked
+        // up in the network, because the address is no name.
+        let mut found = (self.to_string().as_str(), port).to_socket_addrs()?;
+        found.next().ok_or(io::ErrorKind::AddrNotAvailable.into())
+    }
+
+    /// `other`, the end of a connection, has this address. Its port does not
+    /// matter.
+    pub fn is_of(&self, other: SocketAddr) -> bool {
+        other.ip() == self.ip && self.socket(other.port()).is_ok_and(|own| own == other)
+    }
 }
 
 fn is_interface(s: &str, windows: bool) -> bool {
@@ -143,6 +162,10 @@ impl Subnet {
     /// Every address of `other` is in this one.
     pub fn contains(&self, other: &Subnet) -> bool {
         self.len <= other.len && same_start(self.net, other.net, self.len)
+    }
+
+    pub fn has(&self, ip: IpAddr) -> bool {
+        same_start(self.net, ip, self.len)
     }
 
     pub fn is_loopback(&self) -> bool {
@@ -352,6 +375,37 @@ mod tests {
         assert!(!n("192.168.1.0/24").contains(&n("192.168.2.0/25")));
         assert!(n("fd00::/64").contains(&n("fd00::5/128")));
         assert!(!n("fd00::/64").contains(&n("192.168.1.0/32")));
+    }
+
+    #[test]
+    fn a_subnet_has_the_addresses_with_its_start() {
+        let n = Subnet::parse("192.168.1.16/28").unwrap();
+        for (ip, is_in) in [
+            ("192.168.1.15", false),
+            ("192.168.1.16", true),
+            ("192.168.1.31", true),
+            ("192.168.1.32", false),
+            ("::ffff:192.168.1.16", false),
+        ] {
+            assert_eq!(n.has(ip.parse().unwrap()), is_in, "{ip}");
+        }
+    }
+
+    #[test]
+    fn an_address_is_compared_with_the_end_of_a_connection() {
+        let a = Address::parse("192.168.1.20", true).unwrap();
+        assert_eq!(a.socket(7).unwrap(), "192.168.1.20:7".parse().unwrap());
+        assert!(a.is_of("192.168.1.20:1".parse().unwrap()));
+        assert!(!a.is_of("192.168.1.21:1".parse().unwrap()));
+        // Interface 1 is the one for loopback on Windows.
+        #[cfg(windows)]
+        {
+            let a = Address::parse("fe80::1%1", true).unwrap();
+            let on = |scope| std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope);
+            assert_eq!(a.socket(7).unwrap(), on(1).into());
+            assert!(a.is_of(on(1).into()));
+            assert!(!a.is_of(on(2).into()));
+        }
     }
 
     #[test]

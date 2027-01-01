@@ -18,12 +18,15 @@ mod force;
 mod init;
 mod keys;
 mod list;
+// Slice 9b starts it, with the command `run`.
+#[allow(dead_code)]
+mod net;
 mod output;
 mod pem;
 mod rules;
 mod update;
 mod values;
-// Nothing connects yet: the network part is the first to use it.
+// The network part is the first to use it.
 #[allow(dead_code)]
 mod wire;
 
