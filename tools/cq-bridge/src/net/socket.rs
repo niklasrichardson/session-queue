@@ -27,6 +27,47 @@ impl Ending {
     }
 }
 
+/// Where a TLS record begins and ends in what has arrived. Only the length in
+/// the header of each one is looked at.
+#[derive(Default)]
+struct Records {
+    header: [u8; 5],
+    /// How much of the header is there.
+    filled: usize,
+    /// How much of the text after it is missing.
+    missing: usize,
+    /// When the first byte of a record came that is not complete.
+    since: Option<Instant>,
+}
+
+impl Records {
+    fn add(&mut self, mut bytes: &[u8], now: Instant) {
+        while !bytes.is_empty() {
+            self.since.get_or_insert(now);
+            let n = if self.missing > 0 {
+                let n = self.missing.min(bytes.len());
+                self.missing -= n;
+                n
+            } else {
+                let to = &mut self.header[self.filled..];
+                let n = to.len().min(bytes.len());
+                to[..n].copy_from_slice(&bytes[..n]);
+                self.filled += n;
+                if self.filled == self.header.len() {
+                    let [.., high, low] = self.header;
+                    self.missing = u16::from_be_bytes([high, low]).into();
+                    self.filled = 0;
+                }
+                n
+            };
+            bytes = &bytes[n..];
+            if self.filled == 0 && self.missing == 0 {
+                self.since = None;
+            }
+        }
+    }
+}
+
 pub struct Socket {
     tcp: TcpStream,
     ending: Ending,
@@ -41,6 +82,7 @@ pub struct Socket {
     /// When the frame that is being read must be complete. Set at the first
     /// byte that arrives for it, before TLS.
     frame_until: Option<Instant>,
+    records: Records,
     /// How many bytes the other side may still send.
     budget: Option<usize>,
 }
@@ -66,6 +108,7 @@ impl Socket {
             frame_time: times.frame,
             look: times.look,
             frame_until: None,
+            records: Records::default(),
             budget: Some(budget),
         })
     }
@@ -95,9 +138,10 @@ impl Socket {
             .get_or_insert_with(|| Instant::now() + self.frame_time);
     }
 
-    /// The next byte is the first one of a new frame.
+    /// The next byte is the first one of a new frame. A part of its record
+    /// can be there already, and its time has begun with that.
     pub fn frame_done(&mut self) {
-        self.frame_until = None;
+        self.frame_until = self.records.since.map(|at| at + self.frame_time);
     }
 
     /// The time for the frame that is being read is over.
@@ -172,6 +216,7 @@ impl Read for Socket {
         };
         if n > 0 {
             self.frame_started();
+            self.records.add(&buf[..n], Instant::now());
         }
         if let Some(budget) = &mut self.budget {
             *budget -= n;
@@ -242,27 +287,50 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_peer_gets_the_time_of_the_step() {
-        let (mut socket, _other, _) = pair(ms(100), LONG, 100);
+    fn the_start_of_a_record_is_known_however_it_arrives() {
+        let record = |len: u8| [&[23, 3, 3, 0, len][..], &vec![0xFF; len.into()]].concat();
+        // The one in the middle has no text.
+        let sent = [record(7), record(0), record(200)].concat();
+        let ends = [0, 12, 17, 222];
         let start = Instant::now();
+        let at = |n: usize| start + Duration::from_secs(n as u64);
+        for step in 1..=sent.len() {
+            let mut records = Records::default();
+            let mut got = 0;
+            for bytes in sent.chunks(step) {
+                records.add(bytes, at(got));
+                got += bytes.len();
+                // The first byte of the last record came with this part.
+                let begin = *ends.iter().rfind(|e| **e <= got).unwrap();
+                let since = (begin < got).then(|| at(begin / step * step));
+                assert_eq!(records.since, since, "{step} {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_silent_peer_gets_the_time_of_the_step() {
+        let start = Instant::now();
+        let (mut socket, _other, _) = pair(ms(100), LONG, 100);
         let error = kind(socket.read(&mut [0; 9]));
         assert_eq!(error, io::ErrorKind::TimedOut);
         assert!(start.elapsed() >= ms(90) && start.elapsed() < LONG / 2);
         assert!(!socket.is_slow());
     }
 
-    /// One byte after the other, always before the time-out of one read.
+    /// One small TLS record after the other, always before the time-out of
+    /// one read.
     #[test]
     fn a_drip_does_not_extend_the_time_for_a_frame() {
         let (mut socket, mut other, _) = pair(LONG, ms(300), 1_000_000);
         let drip = thread::spawn(move || {
-            while other.write_all(b"x").is_ok() {
+            while other.write_all(&[0; 5]).is_ok() {
                 thread::sleep(ms(5));
             }
         });
         let start = Instant::now();
         let error = loop {
-            match socket.read(&mut [0; 9]) {
+            match socket.read(&mut [0; 5]) {
                 Ok(n) => assert!(n > 0),
                 Err(e) => break e.kind(),
             }
@@ -273,7 +341,7 @@ mod tests {
         // The next frame has its own time.
         socket.frame_done();
         assert!(!socket.is_slow());
-        assert!(socket.read(&mut [0; 9]).is_ok());
+        assert!(socket.read(&mut [0; 5]).is_ok());
         drop(socket);
         drip.join().unwrap();
     }

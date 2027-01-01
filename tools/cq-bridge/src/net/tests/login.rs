@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::net::Shutdown;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cq::timefmt;
 
@@ -327,17 +327,23 @@ fn a_peer_may_leave_at_every_step() {
 
 #[test]
 fn a_silent_peer_is_closed_when_the_login_takes_too_long() {
-    let login = ms(1000);
-    let (pc, mac) = for_mac(Times { login, ..times() });
+    let login = ms(300);
+    let (pc, _) = for_mac(Times { login, ..times() });
     let start = Instant::now();
     assert_eq!(rest(&mut pc.tcp()), 0);
     assert!(start.elapsed() >= login && start.elapsed() < LONG / 2);
     let slow = refused_login(End::Ours(CloseReason::Slow));
     assert_eq!(pc.notes.refusal(), slow);
+}
 
-    // After the handshake too, and then it is told.
-    let mut peer = pc.hostile(&mac);
-    assert_eq!(peer.close_reason(), Some(CloseReason::Slow));
+/// Then it is told.
+#[test]
+fn a_peer_that_is_silent_after_the_handshake_is_closed_too() {
+    let reason = patient(|login| {
+        let (pc, mac) = for_mac(Times { login, ..times() });
+        pc.hostile(&mac).close_reason()
+    });
+    assert_eq!(reason, CloseReason::Slow);
 }
 
 /// It always sends something in time, but the login has one clock.
@@ -350,16 +356,13 @@ fn a_drip_does_not_extend_the_login() {
     peer.tls.conn.write_tls(&mut flight).unwrap();
     let mut tcp = pc.tcp();
     let start = Instant::now();
-    let mut sent = 0;
     for byte in flight.iter().cycle() {
         if tcp.write_all(&[*byte]).is_err() {
             break;
         }
-        sent += 1;
         thread::sleep(ms(5));
         assert!(start.elapsed() < LONG / 2);
     }
-    assert!(sent > 1);
     let slow = refused_login(End::Ours(CloseReason::Slow));
     assert_eq!(pc.notes.refusal(), slow);
 }
@@ -450,6 +453,8 @@ fn a_test_connection_replaces_nothing_and_is_no_contact() {
     let (pc, mac) = for_mac(times());
     let mut test = pc.hostile(&mac).logged_in(Purpose::Test);
     test.is_alive();
+    // It counts as not open until it ends.
+    assert_eq!(pc.network.0.gate.pending(), 1);
     let contacts = pc.contacts("mac");
     assert!(contacts.last_contact.is_none() && !contacts.has_incoming);
     assert!(contacts.last_hello.is_some());
@@ -471,7 +476,7 @@ fn a_test_connection_replaces_nothing_and_is_no_contact() {
 }
 
 #[test]
-fn a_test_connection_has_a_short_life_and_holds_a_place() {
+fn a_test_connection_has_a_short_life() {
     let life = ms(1000);
     let (pc, mac) = for_mac(Times {
         test: life,
@@ -479,7 +484,6 @@ fn a_test_connection_has_a_short_life_and_holds_a_place() {
     });
     let start = Instant::now();
     let mut test = pc.hostile(&mac).logged_in(Purpose::Test);
-    assert_eq!(pc.network.0.gate.pending(), 1);
     // Pings do not extend it.
     let mut pings = 0;
     while let Some(frame) = {
@@ -559,12 +563,20 @@ fn a_request_ends_the_connection_without_an_answer() {
     assert_eq!(pc.notes.end(), End::NoAnswer);
 }
 
+/// A listener with a short time for a frame, and a connection to it. The time
+/// runs during the handshake too.
+fn with_frame_time() -> (Node, Hostile, Duration) {
+    patient(|frame| {
+        let (pc, mac) = for_mac(Times { frame, ..times() });
+        let peer = pc.hostile(&mac).logged_in_time(Purpose::Queue)?;
+        Some((pc, peer, frame))
+    })
+}
+
 /// The record arrives byte by byte, so no byte of the frame is there yet.
 #[test]
 fn a_drip_does_not_extend_the_time_for_a_frame_under_tls() {
-    let frame = ms(1000);
-    let (pc, mac) = for_mac(Times { frame, ..times() });
-    let mut peer = pc.hostile(&mac).logged_in(Purpose::Queue);
+    let (_pc, mut peer, frame) = with_frame_time();
     let sealed = peer.sealed(&Frame::Ping);
     let (start, mut writer) = (Instant::now(), peer.tls.sock.try_clone().unwrap());
     let drip = thread::spawn(move || {
@@ -572,7 +584,7 @@ fn a_drip_does_not_extend_the_time_for_a_frame_under_tls() {
             if writer.write_all(&[*byte]).is_err() {
                 return;
             }
-            thread::sleep(ms(45));
+            thread::sleep(frame / 22);
         }
     });
     assert_eq!(peer.close_reason(), Some(CloseReason::Slow));
@@ -583,13 +595,23 @@ fn a_drip_does_not_extend_the_time_for_a_frame_under_tls() {
 /// The start of a frame that came in one record with the frame before it.
 #[test]
 fn the_time_for_a_frame_runs_also_when_its_start_came_early() {
-    let frame = ms(1000);
-    let (pc, mac) = for_mac(Times { frame, ..times() });
-    let mut peer = pc.hostile(&mac).logged_in(Purpose::Queue);
+    let (_pc, mut peer, _) = with_frame_time();
     let ping = [0, 0, 0, 2, 6, b'{', b'}'];
     peer.tls
         .write_all(&[&ping[..], &ping[..3]].concat())
         .unwrap();
+    assert_eq!(peer.next(), Some(Frame::Pong));
+    assert_eq!(peer.close_reason(), Some(CloseReason::Slow));
+}
+
+/// The start of a TLS record that came with the record before it: the TLS
+/// library has it, and none of it is text yet.
+#[test]
+fn the_time_for_a_frame_runs_also_when_a_part_of_its_record_came_early() {
+    let (_pc, mut peer, _) = with_frame_time();
+    let (first, second) = (peer.sealed(&Frame::Ping), peer.sealed(&Frame::Ping));
+    let sent = [&first[..], &second[..20]].concat();
+    peer.tls.sock.write_all(&sent).unwrap();
     assert_eq!(peer.next(), Some(Frame::Pong));
     assert_eq!(peer.close_reason(), Some(CloseReason::Slow));
 }

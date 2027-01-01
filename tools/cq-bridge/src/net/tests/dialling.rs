@@ -141,12 +141,20 @@ impl Trap {
     }
 
     /// Take a connection and its `hello`.
+    #[track_caller]
     fn accept(&self) -> Accepted {
+        self.greeted().unwrap()
+    }
+
+    /// The same, or `None` when there is no `hello`.
+    fn greeted(&self) -> Option<Accepted> {
         let tls = ServerConnection::new(Arc::new(self.config())).unwrap();
-        let mut accepted = (StreamOwned::new(tls, self.tcp()), Reader::new());
-        let first = next(&mut accepted);
-        assert!(matches!(first, Frame::Hello(h) if h.purpose == Purpose::Queue));
-        accepted
+        let (mut tls, mut reader) = (StreamOwned::new(tls, self.tcp()), Reader::new());
+        match reader.read(&mut tls, &Kind::ALL, &Deadline::after(LONG)) {
+            Ok(Frame::Hello(theirs)) if theirs.purpose == Purpose::Queue => Some((tls, reader)),
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => None,
+        }
     }
 
     /// The same, and answer it.
@@ -219,13 +227,13 @@ fn a_silent_listener_gets_a_limited_time_before_and_after_the_handshake() {
     assert!(start.elapsed() < LONG / 2);
     drop(tcp);
 
-    let trap = Trap::new(Times {
-        answer: ms(1500),
-        ..times()
+    let last = patient(|answer| {
+        let trap = Trap::new(Times { answer, ..times() });
+        let mut accepted = trap.greeted()?;
+        assert_eq!(trap.pc.notes.failure(), slow);
+        Some(next(&mut accepted))
     });
-    let mut accepted = trap.accept();
-    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Slow));
-    assert_eq!(trap.pc.notes.failure(), slow);
+    assert_eq!(last, Frame::Close(CloseReason::Slow));
 }
 
 #[test]

@@ -20,7 +20,7 @@ use crate::net::tls::{self, Identity};
 use crate::net::{About, Contacts, Event, Failure, Log, Network, Refusal, Times, hello, locked};
 use crate::values::Address;
 use crate::wire::stream::{Deadline, ReadError, Reader};
-use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
+use crate::wire::{CloseReason, Frame, Kind, Purpose};
 
 /// Much longer than any test takes, also on a slow computer.
 pub const LONG: Duration = Duration::from_secs(60);
@@ -30,8 +30,7 @@ pub fn ms(n: u64) -> Duration {
 }
 
 /// No limit that a test does not set ends anything, and what repeats does so
-/// quickly. A limit that runs during a handshake is 1 second or more in each
-/// test, for a slow computer.
+/// quickly. For a limit that runs during a handshake, see `patient`.
 pub fn times() -> Times {
     Times {
         login: LONG,
@@ -69,6 +68,15 @@ pub fn until(is_done: impl Fn() -> bool) {
         assert!(start.elapsed() < LONG, "it does not happen");
         thread::sleep(ms(2));
     }
+}
+
+/// Test a limit that runs during a handshake too. A slow computer gets a
+/// longer one: `test` gives `None` when the handshake was not done in time.
+#[track_caller]
+pub fn patient<T>(test: impl FnMut(Duration) -> Option<T>) -> T {
+    let limits = [ms(1000), ms(8000), LONG / 3];
+    let done = limits.into_iter().find_map(test);
+    done.expect("a handshake takes less than 20 seconds")
 }
 
 #[derive(Clone, Default)]
@@ -274,11 +282,20 @@ impl Hostile {
 
     /// Log in as a dialler does.
     #[track_caller]
-    pub fn logged_in(mut self, purpose: Purpose) -> Self {
-        self.send(&Frame::Hello(hello(purpose)));
-        let answer = self.next();
-        assert!(matches!(answer, Some(Frame::Hello(Hello { purpose: p, .. })) if p == purpose));
-        self
+    pub fn logged_in(self, purpose: Purpose) -> Self {
+        self.logged_in_time(purpose).unwrap()
+    }
+
+    /// The same, or `None` when the other side has ended it before.
+    pub fn logged_in_time(mut self, purpose: Purpose) -> Option<Self> {
+        let encoded = Frame::Hello(hello(purpose)).encode().unwrap();
+        // The answer says whether it has arrived.
+        let _ = encoded.write_to(&mut self.tls, &Deadline::after(LONG));
+        match self.next()? {
+            Frame::Hello(theirs) if theirs.purpose == purpose => Some(self),
+            Frame::Close(CloseReason::Slow) => None,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[track_caller]
