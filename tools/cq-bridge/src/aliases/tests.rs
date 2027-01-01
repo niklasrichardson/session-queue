@@ -3,6 +3,8 @@
 
 use std::fs;
 
+mod first_use;
+
 use cq::bridge::aliases::{Computer, State};
 use cq::bridge::history::Removed;
 use cq::bridge::values::{ComputerName, Registration};

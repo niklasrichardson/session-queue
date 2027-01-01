@@ -2,11 +2,13 @@
 //! one, and no message for one goes to a local inbox.
 
 use std::fmt::Display;
+use std::fs;
 
 use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart, THIS_CQ};
 use super::history::{history_names, readable_names};
-use super::{Bridge, ReadError, read_bytes};
+use super::{Bridge, ReadError, locks, read_bytes};
 use crate::error::{CqError, Result};
+use crate::fsutil;
 use crate::message::line_text;
 use crate::names::check_name;
 use crate::root::Root;
@@ -137,14 +139,69 @@ pub fn check_local(root: &Root, what: &str, name: &str) -> Result<()> {
 /// must never get an inbox.
 pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
     check_name(what, name)?;
+    check_new(root, what, name, !root.inbox(name).is_dir())
+}
+
+/// The rest of `check_owned`. `new` is a name without an inbox.
+fn check_new(root: &Root, what: &str, name: &str, new: bool) -> Result<()> {
     let aliases = Aliases::of(root);
     if aliases.is_reserved(name) {
         return Err(reserved_for(what, name));
     }
-    if aliases.may_be_remote(root, name) {
+    if new && matches!(aliases, Aliases::Unreadable { .. }) {
         aliases.usable(root)?;
     }
     Ok(())
+}
+
+/// Give the local session `name` its folders, as `make_local` does with the
+/// inbox. Every command that creates them calls this after `check_owned`.
+pub fn make_session(root: &Root, what: &str, name: &str) -> Result<()> {
+    make_local(root, what, name)?;
+    root.ensure_session_dirs(name)
+}
+
+/// Give the local session `name` its inbox, which makes the name one of this
+/// computer for `cq-bridge`. Refused (exit 5), with no folder left, when the
+/// name has become reserved since the caller looked.
+///
+/// `cq-bridge` looks for the inboxes and reserves names under the lock of the
+/// alias list, and it makes the file of that lock before. So a new inbox is
+/// made under this lock too, or made before the file of the lock is there:
+/// then the first `cq-bridge` finds it. A name that is in use needs no lock,
+/// and a queue that had no bridge gets none.
+pub fn make_local(root: &Root, what: &str, name: &str) -> Result<()> {
+    fsutil::step("local.start");
+    let bridge = Bridge::of(root);
+    let inbox = root.inbox(name);
+    let create = || {
+        fs::create_dir_all(&inbox)
+            .map_err(|e| CqError::io(format!("create {}", inbox.display()), e))
+    };
+    let mut new = !inbox.is_dir();
+    let mut made = false;
+    if !bridge.remotes_lock().exists() {
+        fsutil::step("local.no_bridge");
+        create()?;
+        if !bridge.remotes_lock().exists() {
+            return Ok(());
+        }
+        made = new;
+    }
+    // Empty: another command may have made it at this moment, and remove it
+    // again.
+    new |= fs::read_dir(&inbox).map_or(true, |mut entries| entries.next().is_none());
+    if !new {
+        return Ok(());
+    }
+    let _lock = locks::aliases(&bridge)?;
+    check_new(root, what, name, made || !inbox.is_dir()).inspect_err(|_| {
+        // Only when it is empty.
+        if made {
+            let _ = fs::remove_dir(&inbox);
+        }
+    })?;
+    create()
 }
 
 /// Refuse (exit 5) to `cq sleep` or `cq wake` a remote session. `command` is
@@ -176,13 +233,12 @@ fn reserved_for(what: impl Display, name: &str) -> CqError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use super::super::Folder;
     use super::super::fixtures::{MAC_ADMIN, alias_list};
     use super::super::history::History;
     use super::*;
     use crate::error::exit;
+    use crate::faults::Disk;
 
     fn root() -> (tempfile::TempDir, Root) {
         let dir = tempfile::tempdir().unwrap();
@@ -213,6 +269,50 @@ mod tests {
             check_flagged(&root, "sleep", name).unwrap();
         }
         assert!(!Bridge::of(&root).dir().exists());
+    }
+
+    /// Also with a `bridge/` that no bridge has used.
+    #[test]
+    fn a_queue_without_the_bridge_gets_no_lock_for_a_new_name() {
+        let (_dir, root) = root();
+        let bridge = Bridge::of(&root);
+        for name in ["a", "mac-admin"] {
+            make_session(&root, "--as", name).unwrap();
+            assert!(root.processing(name).is_dir() && root.dlq(name).is_dir());
+            make_local(&root, "recipient", &format!("{name}-to")).unwrap();
+            assert!(root.inbox(&format!("{name}-to")).is_dir());
+            assert!(!bridge.remotes_lock().exists());
+            assert_eq!(bridge.dir().exists(), name == "mac-admin");
+            fs::create_dir_all(bridge.dir()).unwrap();
+        }
+    }
+
+    /// The bridge starts its first write at this moment, and the list gets
+    /// damaged.
+    #[test]
+    fn a_new_name_gets_no_inbox_when_the_list_becomes_unreadable() {
+        for first in [true, false] {
+            let (_dir, root) = root();
+            let bridge = Bridge::of(&root);
+            let start = move || {
+                bridge.make_durable(&[]).unwrap();
+                drop(locks::aliases(&bridge).unwrap());
+                fs::write(bridge.remotes(), "{").unwrap();
+            };
+            root.ensure_session_dirs("a").unwrap();
+            let disk = Disk::watch();
+            let step = if first {
+                "local.no_bridge"
+            } else {
+                "local.start"
+            };
+            disk.at_step(step, start);
+            let e = make_session(&root, "--as", "b").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("remotes.json"), "{e}");
+            assert!(!root.inbox("b").exists() && !root.done("b").exists());
+            make_session(&root, "--as", "a").unwrap();
+        }
     }
 
     #[test]

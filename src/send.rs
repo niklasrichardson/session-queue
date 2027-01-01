@@ -12,7 +12,7 @@ use crate::bridge::MAX_SUBJECT_BYTES;
 use crate::bridge::aliases::{AliasList, BRIDGE_NAME};
 use crate::bridge::incoming::Origin;
 use crate::bridge::locks;
-use crate::bridge::names::{Aliases, check_local};
+use crate::bridge::names::{Aliases, check_local, make_local, make_session};
 use crate::bridge::values::TransferId;
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
@@ -131,7 +131,7 @@ fn queue(root: &Root, out: Outgoing, remote: ToRemote) -> Result<Sent> {
     // Held until the entry is in place, so that no `cq requeue` brings the
     // task back meanwhile.
     let _claim_lock = if answers.is_some() {
-        root.ensure_session_dirs(&from)?;
+        make_session(root, "--from", &from)?;
         Some(locks::claim(root, &from)?)
     } else {
         None
@@ -423,12 +423,15 @@ pub fn file_bytes(msg: &Message) -> Vec<u8> {
     bytes
 }
 
-/// Put the message into the recipient's inbox, with no checks. False when
-/// its ID is taken there: nothing was sent, and the message needs a new ID.
+/// Put the message into the recipient's inbox. The only check is that the
+/// name of a new one is still free (exit 5). False when the ID is taken
+/// there: nothing was sent, and the message needs a new ID.
 pub fn publish(root: &Root, msg: &Message) -> Result<bool> {
     let inbox = root.inbox(&msg.to);
-    fs::create_dir_all(&inbox)
-        .map_err(|e| CqError::io(format!("create {}", inbox.display()), e))?;
+    make_local(root, "recipient", &msg.to).map_err(|e| match e.code {
+        exit::REFUSED => CqError::refused(format!("{e}. Nothing was sent")),
+        _ => e,
+    })?;
     let tmp = fsutil::write_tmp(&root.tmp(), &msg.id, &file_bytes(msg))
         .map_err(|e| CqError::io(format!("write to {}", root.tmp().display()), e))?;
     match fsutil::move_with_retry(&tmp, &message_file(&inbox, &msg.id)) {

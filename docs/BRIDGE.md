@@ -669,7 +669,7 @@ Locks, always taken in this order, and never held while waiting for the network 
    - The lookup of [8.1](#81-steps-for-a-message) also reads `prepared/` of other computers. Only the bridge writes there, always under the rules lock too, and the lookup holds that lock.
    - Pruning uses the rules lock instead ([8.4](#84-pruning-receipt-records)).
    - `cq remote list`, `cq remote show`, and every check for a pause or a sleep only read, and do so without the lock. Each file is replaced in one step, so they see a whole file, but not one moment for all files. A command that changes something looks again under the lock.
-4. `bridge/remotes.lock`, for the alias list.
+4. `bridge/remotes.lock`, for the alias list, and for the first folder of a new local name ([10.1](#101-reserved-names)).
 
 `bridge.lock` is separate. A second `cq-bridge run` for the same root finds it locked and exits 5. `cq remote list` and `show` hold it for a moment too, to see whether a bridge runs. So `cq-bridge run` tries again for a short time before it exits 5.
 
@@ -1299,6 +1299,14 @@ Names are reserved once the alias list or its history exists ([3.3](#33-alias-li
 - Session registration refuses a reserved name.
 - `cq sleep` and `cq wake` of an alias are refused. The error names `cq remote ask`.
 - `cq send` to `cq-bridge` is refused.
+
+**One name, one owner.** A name becomes local with its folder in `inbox/`, and `cq-bridge` leaves out an alias whose name is local. So `cq` and `cq-bridge` must not both take the same name at the same moment. `cq-bridge` looks for local names and reserves the aliases under `remotes.lock`, and it makes that file before it looks. Every `cq` command that makes the first folder of a name does this:
+
+1. `remotes.lock` is missing: make the inbox, then look for `remotes.lock` again. Still missing: done. The first `cq-bridge` will find the inbox. So a queue without the bridge gets no lock and no new file.
+2. The inbox was there before and has something in it: done. So a name that is in use never waits.
+3. Otherwise take `remotes.lock` and check the name again. If it is reserved now, or the list cannot be read, exit 5 and remove the inbox that step 1 made. If not, make the inbox under the lock.
+
+When the lock is busy, `cq` waits, as for the claim lock. Whoever holds it only reads and writes a few small local files.
 
 ### 10.2 cq send to an alias
 

@@ -551,6 +551,16 @@ pub(crate) fn durable_dir_in(
     flush_dir(parent(dir)?)
 }
 
+/// The step `name` is reached, between a look and what relies on it. A test
+/// can let another program act here (see `faults`); without the feature
+/// `faults` this does nothing.
+pub fn step(name: &str) {
+    #[cfg(any(test, feature = "faults"))]
+    faults::act_at(name);
+    #[cfg(not(any(test, feature = "faults")))]
+    let _ = name;
+}
+
 /// The durable step `name` is done. A crash test can end the program here
 /// (see `faults`); without the feature `faults` this does nothing.
 pub fn step_done(name: &str) {
