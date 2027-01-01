@@ -483,7 +483,15 @@ fn check_answer(
     let list = match aliases.usable(root) {
         Ok(list) => list,
         Err(e) if matches!(aliases, Aliases::Format(_)) => return Err(still_claimed(e)),
-        Err(e) => return Err(never(name, id, e)),
+        Err(e) => {
+            return Err(still_claimed(CqError::new(
+                e.code,
+                format!(
+                    "no answer can be sent now: {e}.\n\
+                     Run the same command again when the file can be read. To finish the message without an answer: cq done --as {name} {id}"
+                ),
+            )));
+        }
     };
     let Some(original) = original else {
         return refuse(format!("the file of {id} cannot be read"));

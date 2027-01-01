@@ -411,6 +411,18 @@ fn a_claimed_remote_message_that_cannot_be_read_gets_no_answer() {
     assert_eq!(code(&env.run(&["done", "--as", "b", &id], None)), 0);
 }
 
+/// The file can be read again later, so this is no reason to give up.
+#[test]
+fn an_answer_waits_until_the_list_and_the_history_can_be_read() {
+    let env = with(&alias_list());
+    let id = claimed(&env, "task", &mac_admin());
+    fs::write(env.path("bridge/names.json"), "").unwrap();
+    for out in [reply(&env, &id), reject(&env, &id)] {
+        assert_kept(&env, &out, &id, "Run the same command again when");
+        assert!(stderr(&out).contains("names.json"), "{}", stderr(&out));
+    }
+}
+
 #[test]
 fn rejecting_a_remote_info_or_result_tells_nobody() {
     for kind in ["info", "result"] {
