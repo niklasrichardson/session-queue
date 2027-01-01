@@ -729,8 +729,7 @@ impl<'a> Step<'a> {
         Ok(record)
     }
 
-    /// Nothing needs the staging file and the prepared record any more. The
-    /// record goes last, because it is what the recovery starts from.
+    /// Nothing needs the staging file and the prepared record any more.
     fn clear(&self, id: &TransferId) -> Result<(), Stop> {
         self.remove(&self.staged(id))?;
         fsutil::step_done("receive.unstaged");

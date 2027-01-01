@@ -165,6 +165,24 @@ fn a_time_that_cannot_be_written_keeps_the_records() {
     assert_eq!(left(&bridge), [1]);
 }
 
+/// So no message is looked up between the two writes.
+#[test]
+fn the_rules_lock_is_held() {
+    let (setup, bridge) = setup();
+    put(&bridge, 1, OLD, OLD, Outcome::Stored);
+    let path = setup.settings().join("state/bridge/rules.lock");
+    let disk = Disk::watch();
+    disk.at(cq::faults::Step::Rename, &bridge.replay(), move || {
+        let file = std::fs::File::options().write(true).open(path)?;
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        Ok(())
+    });
+    assert_eq!(at(&setup, NOW).unwrap(), 1);
+}
+
 /// The rules lock is free in between, and a stop ends it there.
 #[test]
 fn many_records_go_in_parts() {

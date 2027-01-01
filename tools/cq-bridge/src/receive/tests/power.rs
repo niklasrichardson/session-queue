@@ -1,7 +1,7 @@
 //! The bridge ends, or the disk fails, at each step. Whatever happens, the
 //! message is in the queue once after the next attempt.
 
-use cq::bridge::fixtures::{RecoveryRow, finished, recovery_rows, task_in_prepared};
+use cq::bridge::fixtures::{RecoveryRow, recovery_rows};
 use cq::claim;
 use cq::faults::{Disk, Step as At};
 
@@ -105,21 +105,6 @@ fn what_an_answer_says_is_on_the_disk() {
     pc.has_it_once();
 }
 
-/// Somebody else wrote it, and nothing else is left that the recovery sees.
-#[test]
-fn a_record_that_an_answer_relies_on_is_on_the_disk() {
-    let mut pc = Pc::new();
-    let disk = Disk::watch();
-    let path = pc.bridge.receipt(&value(TASK_IN));
-    fail(&disk, At::Renamed, &path);
-    let record = finished(task_in_prepared(), Outcome::Stored, None);
-    assert!(pc.bridge.write(&path, &record).is_err());
-    assert_eq!(pc.ask(&task()).outcome, Outcome::Stored);
-    disk.power_cut();
-    pc.restart();
-    assert_eq!(pc.record(TASK_IN), Some(record));
-}
-
 /// A rename that fails is tried again, so every try fails.
 fn fail(disk: &Disk, at: At, path: &Path) {
     let tries = if at == At::Rename {
@@ -189,6 +174,30 @@ fn a_move_into_the_queue_that_fails_is_done_once() {
             pc.has_it_once();
         }
     }
+}
+
+/// The error of the last attempt may have been the flush of that file.
+#[test]
+fn what_it_finds_has_to_be_on_the_disk_first() {
+    for folder in [Folder::Prepared, Folder::Staging] {
+        let mut pc = Pc::new();
+        not_published().put(&pc.root);
+        let disk = Disk::watch();
+        fail(&disk, At::Rename, &pc.file_of(folder, TASK_IN));
+        assert!(pc.fail(&task()).starts_with("make durable"));
+        assert!(pc.messages().is_empty());
+    }
+    let mut pc = Pc::new();
+    pc.ask(&task());
+    let record = pc.bridge.receipt(&value(TASK_IN));
+    let disk = Disk::watch();
+    fail(&disk, At::Rename, &record);
+    assert!(pc.fail(&task()).starts_with("make durable"));
+    not_published().put(&pc.root);
+    fail(&disk, At::Rename, &record);
+    assert!(pc.recover().is_err());
+    assert!(!pc.open().is_empty());
+    pc.has_it_once_after_a_retry();
 }
 
 /// The other message stays, and the record has the ID that was used in the

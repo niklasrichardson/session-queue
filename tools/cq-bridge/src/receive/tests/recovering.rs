@@ -107,6 +107,23 @@ fn what_it_finishes_is_in_the_log() {
     assert_eq!(pc.lines, [unclear]);
 }
 
+/// A disk can leave the file at both places of a rename. The prepared record
+/// has the ID that was taken.
+#[test]
+fn a_message_that_is_in_staging_too_is_not_stored_again() {
+    let row = rows().into_iter().find(|r| r.name == "not published yet");
+    let mut pc = with(&row.unwrap());
+    let mut received = task_in();
+    received.message.id = TASK_IN_ID.replace("-mac-admin-", "-mac-admin-0");
+    received.message.id.pop();
+    let bytes = file_bytes(&received);
+    fs::write(pc.file_of(Folder::Staging, TASK_IN), &bytes).unwrap();
+    let inbox = pc.root.inbox("queue-admin");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::write(message_file(&inbox, &received.message.id), &bytes).unwrap();
+    pc.has_it_once_after_a_retry();
+}
+
 /// The alias is still there, with another registration: another session.
 #[test]
 fn a_sender_that_was_registered_again_is_not_in_force() {
