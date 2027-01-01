@@ -29,6 +29,7 @@ use crate::log::LogFile;
 use crate::net::access::Access;
 use crate::net::tls::Identity;
 use crate::net::{Network, Times};
+use crate::prune::Pruner;
 use crate::receive::Receiver;
 use crate::rules::Rules;
 use crate::state::{self, State};
@@ -173,8 +174,10 @@ struct Running {
     log: LogFile,
     /// It has the removals that are not saved yet.
     receiver: Arc<Receiver>,
-    /// Before the lock, so that it stops first.
+    /// These two are before the lock, so that they stop first.
     network: Network,
+    /// From the recovery on.
+    pruner: Option<Pruner>,
     _lock: File,
     started: Time,
     seen: Option<Seen>,
@@ -256,6 +259,7 @@ impl Running {
             log,
             receiver,
             network,
+            pruner: None,
             _lock: lock,
             started: timefmt::now().into(),
             seen: None,
@@ -361,6 +365,10 @@ impl Running {
         {
             self.receiver.recover_all(rules);
             self.is_recovered = true;
+            match Pruner::start(&self.settings, &self.root, self.log.clone()) {
+                Ok(pruner) => self.pruner = Some(pruner),
+                Err(e) => self.log.problem("receipts not pruned", &e.message),
+            }
         }
         let (now, problem) = match result {
             Ok(rules) => (Some(rules), None),
@@ -471,6 +479,7 @@ impl Running {
     /// Close every connection with `stopping`. The lock goes last.
     fn stop(self, why: &str) {
         self.network.stop();
+        drop(self.pruner);
         self.log.line(&format!("bridge stopped by={why}"));
     }
 }
