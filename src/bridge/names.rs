@@ -185,11 +185,13 @@ pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// A session on this computer uses `name`: it has an inbox, and not one that
-/// a command left which was stopped. An alias can have only such a one.
+/// A session on this computer uses `name`: it has an inbox, and not an empty
+/// one that a stopped command left. That of a session that has started has
+/// `.processing/` in it. What is in `done/` can be of an earlier session.
 fn is_in_use(root: &Root, name: &str) -> bool {
     let is_member = || members::all_names(root).is_ok_and(|all| all.iter().any(|n| n == name));
-    root.inbox(name).is_dir() && (matches!(is_unused(root, name), Ok(false)) || is_member())
+    let inbox = fs::read_dir(root.inbox(name));
+    inbox.is_ok_and(|mut entries| entries.next().is_some() || is_member())
 }
 
 /// The inbox of `name` is an empty folder, and nothing else shows that a
@@ -432,9 +434,8 @@ mod tests {
         in_use();
         fs::remove_file(root.members().join("key")).unwrap();
         refused();
+        // Of a session that had the name before.
         fs::create_dir_all(root.dlq("b")).unwrap();
-        in_use();
-        fs::remove_dir(root.dlq("b")).unwrap();
         refused();
         fs::create_dir(root.processing("b")).unwrap();
         in_use();
