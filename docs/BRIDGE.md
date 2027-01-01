@@ -783,7 +783,7 @@ Addresses that `bridge.toml` accepts, for listening and for remote computers:
 
 - A host name is not accepted. No dynamic DNS.
 - A link-local IPv6 address needs its interface: `fe80::1%en0` on macOS, the number (`fe80::1%12`) on Windows. Without it the entry is an error. The interface is part of the comparison.
-- Nothing about an address is ever looked up on the network. The bridge does not ask the resolver of the system. On macOS and Linux it turns the name of an interface into its number with `if_nametoindex`, which knows only this computer. An address whose interface does not exist now cannot be used, and is tried again like any other.
+- Nothing about an address is ever looked up on the network. The bridge does not ask the resolver of the system. On macOS and Linux it turns the name of an interface into its number with `if_nametoindex`, which knows only this computer. An address whose interface does not exist now cannot be used, and is tried again like any other. An open connection whose interface is gone closes with `stopping`, not with `address`, so both sides may try again after the short wait.
 - A subnet in `allow_from` needs its `/` and length, and starts at its first address: `192.168.1.0/28`, not `192.168.1.5/28`. One address is `/32` or `/128`. It must be in one of the accepted ranges above. A link-local subnet is refused, because it cannot name its interface.
 - The same address or subnet twice in one list is an error, also when it is written in another way.
 - A global IPv6 address is refused in this version, because a wrong firewall rule would then expose the port to the internet. From outside, use a VPN (R3).
@@ -794,7 +794,7 @@ Addresses that `bridge.toml` accepts, for listening and for remote computers:
 - IPv6 sockets are IPv6 only. The bridge still turns an IPv4 address in IPv6 form into IPv4 before it compares.
 - On Windows, the socket has `SO_EXCLUSIVEADDRUSE`, so no other process can share the port.
 - If an address is missing or the port is taken, the bridge logs it, shows it in its state, and tries again every 10 seconds. It keeps serving the other addresses. It never binds more widely.
-- If a listener cannot take a connection, for example because the system has no handle left, it pauses for 10 seconds and keeps its socket. So the connections that wait are not reset. If it fails again right after the pause, the bridge closes the socket, and opens a new one 10 seconds later.
+- If a listener cannot take a connection, for example because the system has no handle left, it pauses for 10 seconds and keeps its socket. So the connections that wait are not reset. If it fails again right after the pause, the bridge closes the socket, and opens a new one 10 seconds later. On Linux, some errors are about the one connection that the system hands over, for example that its network is down. They are no problem of the listener.
 - The bridge never changes the firewall. The setup page will give the rules for Windows and macOS.
 
 **A laptop on another network.** On another network the laptop normally gets another address. Then the bridge has nothing to bind, and neither listens nor dials. By chance the other network can use the same range and give the same address. Then the port is open there to machines at the listed addresses, and the bridge dials such a machine. Pinning still stops them: no message goes to a machine without the right key, and none is taken from it. What remains is that such a machine sees that a bridge exists, gets our certificate (which is not secret), and can reach the code before login. No bridge rule closes this, because an address does not tell which network it is on. The setup page must say:
@@ -838,7 +838,7 @@ More about these limits:
 
 **When this computer changes.** When the own address or the own key of a connection drops out, it closes with `stopping`, and not with `address` or `removed`. The other side has nothing to change, so it may try again after the short wait. This computer opens the connections again that it had dialled. After a `stopping` from the other side it does not: it dials when an entry needs it.
 
-**What ends at once.** A connection that must end does not wait for the other side. When a write waits because the other side does not read, it is given up. The `close` still has its 1 second.
+**What ends at once.** A connection that must end does not wait for the other side. Nothing more is sent but the `close`: a write that waits because the other side does not read is given up, and a `hello` or a frame that has not started is not sent. The `close` still has its 1 second, but after a given-up write of a large frame the other side cannot read it ([18](#18-build-slices)). When this side has dialled and its last part of the handshake is not sent yet, it sends neither that nor a `close`.
 
 The dialler uses one thread per remote computer. It has one connection and one request at a time. When it gives up on an answer, it closes the connection.
 
@@ -1841,7 +1841,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | From accepting a connection to the answered `hello` | 10 seconds in total | A local network needs far less. One clock for TLS and `hello`, so neither can be left hanging. |
 | Life of a test connection | 10 seconds | `doctor` needs only one `hello` |
 | Bytes before the `hello` is accepted | 64 KiB from the other side | [5.3](#53-before-login) |
-| Time to read a frame | 10 seconds in total, from the first byte of its first TLS record, also when that byte came together with the record before it | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
+| Time to read a frame | 10 seconds in total, from the first byte of its first TLS record, also when that byte came together with the record before it. When the frame begins in the same record as the one before it, from the arrival of that whole record. If this side reads late, it still takes what has arrived by then, up to 256 KiB | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
 | Time to write a frame | 10 seconds in total, from **before** the first write | The other side may stop reading, so that not even one byte can be written. No lock is held while writing. |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
@@ -2069,6 +2069,10 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **9b, in the code.** Remove `allow(dead_code)` on `mod net`, and the texts in `main.rs`, `docs/COMMANDS.md` and `docs/DESIGN.md` that say that `cq-bridge` cannot connect yet. The note of `can` with those words is about something else and stays.
 - **9b and 11, `wake`.** Whoever finds an entry that is ready calls `wake` for its computer: at the start, when the entry is new, and again when a connection has ended and entries still wait. The network part dials again by itself after a failed attempt, and after a change of the own addresses or key. It does not after a `stopping` from the other side or an idle close. In 9b there are no entries to send, so `run` calls `wake` once for each computer that comes into force. Otherwise no connection would show.
 - **10, in the code.** The frames are read in `net/listen.rs` (`answer`) and sent in `net/dial.rs` (`keep_open`). Add the computer lock around `Shared::open`, which makes a connection the live one, and around `Shared::check_live`. The 5 minutes of `keep_open` must then count from the last entry, not from the start. `End::NoAnswer` goes.
+- **10 and 11, large frames.** When a write of a large frame is given up, TLS has sent only a part of it, so the other side cannot read the `close` that follows. "The `close` still has its 1 second" (5.4) holds only for small frames.
+- **11, a failed write.** On Windows, a write with a full send buffer fails with `ConnectionReset` when the other side has sent its end, also while that side still reads for its 1 second. So after a failed write, a sender of large frames must still read the `close` of the other side. Otherwise a `removed` gets the short wait and not the 300 seconds.
+- **11, a late part of a frame.** While the dialler waits for its next `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm now.
+- **11, a restart of the other computer.** It closes with `stopping`, and nothing dials again until someone calls `wake`. Entries that wait must lead to that call.
 - **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print.
 - **9b, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
 - **9b.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
