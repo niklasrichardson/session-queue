@@ -2270,6 +2270,9 @@ pub(crate) mod imp {
         unsafe {
             *libc::__error() = 0
         };
+        // Without it, the end of a folder can look like an error.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        compile_error!("clear_errno must know where this system keeps errno");
     }
 
     pub fn remove_dir(parent: &OwnedFd, name: &str, _dir: OwnedFd) -> io::Result<()> {
