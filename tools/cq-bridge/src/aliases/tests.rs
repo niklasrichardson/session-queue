@@ -63,7 +63,7 @@ fn a_full_history_takes_no_new_name_and_loses_none() {
     for part in [
         "names.json: it is full",
         "Do not move it away",
-        "Nothing is in force now",
+        "The removals are saved",
     ] {
         assert!(e.message.contains(part), "{part}: {e}");
     }
