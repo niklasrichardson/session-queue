@@ -17,6 +17,9 @@ pub enum For {
 thread_local! {
     /// How often this thread has asked the system.
     pub static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Done once, after the next answer of the system.
+    pub static AFTER: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,7 +38,12 @@ pub fn poll(tcp: &TcpStream, what: For, wait: Duration) -> io::Result<Found> {
     let wait = wait.as_micros().div_ceil(1000);
     #[cfg(test)]
     ASKED.with(|n| n.set(n.get() + 1));
-    match ask(tcp, what, i32::try_from(wait).unwrap_or(i32::MAX)) {
+    let found = ask(tcp, what, i32::try_from(wait).unwrap_or(i32::MAX));
+    #[cfg(test)]
+    if let Some(act) = AFTER.take() {
+        act();
+    }
+    match found {
         Ok((0, _)) => Ok(Found::Nothing),
         Ok((_, true)) => Ok(Found::Ready),
         Ok((_, false)) => Ok(Found::Ended),

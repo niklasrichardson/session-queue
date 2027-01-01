@@ -582,6 +582,32 @@ pub fn list(root: &Root, as_json: bool) -> String {
     lines(out)
 }
 
+/// What is left to do with one remote computer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Counts {
+    /// Entries that are not finished.
+    pub waiting: usize,
+    /// Both ways.
+    pub unclear: usize,
+    /// It has paused this queue.
+    pub hold: bool,
+}
+
+/// The numbers of `list`, for `cq-bridge status`.
+pub fn counts(root: &Root) -> BTreeMap<ComputerName, Counts> {
+    let view = View::of(root);
+    let count = |name: ComputerName| {
+        let computer = view.computer(&name);
+        let counts = Counts {
+            waiting: computer.waiting(view.now),
+            unclear: computer.unclear(view.now),
+            hold: !computer.holds.is_empty(),
+        };
+        (name, counts)
+    };
+    view.computers().into_iter().map(count).collect()
+}
+
 /// `cq list --outgoing`: one line per entry that `name` sent, oldest first,
 /// then the counts. What finished more than `FINISHED_FOR` ago is only there
 /// with `all`. Nothing but the counts without a bridge.

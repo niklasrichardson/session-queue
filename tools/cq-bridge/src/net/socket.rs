@@ -39,9 +39,21 @@ struct Records {
     missing: usize,
     /// When the first byte of a record came that is not complete.
     since: Option<Instant>,
+    /// The same for the last one that is complete.
+    last: Option<Instant>,
 }
 
 impl Records {
+    /// How many bytes the record that has begun still needs, as far as is
+    /// known.
+    fn needs(&self) -> Option<usize> {
+        self.since?;
+        Some(match self.missing {
+            0 => self.header.len() - self.filled,
+            missing => missing,
+        })
+    }
+
     fn add(&mut self, mut bytes: &[u8], now: Instant) {
         while !bytes.is_empty() {
             self.since.get_or_insert(now);
@@ -63,7 +75,7 @@ impl Records {
             };
             bytes = &bytes[n..];
             if self.filled == 0 && self.missing == 0 {
-                self.since = None;
+                self.last = self.since.take();
             }
         }
     }
@@ -155,11 +167,16 @@ impl Socket {
 
     /// The next byte is the first one of a new frame. A part of that frame can
     /// be there already, and its time has begun with that: as text that TLS
-    /// has (`has_text`), which came with the last bytes, or in a record that
-    /// is not complete.
+    /// has (`has_text`), which is from the last complete record, or in a
+    /// record that is not complete.
     pub fn frame_done(&mut self, has_text: bool) {
+        // Then the last read has stopped at the end of a record, and more can
+        // have come with it.
+        let has_stopped = self.records.last < self.arrived;
         let began = if has_text {
-            self.arrived
+            self.records.last
+        } else if self.records.since.is_none() && has_stopped && self.has_news() {
+            Some(Instant::now())
         } else {
             self.records.since
         };
@@ -234,6 +251,9 @@ impl Read for Socket {
             } else if let Some(at) = self.frame_until {
                 wait = wait.min(at.saturating_duration_since(Instant::now()));
             }
+            // Not further than the end of a record that began earlier. So all
+            // records of one read began at the same time.
+            most = most.min(self.records.needs().unwrap_or(most));
             if is_late && most == 0 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -243,6 +263,8 @@ impl Read for Socket {
                 }
                 continue;
             }
+            // It can have come during the wait.
+            self.check_ending()?;
             match self.tcp.read(&mut buf[..most]) {
                 Err(e) if is_early(&e) => {}
                 Ok(n) => {
@@ -276,6 +298,7 @@ impl Write for Socket {
             if found == Found::Nothing {
                 continue;
             }
+            self.check_ending()?;
             match self.tcp.write(buf) {
                 // There will be no room: whoever has left does not read.
                 Err(e) if found == Found::Ended && e.kind() == io::ErrorKind::WouldBlock => {
@@ -297,7 +320,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::super::poll::ASKED;
+    use super::super::poll::{AFTER, ASKED};
     use super::*;
 
     const LONG: Duration = Duration::from_secs(60);
@@ -409,6 +432,45 @@ mod tests {
         assert_eq!(kind(socket.read(&mut [0; 4])), io::ErrorKind::TimedOut);
     }
 
+    /// It begins in the same record as the one before it, or in the next one.
+    #[test]
+    fn the_next_frame_begins_with_the_record_that_has_its_start() {
+        let (mut socket, mut other, _) = pair(LONG, LONG, 1_000_000);
+        // Until `len` bytes are there. They may come in parts, and no read
+        // may go past them.
+        let mut read = |socket: &mut Socket, bytes: &[u8], len: usize| {
+            other.write_all(bytes).unwrap();
+            let before = Instant::now();
+            let mut n = 0;
+            while n < len {
+                while !socket.has_news() {}
+                n += socket.read(&mut [0; 99]).unwrap();
+            }
+            assert_eq!(n, len);
+            thread::sleep(ms(20));
+            (before, Instant::now())
+        };
+        let (before, after) = read(&mut socket, &[23, 3, 3, 0, 9, 7], 6);
+        read(&mut socket, &[7; 5], 5);
+        read(&mut socket, &[7; 3], 3);
+        socket.frame_done(true);
+        let until = socket.frame_until.unwrap();
+        assert!(before + LONG <= until && until < after + LONG);
+
+        // The next record is there, and it has not begun with this one.
+        read(&mut socket, &[23, 3, 3, 0, 9, 7], 6);
+        let (before, _) = read(&mut socket, &[&[7; 8][..], &[23, 3, 3, 0, 9]].concat(), 8);
+        while !socket.has_news() {}
+        socket.frame_done(false);
+        assert!(socket.frame_until.unwrap() >= before + LONG);
+
+        // Nothing is there after the last one.
+        socket.read_exact(&mut [0; 5]).unwrap();
+        read(&mut socket, &[7; 9], 9);
+        socket.frame_done(false);
+        assert_eq!(socket.frame_until, None);
+    }
+
     #[test]
     fn a_peer_that_does_not_read_gets_the_time_of_the_step() {
         let (mut socket, _other, _) = pair(ms(300), LONG, 100);
@@ -497,6 +559,31 @@ mod tests {
         ending.end(CloseReason::Removed);
         let error = kind(socket.write(b"more"));
         assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        socket.last_words(Instant::now() + LONG);
+        socket.write_all(b"bye").unwrap();
+        drop(socket);
+        let mut got = Vec::new();
+        other.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"bye");
+    }
+
+    /// The socket is ready at the moment that another thread ends it.
+    #[test]
+    fn an_end_during_the_wait_counts_before_the_read_or_the_write() {
+        let (mut socket, mut other, ending) = pair(LONG, LONG, 100);
+        other.write_all(b"more").unwrap();
+        while !socket.has_news() {}
+        let end = ending.clone();
+        AFTER.set(Some(Box::new(move || end.end(CloseReason::Removed))));
+        let error = kind(socket.read(&mut [0; 9]));
+        assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        assert_eq!(ending.reason(), Some(CloseReason::Removed));
+
+        let (mut socket, mut other, ending) = pair(LONG, LONG, 100);
+        AFTER.set(Some(Box::new(move || ending.end(CloseReason::Removed))));
+        let error = kind(socket.write(b"more"));
+        assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        // The last words do not stop for it.
         socket.last_words(Instant::now() + LONG);
         socket.write_all(b"bye").unwrap();
         drop(socket);

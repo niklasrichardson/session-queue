@@ -40,3 +40,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
 [dev-dependencies]
 cq = { path = "../..", features = ["faults"] }
 tempfile = "3.27.0"
+
+# tests/run.rs: no program that it started may outlive it. Same version as above.
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }

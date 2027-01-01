@@ -122,6 +122,19 @@ pub fn bridge(bridge: &Bridge) -> Result<Option<File>> {
     }
 }
 
+/// `bridge`, tried again for a second. `cq remote list` and others take the
+/// lock for a moment to look, so one try does not show that a bridge runs.
+pub fn bridge_again(of: &Bridge) -> Result<Option<File>> {
+    fsutil::step("bridge.lock");
+    for _ in 0..fsutil::RETRIES {
+        if let Some(lock) = bridge(of)? {
+            return Ok(Some(lock));
+        }
+        std::thread::sleep(fsutil::RETRY_DELAY);
+    }
+    bridge(of)
+}
+
 fn open(path: &Path) -> Result<File> {
     fsutil::open_lock_file(path).map_err(|e| CqError::io(format!("open {}", path.display()), e))
 }
@@ -265,5 +278,23 @@ mod tests {
         assert!(bridge(&fx.bridge).unwrap().is_none());
         drop(first);
         assert!(bridge(&fx.bridge).unwrap().is_some());
+    }
+
+    /// What `cq remote list` does to a bridge that starts.
+    #[test]
+    fn a_short_look_at_the_lock_does_not_stop_a_bridge() {
+        let fx = fx();
+        let looks = bridge(&fx.bridge).unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let of = fx.bridge.clone();
+        let starts = std::thread::spawn(move || {
+            tx.send(bridge(&of).unwrap().is_some()).unwrap();
+            bridge_again(&of).unwrap().is_some()
+        });
+        assert!(!rx.recv().unwrap());
+        drop(looks);
+        assert!(starts.join().unwrap());
+        let _running = bridge(&fx.bridge).unwrap().unwrap();
+        assert!(bridge_again(&fx.bridge).unwrap().is_none());
     }
 }

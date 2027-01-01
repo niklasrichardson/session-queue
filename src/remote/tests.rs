@@ -103,6 +103,13 @@ fn list_has_one_line_per_computer() {
     assert_eq!(json["problem"], Value::Null);
     assert_eq!(json["computers"][1]["unclear"], 2);
     assert_eq!(json["computers"][1]["holds"][0]["by"], "mac-admin");
+    let mac = Counts {
+        waiting: 1,
+        unclear: 2,
+        hold: true,
+    };
+    let all = [(value("lab"), Counts::default()), (value("mac"), mac)];
+    assert_eq!(counts(&fx.root), BTreeMap::from(all));
 }
 
 #[test]

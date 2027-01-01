@@ -6,7 +6,6 @@
 //! tells that a transfer was received, stay.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 
@@ -443,18 +442,6 @@ fn remove(bridge: &Bridge, computer: &ComputerName, files: &BTreeMap<PathBuf, Sh
     )))
 }
 
-/// `bridge.lock`, or `None` when a bridge runs. `cq remote list` and others
-/// take the lock for a moment to look, so one try is not enough.
-fn bridge_lock(bridge: &Bridge) -> Result<Option<File>> {
-    for _ in 0..fsutil::RETRIES {
-        if let Some(lock) = locks::bridge(bridge)? {
-            return Ok(Some(lock));
-        }
-        std::thread::sleep(fsutil::RETRY_DELAY);
-    }
-    locks::bridge(bridge)
-}
-
 /// Remove what is left of the computer `name`, after the owner has typed its
 /// name. Returns what to print. Exit 5, with nothing changed, without a
 /// terminal, for another answer, while the computer is active and a bridge
@@ -473,7 +460,7 @@ pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Str
         ))
     };
     // Without the file, no bridge runs, and looking must not create it.
-    if active && bridge.bridge_lock().exists() && bridge_lock(&bridge)?.is_none() {
+    if active && bridge.bridge_lock().exists() && locks::bridge_again(&bridge)?.is_none() {
         return Err(running());
     }
     if !left.is_marked() || !left.files.is_empty() {
@@ -487,7 +474,7 @@ pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Str
     bridge.make_durable(&[Folder::Locks])?;
     // Held to the end, so that no bridge starts in between.
     let _bridge = if active {
-        Some(bridge_lock(&bridge)?.ok_or_else(running)?)
+        Some(locks::bridge_again(&bridge)?.ok_or_else(running)?)
     } else {
         None
     };

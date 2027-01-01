@@ -58,30 +58,59 @@ pub struct Updated {
 /// again. Exit 5: the alias list and its history cannot be used or repaired,
 /// or the accepted copy is not the one that the queue follows. That copy
 /// stays as it is.
-pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
+pub fn update(settings: &Path, lock: &Folders) -> Result<Updated> {
+    update_again(settings, lock, None, &mut None)
+}
+
+/// A removal that may not be saved yet, as far as the running bridge knows.
+pub struct Unsaved {
+    /// What may still have access.
+    left: Rules,
+    /// The accepted copy that had more.
+    accepted: Rules,
+}
+
+/// `update` for the running bridge. A removal that was not saved stays in
+/// `unsaved`, and the next call saves it, also when the line is back in
+/// `bridge.toml` by then, or when that file cannot be used. Only `accept`
+/// cancels it: what the accepted copy got meanwhile, the owner has confirmed.
+///
+/// The bridge has the lock of the queue root `own` only. When the accepted
+/// queue root is another one, the removal is saved in the accepted copy, and
+/// nothing is written in either root. Only the files read here, under the
+/// rules lock, show that: `accept` may have changed them a moment ago.
+pub fn update_again(
+    settings: &Path,
+    _lock: &Folders,
+    own: Option<&Root>,
+    unsaved: &mut Option<Unsaved>,
+) -> Result<Updated> {
     loop {
         let mut files = Files::read(settings);
-        if let Some(e) = files.not_followed {
+        let is_elsewhere = own.is_some_and(|root| files.is_elsewhere(root));
+        // There the restart says what is wrong.
+        if let Some(e) = files.not_followed.take_if(|_| !is_elsewhere) {
             return Err(e);
         }
+        if files.edited.is_err() && unsaved.is_some() {
+            save_alone(&files, settings, unsaved)?;
+            let files = Files::read(settings);
+            let repairs = Vec::new();
+            return Ok(Updated { files, repairs });
+        }
+        remember(&mut files, unsaved);
         let mut repairs = Vec::new();
         let (Ok(edited), Some(overlap)) = (&files.edited, &files.overlap) else {
             return Ok(Updated { files, repairs });
         };
         // Only then does the history get what is saved here.
-        let compared = files.accepted_root.is_empty() && files.unknown_removals.is_none();
-        let saved = save(&files, overlap, compared).map_err(|e| {
-            let Accepted::Copy(accepted) = &files.accepted else {
-                return e;
-            };
-            if same_access(overlap, accepted) {
-                e
-            } else {
-                CqError::new(e.code, format!("{}. {NOT_SAVED}", e.message))
-            }
-        })?;
+        let compared =
+            !is_elsewhere && files.accepted_root.is_empty() && files.unknown_removals.is_none();
+        let saved = save(&files, overlap, compared)
+            .map_err(|e| if unsaved.is_some() { not_saved(&e) } else { e })?;
+        *unsaved = None;
         step_done("update.accepted");
-        if files.accepted_root.is_empty() {
+        if !is_elsewhere && files.accepted_root.is_empty() {
             if let Some(e) = files.unknown_removals {
                 return Err(e);
             }
@@ -95,6 +124,70 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
         files.accepted = Accepted::Copy(Box::new(saved));
         return Ok(Updated { files, repairs });
     }
+}
+
+/// `e`, which says too that a removal waits.
+pub fn not_saved(e: &CqError) -> CqError {
+    CqError::new(e.code, format!("{}. {NOT_SAVED}", e.message))
+}
+
+/// Put in `unsaved` what the overlap of `files` takes out of the accepted
+/// copy, and take out of the overlap what `unsaved` had already.
+pub fn remember(files: &mut Files, unsaved: &mut Option<Unsaved>) {
+    let (Some(overlap), Accepted::Copy(accepted)) = (&files.overlap, &files.accepted) else {
+        return;
+    };
+    let before = unsaved.take().filter(|u| !u.is_cancelled_by(accepted));
+    let left = match &before {
+        Some(before) => in_force(&before.left, overlap),
+        None => overlap.clone(),
+    };
+    // The one from before stays, because it may be there and not durable.
+    if before.is_some() || !same_access(&left, accepted) {
+        *unsaved = Some(Unsaved {
+            left: left.clone(),
+            accepted: Rules::clone(accepted),
+        });
+    }
+    files.overlap = Some(left);
+}
+
+impl Unsaved {
+    /// `accepted` has something that the copy did not have then.
+    fn is_cancelled_by(&self, accepted: &Rules) -> bool {
+        let old = registered(&self.accepted);
+        !same_access(&in_force(&self.accepted, accepted), accepted)
+            || !registered(accepted).is_subset(&old)
+    }
+}
+
+fn registered(rules: &Rules) -> BTreeSet<&Registration> {
+    let computers = rules.computers.values().map(|c| &c.registration);
+    let sessions = rules.sessions.values().map(|s| &s.registration);
+    computers.chain(sessions).flatten().collect()
+}
+
+/// Save `unsaved` in the accepted copy of `files`, because `bridge.toml`
+/// cannot be used. The alias list waits until it can. So the revision does
+/// not rise, as in `save`. A copy that the queue does not follow stays as it
+/// is.
+fn save_alone(files: &Files, settings: &Path, unsaved: &mut Option<Unsaved>) -> Result<()> {
+    let (Some(before), Accepted::Copy(accepted)) = (&*unsaved, &files.accepted) else {
+        return Ok(());
+    };
+    if !before.is_cancelled_by(accepted) {
+        let root = Root::at(accepted.queue_root.path.clone());
+        if root_problems(accepted, settings).is_empty()
+            && let Ok(known) = Known::read(&Bridge::of(&root))
+        {
+            known.check_followed(accepted)?;
+        }
+        let left = in_force(&before.left, accepted);
+        save(files, &left, false).map_err(|e| not_saved(&e))?;
+        step_done("update.accepted");
+    }
+    *unsaved = None;
+    Ok(())
 }
 
 /// What `reduce` did.

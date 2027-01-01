@@ -865,6 +865,9 @@ impl Network {
 
 impl Drop for Network {
     fn drop(&mut self) {
-        self.stop();
+        // After a `stop`, there is nothing more to wait for.
+        if !self.0.state().is_stopping {
+            self.stop();
+        }
     }
 }

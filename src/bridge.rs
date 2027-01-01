@@ -8,6 +8,8 @@
 //! bridge/names.json                     every name that was ever in it (`history`)
 //! bridge/remotes.lock                   see `locks`, as for the other two
 //! bridge/bridge.lock
+//! bridge/state.json                     of the running bridge, for `cq-bridge` only
+//! bridge/bridge.log                     its log, with `.lock` and `.old`
 //! bridge/locks/<computer>.lock
 //! bridge/tmp/                           temporary files
 //! bridge/outbox/<computer>/<tid>.json   entries that are not finished (`outgoing`)
@@ -23,9 +25,10 @@
 //! ```
 //!
 //! `<tid>` is the transfer ID, `<registration>` that of the computer. The
-//! `format` in `remotes.json` covers all of these files, so within one format
-//! no field may be added: an unknown field makes a file damaged. Else a
-//! program could lose the field when it writes the file again.
+//! `format` in `remotes.json` covers all of these files but `state.json` and
+//! the log, so within one format no field may be added: an unknown field makes
+//! a file damaged. Else a program could lose the field when it writes the file
+//! again.
 
 pub mod aliases;
 #[cfg(any(test, feature = "faults"))]
@@ -187,6 +190,16 @@ impl Bridge {
 
     pub fn bridge_lock(&self) -> PathBuf {
         self.dir.join("bridge.lock")
+    }
+
+    /// What the running bridge says about itself. Trusted only while the
+    /// bridge lock is held.
+    pub fn state(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.dir.join("bridge.log")
     }
 
     pub fn computer_lock(&self, computer: &ComputerName) -> PathBuf {
