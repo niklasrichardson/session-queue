@@ -22,6 +22,9 @@ use crate::update::NOT_SAVED;
 /// An older state is that of a bridge which hangs or cannot write, in
 /// seconds.
 const OLD: i64 = 30;
+/// Receipt records go after 30 days. A later time than this, in seconds,
+/// comes from a clock that jumped.
+const RECENT: i64 = 29 * 24 * 3600;
 /// The longest text from the state that is shown, in characters.
 const TEXT_MAX: usize = 300;
 
@@ -184,6 +187,14 @@ impl Status {
             .is_some_and(|s| s.rules.removal_not_saved)
         {
             line("removal", NOT_SAVED);
+        }
+        let replay = self.state.as_ref().and_then(|s| s.replay);
+        if let Some(time) = replay.filter(|t| age(*t) < RECENT) {
+            let time = String::from(time);
+            line(
+                "pruned",
+                &format!("up to {time}, so a new message from before that can get unclear"),
+            );
         }
         let computers = self.state.iter().flat_map(|s| &s.computers);
         for (name, computer) in computers {

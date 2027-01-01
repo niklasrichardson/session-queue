@@ -218,6 +218,22 @@ fn problems_are_shown_and_get_no_line_of_their_own() {
     assert_eq!(json["state"]["removal_not_saved"], true);
 }
 
+/// Only after a jump of the clock. Else the time is about 30 days old.
+#[test]
+fn a_time_of_pruning_that_is_not_old_is_shown() {
+    let setup = Setup::accepted();
+    let _lock = held(&setup);
+    let mut state = written(&setup, 0);
+    let mut shown = |time| {
+        state.replay = Some(time);
+        state.write(&setup.bridge()).unwrap();
+        of(&setup).text().contains("\npruned    up to ")
+    };
+    let days = |n| before(n * 24 * 3600);
+    assert!(!shown(days(30)) && !shown(days(29)));
+    assert!(shown(days(28)) && shown(just_now()));
+}
+
 /// After `accept` of another root, the old bridge runs until it is ended.
 #[test]
 fn a_bridge_in_the_root_of_cq_is_found_too() {
