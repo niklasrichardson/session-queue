@@ -262,13 +262,8 @@ impl Node {
     }
 
     pub fn hostile_with(&self, config: ClientConfig) -> Hostile {
-        let name = "cq-bridge".try_into().unwrap();
-        let tls = ClientConnection::new(Arc::new(config), name).unwrap();
         until(|| self.network.0.gate.pending() < 2);
-        Hostile {
-            tls: StreamOwned::new(tls, self.tcp()),
-            reader: Reader::new(),
-        }
+        Hostile::new(config, self.tcp())
     }
 }
 
@@ -279,6 +274,16 @@ pub struct Hostile {
 }
 
 impl Hostile {
+    /// It does nothing before the first read or write.
+    pub fn new(config: ClientConfig, tcp: TcpStream) -> Self {
+        let name = "cq-bridge".try_into().unwrap();
+        let tls = ClientConnection::new(Arc::new(config), name).unwrap();
+        Self {
+            tls: StreamOwned::new(tls, tcp),
+            reader: Reader::new(),
+        }
+    }
+
     pub fn send(&mut self, frame: &Frame) {
         let deadline = Deadline::after(LONG);
         let encoded = frame.encode().unwrap();

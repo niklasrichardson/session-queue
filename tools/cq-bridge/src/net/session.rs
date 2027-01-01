@@ -85,6 +85,12 @@ impl Session {
         while session.tls.is_handshaking() {
             if let Err(e) = session.tls.complete_io(&mut session.socket) {
                 let end = session.end_of(e, CloseReason::Slow);
+                // Our last flight shows our certificate, and without it the
+                // other side could not read a `close`.
+                if session.socket.ending().is_some() && session.tls.wants_write() {
+                    session.socket.finish(Instant::now() + close_time);
+                    return Err(end);
+                }
                 return Err(session.close(end));
             }
         }
@@ -146,7 +152,7 @@ impl Session {
                 WriteError::TimedOut => io::ErrorKind::TimedOut,
                 WriteError::Io(e) => e.kind(),
             };
-            // Another thread has ended it while it waited for room.
+            // Another thread has ended it.
             let ended = self.socket.ending();
             let ended = ended.filter(|_| kind == io::ErrorKind::ConnectionAborted);
             ended.map_or(End::Lost(kind), End::Ours)
@@ -222,6 +228,8 @@ impl Read for Plain<'_> {
 
 impl Write for Plain<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        // What TLS has taken goes out before the last words.
+        self.1.check_ending()?;
         let taken = self.0.writer().write(buf)?;
         self.flush()?;
         Ok(taken)
@@ -234,5 +242,114 @@ impl Write for Plain<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use rustls::client::ResolvesClientCert;
+    use rustls::sign::CertifiedKey;
+    use rustls::{ClientConnection, ServerConnection, SignatureScheme};
+
+    use super::*;
+    use crate::net::fixtures::Side;
+    use crate::net::socket::Ending;
+    use crate::net::tests::setup::{Hostile, LONG, times};
+    use crate::net::{Times, hello};
+    use crate::wire::Purpose;
+
+    /// The two ends of a connection.
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (theirs, _) = listener.accept().unwrap();
+        theirs.set_read_timeout(Some(LONG)).unwrap();
+        (ours, theirs)
+    }
+
+    fn socket(tcp: TcpStream, ending: &Ending, frame: Duration) -> Socket {
+        let times = Times { frame, ..times() };
+        let until = Instant::now() + LONG;
+        Socket::new(tcp, ending.clone(), until, &times, 100_000).unwrap()
+    }
+
+    /// The side of a listener after the handshake, and a dialler. `None` when
+    /// the handshake took longer than `frame`.
+    fn open(ending: &Ending, frame: Duration) -> Option<(Session, Hostile)> {
+        let (pc, mac) = (Side::new(), Side::new());
+        let (ours, theirs) = pair();
+        let config = tls::dialler(&mac.identity(), pc.pinned()).unwrap();
+        let mut peer = Hostile::new(config, theirs);
+        let pins = mac.pinned();
+        let tls = tls::accept(&pc.identity(), pins.clone()).unwrap();
+        let socket = socket(ours, ending, frame);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let tls = &mut peer.tls;
+                while tls.conn.is_handshaking() && tls.conn.complete_io(&mut tls.sock).is_ok() {}
+            });
+            Session::start(Connection::Server(tls), socket, pins, LONG).ok()
+        })
+        .map(|session| (session, peer))
+    }
+
+    #[test]
+    fn a_frame_is_not_sent_after_the_end_but_the_close_is() {
+        let ending = Ending::default();
+        let (mut session, mut peer) = open(&ending, LONG).unwrap();
+        ending.end(CloseReason::Removed);
+        let removed = End::Ours(CloseReason::Removed);
+        let sent = session.send(&Frame::Hello(hello(Purpose::Queue)), Instant::now() + LONG);
+        assert_eq!(sent, Err(removed));
+        let close = thread::spawn(move || session.close(removed));
+        assert_eq!(peer.close_reason(), Some(CloseReason::Removed));
+        drop(peer);
+        assert_eq!(close.join().unwrap(), removed);
+    }
+
+    /// Asked for our certificate, it ends the connection first.
+    #[derive(Debug)]
+    struct EndsFirst(Arc<dyn ResolvesClientCert>, Ending);
+
+    impl ResolvesClientCert for EndsFirst {
+        fn resolve(
+            &self,
+            issuers: &[&[u8]],
+            schemes: &[SignatureScheme],
+        ) -> Option<Arc<CertifiedKey>> {
+            self.1.end(CloseReason::Removed);
+            self.0.resolve(issuers, schemes)
+        }
+
+        fn has_certs(&self) -> bool {
+            self.0.has_certs()
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_handshake_is_not_sent_after_the_end() {
+        let (pc, mac) = (Side::new(), Side::new());
+        let (ours, mut theirs) = pair();
+        let ending = Ending::default();
+        let mut config = tls::dialler(&pc.identity(), mac.pinned()).unwrap();
+        let resolver = config.client_auth_cert_resolver;
+        config.client_auth_cert_resolver = Arc::new(EndsFirst(resolver, ending.clone()));
+        let name = "cq-bridge".try_into().unwrap();
+        let tls = ClientConnection::new(Arc::new(config), name).unwrap();
+        let config = tls::listener(&mac.identity(), pc.pinned()).unwrap();
+        let mut listener = ServerConnection::new(Arc::new(config)).unwrap();
+        let peer = thread::spawn(move || {
+            let ended = listener.complete_io(&mut theirs).unwrap_err().kind();
+            (ended, listener.peer_certificates().is_some())
+        });
+        let socket = socket(ours, &ending, LONG);
+        let started = Session::start(Connection::Client(tls), socket, mac.pinned(), LONG);
+        let end = started.map(drop).unwrap_err();
+        assert_eq!(end, End::Ours(CloseReason::Removed));
+        let nothing = (io::ErrorKind::UnexpectedEof, false);
+        assert_eq!(peer.join().unwrap(), nothing);
     }
 }

@@ -1,8 +1,9 @@
 //! The TCP stream under TLS. It keeps the time limits of `docs/BRIDGE.md`,
 //! section 14, whatever the other side does: each read and each write waits
 //! only for the time that is left, so a slow peer cannot win time with one
-//! byte after the other, also inside a TLS record. And it ends a read or a
-//! write that waits when another thread wants the connection to end.
+//! byte after the other, also inside a TLS record. And when another thread
+//! wants the connection to end, nothing more is read or written but the last
+//! words.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -117,6 +118,15 @@ impl Socket {
         self.ending.reason()
     }
 
+    /// An error when another thread has ended the connection. The last words
+    /// are still said.
+    pub fn check_ending(&self) -> io::Result<()> {
+        if !self.is_last && self.ending.reason().is_some() {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
     pub fn set_until(&mut self, until: Instant) {
         self.until = until;
     }
@@ -201,9 +211,7 @@ impl Read for Socket {
             return Err(io::ErrorKind::QuotaExceeded.into());
         }
         let n = loop {
-            if self.ending.reason().is_some() {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
+            self.check_ending()?;
             let until = self.frame_until.map_or(self.until, |f| f.min(self.until));
             let wait = left(until)?.min(self.look);
             if poll(&self.tcp, For::Reading, wait)? == Found::Nothing {
@@ -228,12 +236,10 @@ impl Read for Socket {
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
+            self.check_ending()?;
             let wait = left(self.until)?.min(self.look);
             let found = poll(&self.tcp, For::Writing, wait)?;
             if found == Found::Nothing {
-                if !self.is_last && self.ending.reason().is_some() {
-                    return Err(io::ErrorKind::ConnectionAborted.into());
-                }
                 continue;
             }
             match self.tcp.write(buf) {
@@ -429,6 +435,20 @@ mod tests {
     }
 
     #[test]
+    fn nothing_but_the_last_words_is_written_after_the_end() {
+        let (mut socket, mut other, ending) = pair(LONG, LONG, 100);
+        ending.end(CloseReason::Removed);
+        let error = kind(socket.write(b"more"));
+        assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        socket.last_words(Instant::now() + LONG);
+        socket.write_all(b"bye").unwrap();
+        drop(socket);
+        let mut got = Vec::new();
+        other.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"bye");
+    }
+
+    #[test]
     fn nothing_is_read_over_the_budget() {
         let (mut socket, mut other, _) = pair(LONG, LONG, 10);
         other.write_all(&[7; 30]).unwrap();
@@ -458,6 +478,7 @@ mod tests {
         assert_eq!(error, io::ErrorKind::ConnectionAborted);
         assert!(start.elapsed() < LONG / 2);
         assert_eq!(end.join().unwrap().reason(), Some(CloseReason::Removed));
+        socket.last_words(Instant::now() + LONG);
         socket.write_all(b"bye").unwrap();
         // The other side still sends, and gets the last words all the same.
         other.write_all(&[0; 1000]).unwrap();
