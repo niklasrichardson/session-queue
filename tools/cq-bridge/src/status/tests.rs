@@ -229,7 +229,7 @@ fn a_time_of_pruning_that_is_not_old_is_shown() {
         state.write(&setup.bridge()).unwrap();
         of(&setup).text().contains("\npruned    up to ")
     };
-    let days = |n| before(n * 24 * 3600);
+    let days = |n: u64| before(n * 24 * 3600);
     assert!(!shown(days(30)) && !shown(days(29)));
     assert!(shown(days(28)) && shown(just_now()));
 }

@@ -105,8 +105,16 @@ fn what_an_answer_says_is_on_the_disk() {
     pc.has_it_once();
 }
 
+/// A rename that fails is tried again, so every try fails.
 fn fail(disk: &Disk, at: At, path: &Path) {
-    disk.at(at, path, || Err(io::Error::other("the disk fails")));
+    let tries = if at == At::Rename {
+        fsutil::RETRIES + 1
+    } else {
+        1
+    };
+    for _ in 0..tries {
+        disk.at(at, path, || Err(io::Error::other("the disk fails")));
+    }
 }
 
 #[test]

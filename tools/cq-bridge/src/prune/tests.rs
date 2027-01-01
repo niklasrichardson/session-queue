@@ -1,3 +1,4 @@
+use cq::bridge::file_bytes;
 use cq::bridge::fixtures::{finished, task_in_prepared, value};
 use cq::bridge::receipt::Code;
 use cq::faults::Disk;
@@ -33,7 +34,7 @@ fn put(bridge: &Bridge, n: usize, queued_at: &str, stored_at: &str, outcome: Out
     };
     let mut record = finished(prepared, outcome, code);
     record.stored_at = value(stored_at);
-    bridge.write(&bridge.receipt(&id(n)), &record).unwrap();
+    std::fs::write(bridge.receipt(&id(n)), file_bytes(&record)).unwrap();
 }
 
 fn at(setup: &Setup, now: &str) -> Result<usize> {
@@ -156,8 +157,10 @@ fn a_time_that_cannot_be_written_keeps_the_records() {
     let (setup, bridge) = setup();
     put(&bridge, 1, OLD, OLD, Outcome::Stored);
     let disk = Disk::watch();
-    let hook = || Err(std::io::Error::other("the disk fails"));
-    disk.at(cq::faults::Step::Rename, &bridge.replay(), hook);
+    for _ in 0..=fsutil::RETRIES {
+        let hook = || Err(std::io::Error::other("the disk fails"));
+        disk.at(cq::faults::Step::Rename, &bridge.replay(), hook);
+    }
     assert!(at(&setup, NOW).is_err());
     assert_eq!(left(&bridge), [1]);
 }

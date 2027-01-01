@@ -463,9 +463,13 @@ fn the_size_of_the_messages_counts() {
 fn too_many_queries_end_the_connection() {
     let mut pc = Pc::new();
     let frame = query(TASK_IN, QueryKind::Message);
-    for _ in 0..600 {
-        assert_eq!(pc.ask(&frame).outcome, Outcome::Unknown);
-    }
+    assert_eq!(pc.ask(&frame).outcome, Outcome::Unknown);
+    // 598 more, without the writes of each.
+    let path = pc.bridge.folder(Folder::Limits).join("mac.json");
+    let counts = fs::read_to_string(&path).unwrap();
+    let counts = edit(&counts, "\"queries\": 1\n", "\"queries\": 599\n");
+    fs::write(&path, counts).unwrap();
+    assert_eq!(pc.ask(&frame).outcome, Outcome::Unknown);
     let result = pc.try_ask("mac", &frame, BYTES);
     let limit = End::Ours(CloseReason::Limit);
     assert!(matches!(result, Err(Stop::End(end)) if end == limit));
