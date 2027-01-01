@@ -13,13 +13,14 @@ use std::path::Path;
 use cq::bridge::aliases::{
     Alias, AliasList, Computer as Listed, ControlRule, FORMATS, MessageRule, State,
 };
-use cq::bridge::history::Stamp;
+use cq::bridge::history::{History, Stamp};
 use cq::bridge::values::{CopyId, Registration};
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
 use cq::fsutil::{self, step_done};
 use cq::root::Root;
 
+use crate::accept::LEFT;
 use crate::accepted::{same_access, write};
 use crate::aliases::{Known, THIS_BRIDGE};
 use crate::files::{Accepted, Files, local_aliases, root_problems};
@@ -175,12 +176,19 @@ pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
 /// Mark every computer and session in the alias list of `root` as removed,
 /// because the queue root will be another one. Else `cq` would go on to
 /// accept messages for them there, which nobody sends.
-pub fn leave(root: &Path) -> Result<()> {
+///
+/// False, and nothing is changed, when the queue is not as it was in `seen`:
+/// another settings folder took it over meanwhile, or something was removed
+/// with `cq remote clean`.
+pub fn leave(root: &Path, seen: &History) -> Result<bool> {
     let bridge = Bridge::of(&Root::at(root.to_owned()));
     bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
     bridge.make_durable(&[])?;
     let _lock = locks::aliases(&bridge)?;
     let mut known = Known::read(&bridge)?;
+    if !known.is_as_in(seen) {
+        return Ok(false);
+    }
     if let Some(old) = &known.list {
         known.history.remove(old, |_, _| true);
     }
@@ -190,21 +198,24 @@ pub fn leave(root: &Path) -> Result<()> {
         outgoing_control: Vec::new(),
         ..old_list(&known)
     };
-    let failed = |path: &Path, e| {
+    let failed = |path: &Path, e, left: &str| {
         CqError::error(format!(
-            "write {}: {e}. Nothing was accepted. Run accept again",
+            "write {}: {e}. Nothing was accepted, and {left}. Run accept again",
             path.display()
         ))
     };
     let path = bridge.names();
+    let may_be = "the remote sessions in the old queue root may be marked as removed already, and then nothing is in force";
     bridge
         .write(&path, &known.history)
-        .map_err(|e| failed(&path, e))?;
+        .map_err(|e| failed(&path, e, may_be))?;
     step_done("leave.history");
     let path = bridge.remotes();
-    bridge.write(&path, &list).map_err(|e| failed(&path, e))?;
+    bridge
+        .write(&path, &list)
+        .map_err(|e| failed(&path, e, LEFT))?;
     step_done("leave.list");
-    Ok(())
+    Ok(true)
 }
 
 /// Step 2: make `overlap` the accepted copy. When it takes nothing out, write

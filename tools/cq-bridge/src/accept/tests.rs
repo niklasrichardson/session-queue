@@ -418,6 +418,15 @@ fn text_from_a_file_shows_what_it_is() {
         ("d\u{430}ta \u{5d0}", "d\\u{430}ta \\u{5d0}"),
         ("a   b", "a \\u{20} b"),
         ("\u{d7}\u{2028}", "\\u{d7}\\u{2028}"),
+        // Latin letters without an accent that look like l, f, i, | and !.
+        ("\u{131}\u{17f}\u{196}", "\\u{131}\\u{17f}\\u{196}"),
+        ("\u{1c0}\u{1c3}\u{1c9}", "\\u{1c0}\\u{1c3}\\u{1c9}"),
+        (
+            "\u{138}\u{18d}\u{21d}\u{237}",
+            "\\u{138}\\u{18d}\\u{21d}\\u{237}",
+        ),
+        ("Łódź, ſ", "Łódź, \\u{17f}"),
+        ("Großmann Ørsted ơ ǎ ș ȳ", "Großmann Ørsted ơ ǎ ș ȳ"),
     ] {
         assert_eq!(plain(text), shown, "{text:?}");
     }
@@ -459,15 +468,15 @@ fn a_queue_of_another_settings_folder_is_taken_over_only_by_the_owner() {
 
     // Both files have the same content, and still it waits.
     assert_eq!(refused(&setup, &mut typing(&["y"])).code, exit::REFUSED);
-    let (_, shown) = accept(&setup, &["accept"]);
+    let (_, shown) = accept(&setup, &["mac", "accept"]);
     assert!(
         shown.starts_with(
-            "1 change waits for you.\n\n1. TAKE OVER THE QUEUE: another settings folder manages it"
+            "14 changes wait for you.\n\n1. TAKE OVER THE QUEUE: another settings folder manages it"
         ),
         "{shown}"
     );
     assert!(
-        shown.ends_with("Type accept to accept this change: "),
+        shown.ends_with("Type accept to accept all 14 changes: "),
         "{shown}"
     );
     assert_all_in_force(&setup);
@@ -492,7 +501,7 @@ fn a_queue_of_another_settings_folder_is_taken_over_only_by_the_owner() {
     let e = setup.update().err().expect("not followed");
     assert_eq!(e.code, exit::REFUSED);
     let (_, shown) = accept(&setup, &["mac", "accept"]);
-    assert!(shown.contains("\n2. NEW COMPUTER mac\n"), "{shown}");
+    assert!(shown.contains("\n6. NEW COMPUTER mac\n"), "{shown}");
     assert_all_in_force(&setup);
     let accepted = setup.read_accepted();
     assert_eq!(accepted.stamp.as_ref().unwrap().id.as_str(), COPY);
@@ -686,7 +695,7 @@ fn a_crash_in_accept_leaves_the_old_rules_or_the_new_ones() {
         let before = rights(&setup.read_accepted());
         let old = std::fs::read(setup.accepted_path()).unwrap();
         let disk = Disk::watch();
-        let ended = disk.crash_after(step, || run_by(&setup, &mut typing(&["accept"])));
+        let ended = disk.crash_after(step, || run_by(&setup, &mut typing(&["mac", "accept"])));
         assert!(ended.is_none(), "{step}: {ended:?}");
         disk.power_cut();
 
@@ -720,7 +729,7 @@ fn a_crash_in_accept_leaves_the_old_rules_or_the_new_ones() {
         let mut owner = typing(&["mac", "accept"]);
         if run_by(&setup, &mut owner).is_err() {
             assert!(saved, "{step}: {}", owner.shown);
-            accept(&setup, &["accept"]);
+            accept(&setup, &["mac", "accept"]);
         }
         disk.power_cut();
         assert_all_in_force(&setup);
@@ -873,4 +882,246 @@ fn a_clean_in_the_middle_of_accept_wins() {
     );
     let in_force = setup.read().in_force.unwrap();
     assert_eq!(in_force.sessions.keys().collect::<Vec<_>>(), ["mac-admin"]);
+}
+
+/// The accepted copy as it was before a later removal, which `names.json`
+/// knows of.
+fn make_out_of_date(setup: &Setup) {
+    let old = std::fs::read_to_string(setup.accepted_path()).unwrap();
+    change::run(&setup.settings(), None, &remove_mac()).unwrap();
+    setup.write_accepted_raw(&old);
+}
+
+/// Let another settings folder manage the queue at `root`, with a list of
+/// its own. Returns its two files there.
+fn another_manager(root: &Path) -> [(PathBuf, Vec<u8>); 2] {
+    let bridge = Bridge::of(&Root::at(root.to_owned()));
+    bridge.make_durable(&[]).unwrap();
+    let (computer, id) = (
+        Registration::new_computer().unwrap(),
+        Stamp::first().unwrap(),
+    );
+    let list = serde_json::json!({
+        "format": 1,
+        "written_by": "cq-bridge 0.1.0",
+        "reserved": ["cq-bridge"],
+        "computers": { "nas": {
+            "registration": computer, "state": "active", "expire_hours": 24, "max_waiting": 200
+        } },
+        "aliases": {},
+        "outgoing": [],
+        "outgoing_control": []
+    });
+    let list: AliasList = serde_json::from_value(list).unwrap();
+    bridge.write(&bridge.remotes(), &list).unwrap();
+    let history = History {
+        accepted: Some(id),
+        ..History::default()
+    };
+    bridge.write(&bridge.names(), &history).unwrap();
+    queue_files(root)
+}
+
+fn queue_files(root: &Path) -> [(PathBuf, Vec<u8>); 2] {
+    let bridge = Bridge::of(&Root::at(root.to_owned()));
+    [bridge.names(), bridge.remotes()].map(|path| {
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    })
+}
+
+/// What the old queue root says about the copy does not hide that the new
+/// one has another manager.
+#[test]
+fn a_take_over_of_the_new_queue_root_is_shown_also_for_an_old_copy() {
+    let setup = published();
+    make_out_of_date(&setup);
+    let root = second_root(&setup);
+    another_manager(&root);
+    setup.write_edited(&pc_in(&root));
+    let (_, shown) = accept(&setup, &["mac", "accept"]);
+    assert!(
+        shown.contains("The accepted copy is out of date, "),
+        "{shown}"
+    );
+    assert!(shown.contains("\n1. TAKE OVER THE QUEUE: "), "{shown}");
+    assert_all_in_force(&setup);
+    assert!(
+        setup
+            .list()
+            .aliases
+            .values()
+            .all(|a| a.state == State::Removed)
+    );
+}
+
+/// Between the last look at the old queue root and the lock there, another
+/// settings folder can take it over, and `cq remote clean` can run.
+#[test]
+fn an_old_queue_root_that_changed_is_not_left() {
+    type Meanwhile = fn(&Setup);
+    let cases: [(&str, Meanwhile); 3] = [
+        ("taken over", |s| {
+            another_manager(&s.root());
+        }),
+        ("a newer copy", |s| {
+            let mut history = s.history();
+            history.accepted = Some(history.accepted.unwrap().next());
+            s.bridge().write(&s.bridge().names(), &history).unwrap();
+        }),
+        ("cleaned", |s| s.mark_removed("mac-builder")),
+    ];
+    for (what, meanwhile) in cases {
+        let setup = std::rc::Rc::new(published());
+        let root = second_root(&setup);
+        setup.write_edited(&pc_in(&root));
+        let before = setup.read_accepted();
+        let disk = Disk::watch();
+        let (there, seen) = (setup.clone(), std::rc::Rc::default());
+        let after = std::rc::Rc::clone(&seen);
+        // Reached before the lock is taken, and by nothing before that.
+        disk.at(Step::Flush, &setup.root(), move || {
+            meanwhile(&there);
+            *std::cell::RefCell::borrow_mut(&after) = Some(queue_files(&there.root()));
+            Ok(())
+        });
+        let e = run_by(&setup, &mut typing(&["accept"])).expect_err(what);
+        assert_eq!((e.code, &e.message), (exit::REFUSED, &changed().message));
+        let seen = seen.take().expect("it was reached");
+        assert!(queue_files(&setup.root()) == seen, "{what}");
+        assert_eq!(setup.read_accepted(), before, "{what}");
+        drop(disk);
+
+        // The next one shows what is true now.
+        let mut owner = typing(&["mac", "accept"]);
+        if what == "cleaned" {
+            owner = typing(&["accept"]);
+        }
+        run_by(&setup, &mut owner).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let shown = &owner.shown;
+        assert!(shown.contains("NEW SESSION mac-builder"), "{what}: {shown}");
+        assert_all_in_force(&setup);
+        if what == "taken over" {
+            assert!(queue_files(&setup.root()) == seen);
+        }
+    }
+}
+
+/// The same when the old queue root is not left, because another settings
+/// folder manages it.
+#[test]
+fn a_clean_in_a_queue_root_that_stays_is_seen() {
+    let setup = published();
+    let mut history = setup.history();
+    history.accepted = Some(Stamp::first().unwrap());
+    let bridge = setup.bridge();
+    bridge.write(&bridge.names(), &history).unwrap();
+    setup.write_edited(&pc_in(&second_root(&setup)));
+    let settings = setup.settings();
+    let before = setup.read_accepted();
+    let plan = Plan::read(&settings).unwrap();
+    setup.mark_removed("mac-builder");
+    let lock = Folders::open(&settings, &roots(&plan.files, None)).unwrap();
+    let e = plan.carry_out(&settings, &lock).unwrap_err();
+    assert_eq!(e.message, changed().message);
+    assert_eq!(setup.read_accepted(), before);
+}
+
+/// Only a queue root whose history has the `id` of this copy is left. And
+/// what was in force nowhere is shown as new.
+#[test]
+fn a_queue_root_that_may_follow_another_copy_stays_as_it_is() {
+    for other in [false, true] {
+        let setup = published();
+        let mut history = setup.history();
+        let bridge = setup.bridge();
+        history.accepted = other.then(|| Stamp::first().unwrap());
+        bridge.write(&bridge.names(), &history).unwrap();
+        if !other {
+            std::fs::remove_file(bridge.names()).unwrap();
+        }
+        let before = std::fs::read(bridge.remotes()).unwrap();
+        setup.write_edited(&pc_in(&second_root(&setup)));
+        let answers: &[&str] = if other {
+            &["mac", "accept"]
+        } else {
+            &["accept"]
+        };
+        let (_, shown) = accept(&setup, answers);
+        assert!(!shown.contains("is marked as removed"), "{shown}");
+        assert!(!shown.contains("TAKE OVER"), "{shown}");
+        assert_eq!(shown.contains("so it stays as it is"), !other, "{shown}");
+        for new in [
+            "listens on 192.168.1.10\n",
+            "NEW COMPUTER mac\n",
+            "NEW RULE: ",
+        ] {
+            assert_eq!(shown.contains(new), other, "{new} in {shown}");
+        }
+        assert!(std::fs::read(bridge.remotes()).unwrap() == before);
+        assert_eq!(bridge.names().exists(), other);
+        assert_all_in_force(&setup);
+    }
+}
+
+/// Nothing of the accepted copy was in force before, so the owner sees all
+/// of it, and compares again.
+#[test]
+fn a_take_over_shows_everything_that_comes_into_force() {
+    let setup = published();
+    as_second_folder(&setup);
+    let before = ids(&setup.read_accepted());
+    let (_, shown) = accept(&setup, &["mac", "accept"]);
+    let root = setup.root().display().to_string().replace('\\', "/");
+    for part in [
+        "14 changes wait for you.\n\n1. TAKE OVER THE QUEUE: ",
+        "\n2. NEW SETTING: this computer has the name pc\n",
+        &format!("\n3. NEW SETTING: the queue root is {root}\n"),
+        "\n4. NEW SETTING: listens on 192.168.1.10\n",
+        "\n5. NEW SETTING: listens on port 47810\n",
+        "\n6. NEW COMPUTER mac\n",
+        "\n7. NEW SESSION mac-admin, ",
+        "\n8. NEW SESSION mac-builder, ",
+        "\n9. NEW RULE: mac-admin may send tasks and results to queue-admin.\n",
+        "\n14. NEW RULE: queue-admin may wake mac-builder.\n",
+    ] {
+        assert!(shown.contains(part), "{part} in {shown}");
+    }
+    assert_all_in_force(&setup);
+    // The same computers as before, for the messages that wait.
+    assert_eq!(ids(&setup.read_accepted()), before);
+}
+
+/// An error after the old queue root was left says that nothing is in force.
+#[test]
+fn an_error_after_the_old_queue_root_was_left_says_so() {
+    for late in [false, true] {
+        let setup = published();
+        let root = second_root(&setup);
+        setup.write_edited(&pc_in(&root));
+        let before = setup.read_accepted();
+        let (list, disk) = (setup.bridge().remotes(), Disk::watch());
+        let id = ids(&before)[0].clone();
+        disk.at(Step::Renamed, &list, move || {
+            if !late {
+                return Err(io::Error::other("flush failed"));
+            }
+            // cq remote clean in the new one.
+            let bridge = Bridge::of(&Root::at(root));
+            bridge.make_durable(&[]).unwrap();
+            let mut history = serde_json::to_value(History::default()).unwrap();
+            history["removed"][id.to_string()] = serde_json::json!({ "computer": "mac" });
+            let history: History = serde_json::from_value(history).unwrap();
+            bridge.write(&bridge.names(), &history)
+        });
+        let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+        assert_eq!(e.code, if late { exit::REFUSED } else { exit::ERROR });
+        for words in ["Nothing was accepted", LEFT] {
+            assert!(e.message.contains(words), "{e}");
+        }
+        assert_eq!(setup.read_accepted(), before);
+        assert!(setup.read().in_force.unwrap().computers.is_empty());
+        accept(&setup, &["mac", "accept"]);
+        assert_all_in_force(&setup);
+    }
 }

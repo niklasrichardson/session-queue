@@ -40,8 +40,8 @@ struct Plan {
     kept: Option<Rules>,
     /// The copy that the queue follows, when that is not the new one.
     other: Option<CopyId>,
-    /// The old queue root is another folder, and follows this copy.
-    leaves_old_root: bool,
+    /// The one of the accepted copy, when that is another folder.
+    old_root: Option<OldRoot>,
     /// The accepted copy names another queue root, maybe the same folder.
     new_root: bool,
     /// Everything that the owner reads before the questions.
@@ -79,6 +79,9 @@ pub fn run(settings: &Path, own: Option<&Path>, terminal: &mut dyn Terminal) -> 
     now.carry_out(settings, &lock)
 }
 
+/// Part of every error after `leave`, until the new copy is saved.
+pub const LEFT: &str = "the remote sessions in the old queue root are marked as removed already, so nothing is in force";
+
 fn changed() -> CqError {
     CqError::refused(
         "the files changed while you were reading. Nothing was accepted. Run accept again",
@@ -92,22 +95,36 @@ fn notes(all: &[String]) -> String {
 }
 
 /// `text` from a file, as one line that looks like what it is. Only ASCII and
-/// accented Latin letters are left as they are. Everything else is shown as
-/// its number: it could move the cursor, turn the text around, show nothing,
-/// or look like another letter. A space right after a space is one of these,
-/// because many of them could push text out of sight.
+/// Latin letters that do not look like ASCII are left as they are. Everything
+/// else is shown as its number: it could move the cursor, turn the text
+/// around, show nothing, or look like another letter. A space right after a
+/// space is one of these, because many of them could push text out of sight.
 fn plain(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
         let space = c == ' ' && !out.ends_with(' ');
-        let latin = ('\u{c0}'..='\u{24f}').contains(&c) && c.is_alphabetic();
-        if c.is_ascii_graphic() || space || latin {
+        if c.is_ascii_graphic() || space || is_other_latin(c) {
             out.push(c);
         } else {
             out.extend(c.escape_unicode());
         }
     }
     out
+}
+
+/// A Latin letter with an accent or a stroke, or one such as ß and ø. Not one
+/// that looks like ASCII, such as the i without a dot, the long s and the
+/// click letters.
+fn is_other_latin(c: char) -> bool {
+    match c {
+        '\u{131}' | '\u{138}' | '\u{13f}' | '\u{140}' | '\u{149}' | '\u{17f}' => false,
+        '\u{c0}'..='\u{17e}' => c.is_alphabetic(),
+        // Of the rest, only the ones with an accent.
+        '\u{1a0}' | '\u{1a1}' | '\u{1af}' | '\u{1b0}' | '\u{1f4}' | '\u{1f5}' => true,
+        '\u{1cd}'..='\u{1dc}' | '\u{1de}'..='\u{1e3}' | '\u{1e6}'..='\u{1f0}' => true,
+        '\u{1f8}'..='\u{21b}' | '\u{21e}' | '\u{21f}' | '\u{226}'..='\u{233}' => true,
+        _ => false,
+    }
 }
 
 /// What the history of a queue root says about the accepted copy.
@@ -122,12 +139,15 @@ fn standing(known: &Known, accepted: &Rules) -> Standing {
     if known.check_followed(accepted).is_ok() {
         return Standing::Followed;
     }
-    let id = |stamp: &Option<Stamp>| stamp.as_ref().map(|s| s.id.clone());
     if id(&known.history.accepted) == id(&accepted.stamp) {
         Standing::OutOfDate
     } else {
         Standing::OtherCopy
     }
+}
+
+fn id(stamp: &Option<Stamp>) -> Option<&CopyId> {
+    stamp.as_ref().map(|s| &s.id)
 }
 
 /// Also when one of the two is a link, or is written in another way.
@@ -147,15 +167,24 @@ fn without_removed(accepted: &Rules, removed: &[&Known]) -> Rules {
     })
 }
 
+/// The queue root that will not be used any more.
+struct OldRoot {
+    /// What it knew when the plan was made.
+    known: Known,
+    /// Its history has the `id` of the accepted copy. Only then is everything
+    /// there marked as removed.
+    own: bool,
+    /// Its history has another `id`, so nothing of the copy was in force.
+    of_another: bool,
+}
+
 /// What `accept` starts from.
 #[derive(Default)]
 struct Start {
     base: Option<Rules>,
-    leaves_old_root: bool,
+    old_root: Option<OldRoot>,
     /// Why it starts from an empty copy, for the owner.
     empty: Option<String>,
-    /// The queue follows a newer copy of this same settings folder.
-    own_id: bool,
 }
 
 impl Start {
@@ -176,9 +205,8 @@ impl Start {
                 )));
             }
         };
-        let out_of_date = |leaves_old_root| Self {
-            leaves_old_root,
-            own_id: true,
+        let out_of_date = |old_root| Self {
+            old_root,
             ..empty(
                 "The accepted copy is out of date, and may have what was removed since".to_owned(),
             )
@@ -186,7 +214,7 @@ impl Start {
         let old_root = &accepted.queue_root.path;
         if same_folder(old_root, &edited.queue_root.path) {
             return Ok(match standing(known, accepted) {
-                Standing::OutOfDate => out_of_date(false),
+                Standing::OutOfDate => out_of_date(None),
                 Standing::Followed | Standing::OtherCopy => Self {
                     base: Some(without_removed(accepted, &[known])),
                     ..Self::default()
@@ -212,15 +240,21 @@ impl Start {
             }
         };
         let there = standing(&old, accepted);
-        let leaves_old_root = !matches!(there, Standing::OtherCopy);
+        let base = without_removed(accepted, &[&old, known]);
+        let followed = id(&old.history.accepted);
+        let old_root = Some(OldRoot {
+            own: followed.is_some() && followed == id(&accepted.stamp),
+            of_another: matches!(there, Standing::OtherCopy),
+            known: old,
+        });
         if matches!(there, Standing::OutOfDate)
             || matches!(standing(known, accepted), Standing::OutOfDate)
         {
-            return Ok(out_of_date(leaves_old_root));
+            return Ok(out_of_date(old_root));
         }
         Ok(Self {
-            base: Some(without_removed(accepted, &[&old, known])),
-            leaves_old_root,
+            base: Some(base),
+            old_root,
             ..Self::default()
         })
     }
@@ -243,19 +277,23 @@ impl Plan {
         let known = Known::read(&Bridge::of(&Root::at(edited.queue_root.path.clone())))?;
         let start = Start::of(&files, &edited, &known, settings)?;
         let kept = start.base.as_ref().map(|base| in_force(&edited, base));
-        let followed = known.history.accepted.as_ref().map(|s| s.id.clone());
-        let own = start.base.as_ref().and_then(|b| b.stamp.as_ref());
-        let other = followed.filter(|id| own.is_none_or(|own| own.id != *id));
+        let followed = id(&known.history.accepted);
+        let here = match &files.accepted {
+            Accepted::Copy(accepted) => id(&accepted.stamp),
+            _ => None,
+        };
+        let kept_id = start.base.as_ref().and_then(|base| id(&base.stamp));
         let mut plan = Self {
-            takes_over: other.is_some() && !start.own_id,
+            // Only the new queue root counts for this, never the old one.
+            takes_over: followed.is_some() && followed != here,
+            other: followed.filter(|id| kept_id != Some(*id)).cloned(),
             new_root: match &files.accepted {
                 Accepted::Copy(a) => a.queue_root.path != edited.queue_root.path,
                 _ => false,
             },
             base: start.base,
             kept,
-            other,
-            leaves_old_root: start.leaves_old_root,
+            old_root: start.old_root,
             text: String::new(),
             changes: 0,
             fingerprints: Vec::new(),
@@ -272,7 +310,20 @@ impl Plan {
             && self.files.accepted_bytes == shown.files.accepted_bytes
             && self.text == shown.text
             && self.other == shown.other
-            && self.leaves_old_root == shown.leaves_old_root
+            && self.leaves_old_root() == shown.leaves_old_root()
+    }
+
+    fn leaves_old_root(&self) -> bool {
+        self.old_root.as_ref().is_some_and(|old| old.own)
+    }
+
+    /// What was in force before, so that the owner does not have to read it
+    /// again. Nothing was when the queue followed another copy.
+    fn known_to_owner(&self) -> Option<&Rules> {
+        let of_another = self.old_root.as_ref().is_some_and(|old| old.of_another);
+        self.kept
+            .as_ref()
+            .filter(|_| !self.takes_over && !of_another)
     }
 
     /// Set the text and what there is to ask.
@@ -287,7 +338,7 @@ impl Plan {
         }
         // Existing computers, whose rights count for something new.
         let mut renewed = BTreeSet::new();
-        for change in prepared_settings(&self.edited, self.kept.as_ref()) {
+        for change in prepared_settings(&self.edited, self.known_to_owner()) {
             match &change {
                 Prepared::Address(name, _) => {
                     renewed.insert(name.clone());
@@ -306,13 +357,13 @@ impl Plan {
             all.push(self.setting(&change));
         }
         for rule in &self.edited.allow {
-            let types = not_in_force(rule, self.kept.as_ref());
+            let types = not_in_force(rule, self.known_to_owner());
             if !types.is_empty() {
                 all.push(self.rule(&rule.from, &allow_in_words(rule, &types)));
             }
         }
         for rule in &self.edited.control {
-            if !control_in_force(rule, self.kept.as_ref()) {
+            if !control_in_force(rule, self.known_to_owner()) {
                 all.push(self.rule(&rule.from, &control_in_words(rule)));
             }
         }
@@ -361,10 +412,16 @@ impl Plan {
                 if root && self.new_root {
                     text.push_str("\n   Nothing is in force until a running bridge is restarted.");
                 }
-                if root && self.leaves_old_root {
-                    text.push_str(
-                        "\n   In the old queue root, every remote session is marked as removed.",
-                    );
+                if root && let Some(old) = &self.old_root {
+                    text.push_str(if old.own {
+                        "\n   In the old queue root, every remote session is marked as removed."
+                    } else if old.of_another {
+                        "\n   Another settings folder manages the old queue root. It stays as it is."
+                    } else if old.known.list.is_some() {
+                        "\n   Nothing shows that the old queue root follows this accepted copy, so it stays as it is.\n   If cq still uses it, it may go on to accept messages for remote sessions, which nobody sends."
+                    } else {
+                        ""
+                    });
                 }
                 text
             }
@@ -437,21 +494,35 @@ impl Plan {
 
     /// Make the change. `_lock` has the rules lock.
     fn carry_out(self, settings: &Path, lock: &Folders) -> Result<String> {
-        if self.leaves_old_root
+        let new = self.new_copy()?;
+        if let Some(old) = &self.old_root
             && let Accepted::Copy(accepted) = &self.files.accepted
         {
-            leave(&accepted.queue_root.path)?;
+            let (path, seen) = (&accepted.queue_root.path, &old.known.history);
+            let as_seen = if old.own {
+                leave(path, seen)?
+            } else {
+                Known::read(&Bridge::of(&Root::at(path.clone())))?.is_as_in(seen)
+            };
+            if !as_seen {
+                return Err(changed());
+            }
         }
         // cq remote clean was faster, or the old queue root is the same folder
         // and that was not seen. What is removed now has to be shown as new.
         let root = &self.edited.queue_root.path;
-        let known = Known::read(&Bridge::of(&Root::at(root.clone())))?;
+        let known = Known::read(&Bridge::of(&Root::at(root.clone()))).map_err(|e| {
+            let message = format!("{}. {}", e.message, self.not_accepted());
+            CqError::new(e.code, message)
+        })?;
         if let Some(kept) = &self.kept
             && !same_access(&without_removed(kept, &[&known]), kept)
         {
-            return Err(changed());
+            return Err(CqError::refused(format!(
+                "the files changed while you were reading. {}",
+                self.not_accepted()
+            )));
         }
-        let new = self.new_copy()?;
         let stamp = new.stamp.clone().expect("it has one");
         self.save(&new)?;
         step_done("accept.saved");
@@ -505,6 +576,15 @@ impl Plan {
         Ok(new)
     }
 
+    /// The end of an error between `leave` and the save.
+    fn not_accepted(&self) -> String {
+        if self.leaves_old_root() {
+            format!("Nothing was accepted, and {LEFT}. Run accept again")
+        } else {
+            "Nothing was accepted. Run accept again".to_owned()
+        }
+    }
+
     /// Write the new accepted copy, and after an error say which of the two
     /// is there.
     fn save(&self, new: &Rules) -> Result<()> {
@@ -514,13 +594,9 @@ impl Plan {
         };
         let now = fsutil::read_regular(path, MAX_BYTES).unwrap_or_default();
         let result = if now == self.files.accepted_bytes {
-            if self.leaves_old_root {
-                "Nothing was accepted, and the remote sessions in the old queue root are marked as removed already, so nothing is in force. Run accept again"
-            } else {
-                "Nothing was accepted. Run accept again"
-            }
+            self.not_accepted()
         } else {
-            "The new rules are in the file, but nothing shows that they are saved. Run accept again, which saves them"
+            "The new rules are in the file, but nothing shows that they are saved. Run accept again, which saves them".to_owned()
         };
         Err(CqError::error(format!(
             "write {}: {e}. {result}",
