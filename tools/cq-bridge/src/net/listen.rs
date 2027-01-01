@@ -196,6 +196,9 @@ impl Keeper {
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::Interrupted
                     ) => {}
+                // The next ones have their turn after a short wait, because the
+                // system could give the same error again and again.
+                Err(e) if is_of_connection(&e) => return false,
                 // For example, this computer has no memory or no handle for
                 // one more. The ones that wait keep their place for one pause,
                 // and then a new socket may help.
@@ -313,6 +316,28 @@ fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
     Ok(socket.into())
 }
 
+/// An error that Linux gives for the connection that it takes out of the
+/// queue, and not for the listener (`man 2 accept`).
+#[cfg(target_os = "linux")]
+fn is_of_connection(e: &io::Error) -> bool {
+    const ERRORS: [i32; 8] = [
+        libc::ENETDOWN,
+        libc::EPROTO,
+        libc::ENOPROTOOPT,
+        libc::EHOSTDOWN,
+        libc::ENONET,
+        libc::EHOSTUNREACH,
+        libc::EOPNOTSUPP,
+        libc::ENETUNREACH,
+    ];
+    e.raw_os_error().is_some_and(|code| ERRORS.contains(&code))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_of_connection(_: &io::Error) -> bool {
+    false
+}
+
 /// An IPv4 address in IPv6 form is compared as IPv4. No listener of ours
 /// gives one.
 fn without_mapping(source: SocketAddr) -> SocketAddr {
@@ -340,7 +365,7 @@ struct Login {
 impl Login {
     fn run(self, shared: &Arc<Shared>) {
         let (source, accepted) = (self.source.ip(), self.accepted);
-        let me = shared.register();
+        let me = shared.register_login(&self.identity);
         match self.login(shared, &me) {
             Ok((session, about, place)) => serve(shared, &me, session, about, place, accepted),
             Err((computer, end)) => {
@@ -500,8 +525,9 @@ fn free_dialler(shared: &Shared, computer: &ComputerName, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Network;
-    use crate::net::tests::setup::{Notes, address, times};
+    use crate::net::fixtures::Side;
+    use crate::net::tests::setup::{Node, Notes, access, address, ms, peer, times};
+    use crate::net::{Network, Times};
     use socket2::SockRef;
     use std::io::Read;
 
@@ -555,6 +581,47 @@ mod tests {
         assert!(
             matches!(&events[..], [Event::NotListening { .. }, Event::Listening(a)] if *a == at)
         );
+    }
+
+    /// It was accepted before the change, and its thread comes after it.
+    #[test]
+    fn a_login_that_comes_after_a_change_ends_at_once() {
+        let mac = Side::new();
+        let new = Arc::new(Side::new().identity());
+        let rules = || access(&[("mac", peer(&mac, 1))]);
+        for (now, key, reason) in [
+            (None, None, CloseReason::Rules),
+            (Some(rules()), None, CloseReason::Stopping),
+            (Some(rules()), Some(new), CloseReason::Stopping),
+        ] {
+            let login = ms(300);
+            let pc = Node::new(Times { login, ..times() });
+            pc.network.apply(now, key);
+            let waiting = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _silent = TcpStream::connect(waiting.local_addr().unwrap()).unwrap();
+            let (tcp, source) = waiting.accept().unwrap();
+            let (shared, accepted) = (&pc.network.0, Instant::now());
+            let login = Login {
+                tcp,
+                source,
+                accepted,
+                place: shared.gate.admit(source.ip(), accepted).unwrap(),
+                access: Arc::new(rules()),
+                identity: pc.identity.clone(),
+            };
+            login.run(shared);
+            // Without that, it is `slow`.
+            let ended = Refusal::Login(None, End::Ours(reason));
+            assert_eq!(pc.notes.refusals(), [ended]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_error_of_one_connection_is_not_one_of_the_listener() {
+        let is_of = |code| is_of_connection(&io::Error::from_raw_os_error(code));
+        assert!(is_of(libc::ENETDOWN) && is_of(libc::EPROTO) && is_of(libc::EHOSTUNREACH));
+        assert!(!is_of(libc::EMFILE) && !is_of(libc::ENOMEM) && !is_of(libc::EINVAL));
     }
 
     #[test]
