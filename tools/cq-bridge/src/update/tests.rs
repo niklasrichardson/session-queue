@@ -869,3 +869,17 @@ fn the_types_of_a_rule_are_kept() {
         assert_eq!(&rule.types, accepted);
     }
 }
+
+/// The same name can stand for another session or computer.
+#[test]
+fn a_new_registration_is_named_as_new() {
+    let setup = Setup::accepted();
+    setup.update().unwrap();
+    let old = setup.list();
+    let new_in = |list: &AliasList| new_names(Some(&old), list);
+    assert_eq!(new_in(&old), "New here are: ");
+    let mut list = old.clone();
+    let other = list.aliases["mac-admin"].registration.clone();
+    list.aliases.get_mut("mac-builder").unwrap().registration = other;
+    assert_eq!(new_in(&list), "New here are: mac-builder");
+}

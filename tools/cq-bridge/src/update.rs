@@ -377,20 +377,22 @@ fn registrations(list: &AliasList) -> BTreeSet<&Registration> {
 /// What `list` has that `old` did not have, for the error of a full history.
 /// Without the old one, only what is prepared is known to be new.
 fn new_names(old: Option<&AliasList>, list: &AliasList) -> String {
-    let states = |list: &AliasList| -> BTreeMap<String, State> {
+    let entries = |list: &AliasList| -> BTreeMap<String, (State, Option<Registration>)> {
         let computers = list.computers.iter();
-        let aliases = list.aliases.iter().map(|(name, a)| (name.clone(), a.state));
-        let computers = computers.map(|(name, c)| (name.to_string(), c.state));
+        let computers = computers.map(|(n, c)| (n.to_string(), (c.state, c.registration.clone())));
+        let aliases = list.aliases.iter();
+        let aliases = aliases.map(|(n, a)| (n.clone(), (a.state, a.registration.clone())));
         computers.chain(aliases).collect()
     };
-    let before = old.map(states);
-    let mut new = states(list);
-    new.retain(|name, state| match &before {
-        Some(old) if *state == State::Active => {
-            old.get(name).is_none_or(|was| *was == State::Removed)
-        }
-        Some(old) => *state == State::Prepared && old.get(name) != Some(state),
-        None => *state == State::Prepared,
+    let before = old.map(entries);
+    let mut new = entries(list);
+    new.retain(|name, now| match &before {
+        _ if now.0 == State::Removed => false,
+        // What was prepared had room already.
+        Some(old) => old
+            .get(name)
+            .is_none_or(|was| was.0 != State::Prepared && was != now),
+        None => now.0 == State::Prepared,
     });
     let names: Vec<String> = new.into_keys().collect();
     format!("New here are: {}", line_text(&names.join(", "), 300))
