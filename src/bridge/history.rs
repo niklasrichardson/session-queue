@@ -156,16 +156,30 @@ impl History {
     /// `list`, and for each later stamp. Checked before something new goes
     /// into the list, so that the file always takes a removal.
     pub fn check_room(&self, list: &AliasList) -> io::Result<()> {
+        let computers = list.computers.values().map(|c| &c.registration);
+        let aliases = list.aliases.values().map(|a| &a.registration);
+        let listed = computers.chain(aliases).flatten();
+        let used: BTreeSet<Registration> = listed
+            .chain(self.removed.keys())
+            .map(Registration::computer)
+            .collect();
+        // What is only prepared gets its registration later. Until then, it
+        // counts with one that nothing else has.
+        let registration = |id: String| Registration::try_from(id).expect("it is a registration");
+        let mut free = (0_u64..)
+            .map(|n| registration(format!("{n:032x}")))
+            .filter(|r| !used.contains(r));
+        let mut next = || free.next().expect("there are more than a file can have");
         let mut list = list.clone();
-        // What is only prepared gets its registration later.
         let prepared = |state| state == State::Prepared;
         let computers = list.computers.values_mut();
-        for (n, c) in computers.filter(|c| prepared(c.state)).enumerate() {
-            c.registration = format!("{n:032x}").try_into().ok();
+        for c in computers.filter(|c| prepared(c.state)) {
+            c.registration = Some(next());
         }
         let aliases = list.aliases.values_mut();
-        for (n, a) in aliases.filter(|a| prepared(a.state)).enumerate() {
-            a.registration = format!("{n:032x}-{n:032x}").try_into().ok();
+        for a in aliases.filter(|a| prepared(a.state)) {
+            let id = next();
+            a.registration = Some(registration(format!("{id}-{id}")));
         }
         let mut full = self.clone();
         full.remove(&list, |_, _| true);
@@ -347,7 +361,8 @@ mod tests {
         assert!(!history.is_removed(&value(MAC_ADMIN)));
     }
 
-    /// Also for what has no registration yet, and for a longer stamp.
+    /// Also for what has no registration yet, whatever was removed before, and
+    /// for a longer stamp.
     #[test]
     fn a_history_keeps_room_for_each_removal() {
         let (_dir, bridge) = bridge();
@@ -361,9 +376,22 @@ mod tests {
                 alias.registration = None;
             }
         }
+        let mac = prepared.computers.get_mut(&value("mac")).unwrap();
+        (mac.state, mac.registration) = (State::Prepared, None);
         // Everything in the list is removed, and the names fill the rest.
         let mut history = History::default();
         history.add(&prepared);
+        let zero = "0".repeat(32);
+        for (registration, alias) in [
+            (zero.clone(), None),
+            (format!("{zero}-{zero}"), Some("mac-old")),
+        ] {
+            let removed = Removed {
+                computer: value("mac"),
+                alias: alias.map(str::to_owned),
+            };
+            history.removed.insert(value(&registration), removed);
+        }
         let mut full = history.clone();
         full.remove(&list, |_, _| true);
         full.accepted = Some(Stamp {
