@@ -414,6 +414,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "cq",
+ "libc",
  "rcgen",
  "rustls",
  "serde",
@@ -423,6 +424,7 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

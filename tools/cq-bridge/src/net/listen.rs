@@ -1,0 +1,464 @@
+//! Listening, and the login of a computer that connects (`docs/BRIDGE.md`,
+//! sections 5.2 and 5.3). The steps before the login are in the order of
+//! section 5.3, and what each one costs is limited before it starts.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Instant;
+
+use cq::bridge::values::ComputerName;
+use rustls::Connection;
+use socket2::{Domain, Protocol, Socket as Plain, Type};
+
+use super::access::Access;
+use super::limits::{MAX_BYTES_BEFORE_LOGIN, Place};
+use super::session::{End, Session};
+use super::socket::Socket;
+use super::tls::{self, Identity, Pins};
+use super::{
+    About, Direction, Event, Greeting, Link, Listening, Refusal, Registered, Shared, dial, hello,
+    locked,
+};
+use crate::values::Address;
+use crate::wire::{CloseReason, Frame, Kind, PROTOCOL, Purpose};
+
+/// How many connections of one listener are taken before the next listener
+/// has its turn.
+const MAX_IN_A_ROW: usize = 16;
+
+/// Connections that the system keeps until they are taken.
+const BACKLOG: i32 = 128;
+
+/// One address and port to listen on.
+struct Listener {
+    address: Address,
+    port: u16,
+    socket: Option<TcpListener>,
+    /// When it is tried again without a socket.
+    next_try: Instant,
+    /// The last one that was logged.
+    problem: Option<String>,
+}
+
+/// What the keeper has. A panic in one round loses nothing of it.
+#[derive(Default)]
+struct Keeper {
+    listeners: Vec<Listener>,
+    /// When the system gave no thread for a dialler.
+    wait_for_thread: Option<Instant>,
+}
+
+/// The work of the keeper: take connections, and keep the listeners and the
+/// diallers as the rules want them.
+pub fn keep(shared: &Arc<Shared>) {
+    let mut keeper = Keeper::default();
+    loop {
+        let round = catch_unwind(AssertUnwindSafe(|| keeper.round(shared)));
+        let is_busy = round.unwrap_or_else(|_| {
+            shared.panicked("keeper");
+            false
+        });
+        let state = shared.state();
+        if state.is_stopping {
+            break;
+        }
+        if !is_busy {
+            drop(shared.wait(state, shared.times.poll));
+        }
+    }
+    keeper.listeners.clear();
+    shared.state().listening.clear();
+}
+
+impl Keeper {
+    /// True when more connections may wait.
+    fn round(&mut self, shared: &Arc<Shared>) -> bool {
+        self.keep_listeners(shared);
+        self.keep_diallers(shared);
+        let mut is_busy = false;
+        for i in 0..self.listeners.len() {
+            is_busy |= self.take(shared, i);
+        }
+        let due = locked(&shared.refusals).due(Instant::now());
+        for line in due {
+            shared.log(Event::Refused(line));
+        }
+        is_busy
+    }
+
+    fn keep_listeners(&mut self, shared: &Shared) {
+        let (access, has_key) = {
+            let state = shared.state();
+            (state.access.clone(), state.identity.is_some())
+        };
+        let access = access.filter(|_| has_key).unwrap_or_default();
+        let (now, before) = (Instant::now(), self.listeners.len());
+        // The old ones first: a new one can need the same port.
+        self.listeners
+            .retain(|l| l.port == access.port && access.own.contains(&l.address));
+        let mut is_changed = before != self.listeners.len();
+        for address in &access.own {
+            if !self.listeners.iter().any(|l| l.address == *address) {
+                self.listeners.push(Listener {
+                    address: address.clone(),
+                    port: access.port,
+                    socket: None,
+                    next_try: now,
+                    problem: None,
+                });
+            }
+        }
+        for listener in &mut self.listeners {
+            if listener.socket.is_none() && listener.next_try <= now {
+                listener.open(shared, now);
+                is_changed = true;
+            }
+        }
+        if is_changed {
+            shared.state().listening = self.listeners.iter().map(Listener::status).collect();
+            shared.changed.notify_all();
+        }
+    }
+
+    /// One thread for each computer in the rules. One that is not needed any
+    /// more ends by itself.
+    fn keep_diallers(&mut self, shared: &Arc<Shared>) {
+        let now = Instant::now();
+        if self.wait_for_thread.is_some_and(|at| now < at) {
+            return;
+        }
+        self.wait_for_thread = None;
+        let mut new = Vec::new();
+        {
+            let mut state = shared.state();
+            let mut last = state.last_number;
+            for (name, computer) in &mut state.computers {
+                if computer.dialler.is_none() {
+                    last += 1;
+                    computer.dialler = Some(last);
+                    new.push((name.clone(), last));
+                }
+            }
+            state.last_number = last;
+        }
+        for (name, number) in new {
+            let computer = name.clone();
+            let work = move |shared: &Arc<Shared>| {
+                let _place = DiallerPlace {
+                    shared,
+                    computer: &computer,
+                    number,
+                };
+                dial::keep_dialling(shared, &computer, number);
+            };
+            if shared.spawn("dialler", work).is_err() {
+                free_dialler(shared, &name, number);
+                shared.log(Event::NoThread("dialler"));
+                self.wait_for_thread = Some(now + shared.times.bind);
+            }
+        }
+    }
+
+    /// Take the connections that wait at one listener. True when there may be
+    /// more.
+    fn take(&mut self, shared: &Arc<Shared>, i: usize) -> bool {
+        for _ in 0..MAX_IN_A_ROW {
+            let listener = &mut self.listeners[i];
+            let Some(socket) = &listener.socket else {
+                return false;
+            };
+            match socket.accept() {
+                Ok((tcp, source)) => self.admit(shared, tcp, without_mapping(source)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                // The other side has left again.
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    let now = Instant::now();
+                    listener.failed(shared, now, e.to_string());
+                    let listening = self.listeners.iter().map(Listener::status).collect();
+                    shared.state().listening = listening;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Steps 1 and 2 of section 5.3. A connection that is refused here is
+    /// closed when it is dropped, and not one byte of it was read.
+    fn admit(&mut self, shared: &Arc<Shared>, tcp: TcpStream, source: SocketAddr) {
+        let accepted = Instant::now();
+        let (access, identity) = {
+            let state = shared.state();
+            (state.access.clone(), state.identity.clone())
+        };
+        let (Some(access), Some(identity)) = (access, identity) else {
+            return;
+        };
+        let is_listed = access.lists(source);
+        let refused = if is_listed {
+            match shared.gate.admit(source.ip(), accepted) {
+                Err(why) => why,
+                Ok(place) => {
+                    let login = Login {
+                        tcp,
+                        source,
+                        accepted,
+                        place,
+                        access,
+                        identity,
+                    };
+                    match shared.spawn("listener", move |shared| login.run(shared)) {
+                        Ok(()) => return,
+                        Err(_) => Refusal::NoThread,
+                    }
+                }
+            }
+        } else {
+            Refusal::Unlisted
+        };
+        shared.refused(source.ip(), is_listed, refused);
+    }
+}
+
+impl Listener {
+    fn open(&mut self, shared: &Shared, now: Instant) {
+        match listen(&self.address, self.port) {
+            Ok(socket) => {
+                if let Ok(at) = socket.local_addr() {
+                    shared.log(Event::Listening(at));
+                }
+                self.socket = Some(socket);
+                self.problem = None;
+            }
+            Err(e) => self.failed(shared, now, e.to_string()),
+        }
+    }
+
+    fn failed(&mut self, shared: &Shared, now: Instant, problem: String) {
+        self.socket = None;
+        self.next_try = now + shared.times.bind;
+        if self.problem.as_ref() != Some(&problem) {
+            shared.log(Event::NotListening {
+                address: self.address.clone(),
+                port: self.port,
+                problem: problem.clone(),
+            });
+        }
+        self.problem = Some(problem);
+    }
+
+    fn status(&self) -> Listening {
+        let problem = || self.problem.clone().unwrap_or_default();
+        let at = self.socket.as_ref().map(TcpListener::local_addr);
+        Listening {
+            address: self.address.clone(),
+            port: self.port,
+            state: match at {
+                Some(at) => at.map_err(|e| e.to_string()),
+                None => Err(problem()),
+            },
+        }
+    }
+}
+
+/// A listener on this one address, with a port that nobody shares.
+fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
+    let at = address.socket(port)?;
+    let socket = Plain::new(Domain::for_address(at), Type::STREAM, Some(Protocol::TCP))?;
+    if at.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    // Without this, Windows lets another program take the port too.
+    #[cfg(windows)]
+    socket.set_exclusive_address(true)?;
+    // Elsewhere, old connections of this port would block it for a while
+    // after a restart. It does not let another program share the port.
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&at.into())?;
+    socket.listen(BACKLOG)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// An IPv4 address in IPv6 form is compared as IPv4. No listener of ours
+/// gives one.
+fn without_mapping(source: SocketAddr) -> SocketAddr {
+    match source.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => SocketAddr::new(ip, source.port()),
+        // With its interface.
+        IpAddr::V6(_) => source,
+    }
+}
+
+/// A connection after the login. The place is for a test connection, which
+/// keeps it.
+type Opened = (Session, About, Option<Place>);
+
+/// One connection that has a place, until it is open.
+struct Login {
+    tcp: TcpStream,
+    source: SocketAddr,
+    accepted: Instant,
+    place: Place,
+    access: Arc<Access>,
+    identity: Arc<Identity>,
+}
+
+impl Login {
+    fn run(self, shared: &Arc<Shared>) {
+        let (source, accepted) = (self.source.ip(), self.accepted);
+        let me = shared.register();
+        match self.login(shared, &me) {
+            Ok((session, about, place)) => serve(shared, &me, session, about, place, accepted),
+            Err((computer, end)) => {
+                shared.refused(source, true, Refusal::Login(computer, end));
+            }
+        }
+    }
+
+    /// Steps 3 to 6 of section 5.3, and the answer to the `hello`.
+    fn login(
+        self,
+        shared: &Shared,
+        me: &Registered,
+    ) -> Result<Opened, (Option<ComputerName>, End)> {
+        let (access, source) = (self.access, self.source);
+        let until = self.accepted + shared.times.login;
+        let unknown = |end| (None, end);
+        let lost = |e: io::Error| unknown(End::Lost(e.kind()));
+        let own = without_mapping(self.tcp.local_addr().map_err(lost)?);
+        let (ending, times) = (me.ending.clone(), &shared.times);
+        let budget = MAX_BYTES_BEFORE_LOGIN;
+        let socket = Socket::new(self.tcp, ending, until, times, budget).map_err(lost)?;
+        let pins = Pins::new(access.fingerprints());
+        let connection = tls::accept(&self.identity, pins.clone())
+            .map_err(|e| unknown(End::Tls(tls::Problem::of(&e, &pins))))?;
+        let connection = Connection::Server(connection);
+        let mut session =
+            Session::start(connection, socket, pins, shared.times.close).map_err(unknown)?;
+
+        let removed = End::Ours(CloseReason::Removed);
+        let Some(fingerprint) = session.proved() else {
+            return Err(unknown(session.close(removed)));
+        };
+        let Some((computer, peer)) = access.computer(&fingerprint) else {
+            return Err(unknown(session.close(removed)));
+        };
+        let refused = |session: Session, end| (Some(computer.clone()), session.close(end));
+        if !peer.may_come_from(source) {
+            return Err(refused(session, End::Ours(CloseReason::Address)));
+        }
+        let theirs = match session.next(&[Kind::Hello], until, CloseReason::Slow) {
+            Ok(Frame::Hello(hello)) if hello.protocol == PROTOCOL => hello,
+            Ok(_) => return Err(refused(session, End::Ours(CloseReason::Protocol))),
+            Err(end) => return Err(refused(session, end)),
+        };
+        let about = About {
+            direction: Direction::In,
+            computer: computer.clone(),
+            purpose: theirs.purpose,
+            address: source.ip(),
+        };
+        let is_test = theirs.purpose == Purpose::Test;
+        if is_test && !shared.gate.admit_test(computer, Instant::now()) {
+            return Err(refused(session, End::Ours(CloseReason::Limit)));
+        }
+        session.logged_in();
+        let greeting = Greeting::of(&theirs, &session);
+        let program = greeting.program.clone();
+        let link = Link {
+            about: about.clone(),
+            fingerprint,
+            own,
+            other: source,
+            identity: self.identity,
+        };
+        // The one before it ends after the answer, or when there is none.
+        let before = match shared.open(me.number, link, greeting) {
+            Ok(before) => before,
+            Err(reason) => return Err(refused(session, End::Ours(reason))),
+        };
+        if let Err(end) = session.send(&Frame::Hello(hello(theirs.purpose)), until) {
+            return Err(refused(session, end));
+        }
+        drop(before);
+        shared.log(Event::Opened {
+            about: about.clone(),
+            program,
+        });
+        Ok((session, about, is_test.then_some(self.place)))
+    }
+}
+
+/// An open connection, until it ends. `_place` is for a test connection,
+/// which counts as not open.
+fn serve(
+    shared: &Shared,
+    me: &Registered,
+    mut session: Session,
+    about: About,
+    _place: Option<Place>,
+    accepted: Instant,
+) {
+    let end = loop {
+        if let Err(end) = answer(shared, me, &mut session, &about, accepted) {
+            break end;
+        }
+    };
+    let end = session.close(end);
+    shared.log(Event::Ended { about, end });
+}
+
+/// Wait for one frame and do what it asks.
+fn answer(
+    shared: &Shared,
+    me: &Registered,
+    session: &mut Session,
+    about: &About,
+    accepted: Instant,
+) -> Result<(), End> {
+    let times = &shared.times;
+    let frame = match about.purpose {
+        Purpose::Test => session.next(&[Kind::Ping], accepted + times.test, CloseReason::Limit),
+        Purpose::Queue => {
+            let requests = [Kind::Ping, Kind::Message, Kind::Query, Kind::Control];
+            session.next(&requests, Instant::now() + times.idle, CloseReason::Idle)
+        }
+    }?;
+    shared.check_live(me.number, true)?;
+    match frame {
+        Frame::Ping => session.send(&Frame::Pong, Instant::now() + times.frame),
+        // There is no receipt that would be true: this version has not looked
+        // for an earlier attempt (section 6.5).
+        _ => Err(End::NoAnswer),
+    }
+}
+
+/// A dialler thread has its computer for as long as this lives.
+struct DiallerPlace<'a> {
+    shared: &'a Shared,
+    computer: &'a ComputerName,
+    number: u64,
+}
+
+impl Drop for DiallerPlace<'_> {
+    fn drop(&mut self) {
+        free_dialler(self.shared, self.computer, self.number);
+    }
+}
+
+fn free_dialler(shared: &Shared, computer: &ComputerName, number: u64) {
+    if let Some(computer) = shared.state().computers.get_mut(computer) {
+        computer.dialler.take_if(|n| *n == number);
+    }
+}

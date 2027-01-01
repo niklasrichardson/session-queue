@@ -1218,3 +1218,23 @@ fn errors_and_debug_output_have_no_received_text() {
     }
     assert!(seen > 50, "{seen}");
 }
+
+#[test]
+fn the_name_of_a_reason_is_the_one_in_the_frame() {
+    for reason in [
+        CloseReason::Idle,
+        CloseReason::Stopping,
+        CloseReason::Replaced,
+        CloseReason::Removed,
+        CloseReason::Address,
+        CloseReason::Limit,
+        CloseReason::Rules,
+        CloseReason::Protocol,
+        CloseReason::BadFrame,
+        CloseReason::BadOrder,
+        CloseReason::TooLarge,
+        CloseReason::Slow,
+    ] {
+        assert_eq!(serde_json::to_value(reason).unwrap(), reason.name());
+    }
+}

@@ -1,7 +1,7 @@
 //! `cq-bridge`: the bridge between the queues of two computers
 //! (`docs/BRIDGE.md`). So far it makes the rules files and the keys of this
-//! computer, changes and shows the rules, and lets the owner accept them. It
-//! has no network code.
+//! computer, changes and shows the rules, and lets the owner accept them. The
+//! connection to another computer is in `net`, but no command starts it yet.
 
 mod accept;
 mod accepted;
@@ -26,8 +26,6 @@ mod pem;
 mod rules;
 mod update;
 mod values;
-// The network part is the first to use it.
-#[allow(dead_code)]
 mod wire;
 
 use std::collections::BTreeMap;

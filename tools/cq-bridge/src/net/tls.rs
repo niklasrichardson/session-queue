@@ -279,6 +279,16 @@ pub fn agreed(tls: &CommonState) -> bool {
         && tls.negotiated_key_exchange_group().map(|g| g.name()) == Some(GROUP)
 }
 
+/// For the state of the bridge.
+pub fn group_name(tls: &CommonState) -> String {
+    let group = tls.negotiated_key_exchange_group();
+    group.map_or_else(String::new, |g| format!("{:?}", g.name()))
+}
+
+pub fn protocol_name(tls: &CommonState) -> String {
+    String::from_utf8_lossy(tls.alpn_protocol().unwrap_or_default()).into_owned()
+}
+
 /// The certificate that the other side has proved to own.
 pub fn proved(tls: &CommonState) -> Option<Fingerprint> {
     match tls.peer_certificates()? {
