@@ -69,6 +69,10 @@ impl Records {
     }
 }
 
+/// The most that is still taken of a frame whose time is over, when this side
+/// has come too late to read it: more than any frame with its records.
+const MAX_LATE: usize = 256 * 1024;
+
 pub struct Socket {
     tcp: TcpStream,
     ending: Ending,
@@ -84,6 +88,11 @@ pub struct Socket {
     /// byte that arrives for it, before TLS.
     frame_until: Option<Instant>,
     records: Records,
+    /// When the last bytes came.
+    arrived: Option<Instant>,
+    /// What may be left of `MAX_LATE`. None of it for a frame that began
+    /// while this side was waiting for it.
+    late: usize,
     /// How many bytes the other side may still send.
     budget: Option<usize>,
 }
@@ -110,6 +119,8 @@ impl Socket {
             look: times.look,
             frame_until: None,
             records: Records::default(),
+            arrived: None,
+            late: 0,
             budget: Some(budget),
         })
     }
@@ -142,16 +153,18 @@ impl Socket {
         self.budget = None;
     }
 
-    /// A byte of a frame is there, so the time for that frame runs.
-    pub fn frame_started(&mut self) {
-        self.frame_until
-            .get_or_insert_with(|| Instant::now() + self.frame_time);
-    }
-
-    /// The next byte is the first one of a new frame. A part of its record
-    /// can be there already, and its time has begun with that.
-    pub fn frame_done(&mut self) {
-        self.frame_until = self.records.since.map(|at| at + self.frame_time);
+    /// The next byte is the first one of a new frame. A part of that frame can
+    /// be there already, and its time has begun with that: as text that TLS
+    /// has (`has_text`), which came with the last bytes, or in a record that
+    /// is not complete.
+    pub fn frame_done(&mut self, has_text: bool) {
+        let began = if has_text {
+            self.arrived
+        } else {
+            self.records.since
+        };
+        self.frame_until = began.map(|at| at + self.frame_time);
+        self.late = began.map_or(0, |_| MAX_LATE);
     }
 
     /// The time for the frame that is being read is over.
@@ -212,19 +225,40 @@ impl Read for Socket {
         }
         let n = loop {
             self.check_ending()?;
-            let until = self.frame_until.map_or(self.until, |f| f.min(self.until));
-            let wait = left(until)?.min(self.look);
+            let (mut wait, mut most) = (left(self.until)?.min(self.look), allowed);
+            let is_late = self.is_slow();
+            if is_late {
+                // The rest of the frame can have come in time, while this
+                // side did something else. So what is there is taken.
+                (wait, most) = (Duration::ZERO, allowed.min(self.late));
+            } else if let Some(at) = self.frame_until {
+                wait = wait.min(at.saturating_duration_since(Instant::now()));
+            }
+            if is_late && most == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             if poll(&self.tcp, For::Reading, wait)? == Found::Nothing {
+                if is_late {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 continue;
             }
-            match self.tcp.read(&mut buf[..allowed]) {
+            match self.tcp.read(&mut buf[..most]) {
                 Err(e) if is_early(&e) => {}
-                done => break done?,
+                Ok(n) => {
+                    if is_late {
+                        self.late -= n;
+                    }
+                    break n;
+                }
+                Err(e) => return Err(e),
             }
         };
         if n > 0 {
-            self.frame_started();
-            self.records.add(&buf[..n], Instant::now());
+            let now = Instant::now();
+            self.arrived = Some(now);
+            self.frame_until.get_or_insert(now + self.frame_time);
+            self.records.add(&buf[..n], now);
         }
         if let Some(budget) = &mut self.budget {
             *budget -= n;
@@ -345,11 +379,34 @@ mod tests {
         assert!(socket.is_slow());
         assert!(start.elapsed() >= ms(290) && start.elapsed() < LONG / 2);
         // The next frame has its own time.
-        socket.frame_done();
+        socket.frame_done(false);
         assert!(!socket.is_slow());
         assert!(socket.read(&mut [0; 5]).is_ok());
         drop(socket);
         drip.join().unwrap();
+    }
+
+    /// What came while this side was busy is taken, up to a limit, and nothing
+    /// is waited for.
+    #[test]
+    fn a_frame_that_this_side_reads_too_late_is_not_slow() {
+        let (mut socket, mut other, _) = pair(LONG, ms(0), 1_000_000);
+        other.write_all(&[23, 3, 3, 0, 9]).unwrap();
+        socket.read_exact(&mut [0; 5]).unwrap();
+        // It began while this side was waiting.
+        other.write_all(&[7; 9]).unwrap();
+        while !socket.has_news() {}
+        assert_eq!(kind(socket.read(&mut [0; 4])), io::ErrorKind::TimedOut);
+
+        socket.frame_done(false);
+        assert!(socket.is_slow());
+        assert_eq!(socket.read(&mut [0; 4]).unwrap(), 4);
+        socket.late = 3;
+        assert_eq!(socket.read(&mut [0; 4]).unwrap(), 3);
+        assert_eq!(kind(socket.read(&mut [0; 4])), io::ErrorKind::TimedOut);
+        socket.late = 9;
+        assert_eq!(socket.read(&mut [0; 4]).unwrap(), 2);
+        assert_eq!(kind(socket.read(&mut [0; 4])), io::ErrorKind::TimedOut);
     }
 
     #[test]

@@ -94,7 +94,7 @@ impl Session {
                 return Err(session.close(end));
             }
         }
-        session.socket.frame_done();
+        session.frame_done();
         if !tls::agreed(&session.tls) {
             return Err(session.close(End::Ours(CloseReason::Protocol)));
         }
@@ -131,7 +131,7 @@ impl Session {
         match self.reader.read(&mut stream, &expected, &deadline) {
             Ok(Frame::Close(reason)) => Err(End::Theirs(reason)),
             Ok(frame) => {
-                self.socket.frame_done();
+                self.frame_done();
                 Ok(frame)
             }
             Err(ReadError::Broken(broken)) => Err(End::Broken(broken)),
@@ -139,6 +139,13 @@ impl Session {
             Err(ReadError::TimedOut) => Err(self.end_of(io::ErrorKind::TimedOut.into(), over)),
             Err(ReadError::Io(e)) => Err(self.end_of(e, over)),
         }
+    }
+
+    /// What comes now belongs to the next frame.
+    fn frame_done(&mut self) {
+        let state = self.tls.process_new_packets();
+        let has_text = state.is_ok_and(|s| s.plaintext_bytes_to_read() > 0);
+        self.socket.frame_done(has_text);
     }
 
     /// Before `until`, all of it. After an error the connection is useless.
@@ -214,11 +221,6 @@ impl Read for Plain<'_> {
         loop {
             match self.0.reader().read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Ok(n) if n > 0 => {
-                    // It can have come in one record with the frame before.
-                    self.1.frame_started();
-                    return Ok(n);
-                }
                 done => return done,
             }
             self.0.complete_io(self.1)?;
@@ -256,8 +258,9 @@ mod tests {
 
     use super::*;
     use crate::net::fixtures::Side;
+    use crate::net::poll::ASKED;
     use crate::net::socket::Ending;
-    use crate::net::tests::setup::{Hostile, LONG, times};
+    use crate::net::tests::setup::{Hostile, LONG, patient, times, until};
     use crate::net::{Times, hello};
     use crate::wire::Purpose;
 
@@ -308,6 +311,51 @@ mod tests {
         assert_eq!(peer.close_reason(), Some(CloseReason::Removed));
         drop(peer);
         assert_eq!(close.join().unwrap(), removed);
+    }
+
+    const PING: [u8; 7] = [0, 0, 0, 2, 6, b'{', b'}'];
+
+    fn next_ping(session: &mut Session) -> Result<Frame, End> {
+        session.next(&[Kind::Ping], Instant::now() + LONG, CloseReason::Idle)
+    }
+
+    /// The first answer takes longer than the time for a frame, so the time
+    /// of the next one is over when it is read.
+    #[test]
+    fn the_time_for_a_frame_runs_from_the_record_that_has_its_start() {
+        let asked = patient(|frame| {
+            let (mut session, mut peer) = open(&Ending::default(), frame)?;
+            let sent = [&PING[..], &PING[..3]].concat();
+            peer.tls.write_all(&sent).unwrap();
+            next_ping(&mut session).ok()?;
+            thread::sleep(frame);
+            let sent = session.send(&Frame::Pong, Instant::now() + LONG);
+            assert_eq!(sent, Ok(()));
+            let before = ASKED.get();
+            let end = next_ping(&mut session).unwrap_err();
+            assert_eq!(end, End::Ours(CloseReason::Slow));
+            Some(ASKED.get() - before)
+        });
+        assert!(asked <= 1, "it has waited, {asked} times");
+    }
+
+    /// Three in one record, and one that begins there. Its rest is in the
+    /// system while this side does something else.
+    #[test]
+    fn whole_frames_are_not_slow_however_late_they_are_read() {
+        patient(|frame| {
+            let (mut session, mut peer) = open(&Ending::default(), frame)?;
+            let sent = [&PING.repeat(3)[..], &PING[..3]].concat();
+            peer.tls.write_all(&sent).unwrap();
+            next_ping(&mut session).ok()?;
+            peer.tls.write_all(&PING[3..]).unwrap();
+            until(|| session.socket.has_news());
+            thread::sleep(frame);
+            for _ in 0..3 {
+                assert_eq!(next_ping(&mut session), Ok(Frame::Ping));
+            }
+            Some(())
+        });
     }
 
     /// Asked for our certificate, it ends the connection first.
