@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet: the connection is built, but no command starts it. Built so far: slices 1 to 9a of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge run` connects two computers, but it passes no message yet. Built so far: slices 1 to 9b of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -332,7 +332,7 @@ Only after these steps does a command make its own change. So no command can bri
 
 **A removal counts once it is saved.** If step 2 fails, for example on a full disk, or if the new copy is in its place but not durable:
 
-- The running bridge has nothing in force and stands still. It keeps the removal in memory and tries every second to save it. A line that comes back in the meantime does not cancel it.
+- The running bridge has nothing in force and stands still. It keeps the removal in memory and tries every second to save it, also while `bridge.toml` cannot be used. A line that comes back in the meantime does not cancel it. Only `accept` does: when the accepted copy has something that it did not have then, or another registration, the owner has confirmed what is there now.
 - A command changes nothing else and exits 70. It says which content the accepted copy has now. With the old content nothing was taken out, and what was in force still is. With the new content, nothing shows that it is saved. When the file cannot be read then, or has neither of the two, the command says that what should be taken out may still have access. In each case, run the same command again.
 - The log, `status` and `doctor` (FAIL `rules.saved`) say: `A removal is not saved yet. Do not restart the bridge or put the old text back until it is.`
 
@@ -442,6 +442,9 @@ All prepared changes are accepted together. To leave one out, take it back first
 ### 2.7 When a change takes effect
 
 - The running bridge reads both files every second, and again before it sends, publishes or carries out anything (R15). It holds the rules lock from that read until the step is done. So a removal is either before the step, or after it. It compares the content, not only the file time.
+- It does the steps of [2.5](#25-the-accepted-copy-and-what-is-in-force) only when one of these has changed, or when something could not be saved: the two rules files, `names.json`, `remotes.json`, the time or the size of a key file, and the names of the local sessions. Each time writes three files. While something else keeps the rules out of force, such as a queue root that is away, it only reads once a second.
+- When another program holds the rules lock, the bridge waits for it, without a limit. Programs hold it only for a few small reads and writes. If one hangs, the state gets old, and `status` says so.
+- The bridge uses another own key as soon as it is in `keys/bridge.pem`. While that file cannot be used, nothing is in force.
 - A change in what is in force takes effect at once. The bridge then updates the alias list ([3.3](#33-alias-list-remotesjson)).
 - When a remote computer, a fingerprint or an address drops out, the bridge closes the connections that used it. Its waiting messages stay in the outbox and are not sent. Its hold and stop flags stay until the owner ends them.
 - A new listen address or port opens and closes only the listeners that changed. A connection that came in on the old port stays open while the own address, the computer, its fingerprint and its address are still in force. The port is no proof of anything.
@@ -636,14 +639,14 @@ The present functions in `src/fsutil.rs` cover most steps:
 
 `move_with_retry` does not flush the move. A receipt could then leave before the message is safely on the disk. `move_durable` is the same call with `MOVEFILE_WRITE_THROUGH` on Windows, and with a flush of both folders on Unix, the new one first. "Durable" on this page means that `write_durable` or `move_durable` has returned without an error, and that the folder is durable too.
 
-**Temporary files** can stay after a crash. Those for `bridge/` are all in `bridge/tmp/`, so there is one folder to clean. The settings folder can be on another volume, so there the temporary file is next to the file that it replaces. When they are 1 day old, the bridge deletes the files in `bridge/tmp/`, and the temporary files of `bridge.toml`, the accepted copy and the keys.
+**Temporary files** can stay after a crash. Those for `bridge/` are all in `bridge/tmp/`, so there is one folder to clean. The settings folder can be on another volume, so there the temporary file is next to the file that it replaces. When they are 1 day old, the bridge deletes the files in `bridge/tmp/`, and the temporary files of `bridge.toml`, the accepted copy and the keys. It looks at its start and then every hour. In `bridge/tmp/` it deletes every file, whatever its name. In the settings folder it deletes only `.FILE.PID.RANDOM.tmp` for these four files, because other files there belong to the owner. It deletes no folder and no link, nothing behind a link in the place of `bridge/` or `bridge/tmp/`, and no file with a time in the future.
 
 **A new folder** can be lost in a power cut on Unix, with everything in it, until its parent folder is flushed. So one new function, `durable_dir`, creates the folder if it is missing and then **always** flushes the parent. It does that also when the folder exists, because a plain `cq send`, or a program that ended too early, may have made it without a flush. Windows documents no such call. There the function only creates the folder, and we assume that NTFS logs the new folder before the move into it.
 
 - **Fixed folders** (`bridge/` and those directly in it, `state/bridge/` and `keys/` in the settings folder): each program calls `durable_dir` once at its start for every one that it will write in, parents first, also when they exist. The bridge does it again when it gets another `queue_root`. `cq` does this only in a command that writes in `bridge/`, so a queue without the bridge never gets that folder.
 - **Folders made on demand** (`inbox/<name>/`, or `<computer>/` and `<registration>/` in `bridge/`): both programs call it each time before they put a file that must be durable into one.
 
-If it fails, the program does not use that folder, and a step that needs it counts as a failed write. When a fixed folder fails, `cq-bridge run` does not start, or ends, with exit 70.
+If it fails, the program does not use that folder, and a step that needs it counts as a failed write. When a fixed folder fails, `cq-bridge run` does not start, with exit 70. In a bridge that runs already, it counts as a save that failed ([2.5](#25-the-accepted-copy-and-what-is-in-force)): nothing is in force, and the bridge tries again every second. An end would lose a removal that it has only in memory.
 
 **A rename is one change.** After a power cut, a file is at its old place or at its new one, never at both and never at neither. This is an assumption about the disk of the queue root, which must be a local NTFS or APFS volume. Version 1 does not check that:
 
@@ -1369,7 +1372,7 @@ Names are reserved once the alias list or its history exists ([3.3](#33-alias-li
 
 When the lock is busy, `cq` waits, as for the claim lock. When it cannot take the lock, it also removes the inbox that step 1 made, and exits 70. Whoever holds the lock only reads and writes a few small local files.
 
-A `cq` that is stopped between step 1 and step 3 can leave an empty inbox for a name that is reserved now. Without more, `bridge.toml` would stay invalid because of it, and every remote session would be cut off. So `cq-bridge` does not count an inbox as that of a local session when all of this is true: the name is reserved, the inbox is an empty folder, and nothing else shows a session with this name (`members/`, `done/`, `rejected/`, `dlq/`, `heartbeat/` and the sleep flag). Every command that updates the alias list removes such an inbox, under `remotes.lock`. `check` and `can` only ignore it. An inbox with anything in it is never touched: a session that has started has `.processing/` in it. An empty inbox of a name that is not reserved still counts as local, because a command can be about to use it. The error then names the folder, and says to delete it if no session has the name.
+A `cq` that is stopped between step 1 and step 3 can leave an empty inbox for a name that is reserved now. Without more, `bridge.toml` would stay invalid because of it, and every remote session would be cut off. So `cq-bridge` does not count an inbox as that of a local session when all of this is true: the name is reserved, the inbox is an empty folder, and nothing else shows a session with this name (`members/`, `done/`, `rejected/`, `dlq/`, `heartbeat/` and the sleep flag). Every command that updates the alias list removes such an inbox, under `remotes.lock`. `check` and `can` only ignore it. An inbox with anything in it is never touched: a session that has started has `.processing/` in it. An empty inbox of a name that is not reserved still counts as local, because a command can be about to use it. The error then names the folder, and says to delete it if no session has the name. `cq` itself uses the narrower rule of [3.4](#34-format-version) for a name in use: `done/`, `rejected/`, `dlq/`, `heartbeat/` and the sleep flag count only for `cq-bridge`.
 
 ### 10.2 cq send to an alias
 
@@ -1715,16 +1718,21 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 
 `status` is `ok`, `warn` or `fail`. `subject` says what the check is about: a file, a session or a computer. `subject` and `fix` are `null` when they do not apply.
 
-**`status`** shows the running bridge and the number of prepared changes ([15.2](#152-state-of-the-running-bridge)). Exit 0 when it runs, 10 when it does not.
+**`status`** shows the running bridge and the number of prepared changes ([15.2](#152-state-of-the-running-bridge)). Exit 0 when it runs, 10 when it does not. It writes nothing.
 
-**`run`** runs in the foreground until Ctrl+C or a stop signal, and then sends `close` with `stopping`. With no accepted copy it says `nothing is accepted yet`, opens no port, writes nothing in the queue root, and waits for the first `accept`. Starting it at login is described in the setup page, not built in.
+- It looks for a bridge in the accepted queue root, then in the one of `bridge.toml`, then in the one that `cq` uses. After `accept` has confirmed a new queue root, a bridge that still runs in the old one is found only when that is the one of `cq`.
+- Without a bridge it shows what waits for `accept`, or what is wrong with the rules files.
+- A bridge that holds `bridge.lock` runs, also when `state.json` is missing, cannot be read or is older than 30 seconds. Then `status` says that, and the exit code stays 0.
+- `--json` prints `{"schema":1,"running":true,"root":"...","problem":null,"rules_problem":null,"waiting":2,"state":{...},"queue":{"mac":{"waiting":0,"unclear":0,"hold":false}}}`. `problem` says why the state cannot be trusted. `rules_problem` says why nothing is in force. `state` is the content of `state.json`, and `null` without a bridge or a state.
+
+**`run`** runs in the foreground until Ctrl+C or a stop signal, and then sends `close` with `stopping`. With no accepted copy it says `nothing is accepted yet`, opens no port, writes nothing in the queue root, and waits for the first `accept`. It does not start with an accepted copy or an accepted queue root that cannot be used (3), without a valid key (3), or with a key file that others can read (5). With a broken `bridge.toml` it starts, and nothing is in force until the file is repaired. When the console window closes, or at a logoff or shutdown, Windows ends the program at once: the other side then notices it by its `ping`. Starting it at login is described in the setup page, not built in.
 
 ### 12.4 Exit codes
 
 | Code | Use in `cq-bridge` |
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
-| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. `check` uses this code for every FAIL, so also for an alias list or a history that cannot be used, and for an accepted copy that the queue does not follow. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL. A removal with a broken `bridge.toml` exits 0 when the accepted copy had what it removes, and that is saved |
+| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. `run`: also when the accepted queue root cannot be used, but not for `bridge.toml`. `check` uses this code for every FAIL, so also for an alias list or a history that cannot be used, and for an accepted copy that the queue does not follow. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL. A removal with a broken `bridge.toml` exits 0 when the accepted copy had what it removes, and that is saved |
 | 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown; an editor changed `bridge.toml` during a command; `init` and `key new`: it exists already; `computer add` and `session add`: it exists with other values; the last address, fingerprint or listen address; a removal while the accepted queue root cannot be used: it is saved, and `cq` may not know of it yet, so every repeat gives 5 too; a bridge runs already, format mismatch; an alias list or a history that cannot be used or repaired, an accepted copy that the queue does not follow, and a link in the place of `bridge/` or `bridge/tmp/`, in every command that starts with the steps of 2.5; key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user, a file whose name is not valid Unicode or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered. An address or a rule that is not there gives 0, because nothing was left to do |
 | 10 | `status`: no bridge runs |
@@ -1866,6 +1874,9 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 ```
 
 - Each accepted or refused message and control command has one line, on both computers.
+- `rules changed` comes when what is in force, a problem or the number of prepared changes is another one. `in-force` is `yes` (something is, after nothing was), `none`, `same`, `reduced` or `changed` (something new was accepted). `problem` says why nothing is in force. It can have a path, and the line number of an error in a rules file, but not the text of that line.
+- The bridge also logs its start (`bridge started version=... pid=...`) and its end (`bridge stopped by=CTRL_C_EVENT`), a new own key with its fingerprint, each repair of the alias list (`rules repaired`), `state failed` once until the state can be written again, and how many temporary files it has deleted.
+- A line that cannot be written is lost, and the bridge goes on. It says so on the screen, once until a line can be written again.
 - Refusals before login are grouped: at most one line per address and minute, with a count. So a flood cannot push everything else out of the log. The first refusal of an address has its line at once, and the others of that minute share the next one. When one of them showed an unknown certificate, the line has its fingerprint, because the owner needs it to accept a new key. **That fingerprint is not proven.** The other side has shown a certificate, and nothing says yet that it has the key. So compare it with the computer itself, as in [4.3](#43-pairing-two-computers), and never copy it from the log alone. More than one certificate has the code `more-than-one-certificate` and no fingerprint, because the first one can be that of an accepted computer.
 - 32 addresses in the rules and 16 others have lines of their own at the same time. The rest share one line, `address=others`. So strangers cannot take the lines of the listed ones.
 - An address that could not be dialled has a line when the problem is a new one for that address, not one for each attempt.
@@ -1875,7 +1886,25 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 
 `bridge/state.json` is replaced (`write_atomic`) every 10 seconds and on every change. `status` and `doctor` read it. `cq remote list` does not: it shows only whether a bridge runs, and for that it tests `bridge.lock`. The file holds: `pid`, process start time, `version`, `updated`; whether `bridge.toml` and the accepted copy are valid (with the error) and the number of prepared changes; whether a removal waits to be saved; the time in `replay.json`; each listen address with its state and last error; and per remote computer: open connections, last contact, last dial with its result, the key exchange group and ALPN name of the last connection, clock difference and the program version of the other side. It holds no message data.
 
-A reader trusts it only while `bridge.lock` is held.
+```json
+{
+  "pid": 4120, "started": "2026-12-31T08:00:11Z", "version": "0.1.0", "updated": "2026-12-31T10:00:10Z",
+  "rules_problem": null, "accepted_problem": null, "problem": null, "waiting": 2, "removal_not_saved": false,
+  "replay": null,
+  "listening": [{ "address": "192.168.1.10", "port": 47810, "problem": null }],
+  "computers": { "mac": {
+    "incoming": true, "outgoing": true, "last_contact": "2026-12-31T10:00:00Z",
+    "last_dial": { "time": "2026-12-31T09:58:00Z", "address": "192.168.1.20", "problem": null },
+    "last_login": { "version": "0.1.0", "clock_ahead": 1, "group": "X25519MLKEM768", "alpn": "cq-bridge/1" } } }
+}
+```
+
+- `rules_problem` and `accepted_problem` say what is wrong with the two rules files. `problem` says why nothing is in force, and is `null` when something is. `waiting` is the number of prepared changes.
+- `replay` is `null` while there is no `replay.json`.
+- Unlike the other files in `bridge/`, it has no `format`, and a reader ignores a field that it does not know. It is for display only.
+- When it cannot be written, the bridge goes on and tries again every second.
+
+A reader trusts it only while `bridge.lock` is held. The counts of a computer in `status` (`waiting`, `unclear`, `hold`) are not from this file. `status` reads them from the queue.
 
 ```text
 $ cq-bridge status
@@ -2041,7 +2070,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
 | 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
-| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` comes with slice 9b, and that of `limits/` with slice 10. Nothing reads them before | Both programs are written against one tested base | 1 |
+| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` came with slice 9b ([15.2](#152-state-of-the-running-bridge)), and that of `limits/` comes with slice 10. Nothing reads it before | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
@@ -2049,7 +2078,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 7a | Steps 1 to 3 of 2.5 as one function: a removal is saved in the accepted copy, and the alias list follows; the writer of `accepted.toml`; the overlap leaves out registrations that were marked as removed; the history `names.json` and the repair of the list (3.3); the `id` and the `revision` of the accepted copy, and their comparison with `names.json` (2.5); `cq` reserves the names in the history, and `cq remote clean` writes to it first. No new command | `cq remote clean` counts in `check` and `can`; the rest is proven by tests | 3, 5, 6 |
 | 7b | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; new registrations. See the notes below the table | No hand edits needed; `cq` refuses and allows by the real rules | 7a |
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
-| 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. No command starts one | 6, 7b, 8 |
+| 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. 9b starts it | 6, 7b, 8 |
 | 9b | `run` and `status`, the log file, `state.json`, the rules read again in a running bridge (2.7), clean-up of temporary files (3.5) | Two computers connect and show it. No message is passed | 9a |
 | 10 | The hand-over of 5.8 from the network part to the queue part: number, direction, fingerprint, both addresses, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
@@ -2064,14 +2093,11 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **7b** is built. The notes for it are now in 2.5 and 2.6.
 - **9a.** It knows no receipts yet, so it cannot say what happened to a transfer (6.5). A `message`, `query` or `control` on an open connection ends it without an answer and without a `close`, because no close reason fits. Slice 10 takes this out.
 - **9a, for 9b and later.** `Network` in `tools/cq-bridge/src/net.rs` is the whole interface: `apply` with what is in force, `wake`, `status`, `stop`, and `Log` for the lines.
-- **9b, rules.** Call `apply` with the rules and the key after each change, and with no rules when nothing is in force, for example when `bridge.toml` cannot be used. The same rules again do no harm: they end no connection and no wait. Make the `Identity` once for each key, and again only when its fingerprint is another one.
-- **9b, log.** The text of an `Event` is the log line after its time. `Log::log` is called by the threads of the connections, without a lock. It must not call `Network` and wait for it, and it must not panic: that would end the connection that logs. `Network::stop` waits 3 seconds at most. A dialler that is still connecting can outlive it, and then it can call `Log` after `stop` has returned. In that case the last counts of refused connections are not logged.
-- **9b, in the code.** Remove `allow(dead_code)` on `mod net`, and the texts in `main.rs`, `docs/COMMANDS.md` and `docs/DESIGN.md` that say that `cq-bridge` cannot connect yet. The note of `can` with those words is about something else and stays.
-- **9b and 11, `wake`.** Whoever finds an entry that is ready calls `wake` for its computer: at the start, when the entry is new, and again when a connection has ended and entries still wait. The network part dials again by itself after a failed attempt, and after a change of the own addresses or key. It does not after a `stopping` from the other side or an idle close. In 9b there are no entries to send, so `run` calls `wake` once for each computer that comes into force. Otherwise no connection would show.
+- **9b** is built. `run.rs` has the loop: `look` runs once a second, and `put_in_force` tells the network part. The text of an `Event` is the log line after its time. `Log::log` is called by the threads of the connections, without a lock. It must not call `Network` and wait for it, and it must not panic: that would end the connection that logs. `Network::stop` waits 3 seconds at most. A dialler that is still connecting can outlive it, and then it can call `Log` after `stop` has returned. In that case the last counts of refused connections are not logged.
+- **10 and 11, the rules.** R15 asks for a read of the rules before each step, under the rules lock. `Running::take_rules` does that for the loop and gives the lock back at its end. What publishes or sends needs the lock for longer, and the result that `in_force` has at that moment. An unsaved removal (`update::Unsaved`) must count there too.
+- **11, `wake`.** Whoever finds an entry that is ready calls `wake` for its computer: at the start, when the entry is new, and again when a connection has ended and entries still wait. The network part dials again by itself after a failed attempt, and after a change of the own addresses or key. It does not after a `stopping` from the other side or an idle close. Until then there are no entries to send, so `run` calls `wake` once for each computer that comes into force. Otherwise no connection would show. So after 5 minutes without traffic `status` says `not connected`, and no new dial comes. Slice 11 replaces this call (`put_in_force` in `run.rs`).
 - **10, in the code.** The frames are read in `net/listen.rs` (`answer`) and sent in `net/dial.rs` (`keep_open`). Add the computer lock around `Shared::open`, which makes a connection the live one, and around `Shared::check_live`. The 5 minutes of `keep_open` must then count from the last entry, not from the start. `End::NoAnswer` goes.
-- **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print.
-- **9b, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
-- **9b.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
+- **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print. `status.rs` finds the running bridge and reads its state for `doctor` too.
 - **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)).
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list and a history that cannot be read (3.4), and `cq-bridge` can refuse to repair the list and never repairs the history.
 

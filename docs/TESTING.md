@@ -15,9 +15,32 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## The running bridge on Windows, 1 January 2027
+
+Slice 9b of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq-bridge run` and `cq-bridge status`, the log, `state.json`, the rules read again, and the clean-up of temporary files. No message is passed yet.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (NUMBER tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `tests/run.rs` (4 tests) starts the real program. Two bridges with two settings folders and two queues connect over 127.0.0.1 in both directions, and `status` shows it on both sides. A second `run` exits 5. A computer that is taken out of `bridge.toml` by hand is cut off. Ctrl+Break ends a bridge with exit 0, and the other side logs `stopping`. After a new start, and after a start that follows a kill, the two are connected again. Before the first `accept`, `run` makes no `bridge/` folder. A log that cannot be written is said once.
+- `run/tests.rs` (26 tests) calls one look after the other. After each of these, nothing is in force until it is repaired: a broken `bridge.toml`, a lost or damaged accepted copy, one that the queue does not follow, another queue root, a root that is away, a key that is damaged or that others can read, a folder that fails, and a removal that cannot be saved. A removal by hand counts at the next look, and the line that comes back counts only after `accept`. A new key and a new port are used at once. Without a change, no file is written. Writes that fail are in the tests too, for the accepted copy, `names.json` and `state.json`.
+- `status/tests.rs` (9 tests): no bridge, a state without its bridge, a state that is missing, broken or old, texts with control characters, and a bridge in the queue root of `cq`.
+- `update/tests.rs` has 5 new tests for a removal that is not saved yet.
+- `log.rs`, `state.rs` and `sweep.rs` (7 tests): the change to `bridge.log.old` at 1 MiB, a log that cannot be written, the format of the state, and which temporary files go. The library has tests for the short wait for `bridge.lock` and for the counts of a computer.
+
+Each of these checks was taken out once, and at least one test failed each time (for the three marked with a star only after a new or better test): an unsaved removal that only `accept` cancels, that is saved with a broken `bridge.toml`, and that is kept when the lock cannot be taken (*); the next try after a failed write; no save while the root is away or is another one; the look at the key files; the identity only for a new key; the first dial; no rules for the network part when nothing is in force; the one line for a state (*) and for a log (*) that cannot be written; the 10 seconds of the state; the three looks of `status` at the lock; control characters; the age of a temporary file.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** One test of the clean-up (a link) and the stop signal in `tests/run.rs` are only for these systems. The tests run in CI.
+- **Two computers.** Both programs ran on one.
+- **A real `accept` before `run`.** It needs a terminal, so the tests write the accepted copy themselves.
+- A console window that closes, a logoff and a shutdown.
+- A computer that sleeps, and an address that goes away, such as that of a VPN.
+- The real 10 seconds, 1 hour and 5 minutes. The tests move the time of the last write or clean-up instead, and no test waits for the idle close.
+
 ## The connection of cq-bridge on Windows, 1 January 2027
 
-Slice 9a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the network part in `tools/cq-bridge/src/net/`. No command starts it yet, so the tests call it.
+Slice 9a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the network part in `tools/cq-bridge/src/net/`. No command started it yet, so the tests call it.
 
 Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1300 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored, after the merge with the late fixes of slices 6 and 7a). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The 110 tests of the network part take about 4 seconds. They ran 20 times in a row, and 90 times with 6 runs at once, without a failure. With 24 runs at once, tests fail with error 10048 after some hundred runs, because Windows then has no free port left (about 50,000 closed connections in `TIME_WAIT`).
 

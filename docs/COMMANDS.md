@@ -326,7 +326,7 @@ Windows (cq 1.17.0) and macOS (exit 64 on Linux). `cq watch --as B --to-agy-sess
 
 ## Remote computers
 
-[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The program `cq-bridge` will pass messages between computers. It is in development and cannot connect yet: its commands so far (`init`, `fingerprint`, `key`, `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`, `check` and `can`) are in its [README](../tools/cq-bridge/README.md). So nothing leaves this computer. But `cq` already reads and writes the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
+[Issue #157](https://github.com/niklasrichardson/session-queue/issues/157). The program `cq-bridge` will pass messages between computers. It is in development and not ready to use: `cq-bridge run` connects to the other computer, but it passes no message yet. Its commands so far (`init`, `fingerprint`, `key`, `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`, `check`, `can`, `run` and `status`) are in its [README](../tools/cq-bridge/README.md). So no message leaves this computer. But `cq` already reads and writes the files that both programs share, in `bridge/` in the queue root. A queue without a bridge has no `bridge/` folder, and nothing in this section changes it. The full text is in the [cq-bridge specification](BRIDGE.md).
 
 - **Aliases.** `bridge/remotes.json` lists the remote computers and an alias for each remote session: `mac-admin` is the session `admin` on the computer `mac`.
 - **Reserved names.** An alias, also a removed one, and `cq-bridge` are reserved while `bridge/remotes.json` or its history `bridge/names.json` exists. The history has every name that was ever reserved, and keeps it also when the list is lost, has another format, or is an older one from a backup. When the history is damaged, every name that it still has stays reserved. When it cannot be read, or shows no name at all, a new name is refused as with a damaged `remotes.json`. No session here can use such a name: `watch`, `claim`, `done`, `sleep`, `wake`, `dispatch`, `lock`, `requeue`, `leave`, `status`, `list --as`, `doctor --as` and `send --from` refuse it with exit 5. A command that makes the first folder of a name checks this again under the lock of the alias list, and can wait for `cq-bridge` for a moment. So a name never belongs to a session here and to a remote one. A queue that had no bridge has no such lock.
@@ -614,7 +614,7 @@ CQ_ROOT/
   idle/<name>.turn-end       the last turn end, written by cq turn-end and removed by the name's watcher
   idle/<name>.turn-end.lock  locked while the turn end is written, checked or removed
   PAUSE                      while it exists, watchers print nothing and cq send refuses
-  bridge/                    shared with cq-bridge: aliases, holds, stop flags and messages of remote computers (see Remote computers; no folder without a bridge)
+  bridge/                    shared with cq-bridge: aliases, holds, stop flags and messages of remote computers, and its state and log (see Remote computers; no folder without a bridge)
   watch-exits.log            one line per watcher exit (see Watcher status and exit log)
   watch-exits.log.lock       locked while a watcher appends its line or renames the log
   watch-exits.log.old        the previous log, once it passed 1 MiB
