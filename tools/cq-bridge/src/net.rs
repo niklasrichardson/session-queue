@@ -29,7 +29,7 @@ mod tests {
     mod listening;
     mod live;
     mod login;
-    mod setup;
+    pub mod setup;
 }
 pub mod tls;
 

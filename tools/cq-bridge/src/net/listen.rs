@@ -36,9 +36,10 @@ struct Listener {
     address: Address,
     port: u16,
     socket: Option<TcpListener>,
-    /// When it is tried again without a socket.
+    /// When it is tried again, after a problem.
     next_try: Instant,
-    /// The last one that was logged.
+    /// The last one that was logged. With a socket, it is about taking
+    /// connections.
     problem: Option<String>,
 }
 
@@ -117,9 +118,14 @@ impl Keeper {
             }
         }
         if is_changed {
-            shared.state().listening = self.listeners.iter().map(Listener::status).collect();
-            shared.changed.notify_all();
+            self.show(shared);
         }
+    }
+
+    /// For the state of the bridge.
+    fn show(&self, shared: &Shared) {
+        shared.state().listening = self.listeners.iter().map(Listener::status).collect();
+        shared.changed.notify_all();
     }
 
     /// One thread for each computer in the rules. One that is not needed any
@@ -165,13 +171,23 @@ impl Keeper {
     /// more.
     fn take(&mut self, shared: &Arc<Shared>, i: usize) -> bool {
         for _ in 0..MAX_IN_A_ROW {
-            let listener = &mut self.listeners[i];
+            let (now, listener) = (Instant::now(), &mut self.listeners[i]);
             let Some(socket) = &listener.socket else {
                 return false;
             };
-            match socket.accept() {
+            let had_problem = listener.problem.is_some();
+            if had_problem && now < listener.next_try {
+                return false;
+            }
+            let taken = socket.accept();
+            let is_empty = |e: &io::Error| e.kind() == io::ErrorKind::WouldBlock;
+            if had_problem && taken.as_ref().err().is_none_or(is_empty) {
+                listener.works(shared);
+                self.show(shared);
+            }
+            match taken {
                 Ok((tcp, source)) => self.admit(shared, tcp, without_mapping(source)),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(e) if is_empty(&e) => return false,
                 // The other side has left again.
                 Err(e)
                     if matches!(
@@ -180,11 +196,16 @@ impl Keeper {
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::Interrupted
                     ) => {}
+                // For example, this computer has no memory or no handle for
+                // one more. The ones that wait keep their place for one pause,
+                // and then a new socket may help.
                 Err(e) => {
-                    let now = Instant::now();
+                    let listener = &mut self.listeners[i];
+                    if had_problem {
+                        listener.socket = None;
+                    }
                     listener.failed(shared, now, e.to_string());
-                    let listening = self.listeners.iter().map(Listener::status).collect();
-                    shared.state().listening = listening;
+                    self.show(shared);
                     return false;
                 }
             }
@@ -233,18 +254,21 @@ impl Listener {
     fn open(&mut self, shared: &Shared, now: Instant) {
         match listen(&self.address, self.port) {
             Ok(socket) => {
-                if let Ok(at) = socket.local_addr() {
-                    shared.log(Event::Listening(at));
-                }
                 self.socket = Some(socket);
-                self.problem = None;
+                self.works(shared);
             }
             Err(e) => self.failed(shared, now, e.to_string()),
         }
     }
 
+    fn works(&mut self, shared: &Shared) {
+        self.problem = None;
+        if let Some(Ok(at)) = self.socket.as_ref().map(TcpListener::local_addr) {
+            shared.log(Event::Listening(at));
+        }
+    }
+
     fn failed(&mut self, shared: &Shared, now: Instant, problem: String) {
-        self.socket = None;
         self.next_try = now + shared.times.bind;
         if self.problem.as_ref() != Some(&problem) {
             shared.log(Event::NotListening {
@@ -257,14 +281,13 @@ impl Listener {
     }
 
     fn status(&self) -> Listening {
-        let problem = || self.problem.clone().unwrap_or_default();
         let at = self.socket.as_ref().map(TcpListener::local_addr);
         Listening {
             address: self.address.clone(),
             port: self.port,
-            state: match at {
-                Some(at) => at.map_err(|e| e.to_string()),
-                None => Err(problem()),
+            state: match (&self.problem, at) {
+                (None, Some(at)) => at.map_err(|e| e.to_string()),
+                (problem, _) => Err(problem.clone().unwrap_or_default()),
             },
         }
     }
@@ -471,5 +494,79 @@ impl Drop for DiallerPlace<'_> {
 fn free_dialler(shared: &Shared, computer: &ComputerName, number: u64) {
     if let Some(computer) = shared.state().computers.get_mut(computer) {
         computer.dialler.take_if(|n| *n == number);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Network;
+    use crate::net::tests::setup::{Notes, address, times};
+    use socket2::SockRef;
+    use std::io::Read;
+
+    /// A keeper with one listener that cannot take a connection, because its
+    /// socket does not listen.
+    fn broken() -> (Network, Notes, Keeper) {
+        let notes = Notes::default();
+        let network = Network::start(notes.clone(), times()).unwrap();
+        let socket = Plain::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket.bind(&at.into()).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut keeper = Keeper::default();
+        keeper.listeners.push(Listener {
+            address: address("127.0.0.1"),
+            port: 0,
+            socket: Some(socket.into()),
+            next_try: Instant::now(),
+            problem: None,
+        });
+        assert!(!keeper.take(&network.0, 0));
+        (network, notes, keeper)
+    }
+
+    #[test]
+    fn a_listener_that_cannot_take_a_connection_keeps_the_ones_that_wait() {
+        let (network, notes, mut keeper) = broken();
+        let state = || network.status().listening[0].state.clone();
+        assert!(state().is_err());
+        let socket = keeper.listeners[0].socket.as_ref().unwrap();
+        SockRef::from(socket).listen(1).unwrap();
+        let at = socket.local_addr().unwrap();
+        let mut waiting = TcpStream::connect(at).unwrap();
+
+        // Nothing is taken during the pause.
+        keeper.listeners[0].next_try += times().login;
+        assert!(!keeper.take(&network.0, 0));
+        waiting.set_nonblocking(true).unwrap();
+        let nothing = waiting.read(&mut [0]).unwrap_err();
+        assert_eq!(nothing.kind(), io::ErrorKind::WouldBlock);
+        assert!(state().is_err());
+
+        keeper.listeners[0].next_try = Instant::now();
+        assert!(!keeper.take(&network.0, 0));
+        assert_eq!(state(), Ok(at));
+        // No rules are in force, so it was taken and closed.
+        waiting.set_nonblocking(false).unwrap();
+        waiting.set_read_timeout(Some(times().login)).unwrap();
+        assert!(!matches!(waiting.read(&mut [0]), Ok(1..)));
+        let events = notes.all();
+        assert!(
+            matches!(&events[..], [Event::NotListening { .. }, Event::Listening(a)] if *a == at)
+        );
+    }
+
+    #[test]
+    fn a_listener_that_fails_again_after_the_pause_gets_a_new_socket() {
+        let (network, notes, mut keeper) = broken();
+        keeper.listeners[0].next_try = Instant::now();
+        assert!(!keeper.take(&network.0, 0));
+        assert!(keeper.listeners[0].socket.is_none());
+        // The same problem is logged once.
+        assert_eq!(notes.all().len(), 1);
+        keeper.listeners[0].open(&network.0, Instant::now());
+        keeper.show(&network.0);
+        assert!(network.status().listening[0].state.is_ok());
     }
 }
