@@ -18,7 +18,7 @@ use toml::de::{DeTable, DeValue};
 use crate::values::{Address, Fingerprint, Subnet};
 
 pub const MAX_BYTES: usize = 256 * 1024;
-const DEFAULT_PORT: u16 = 47810;
+pub const DEFAULT_PORT: u16 = 47810;
 const MAX_COMPUTERS: usize = 16;
 const MAX_SESSIONS: usize = 64;
 const MAX_RULES: usize = 256;
@@ -73,6 +73,9 @@ impl fmt::Display for Problem {
 pub struct Rules {
     /// Only in the accepted copy.
     pub stamp: Option<Stamp>,
+    /// Only in the accepted copy: its last removal was saved while nobody
+    /// could compare it with the queue, so its revision did not rise yet.
+    pub uncompared: bool,
     pub name: ComputerName,
     pub queue_root: QueueRoot,
     pub listen: Listen,
@@ -154,6 +157,15 @@ pub struct Control {
 impl Rules {
     pub fn is_alias(&self, name: &str) -> bool {
         self.sessions.contains_key(name)
+    }
+
+    /// To compare two files: the same but for the lines.
+    pub fn without_lines(mut self) -> Self {
+        self.queue_root.line = 0;
+        self.sessions.values_mut().for_each(|s| s.line = 0);
+        self.allow.iter_mut().for_each(|r| r.line = 0);
+        self.control.iter_mut().for_each(|r| r.line = 0);
+        self
     }
 
     /// The sessions of this computer that a rule names.
@@ -482,10 +494,11 @@ impl<'t> Reader<'t> {
             "scopes",
         ];
         if self.file == File::Accepted {
-            known.extend(["id", "revision"]);
+            known.extend(["id", "revision", "uncompared"]);
         }
         self.only(root, &known);
         let stamp = self.stamp(root);
+        let uncompared = self.uncompared(root);
         let name = self.parsed(root, "name", computer_name);
         let queue_root = self.parsed(root, "queue_root", |s| {
             let path = PathBuf::from(s);
@@ -509,6 +522,7 @@ impl<'t> Reader<'t> {
 
         let mut rules = Rules {
             stamp,
+            uncompared,
             name,
             queue_root: QueueRoot { path, line },
             listen,
@@ -546,6 +560,18 @@ impl<'t> Reader<'t> {
         Some(Stamp {
             id: id?.0,
             revision: revision?,
+        })
+    }
+
+    fn uncompared(&mut self, root: &Table<'t>) -> bool {
+        let value = root
+            .get("uncompared")
+            .filter(|_| self.file == File::Accepted);
+        let Some(value) = value else { return false };
+        value.get_ref().as_bool().unwrap_or_else(|| {
+            let line = self.line(value);
+            self.problem(line, "uncompared", "must be true or false");
+            false
         })
     }
 
@@ -898,7 +924,7 @@ pub fn looks_local(path: &Path) -> bool {
     }
 }
 
-fn computer_name(s: &str) -> Result<ComputerName, String> {
+pub fn computer_name(s: &str) -> Result<ComputerName, String> {
     ComputerName::try_from(s.to_owned()).map_err(|_| {
         "must be 1 to 15 lowercase letters and digits, and not a Windows device name".to_owned()
     })
@@ -1429,12 +1455,17 @@ mod tests {
                 "revision = 9223372036854775808\n",
                 "revision",
             ),
+            (
+                "revision = 1\n",
+                "revision = 1\nuncompared = 1\n",
+                "uncompared",
+            ),
         ] {
             let all = problems(&edit(&text, old, new), File::Accepted);
             assert_eq!(all.len(), 1, "{all:?}");
             assert!(all[0].contains(&format!("{field} ")), "{new}: {all:?}");
         }
-        for more in [&*id, "revision = 1\n"] {
+        for more in [&*id, "revision = 1\n", "uncompared = true\n"] {
             let bad = edit(&pc(), "format = 1\n", &format!("format = 1\n{more}"));
             assert_eq!(problems(&bad, File::Edited).len(), 1);
         }

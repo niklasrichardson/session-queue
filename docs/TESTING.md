@@ -15,9 +15,28 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Commands that change the rules of cq-bridge, and accept, on Windows, 1 January 2027
+
+Slice 7b of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `computer`, `session`, `allow`, `deny`, `listen`, `set` and `accept`. There is no network code yet.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1159 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `tools/cq-bridge/src/change/tests.rs` (27 tests). **Nothing widens without `accept`:** 8 series of 40 steps mix every form of every command with edits by hand and a broken file, in an order that looks random and is the same in each run. After each step, nothing wider than before is in force or in the alias list. With one line of the overlap taken out on purpose, this test failed, as it should. Also: what is removed and added again waits; each setting, lower and higher; a removal touches only what it names; each refusal changes nothing; an editor that saves in the middle; an end after each durable step, with a power cut on the pretend disk; each write that fails, and a second run that finishes; every removal with a broken `bridge.toml`, also of a name that is not registered, and with `cq remote clean` in the middle; a removal that `cq` does not know of, twice; a damaged accepted copy; an own key that is not valid; a `bridge.toml` that is a link; a write that fails after another removal was saved, also when the file cannot be read; each repair in the output; four commands at once.
+- `tools/cq-bridge/src/accept/tests.rs` (29 tests), with a terminal that the tests make themselves: the whole text that the owner reads; every wrong answer; no terminal; two new fingerprints; a file that changes while the owner reads; text that tries to hide or reorder something; a take-over, which shows everything, also with an old copy in the old queue root; a start from an empty copy; a new queue root, also when the old one is gone, is the same folder under another name, follows another copy, has lost its list, or changes right before `accept` locks it; a second `accept` after a move that ended early; an end after each durable step; each write that fails; a removal and `cq remote clean` at the same time.
+- `tools/cq-bridge/src/edit.rs` (11 tests): comments, blank lines and order stay, for each kind of change.
+- `tools/cq-bridge/src/update/tests.rs`: a removal that was saved without a comparison, and an old accepted copy that cannot catch up that way.
+- `tools/cq-bridge/tests/cli.rs`: the real program with temporary folders. `accept` without a terminal exits 5 and changes nothing. `accept --yes` and `accept --json` exit 64.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- **`accept` in a real terminal.** The tests use a pretend one. Nobody has read the text and typed the answers on a screen yet.
+- Two real programs at once, when there is an accepted copy. The tests use threads, each with its own lock. By hand, 8 real programs at once added and removed sessions and rules in temporary folders, and no change was lost, but nothing had been accepted there.
+- A real power cut.
+
 ## Saved removals and the alias list of cq-bridge on Windows, 1 January 2027
 
-Slice 7a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a removal is saved in the accepted copy, the alias list follows the rules, and the history `bridge/names.json` keeps reserved names and removed registrations. No command of `cq-bridge` does this yet, so the tests call the functions.
+Slice 7a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a removal is saved in the accepted copy, the alias list follows the rules, and the history `bridge/names.json` keeps reserved names and removed registrations. When this was tested, no command of `cq-bridge` did this, so the tests call the functions.
 
 Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1085 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 

@@ -2,7 +2,7 @@ use std::io;
 
 use cq::ask::Terminal;
 use cq::bridge::aliases::BRIDGE_NAME;
-use cq::bridge::history::History;
+use cq::bridge::history::{History, Stamp};
 use cq::error::exit;
 use cq::faults::{Disk, Step};
 use cq::message::MsgType;
@@ -300,22 +300,107 @@ fn a_second_settings_folder_at_the_same_time_loses() {
     assert!(!setup.bridge().remotes().exists());
 }
 
-/// The copy may be newer than the history says. A correct setup must work.
+/// How `while_not_compared` keeps the queue from being read.
+const WAYS: [&str; 3] = ["root", "remotes.json", "names.json"];
+
+/// Run `update` with `text` in `bridge.toml` while `away` cannot be read.
+/// Then it is back, and so is a `bridge.toml` with the real queue root.
+fn while_not_compared(setup: &Setup, text: &str, away: &str) {
+    let root = setup.root();
+    let hidden = root.with_extension("hidden");
+    setup.write_edited(text);
+    if away == "root" {
+        // bridge.toml must name a queue that is there.
+        let root_text = root.display().to_string().replace('\\', "/");
+        let other = format!("{root_text}-2");
+        Root::at(other.clone().into()).init().unwrap();
+        setup.write_edited(&text.replace(&root_text, &other));
+        std::fs::rename(&root, &hidden).unwrap();
+        let files = setup.update().unwrap();
+        assert!(files.in_force.is_none() && !files.accepted_root.is_empty());
+        std::fs::rename(&hidden, &root).unwrap();
+        setup.write_edited(text);
+    } else {
+        let path = root.join("bridge").join(away);
+        std::fs::rename(&path, &hidden).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let e = setup.update().err().expect("it cannot be read");
+        assert_eq!(e.code, exit::ERROR, "{e:?}");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&hidden, &path).unwrap();
+    }
+}
+
+fn stamp(setup: &Setup) -> (u64, bool) {
+    let copy = setup.read_accepted();
+    (copy.stamp.unwrap().revision, copy.uncompared)
+}
+
+/// A correct setup must work, and the revision rises once.
 #[test]
-fn a_removal_that_was_saved_without_the_queue_root_is_no_problem_later() {
-    let (setup, builder) = removal();
-    let root = setup.root().display().to_string().replace('\\', "/");
-    let other = format!("{root}-2");
-    Root::at(other.clone().into()).init().unwrap();
-    let away = setup.root().with_extension("away");
-    std::fs::rename(setup.root(), &away).unwrap();
-    setup.write_edited(&without_builder(&setup.pc()).replace(&root, &other));
-    let files = setup.update().unwrap();
-    assert!(files.in_force.is_none() && !files.accepted_root.is_empty());
-    std::fs::rename(&away, setup.root()).unwrap();
-    setup.write_edited(&without_builder(&setup.pc()));
-    assert_finished(&setup, &builder);
-    assert_eq!(revision(&setup), 2);
+fn a_removal_that_was_saved_without_a_comparison_is_no_problem_later() {
+    for away in WAYS {
+        let (setup, builder) = removal();
+        let text = without_builder(&setup.pc());
+        while_not_compared(&setup, &text, away);
+        assert_eq!(stamp(&setup), (1, true), "{away}");
+        assert!(!setup.read_accepted().sessions.contains_key("mac-builder"));
+        // Again, with nothing to take out.
+        while_not_compared(&setup, &text, away);
+        assert_eq!(stamp(&setup), (1, true), "{away}");
+
+        assert_finished(&setup, &builder);
+        assert_eq!((revision(&setup), stamp(&setup)), (2, (2, false)));
+        setup.update().unwrap();
+        assert_eq!(revision(&setup), 2);
+    }
+}
+
+/// An old copy stays old, however many removals it takes meanwhile.
+#[test]
+fn an_old_copy_cannot_catch_up_without_a_comparison() {
+    for away in WAYS {
+        let (setup, _) = removal();
+        let old_copy = std::fs::read_to_string(setup.accepted_path()).unwrap();
+        setup.update().unwrap();
+        assert_eq!(revision(&setup), 2);
+        setup.write_accepted_raw(&old_copy);
+
+        let mut text = setup.pc();
+        for (old, new) in [
+            (
+                "[computers.mac]\n",
+                "[computers.mac]\nlimits.max_waiting = 90\n",
+            ),
+            ("max_waiting = 90", "max_waiting = 80"),
+            ("max_waiting = 80", "max_waiting = 70"),
+        ] {
+            text = edit(&text, old, new);
+            while_not_compared(&setup, &text, away);
+            assert_eq!(stamp(&setup), (1, true), "{away}");
+        }
+        let saved = setup.read_accepted();
+        assert!(saved.sessions.contains_key("mac-builder"));
+        assert!(saved.computers.values().all(|c| c.limits.max_waiting == 70));
+        assert_not_followed(&setup, "it has revision 1, and names.json has 2");
+    }
+}
+
+/// The mark goes before the history is written, so after every crash the
+/// copy is as new as the history or newer.
+#[test]
+fn a_crash_while_the_mark_goes_leaves_a_copy_that_is_followed() {
+    for step in STEPS {
+        let (setup, builder) = removal();
+        while_not_compared(&setup, &without_builder(&setup.pc()), "names.json");
+        let disk = Disk::watch();
+        assert!(disk.crash_after(step, || setup.update()).is_none());
+        disk.power_cut();
+        assert_eq!(stamp(&setup), (2, false), "{step}");
+        assert_eq!(in_force(&setup), ["mac-admin"], "{step}");
+        assert_finished(&setup, &builder);
+        assert_eq!(revision(&setup), 2, "{step}");
+    }
 }
 
 /// The alias is another session now, which the owner has not accepted.

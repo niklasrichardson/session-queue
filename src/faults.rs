@@ -72,8 +72,9 @@ struct State {
     changes: Vec<Change>,
     /// The change that `changed` is about to add is a write-through move.
     through: bool,
-    /// The named step at which `Disk::crash_after` ends the code it runs.
-    crash_after: Option<String>,
+    /// The named steps that `Disk::crash_after` still waits for. It ends the
+    /// code it runs at the last one.
+    crash_after: Vec<String>,
 }
 
 /// What `step_done` unwinds with, instead of a panic.
@@ -120,13 +121,15 @@ impl Disk {
     }
 
     /// Run `f` as a program that ends after the durable step `name`. `None`
-    /// when it ended there, else what `f` returned. Unlike a real end, this
-    /// drops the values of `f`, so its locks are released here.
+    /// when it ended there, else what `f` returned. `"a > b"` is the first
+    /// `b` after an `a`, for a step that is done more than once. Unlike a
+    /// real end, this drops the values of `f`, so its locks are released
+    /// here.
     pub fn crash_after<T>(&self, name: &str, f: impl FnOnce() -> T) -> Option<T> {
-        let set = |name| STATE.with_borrow_mut(|s| s.as_mut().unwrap().crash_after = name);
-        set(Some(name.to_owned()));
+        let set = |names| STATE.with_borrow_mut(|s| s.as_mut().unwrap().crash_after = names);
+        set(name.split(" > ").map(str::to_owned).collect());
         let ended = catch_unwind(AssertUnwindSafe(f));
-        set(None);
+        set(Vec::new());
         match ended {
             Ok(value) => Some(value),
             Err(panic) if panic.is::<Crash>() => None,
@@ -144,7 +147,12 @@ impl Drop for Disk {
 /// The durable step `name` is done: the end of the program, if a test wants
 /// that.
 pub fn step_done(name: &str) {
-    if STATE.with_borrow(|s| s.as_ref()?.crash_after.as_deref().map(|n| n == name)) == Some(true) {
+    let last = STATE.with_borrow_mut(|s| {
+        let names = &mut s.as_mut()?.crash_after;
+        (names.first()? == name).then(|| names.remove(0))?;
+        names.is_empty().then_some(())
+    });
+    if last.is_some() {
         resume_unwind(Box::new(Crash));
     }
     #[cfg(feature = "faults")]
@@ -258,6 +266,14 @@ mod tests {
         assert_eq!(disk.crash_after("test.a", run), None);
         disk.power_cut();
         assert!(file("a").exists() && !file("b").exists());
+        // The second time, and never when the order is another one.
+        let twice = || {
+            step_done("test.b");
+            run();
+        };
+        assert_eq!(disk.crash_after("test.b > test.b", twice), None);
+        assert_eq!(disk.crash_after("test.b > test.a", run), Some(()));
+        fs::remove_file(file("b")).unwrap();
         // Only the named step, and only while it is set.
         assert_eq!(disk.crash_after("test.c", run), Some(()));
         run();

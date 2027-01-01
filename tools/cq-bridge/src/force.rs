@@ -6,18 +6,21 @@
 //! compile until somebody decides here what its overlap is.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use cq::bridge::aliases::Command;
+use cq::bridge::values::ComputerName;
 use cq::message::MsgType;
 
 use crate::rules::{Allow, Computer, Control, Limits, Listen, QueueRoot, Rules, Session};
-use crate::values::Subnet;
+use crate::values::{Address, Fingerprint, Subnet};
 
 /// The rules that both files have. The lines are those of `bridge.toml`,
 /// the registrations those of the accepted copy.
 pub fn in_force(edited: &Rules, accepted: &Rules) -> Rules {
     let Rules {
         stamp,
+        uncompared,
         name,
         queue_root,
         listen,
@@ -86,6 +89,7 @@ pub fn in_force(edited: &Rules, accepted: &Rules) -> Rules {
 
     Rules {
         stamp: stamp.clone(),
+        uncompared: *uncompared,
         name: name.clone(),
         queue_root: queue_root.clone(),
         listen: Listen {
@@ -174,13 +178,41 @@ pub fn same_control(a: &Control, b: &Control) -> bool {
     *from == b.from && *command == b.command && *target == b.target
 }
 
-/// The prepared changes of everything but the rules, in plain words: what
-/// `bridge.toml` has and what is in force does not. `None` when nothing is in
-/// force.
-pub fn prepared_settings(edited: &Rules, in_force: Option<&Rules>) -> Vec<String> {
+/// A prepared change of everything but the rules. `Display` has it in plain
+/// words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Prepared {
+    /// Of this computer, in words.
+    Own(String),
+    Computer(ComputerName),
+    Address(ComputerName, Address),
+    Fingerprint(ComputerName, Fingerprint),
+    /// Anything else of a computer, in words.
+    Other(ComputerName, String),
+    /// The alias, and the words.
+    Session(String, String),
+}
+
+impl fmt::Display for Prepared {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Own(words) | Self::Other(_, words) | Self::Session(_, words) => {
+                f.write_str(words)
+            }
+            Self::Computer(name) => write!(f, "new computer {name}"),
+            Self::Address(name, a) => write!(f, "{name} has the address {a}"),
+            Self::Fingerprint(name, print) => write!(f, "{name} has the fingerprint {print}"),
+        }
+    }
+}
+
+/// The prepared changes of everything but the rules: what `bridge.toml` has
+/// and what is in force does not. `None` when nothing is in force.
+pub fn prepared_settings(edited: &Rules, in_force: Option<&Rules>) -> Vec<Prepared> {
     let Rules {
-        // `bridge.toml` has none.
+        // `bridge.toml` has neither.
         stamp: _,
+        uncompared: _,
         name,
         queue_root: QueueRoot { path, line: _ },
         listen: Listen { addresses, port },
@@ -193,37 +225,44 @@ pub fn prepared_settings(edited: &Rules, in_force: Option<&Rules>) -> Vec<String
     } = edited;
     let mut out = Vec::new();
     if in_force.is_none_or(|f| f.name != *name) {
-        out.push(format!("this computer has the name {name}"));
+        out.push(Prepared::Own(format!("this computer has the name {name}")));
     }
     if in_force.is_none_or(|f| f.queue_root.path != *path) {
-        out.push(format!("the queue root is {}", path.display()));
+        let words = format!("the queue root is {}", path.display());
+        out.push(Prepared::Own(words));
     }
     for a in addresses {
         if in_force.is_none_or(|f| !f.listen.addresses.contains(a)) {
-            out.push(format!("listens on {a}"));
+            out.push(Prepared::Own(format!("listens on {a}")));
         }
     }
     if in_force.is_none_or(|f| f.listen.port != *port) {
-        out.push(format!("listens on port {port}"));
+        out.push(Prepared::Own(format!("listens on port {port}")));
     }
     for (name, c) in computers {
         match in_force.and_then(|f| f.computers.get(name)) {
-            None => out.push(format!("new computer {name}")),
-            Some(f) => computer_changes(name.as_str(), c, f, &mut out),
+            None => out.push(Prepared::Computer(name.clone())),
+            Some(f) => computer_changes(name, c, f, &mut out),
         }
     }
     for (alias, s) in sessions {
         if in_force.is_none_or(|f| !f.is_alias(alias)) {
-            out.push(format!(
+            let words = format!(
                 "new session {alias}, the session {:?} on {}",
                 s.remote_name, s.computer
-            ));
+            );
+            out.push(Prepared::Session(alias.clone(), words));
         }
     }
     out
 }
 
-fn computer_changes(name: &str, edited: &Computer, in_force: &Computer, out: &mut Vec<String>) {
+fn computer_changes(
+    name: &ComputerName,
+    edited: &Computer,
+    in_force: &Computer,
+    out: &mut Vec<Prepared>,
+) {
     let Computer {
         registration: _,
         addresses,
@@ -239,20 +278,22 @@ fn computer_changes(name: &str, edited: &Computer, in_force: &Computer, out: &mu
     } = edited;
     for a in addresses {
         if !in_force.addresses.contains(a) {
-            out.push(format!("{name} has the address {a}"));
+            out.push(Prepared::Address(name.clone(), a.clone()));
         }
     }
     for n in allow_from {
         if !in_force.allow_from.iter().any(|f| f.contains(n)) {
-            out.push(format!("{name} may connect from {n}"));
+            let words = format!("{name} may connect from {n}");
+            out.push(Prepared::Other(name.clone(), words));
         }
     }
     if in_force.port != *port {
-        out.push(format!("{name} has the port {port}"));
+        let words = format!("{name} has the port {port}");
+        out.push(Prepared::Other(name.clone(), words));
     }
     for f in fingerprints {
         if !in_force.fingerprints.contains(f) {
-            out.push(format!("{name} has the fingerprint {f}"));
+            out.push(Prepared::Fingerprint(name.clone(), *f));
         }
     }
     let f = in_force.limits;
@@ -262,7 +303,130 @@ fn computer_changes(name: &str, edited: &Computer, in_force: &Computer, out: &mu
         ("messages_per_hour", messages_per_hour, f.messages_per_hour),
     ] {
         if in_force != *edited {
-            out.push(format!("{name} has the limit {limit} = {edited}"));
+            let words = format!("{name} has the limit {limit} = {edited}");
+            out.push(Prepared::Other(name.clone(), words));
+        }
+    }
+}
+
+/// Everything that `after` has and `before` does not, in plain words.
+pub fn added(before: &Rules, after: &Rules) -> Vec<String> {
+    let settings = prepared_settings(after, Some(before)).into_iter();
+    let mut out: Vec<String> = settings.map(|p| p.to_string()).collect();
+    for rule in &after.allow {
+        let types = not_in_force(rule, Some(before));
+        if !types.is_empty() {
+            out.push(allow_in_words(rule, &types));
+        }
+    }
+    let control = after.control.iter();
+    out.extend(
+        control
+            .filter(|r| !control_in_force(r, Some(before)))
+            .map(control_in_words),
+    );
+    out
+}
+
+/// Everything that `before` allows and `after` does not, in plain words. What
+/// goes with a computer or a session is in it too, so that the owner sees it.
+/// The name, the queue root and the ports are settings, which are never taken
+/// away.
+pub fn taken_away(before: &Rules, after: &Rules) -> Vec<String> {
+    let Rules {
+        stamp: _,
+        uncompared: _,
+        name: _,
+        queue_root: _,
+        listen: Listen { addresses, port: _ },
+        computers,
+        sessions,
+        allow,
+        control,
+        scopes: _,
+    } = before;
+    let mut out = Vec::new();
+    for a in addresses {
+        if !after.listen.addresses.contains(a) {
+            out.push(format!("this computer does not listen on {a} any more"));
+        }
+    }
+    for (name, c) in computers {
+        match after.computers.get(name) {
+            None => out.push(format!("the computer {name} is removed")),
+            Some(now) => taken_from(name, c, now, &mut out),
+        }
+    }
+    for (alias, s) in sessions {
+        let stays = |now: &Session| now.computer == s.computer && now.remote_name == s.remote_name;
+        if !after.sessions.get(alias).is_some_and(stays) {
+            out.push(format!(
+                "the session {alias} ({:?} on {}) is removed",
+                s.remote_name, s.computer
+            ));
+        }
+    }
+    let no_more = |words: String| words.replacen(" may ", " may no longer ", 1);
+    for rule in allow {
+        let types = not_in_force(rule, Some(after));
+        if !types.is_empty() {
+            out.push(no_more(allow_in_words(rule, &types)));
+        }
+    }
+    let control = control.iter().filter(|r| !control_in_force(r, Some(after)));
+    out.extend(control.map(|r| no_more(control_in_words(r))));
+    out
+}
+
+fn taken_from(name: &ComputerName, before: &Computer, after: &Computer, out: &mut Vec<String>) {
+    let Computer {
+        registration: _,
+        addresses,
+        allow_from,
+        port: _,
+        fingerprints,
+        limits,
+    } = before;
+    for a in addresses {
+        if !after.addresses.contains(a) {
+            out.push(format!("{name} does not have the address {a} any more"));
+        }
+    }
+    for n in allow_from {
+        if after.allow_from.iter().any(|now| now.contains(n)) {
+            continue;
+        }
+        let parts = after.allow_from.iter().filter(|now| n.contains(now));
+        let parts: Vec<String> = parts.map(Subnet::to_string).collect();
+        let only = if parts.is_empty() {
+            String::new()
+        } else {
+            format!(", but for {}", parts.join(" and "))
+        };
+        out.push(format!("{name} may no longer connect from {n}{only}"));
+    }
+    for f in fingerprints {
+        if !after.fingerprints.contains(f) {
+            out.push(format!("{name} does not have the fingerprint {f} any more"));
+        }
+    }
+    let Limits {
+        expire_hours,
+        max_waiting,
+        messages_per_hour,
+    } = *limits;
+    let now = after.limits;
+    for (limit, before, now) in [
+        ("expire_hours", expire_hours, now.expire_hours),
+        ("max_waiting", max_waiting, now.max_waiting),
+        (
+            "messages_per_hour",
+            messages_per_hour,
+            now.messages_per_hour,
+        ),
+    ] {
+        if now < before {
+            out.push(format!("{name} has the limit {limit} = {now}"));
         }
     }
 }
@@ -322,19 +486,16 @@ pub(crate) mod tests {
     use crate::fixtures::{ROOT, accepted, edit, edited, pc};
 
     /// Without what does not count for access: lines and registrations.
-    pub(crate) fn plain(mut rules: Rules) -> Rules {
+    pub(crate) fn plain(rules: Rules) -> Rules {
+        let mut rules = rules.without_lines();
         rules.stamp = None;
-        rules.queue_root.line = 0;
         rules
             .computers
             .values_mut()
             .for_each(|c| c.registration = None);
         for s in rules.sessions.values_mut() {
             s.registration = None;
-            s.line = 0;
         }
-        rules.allow.iter_mut().for_each(|r| r.line = 0);
-        rules.control.iter_mut().for_each(|r| r.line = 0);
         rules
     }
 
@@ -342,18 +503,7 @@ pub(crate) mod tests {
     fn overlap(edited_text: &str, accepted_text: &str) -> (Rules, Vec<String>) {
         let edited = edited(edited_text);
         let rules = in_force(&edited, &accepted(accepted_text));
-        let mut waits = prepared_settings(&edited, Some(&rules));
-        for r in &edited.allow {
-            let types = not_in_force(r, Some(&rules));
-            if !types.is_empty() {
-                waits.push(allow_in_words(r, &types));
-            }
-        }
-        for r in &edited.control {
-            if !control_in_force(r, Some(&rules)) {
-                waits.push(control_in_words(r));
-            }
-        }
+        let waits = added(&rules, &edited);
         (rules, waits)
     }
 

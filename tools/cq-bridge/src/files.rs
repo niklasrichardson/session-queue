@@ -19,6 +19,8 @@ use crate::rules::{File, MAX_BYTES, NETWORK_PATH, Problem, Rules, looks_local, p
 use crate::{force, keys};
 
 pub const EDITED: &str = "bridge.toml";
+/// What is wrong with a `bridge.toml` that is not there.
+const MISSING: &str = "does not exist";
 
 /// The accepted copy.
 pub enum Accepted {
@@ -33,7 +35,11 @@ pub struct Files {
     pub edited_path: PathBuf,
     pub accepted_path: PathBuf,
     pub edited: Result<Rules, Vec<Problem>>,
+    /// The content of `bridge.toml`, empty when it cannot be read.
+    pub edited_bytes: Vec<u8>,
     pub accepted: Accepted,
+    /// The same of the accepted copy.
+    pub accepted_bytes: Vec<u8>,
     /// What is wrong with the accepted queue root, when `bridge.toml` names
     /// another one.
     pub accepted_root: Vec<Problem>,
@@ -59,23 +65,24 @@ impl Files {
     pub fn read(settings: &Path) -> Self {
         let edited_path = settings.join(EDITED);
         let accepted_path = settings.join("state").join("bridge").join("accepted.toml");
+        let mut edited_bytes = Vec::new();
+        let mut accepted_bytes = Vec::new();
         let mut edited = match read(&edited_path) {
-            Ok(Some(bytes)) => parse(&bytes, File::Edited).and_then(|rules| {
-                let problems = place_problems(&rules, settings);
-                if problems.is_empty() {
-                    Ok(rules)
-                } else {
-                    Err(problems)
-                }
-            }),
-            Ok(None) => Err(vec![Problem::file("does not exist")]),
+            Ok(Some(bytes)) => {
+                edited_bytes = bytes;
+                in_place(&edited_bytes, settings)
+            }
+            Ok(None) => Err(vec![Problem::file(MISSING)]),
             Err(p) => Err(vec![p]),
         };
         let mut accepted = match read(&accepted_path) {
-            Ok(Some(bytes)) => match parse(&bytes, File::Accepted) {
-                Ok(rules) => Accepted::Copy(Box::new(rules)),
-                Err(problems) => Accepted::Unusable(problems),
-            },
+            Ok(Some(bytes)) => {
+                accepted_bytes = bytes;
+                match parse(&accepted_bytes, File::Accepted) {
+                    Ok(rules) => Accepted::Copy(Box::new(rules)),
+                    Err(problems) => Accepted::Unusable(problems),
+                }
+            }
             Ok(None) => Accepted::Missing,
             Err(p) => Accepted::Unusable(vec![p]),
         };
@@ -88,25 +95,11 @@ impl Files {
         if let Accepted::Copy(rules) = &accepted {
             roots.push(rules.queue_root.path.clone());
         }
-        let inside = |path: &Path| {
-            let found = roots.iter().find_map(|r| outside(path, r).err())?;
-            Some(vec![Problem::file(format!("cannot be used: {found}"))])
-        };
-        if edited.is_ok()
-            && let Some(problems) = inside(&edited_path)
-        {
-            edited = Err(problems);
-        }
-        if let Ok(rules) = &edited {
-            let problems = own_key_problems(rules, settings);
-            if !problems.is_empty() {
-                edited = Err(problems);
-            }
-        }
+        edited = edited.and_then(|rules| safe(rules, &edited_path, &roots, settings));
         // Also when there is no copy, because a link to nothing is no
         // absent file.
         if !matches!(accepted, Accepted::Unusable(_))
-            && let Some(problems) = inside(&accepted_path)
+            && let Some(problems) = inside(&accepted_path, &roots)
         {
             accepted = Accepted::Unusable(problems);
         }
@@ -143,7 +136,9 @@ impl Files {
             edited_path,
             accepted_path,
             edited,
+            edited_bytes,
             accepted,
+            accepted_bytes,
             accepted_root,
             unknown_removals,
             not_followed,
@@ -152,6 +147,67 @@ impl Files {
             in_force,
         }
     }
+}
+
+/// The rules in the `bytes` of `bridge.toml`, where the disk allows them.
+fn in_place(bytes: &[u8], settings: &Path) -> Result<Rules, Vec<Problem>> {
+    let rules = parse(bytes, File::Edited)?;
+    let problems = place_problems(&rules, settings);
+    if problems.is_empty() {
+        Ok(rules)
+    } else {
+        Err(problems)
+    }
+}
+
+/// The last two checks of `bridge.toml`: it is outside the queue `roots`, and
+/// no other computer has a key of this one.
+fn safe(
+    rules: Rules,
+    path: &Path,
+    roots: &[PathBuf],
+    settings: &Path,
+) -> Result<Rules, Vec<Problem>> {
+    if let Some(problems) = inside(path, roots) {
+        return Err(problems);
+    }
+    let problems = own_key_problems(&rules, settings);
+    if problems.is_empty() {
+        Ok(rules)
+    } else {
+        Err(problems)
+    }
+}
+
+fn inside(path: &Path, roots: &[PathBuf]) -> Option<Vec<Problem>> {
+    let found = roots.iter().find_map(|r| outside(path, r).err())?;
+    Some(vec![Problem::file(format!("cannot be used: {found}"))])
+}
+
+/// What is wrong with `bridge.toml`, in short, and what to do about it.
+pub fn trouble(problems: &[Problem]) -> (String, &'static str) {
+    const REPAIR: &str = "Repair it first. To see every problem: cq-bridge check";
+    match &problems[0] {
+        Problem { line: Some(n), .. } => (format!("{EDITED} has an error in line {n}"), REPAIR),
+        p if p.rule == MISSING => (
+            format!("{EDITED} {MISSING}"),
+            "Bring it back first, or make one with cq-bridge init",
+        ),
+        p => (format!("{EDITED} cannot be used ({p})"), REPAIR),
+    }
+}
+
+/// What `bridge.toml` would say with the content `bytes`. The checks are all
+/// those of `Files::read`, so what passes here can be used after the write.
+pub fn check_edited(
+    bytes: &[u8],
+    settings: &Path,
+    accepted_root: Option<&Path>,
+) -> Result<Rules, Vec<Problem>> {
+    let rules = in_place(bytes, settings)?;
+    let mut roots = vec![rules.queue_root.path.clone()];
+    roots.extend(accepted_root.map(Path::to_owned));
+    safe(rules, &settings.join(EDITED), &roots, settings)
 }
 
 /// Refuse a file that is really in the queue root, or in a folder that is,
@@ -223,7 +279,7 @@ fn at_root(rules: &Rules, rule: String) -> Problem {
     }
 }
 
-fn root_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
+pub fn root_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
     let at_root = |rule| at_root(rules, rule);
     let root = Root::at(rules.queue_root.path.clone());
     if !root.ready() {

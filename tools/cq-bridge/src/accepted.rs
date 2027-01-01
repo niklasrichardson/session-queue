@@ -13,7 +13,8 @@ use cq::bridge::values::Registration;
 use cq::fsutil;
 
 use crate::rules::{
-    Allow, Computer, Control, File, Limits, Listen, QueueRoot, Rules, Session, command_name, parse,
+    Allow, Computer, Control, File, Limits, Listen, MAX_BYTES, QueueRoot, Rules, Session,
+    command_name, parse,
 };
 
 /// Write `rules` as the accepted copy at `path`, so that it survives a power
@@ -33,6 +34,31 @@ pub fn write(path: &Path, rules: &Rules) -> io::Result<()> {
     fsutil::write_durable(path, text.as_bytes())
 }
 
+/// What the file has after a write that failed.
+pub enum Left {
+    Old,
+    New,
+    /// It cannot be read, or has neither of the two.
+    Unknown,
+}
+
+/// `write`, which after an error also says what the file has now.
+pub fn replace(path: &Path, rules: &Rules) -> Result<(), (io::Error, Left)> {
+    let read = || match fsutil::read_regular(path, MAX_BYTES) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        bytes => bytes.map(Some),
+    };
+    let before = read();
+    write(path, rules).map_err(|e| {
+        let left = match (read(), before, text(rules)) {
+            (Ok(now), Ok(before), _) if now == before => Left::Old,
+            (Ok(Some(now)), _, Ok(new)) if now == new.as_bytes() => Left::New,
+            _ => Left::Unknown,
+        };
+        (e, left)
+    })
+}
+
 fn invalid(problem: String) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
@@ -40,13 +66,13 @@ fn invalid(problem: String) -> io::Error {
     )
 }
 
-/// Both allow the same. The stamp, lines, the order, and the notes in
+/// Both allow the same. The stamp and its mark, lines, the order, and the notes in
 /// `scopes` do not count.
 pub fn same_access(a: &Rules, b: &Rules) -> bool {
     let sorted = |rules: &Rules| {
-        let mut rules = rules.clone();
+        let mut rules = rules.clone().without_lines();
         rules.stamp = None;
-        rules.queue_root.line = 0;
+        rules.uncompared = false;
         rules.scopes.clear();
         rules.listen.addresses.sort_by_key(ToString::to_string);
         for c in rules.computers.values_mut() {
@@ -54,12 +80,9 @@ pub fn same_access(a: &Rules, b: &Rules) -> bool {
             c.allow_from.sort_by_key(ToString::to_string);
             c.fingerprints.sort();
         }
-        rules.sessions.values_mut().for_each(|s| s.line = 0);
         for rule in &mut rules.allow {
-            rule.line = 0;
             rule.types.sort_by_key(|t| t.as_str());
         }
-        rules.control.iter_mut().for_each(|rule| rule.line = 0);
         rules.allow.sort_by_key(|r| (r.from.clone(), r.to.clone()));
         rules
             .control
@@ -86,6 +109,7 @@ fn list<T: Display>(values: impl IntoIterator<Item = T>) -> String {
 fn text(rules: &Rules) -> Result<String, String> {
     let Rules {
         stamp,
+        uncompared,
         name,
         queue_root: QueueRoot { path, line: _ },
         listen: Listen { addresses, port },
@@ -108,8 +132,13 @@ fn text(rules: &Rules) -> Result<String, String> {
         None => Err(format!("{of} has no registration")),
     };
     let mut out = format!(
-        "format = 1\nid = {}\nrevision = {revision}\nname = {}\nqueue_root = {}\n\n[listen]\naddresses = {}\nport = {port}\n",
+        "format = 1\nid = {}\nrevision = {revision}\n{}name = {}\nqueue_root = {}\n\n[listen]\naddresses = {}\nport = {port}\n",
         quoted(id.as_str()),
+        if *uncompared {
+            "uncompared = true\n"
+        } else {
+            ""
+        },
         quoted(name),
         quoted(path),
         list(addresses)
@@ -192,11 +221,7 @@ mod tests {
     /// Without what the copy does not keep.
     fn kept(mut rules: Rules) -> Rules {
         rules.scopes.clear();
-        rules.queue_root.line = 0;
-        rules.sessions.values_mut().for_each(|s| s.line = 0);
-        rules.allow.iter_mut().for_each(|r| r.line = 0);
-        rules.control.iter_mut().for_each(|r| r.line = 0);
-        rules
+        rules.without_lines()
     }
 
     #[test]
@@ -205,6 +230,10 @@ mod tests {
         let path = setup.accepted_path();
         let odd_root = format!("{ROOT}/it's a \u{e9} [x] # y");
         let odd = edit(&pc(), &format!("\"{ROOT}\""), &format!("\"{odd_root}\""));
+        let mut marked = accepted(&pc());
+        marked.uncompared = true;
+        write(&path, &marked).unwrap();
+        assert_eq!(kept(setup.read_accepted()), kept(marked));
         let mut texts = vec![pc(), example("mac", ROOT), odd];
         texts.extend(rows().into_iter().flat_map(|(a, b, _)| [a, b]));
         for text in texts {

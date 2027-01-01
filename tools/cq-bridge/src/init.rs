@@ -28,8 +28,7 @@ pub struct Args {
 /// without a key: then `key new` and `key use` give it one. The other order
 /// would leave a key that only stops the next `init`.
 pub fn run(settings: &Path, args: &Args) -> Result<Done> {
-    let root = std::path::absolute(&args.root)
-        .map_err(|e| CqError::usage(format!("--root {}: {e}", args.root.display())))?;
+    let root = root_path(&args.root)?;
     let text = rules_file(args, &root)?;
     let rules = parse(text.as_bytes(), File::Edited).map_err(|p| usage(&p))?;
     let problems = place_problems(&rules, settings);
@@ -81,18 +80,15 @@ pub fn run(settings: &Path, args: &Args) -> Result<Done> {
     done.fingerprint = Some(key.fingerprint);
     done.next = vec![
         "do the same on the other computer".to_owned(),
-        format!(
-            "add the other computer, with its address and fingerprint, to {} (this version does not have the command computer add yet)",
-            edited.display()
-        ),
-        "cq-bridge check".to_owned(),
+        "add the other computer: cq-bridge computer add NAME --address ADDRESS --fingerprint FINGERPRINT".to_owned(),
+        "the owner runs cq-bridge accept in a terminal".to_owned(),
     ];
     Ok(done)
 }
 
 /// The rules of `bridge.toml` apply to the arguments too. The line is one of
 /// a file that does not exist.
-fn usage(problems: &[Problem]) -> CqError {
+pub fn usage(problems: &[Problem]) -> CqError {
     let all: Vec<String> = problems
         .iter()
         .map(|p| {
@@ -106,21 +102,29 @@ fn usage(problems: &[Problem]) -> CqError {
     CqError::usage(all.join("; "))
 }
 
+/// `path` as `bridge.toml` has it: absolute, and on Windows with forward
+/// slashes.
+pub fn root_path(path: &Path) -> Result<PathBuf> {
+    let full = std::path::absolute(path)
+        .map_err(|e| CqError::usage(format!("the queue root {}: {e}", path.display())))?;
+    let Some(text) = full.to_str() else {
+        return Err(CqError::usage(format!(
+            "the queue root {} is not valid Unicode",
+            full.display()
+        )));
+    };
+    Ok(if cfg!(windows) {
+        text.replace('\\', "/").into()
+    } else {
+        full
+    })
+}
+
 fn rules_file(args: &Args, root: &Path) -> Result<String> {
     if args.listen.is_empty() {
         return Err(CqError::usage(which_address(&args.name)));
     }
-    let Some(root) = root.to_str() else {
-        return Err(CqError::usage(format!(
-            "the queue root {} is not valid Unicode",
-            root.display()
-        )));
-    };
-    let root = if cfg!(windows) {
-        root.replace('\\', "/")
-    } else {
-        root.to_owned()
-    };
+    let root = root.to_str().expect("root_path gives valid Unicode");
     // A JSON string is a TOML string too.
     let quoted = |s: &str| serde_json::Value::from(s).to_string();
     let listen: Vec<String> = args.listen.iter().map(|a| quoted(a)).collect();
@@ -134,7 +138,7 @@ fn rules_file(args: &Args, root: &Path) -> Result<String> {
          [listen]\n\
          addresses = [{}]\n",
         quoted(&args.name),
-        quoted(&root),
+        quoted(root),
         listen.join(", ")
     );
     if let Some(port) = args.port {

@@ -27,7 +27,6 @@ pub const CURRENT: &str = "bridge.pem";
 pub const NEXT: &str = "bridge-next.pem";
 
 const MAX_BYTES: u64 = 16 * 1024;
-const NOT_YET: &str = "not in this version yet";
 /// For a computer with a key but without `bridge.toml`, where `init` refuses.
 pub const WITHOUT_RULES: &str =
     "Bring it back or write it by hand, or move the keys folder away to start again with a new key";
@@ -308,7 +307,7 @@ pub fn new(settings: &Path, own: Option<&Path>) -> Result<Done> {
         done.notes
             .push("the old key stays in use until cq-bridge key use".to_owned());
         done.next.push(format!(
-            "on each other computer: cq-bridge computer key {} --add {}, then the owner runs cq-bridge accept there ({NOT_YET})",
+            "on each other computer: cq-bridge computer key {} --add {}, then the owner runs cq-bridge accept there",
             name(&files),
             key.fingerprint
         ));
@@ -394,7 +393,7 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
     done.in_force = true;
     let remove = |old: &str| {
         format!(
-            "on each other computer: cq-bridge computer key {} --remove {old} ({NOT_YET})",
+            "on each other computer: cq-bridge computer key {} --remove {old}",
             name(&files)
         )
     };
