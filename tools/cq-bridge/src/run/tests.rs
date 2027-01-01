@@ -132,11 +132,11 @@ fn it_does_not_start_without_a_key_that_can_be_used() {
     let key = settings.join("keys").join(keys::CURRENT);
     let before = setup.content();
     setup.open_up(&key);
-    let e = run(&settings, Some(&root)).unwrap_err();
+    let e = until_stopped(&settings, Some(&root)).unwrap_err();
     assert_eq!(e.code, exit::REFUSED, "{e:?}");
     assert!(setup.content() == before);
     fs::remove_file(&key).unwrap();
-    let e = run(&settings, Some(&root)).unwrap_err();
+    let e = until_stopped(&settings, Some(&root)).unwrap_err();
     assert_eq!(e.code, exit::INVALID, "{e:?}");
     assert!(!setup.bridge().dir().exists());
 }

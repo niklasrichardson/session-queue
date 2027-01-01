@@ -436,32 +436,37 @@ mod tests {
     #[test]
     fn the_next_frame_begins_with_the_record_that_has_its_start() {
         let (mut socket, mut other, _) = pair(LONG, LONG, 1_000_000);
-        let mut read = |socket: &mut Socket, bytes: &[u8]| {
+        // Until `len` bytes are there. They may come in parts, and no read
+        // may go past them.
+        let mut read = |socket: &mut Socket, bytes: &[u8], len: usize| {
             other.write_all(bytes).unwrap();
             let before = Instant::now();
-            while !socket.has_news() {}
-            let n = socket.read(&mut [0; 99]).unwrap();
+            let mut n = 0;
+            while n < len {
+                while !socket.has_news() {}
+                n += socket.read(&mut [0; 99]).unwrap();
+            }
+            assert_eq!(n, len);
             thread::sleep(ms(20));
-            (n, before, Instant::now())
+            (before, Instant::now())
         };
-        let (_, before, after) = read(&mut socket, &[23, 3, 3, 0, 9, 7]);
-        assert_eq!(read(&mut socket, &[7; 5]).0, 5);
-        assert_eq!(read(&mut socket, &[7; 3]).0, 3);
+        let (before, after) = read(&mut socket, &[23, 3, 3, 0, 9, 7], 6);
+        read(&mut socket, &[7; 5], 5);
+        read(&mut socket, &[7; 3], 3);
         socket.frame_done(true);
         let until = socket.frame_until.unwrap();
         assert!(before + LONG <= until && until < after + LONG);
 
         // The next record is there, and it has not begun with this one.
-        read(&mut socket, &[23, 3, 3, 0, 9, 7]);
-        let (n, before, _) = read(&mut socket, &[&[7; 8][..], &[23, 3, 3, 0, 9]].concat());
-        assert_eq!(n, 8);
+        read(&mut socket, &[23, 3, 3, 0, 9, 7], 6);
+        let (before, _) = read(&mut socket, &[&[7; 8][..], &[23, 3, 3, 0, 9]].concat(), 8);
         while !socket.has_news() {}
         socket.frame_done(false);
         assert!(socket.frame_until.unwrap() >= before + LONG);
 
         // Nothing is there after the last one.
         socket.read_exact(&mut [0; 5]).unwrap();
-        read(&mut socket, &[7; 9]);
+        read(&mut socket, &[7; 9], 9);
         socket.frame_done(false);
         assert_eq!(socket.frame_until, None);
     }

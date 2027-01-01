@@ -53,6 +53,11 @@ const MOVED: &str =
 /// `cq`, only to keep the settings folder out of it.
 pub fn run(settings: &Path, own: Option<&Path>) -> Result<()> {
     platform::install_interrupt_handler()?;
+    until_stopped(settings, own)
+}
+
+/// `run` without its signal handlers, which stay for the whole process.
+fn until_stopped(settings: &Path, own: Option<&Path>) -> Result<()> {
     // Without a key it could never connect, so this needs no look at the
     // rules. It also gives the code for a key that others can read.
     keys::fingerprint(settings, false)?;
