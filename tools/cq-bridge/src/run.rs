@@ -268,7 +268,9 @@ impl Running {
         let mut _lock = None;
         let mut result = self.usable(&files);
         // Without an overlap there is nothing to save but an old removal.
-        let has_overlap = files.overlap.is_some() && (is_new || result.is_ok());
+        // Without `is_new` a key that cannot be used is no reason to write.
+        let has_overlap =
+            files.overlap.is_some() && (is_new || (result.is_ok() && self.load_key().is_ok()));
         let can_save = has_overlap || self.unsaved.is_some();
         if can_save && !self.is_elsewhere(&files) {
             let all_roots = roots(&files, self.own.as_deref());

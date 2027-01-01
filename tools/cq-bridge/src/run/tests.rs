@@ -473,6 +473,38 @@ fn a_new_key_is_used_and_a_damaged_one_stops_everything() {
     assert!(!log(&setup).contains(key));
 }
 
+/// Meanwhile the removals are saved once, not every second.
+#[test]
+fn a_key_that_is_away_costs_no_writes() {
+    let (setup, text, mut running) = running();
+    let key = setup.settings().join("keys").join(keys::CURRENT);
+    let hidden = setup.settings().join("hidden");
+    fs::rename(&key, &hidden).unwrap();
+    setup.write_edited(&without_result(&text));
+    running.look();
+    assert_stands_still(&setup, &running, "bridge.pem does not exist");
+    let paths = [
+        setup.accepted_path(),
+        setup.bridge().names(),
+        setup.bridge().remotes(),
+    ];
+    assert_eq!(setup.read_accepted().allow[0].types.len(), 1);
+    // The first look after the save finds the files that it wrote.
+    running.look();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    for path in &paths {
+        fsutil::set_modified(path, old).unwrap();
+    }
+    running.look();
+    for path in &paths {
+        let age = fsutil::modified(path).unwrap().elapsed().unwrap();
+        assert!(age > LONG, "{}", path.display());
+    }
+    fs::rename(&hidden, &key).unwrap();
+    running.look();
+    assert_eq!(types(&running), [MsgType::Task]);
+}
+
 /// Nothing in the files shows that the access rights of the key are right
 /// again.
 #[test]
