@@ -221,7 +221,8 @@ fn a_wrong_question_is_a_usage_error_and_not_a_no() {
         &["can", "mac-admin", "to", "Queue-Admin", "task"],
         &["can", "mac-admin", "control", "halt", "pc"],
         &["can", "mac-admin", "control", "pause", "../pc"],
-        &["run"],
+        &["run", "now"],
+        &["status", "mac"],
         &[],
     ] {
         let r = t.run(args);

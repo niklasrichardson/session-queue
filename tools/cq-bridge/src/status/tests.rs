@@ -1,0 +1,236 @@
+use std::fs;
+use std::time::Duration;
+
+use cq::bridge::values::Time;
+
+use super::*;
+use crate::fixtures::{Setup, edit};
+use crate::state::tests::{example, time};
+use crate::state::{Dial, Listening};
+
+fn of(setup: &Setup) -> Status {
+    status(&setup.settings(), Some(&setup.root()), 1).unwrap()
+}
+
+/// The folders of a bridge, and its lock.
+fn held(setup: &Setup) -> fs::File {
+    let bridge = setup.bridge();
+    bridge.make_durable(&[]).unwrap();
+    locks::bridge(&bridge).unwrap().expect("nobody has it")
+}
+
+/// The time so many seconds ago.
+fn before(seconds: u64) -> Time {
+    (timefmt::now() - Duration::from_secs(seconds)).into()
+}
+
+/// A time that is 0 seconds ago for the whole test, because it is not over.
+fn just_now() -> Time {
+    (timefmt::now() + Duration::from_secs(60)).into()
+}
+
+/// A state that this process writes.
+fn written(setup: &Setup, age: u64) -> State {
+    let mut state = example();
+    state.pid = std::process::id();
+    state.updated = before(age);
+    state.write(&setup.bridge()).unwrap();
+    state
+}
+
+#[test]
+fn without_a_bridge_nothing_is_made() {
+    let setup = Setup::accepted();
+    let before = setup.content();
+    let status = of(&setup);
+    assert!(setup.content() == before);
+    assert_eq!(status.code(), exit::NOT_RUNNING);
+    let text = status.text();
+    assert!(text.starts_with("stopped   no bridge runs for "), "{text}");
+    assert!(text.ends_with("rules     valid, nothing waits\n"), "{text}");
+}
+
+#[test]
+fn without_a_bridge_it_shows_what_waits_and_what_is_wrong() {
+    let setup = Setup::new();
+    let text = of(&setup).text();
+    assert!(
+        text.contains(&format!("rules     {NOTHING_ACCEPTED}\n")),
+        "{text}"
+    );
+    setup.write_edited(&setup.pc());
+    let old = setup.pc().replace("\"task\", \"result\"", "\"task\"");
+    setup.write_accepted(&old);
+    let text = of(&setup).text();
+    assert!(
+        text.contains("rules     valid, 2 changes wait for "),
+        "{text}"
+    );
+    setup.write_edited("format = ");
+    let text = of(&setup).text();
+    assert!(
+        text.contains("rules     bridge.toml has an error in line 1\n"),
+        "{text}"
+    );
+}
+
+/// A bridge that has ended leaves its state.
+#[test]
+fn a_state_without_its_bridge_is_not_shown() {
+    let setup = Setup::accepted();
+    drop(held(&setup));
+    written(&setup, 0);
+    let status = of(&setup);
+    assert!(status.code() == exit::NOT_RUNNING && status.state.is_none());
+    // The process with the number in the file lives, and is another one.
+    let lock = held(&setup);
+    let status = of(&setup);
+    assert!(status.code() == exit::OK && status.state.is_some());
+    drop(lock);
+}
+
+/// `cq remote list` has the lock for a moment to look.
+#[test]
+fn a_short_look_at_the_lock_is_no_bridge() {
+    let setup = Setup::accepted();
+    let lock = held(&setup);
+    let look = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(lock);
+    });
+    assert_eq!(of(&setup).code(), exit::NOT_RUNNING);
+    look.join().unwrap();
+}
+
+#[test]
+fn a_running_bridge_without_a_state_that_can_be_used() {
+    let setup = Setup::accepted();
+    let _lock = held(&setup);
+    let text = of(&setup).text();
+    assert!(
+        text.contains("problem   its state.json cannot be read: "),
+        "{text}"
+    );
+    assert!(text.contains("rules     not known\n"), "{text}");
+    fs::write(setup.bridge().state(), "{").unwrap();
+    let status = of(&setup);
+    assert_eq!(status.code(), exit::OK);
+    let text = status.text();
+    assert!(
+        text.contains("problem   its state.json is damaged: "),
+        "{text}"
+    );
+
+    written(&setup, 120);
+    let text = of(&setup).text();
+    assert!(
+        text.contains("problem   its state is from 2 minutes ago"),
+        "{text}"
+    );
+    written(&setup, 1);
+    assert!(of(&setup).problem.is_none());
+}
+
+/// As in `docs/BRIDGE.md`, section 15.2.
+#[test]
+fn the_text_is_that_of_the_spec() {
+    let setup = Setup::accepted();
+    let _lock = held(&setup);
+    let mut state = written(&setup, 0);
+    state.computers.get_mut("mac").unwrap().last_contact = Some(just_now());
+    state.write(&setup.bridge()).unwrap();
+    let text = of(&setup).text();
+    let wanted = format!(
+        "running   pid {}, cq-bridge 0.1.0, since 2026-12-31T08:00:11Z\n\
+         listening 192.168.1.10 port 47810\n\
+         rules     valid, 2 changes wait for cq-bridge accept\n\
+         mac       connected, X25519MLKEM768, last contact 0 seconds ago, clock +1 s, \
+         waiting 0, unclear 0, hold no\n",
+        std::process::id()
+    );
+    assert_eq!(text, wanted);
+}
+
+#[test]
+fn problems_are_shown_and_get_no_line_of_their_own() {
+    let setup = Setup::accepted();
+    setup.update().unwrap();
+    let _lock = held(&setup);
+    let mut state = written(&setup, 0);
+    state.rules.problem = Some("bad\nmac  \u{1b}[31m".to_owned());
+    state.rules.removal_not_saved = true;
+    state.listening.push(Listening {
+        address: "192.168.1.11".to_owned(),
+        port: 47810,
+        problem: Some("not here".to_owned()),
+    });
+    let mac = state.computers.get_mut("mac").unwrap();
+    (mac.incoming, mac.outgoing) = (false, false);
+    mac.last_contact = None;
+    mac.last_dial = Some(Dial {
+        time: just_now(),
+        address: None,
+        problem: Some("code=timeout".to_owned()),
+    });
+    state.write(&setup.bridge()).unwrap();
+
+    let mut status = of(&setup);
+    // From the alias list.
+    let counts = status.queue.get_mut("mac").expect("it is known");
+    (counts.waiting, counts.hold) = (1, true);
+    let text = status.text();
+    assert_eq!(text.lines().count(), 6, "{text}");
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    assert!(
+        text.contains("listening 192.168.1.11 port 47810, failed and is tried again: not here\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("rules     nothing is in force: bad"),
+        "{text}"
+    );
+    assert!(text.contains(&format!("removal   {NOT_SAVED}\n")), "{text}");
+    assert!(
+        text.contains(
+            "mac       not connected, no contact since the start, dialled 0 seconds ago: code=timeout, clock +1 s, waiting 1, unclear 0, hold yes\n"
+        ),
+        "{text}"
+    );
+    let json = serde_json::to_value(&status).unwrap();
+    assert_eq!(json["running"], true);
+    assert_eq!(json["queue"]["mac"]["waiting"], 1);
+    assert_eq!(json["state"]["removal_not_saved"], true);
+}
+
+/// After `accept` of another root, the old bridge runs until it is ended.
+#[test]
+fn a_bridge_in_the_root_of_cq_is_found_too() {
+    let setup = Setup::accepted();
+    let _lock = held(&setup);
+    written(&setup, 0);
+    let root = setup.root().display().to_string().replace('\\', "/");
+    let other = format!("{root}-2");
+    Root::at(other.clone().into()).init().unwrap();
+    let text = edit(&setup.pc(), &root, &other);
+    setup.write_edited(&text);
+    setup.write_accepted(&text);
+    let status = of(&setup);
+    assert!(status.running);
+    assert_eq!(status.root, Some(setup.root()));
+}
+
+#[test]
+fn an_age_is_in_plain_words() {
+    let all = [
+        (0, "0 seconds"),
+        (1, "1 second"),
+        (119, "119 seconds"),
+        (120, "2 minutes"),
+    ];
+    for (seconds, text) in all {
+        assert_eq!(words(seconds), text);
+    }
+    assert_eq!(words(3 * 3600), "3 hours");
+    assert_eq!(words(50 * 3600), "2 days");
+    assert_eq!(age(time("2999-01-01T00:00:00Z")), 0);
+}

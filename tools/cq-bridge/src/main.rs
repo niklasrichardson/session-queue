@@ -1,7 +1,7 @@
 //! `cq-bridge`: the bridge between the queues of two computers
 //! (`docs/BRIDGE.md`). So far it makes the rules files and the keys of this
-//! computer, changes and shows the rules, and lets the owner accept them. The
-//! connection to another computer is in `net`, but no command starts it yet.
+//! computer, changes and shows the rules, lets the owner accept them, and
+//! connects to the other computers. It passes no message yet.
 
 mod accept;
 mod accepted;
@@ -18,12 +18,15 @@ mod force;
 mod init;
 mod keys;
 mod list;
-// Slice 9b starts it, with the command `run`.
-#[allow(dead_code)]
+mod log;
 mod net;
 mod output;
 mod pem;
 mod rules;
+mod run;
+mod state;
+mod status;
+mod sweep;
 mod update;
 mod values;
 mod wire;
@@ -57,7 +60,7 @@ const JSON_SCHEMA: u32 = 1;
 #[command(
     name = "cq-bridge",
     version,
-    about = "Bridge between the cq queues of two computers. In development: it cannot connect yet"
+    about = "Bridge between the cq queues of two computers. In development: it connects, but it passes no message yet"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -198,6 +201,15 @@ enum Cmd {
         /// resume, a session for stop and wake
         #[arg(value_name = "TYPE|TARGET")]
         fourth: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Connect to the computers in the accepted rules, until Ctrl+C. It
+    /// passes no message yet
+    Run,
+    /// Show the running bridge and its connections. Exit 10 when none runs
+    Status {
         /// Print one JSON object
         #[arg(long)]
         json: bool,
@@ -413,6 +425,8 @@ fn main() -> ExitCode {
             let result = question(from, kind, third, fourth).and_then(|q| run_can(&q, json));
             (json, result)
         }
+        Cmd::Run => (false, run_bridge()),
+        Cmd::Status { json } => (json, run_status(json)),
     };
     match result {
         Ok(code) => ExitCode::from(code as u8),
@@ -638,6 +652,26 @@ fn run_accept() -> Result<i32> {
     let root = root.as_ref().map(Root::path);
     print!("{}", accept::run(&settings()?, root, &mut Console)?);
     Ok(exit::OK)
+}
+
+fn run_bridge() -> Result<i32> {
+    // Only to keep the files out of it, so it is no error without one.
+    let root = Root::from_env().ok();
+    run::run(&settings()?, root.as_ref().map(Root::path))?;
+    Ok(exit::OK)
+}
+
+fn run_status(json: bool) -> Result<i32> {
+    // One more place to look, so it is no error without one.
+    let root = Root::from_env().ok();
+    let root = root.as_ref().map(Root::path);
+    let status = status::status(&settings()?, root, JSON_SCHEMA)?;
+    if json {
+        print_json(&status);
+    } else {
+        print!("{}", status.text());
+    }
+    Ok(status.code())
 }
 
 fn run_computer(cmd: ComputerCmd) -> (bool, Result<i32>) {

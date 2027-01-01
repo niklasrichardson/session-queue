@@ -1,0 +1,613 @@
+//! The loop, one look at a time. `tests/run.rs` has the real program.
+
+use std::io;
+use std::net::TcpListener;
+use std::sync::mpsc;
+use std::thread;
+
+use cq::bridge::values::ComputerName;
+use cq::faults::{Disk, Step};
+use cq::message::MsgType;
+
+use super::*;
+use crate::files::EDITED;
+use crate::fixtures::{Setup, as_accepted, edit};
+use crate::init;
+
+/// Much longer than anything here takes, also on a slow computer.
+const LONG: Duration = Duration::from_secs(60);
+
+#[track_caller]
+fn until(mut is_done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_done() {
+        assert!(start.elapsed() < LONG, "it does not happen");
+        sleep(Duration::from_millis(5));
+    }
+}
+
+/// A port that nobody had a moment ago.
+fn free_port() -> u16 {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    socket.local_addr().unwrap().port()
+}
+
+/// The example for the PC, with both computers on 127.0.0.1. Nobody answers
+/// at the port of the Mac.
+fn local(setup: &Setup) -> String {
+    let text = setup.pc();
+    let listen = format!("addresses = [\"127.0.0.1\"]\nport = {}", free_port());
+    let text = edit(&text, "addresses = [\"192.168.1.10\"]", &listen);
+    let mac = format!("addresses = [\"127.0.0.1\"]\nport = {}", free_port());
+    edit(&text, "addresses = [\"192.168.1.20\"]", &mac)
+}
+
+/// A setup with a key, and its rules, which are not accepted.
+fn prepared() -> (Setup, String) {
+    let setup = Setup::new();
+    init::run(&setup.settings(), &setup.init()).unwrap();
+    let text = local(&setup);
+    setup.write_edited(&text);
+    (setup, text)
+}
+
+fn start(setup: &Setup) -> Result<Option<Running>> {
+    Running::start(&setup.settings(), Some(&setup.root()))
+}
+
+/// The same, with everything accepted and one look done.
+fn running() -> (Setup, String, Running) {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let mut running = start(&setup).unwrap().expect("something is accepted");
+    running.look();
+    (setup, text, running)
+}
+
+fn log(setup: &Setup) -> String {
+    fs::read_to_string(setup.bridge().log()).unwrap()
+}
+
+/// The lines about the rules, without the time.
+fn changes(setup: &Setup) -> Vec<String> {
+    let log = log(setup);
+    let events = log.lines().filter_map(|l| l.split_once(' '));
+    let changes = events.filter_map(|(_, event)| event.strip_prefix("rules changed "));
+    changes.map(str::to_owned).collect()
+}
+
+fn state(setup: &Setup) -> State {
+    State::read(&setup.bridge()).unwrap()
+}
+
+fn mac() -> ComputerName {
+    ComputerName::try_from("mac".to_owned()).unwrap()
+}
+
+fn without_result(text: &str) -> String {
+    let from = "from = \"mac-admin\"\nto = \"queue-admin\"\ntypes = [";
+    edit(
+        text,
+        &format!("{from}\"task\", \"result\"]"),
+        &format!("{from}\"task\"]"),
+    )
+}
+
+/// What `mac-admin` may send to `queue-admin` by the rules in force.
+fn types(running: &Running) -> Vec<MsgType> {
+    let rules = running.in_force.as_ref().expect("something is in force");
+    let allow = rules.allow.iter().find(|a| a.from == "mac-admin");
+    allow.unwrap().types.to_vec()
+}
+
+#[track_caller]
+fn assert_stands_still(setup: &Setup, running: &Running, why: &str) {
+    assert!(running.in_force.is_none());
+    until(|| running.network.status().listening.is_empty());
+    let problem = state(setup).rules.problem.expect("there is a problem");
+    assert!(problem.contains(why), "{problem}");
+}
+
+#[test]
+fn nothing_is_written_before_the_first_accept() {
+    let (setup, text) = prepared();
+    let before = setup.content();
+    assert!(start(&setup).unwrap().is_none());
+    assert!(setup.content() == before);
+    setup.write_accepted(&text);
+    assert!(start(&setup).unwrap().is_some());
+}
+
+#[test]
+fn it_does_not_start_without_a_key_that_can_be_used() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let (settings, root) = (setup.settings(), setup.root());
+    let key = settings.join("keys").join(keys::CURRENT);
+    let before = setup.content();
+    setup.open_up(&key);
+    let e = run(&settings, Some(&root)).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED, "{e:?}");
+    assert!(setup.content() == before);
+    fs::remove_file(&key).unwrap();
+    let e = run(&settings, Some(&root)).unwrap_err();
+    assert_eq!(e.code, exit::INVALID, "{e:?}");
+    assert!(!setup.bridge().dir().exists());
+}
+
+#[test]
+fn it_does_not_start_without_an_accepted_copy_and_root_that_can_be_used() {
+    let (setup, text) = prepared();
+    setup.write_accepted_raw("format = 1\nsecret");
+    let e = start(&setup).err().expect("the copy is damaged");
+    assert!(
+        e.code == exit::INVALID && !e.message.contains("secret"),
+        "{e:?}"
+    );
+    setup.write_accepted(&text);
+    let hidden = setup.root().with_extension("hidden");
+    fs::rename(setup.root(), &hidden).unwrap();
+    let e = start(&setup).err().expect("the root is away");
+    assert_eq!(e.code, exit::INVALID, "{e:?}");
+    assert!(!setup.root().exists());
+}
+
+#[test]
+fn a_folder_that_cannot_be_used_ends_the_start() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    fs::write(setup.bridge().dir(), "a file").unwrap();
+    let e = start(&setup).err().expect("there is no folder");
+    assert_eq!(e.code, exit::ERROR, "{e:?}");
+}
+
+#[test]
+fn a_second_bridge_is_refused_and_a_short_look_is_not_one() {
+    let (setup, _, running) = running();
+    let e = start(&setup).err().expect("the first one runs");
+    assert!(
+        e.code == exit::REFUSED && e.message.contains("runs already"),
+        "{e:?}"
+    );
+    running.stop("a test");
+
+    let (taken, is_taken) = mpsc::channel();
+    let bridge = setup.bridge();
+    let look = thread::spawn(move || {
+        let _lock = locks::bridge(&bridge).unwrap().expect("nobody has it");
+        taken.send(()).unwrap();
+        sleep(Duration::from_millis(400));
+    });
+    is_taken.recv().unwrap();
+    assert!(start(&setup).unwrap().is_some());
+    look.join().unwrap();
+}
+
+#[test]
+fn what_is_accepted_is_in_force_and_shown() {
+    let (setup, _, mut running) = running();
+    assert_eq!(changes(&setup), ["in-force=yes waiting=0"]);
+    // It listens, and it dials without anything to send.
+    until(|| {
+        running.look();
+        let state = state(&setup);
+        let dial = state.computers["mac"].last_dial.clone();
+        state.listening.iter().any(|l| l.problem.is_none())
+            && dial.is_some_and(|d| d.problem.is_some())
+    });
+    let now = state(&setup);
+    assert_eq!(now.rules, state::Rules::default());
+    assert_eq!(now.pid, std::process::id());
+    assert!(!now.computers["mac"].outgoing && now.replay.is_none());
+    assert!(setup.bridge().remotes().exists());
+    let log = log(&setup);
+    assert!(log.contains(" bridge started version="), "{log}");
+    assert!(log.contains(" listen open address=127.0.0.1 "), "{log}");
+    assert!(log.contains(" out connect failed computer=mac "), "{log}");
+}
+
+/// A look at files that stay the same writes and logs nothing.
+#[test]
+fn without_a_change_no_file_is_written() {
+    let (setup, _, mut running) = running();
+    // It finds what the first one has written.
+    running.look();
+    assert!(running.next == Next::Nothing);
+    let bridge = setup.bridge();
+    let paths = [setup.accepted_path(), bridge.names(), bridge.remotes()];
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    for path in &paths {
+        fsutil::set_modified(path, old).unwrap();
+    }
+    running.look();
+    running.look();
+    for path in &paths {
+        let age = fsutil::modified(path).unwrap();
+        assert!(age.elapsed().unwrap() > LONG, "{}", path.display());
+    }
+    assert_eq!(changes(&setup).len(), 1);
+}
+
+#[test]
+fn a_removal_by_hand_counts_at_once_and_only_accept_brings_it_back() {
+    let (setup, text, mut running) = running();
+    setup.write_edited(&without_result(&text));
+    running.look();
+    assert_eq!(types(&running), [MsgType::Task]);
+    let accepted = setup.read_accepted();
+    assert_eq!(accepted.allow[0].types.len(), 1);
+
+    setup.write_edited(&text);
+    running.look();
+    assert_eq!(types(&running), [MsgType::Task]);
+    assert_eq!(state(&setup).rules.waiting, 1);
+
+    // What `accept` does.
+    setup.write_accepted(&text);
+    setup.raise_revision();
+    running.look();
+    assert_eq!(types(&running).len(), 2);
+    assert_eq!(
+        changes(&setup),
+        [
+            "in-force=yes waiting=0",
+            "in-force=reduced waiting=0",
+            "in-force=same waiting=1",
+            "in-force=changed waiting=0"
+        ]
+    );
+}
+
+#[test]
+fn a_broken_rules_file_stops_everything_until_it_is_repaired() {
+    let (setup, text, mut running) = running();
+    let accepted = fs::read(setup.accepted_path()).unwrap();
+    setup.write_edited(&edit(&text, "[scopes]", "secret"));
+    running.look();
+    assert_stands_still(&setup, &running, "bridge.toml has an error in line ");
+    assert!(state(&setup).rules.rules_problem.is_some());
+    fs::remove_file(setup.settings().join(EDITED)).unwrap();
+    running.look();
+    assert_stands_still(&setup, &running, "bridge.toml does not exist");
+    assert!(fs::read(setup.accepted_path()).unwrap() == accepted);
+
+    setup.write_edited(&text);
+    running.look();
+    assert!(running.in_force.is_some());
+    assert_eq!(state(&setup).rules, state::Rules::default());
+    until(|| {
+        running
+            .network
+            .status()
+            .listening
+            .iter()
+            .any(|l| l.state.is_ok())
+    });
+    let changes = changes(&setup);
+    assert_eq!(changes.len(), 4, "{changes:?}");
+    assert!(changes[1].starts_with("in-force=none waiting=0 problem=\"bridge.toml has"));
+    assert_eq!(changes[3], "in-force=yes waiting=0");
+    assert!(!log(&setup).contains("secret"));
+}
+
+#[test]
+fn a_computer_that_goes_and_comes_is_dialled_again() {
+    let (setup, text, mut running) = running();
+    let dialled = |running: &Running| {
+        let status = running.network.status();
+        status
+            .computers
+            .get(&mac())
+            .is_some_and(|c| c.last_dial.is_some())
+    };
+    until(|| dialled(&running));
+    // All that is left is the head.
+    let end = text.find("[computers.mac]").unwrap();
+    setup.write_edited(&text[..end]);
+    running.look();
+    assert!(running.network.status().computers.is_empty());
+    assert!(state(&setup).computers.is_empty());
+
+    setup.write_edited(&text);
+    setup.write_accepted_raw(
+        &as_accepted(&text).replace("registration = \"0", "registration = \"1"),
+    );
+    setup.raise_revision();
+    running.look();
+    assert!(
+        running
+            .in_force
+            .as_ref()
+            .unwrap()
+            .computers
+            .contains_key(&mac())
+    );
+    until(|| dialled(&running));
+}
+
+#[test]
+fn a_new_listen_port_is_used_at_once() {
+    let (setup, text, mut running) = running();
+    let port = |running: &Running| running.network.status().listening.first().map(|l| l.port);
+    until(|| port(&running).is_some());
+    let old = format!("port = {}", port(&running).unwrap());
+    let new = free_port();
+    let text = edit(&text, &old, &format!("port = {new}"));
+    setup.write_edited(&text);
+    setup.write_accepted(&text);
+    setup.raise_revision();
+    running.look();
+    until(|| port(&running) == Some(new));
+}
+
+#[test]
+fn a_lost_or_damaged_accepted_copy_stops_everything() {
+    let (setup, text, mut running) = running();
+    setup.write_accepted_raw("format = 1\nsecret");
+    running.look();
+    assert_stands_still(&setup, &running, "the accepted copy has an error in line 2");
+    assert!(state(&setup).rules.accepted_problem.is_some());
+    fs::remove_file(setup.accepted_path()).unwrap();
+    running.look();
+    assert_stands_still(&setup, &running, NOTHING_ACCEPTED);
+    setup.write_accepted(&text);
+    running.look();
+    assert!(running.in_force.is_some());
+    assert!(!log(&setup).contains("secret"));
+}
+
+#[test]
+fn an_accepted_copy_that_the_queue_does_not_follow_stops_everything() {
+    let (setup, text, mut running) = running();
+    let other = as_accepted(&text).replace(crate::fixtures::COPY, &"9".repeat(32));
+    setup.write_accepted_raw(&other);
+    running.look();
+    assert!(running.in_force.is_none());
+    assert_eq!(
+        setup.read_accepted().stamp.unwrap().id.as_str(),
+        "9".repeat(32)
+    );
+}
+
+/// Nothing is written in either of the two.
+#[test]
+fn another_queue_root_needs_a_restart() {
+    let (setup, text, mut running) = running();
+    let root = setup.root().display().to_string().replace('\\', "/");
+    let other = format!("{root}-2");
+    Root::at(other.clone().into()).init().unwrap();
+    let text = text.replace(&root, &other);
+    setup.write_edited(&text);
+    setup.write_accepted(&text);
+    let accepted = fs::read(setup.accepted_path()).unwrap();
+    running.look();
+    assert_stands_still(&setup, &running, "another one now");
+    assert!(fs::read(setup.accepted_path()).unwrap() == accepted);
+    let other = Bridge::of(&Root::at(other.into()));
+    assert!(!other.dir().exists());
+
+    running.stop("a test");
+    let mut new = start(&setup).unwrap().unwrap();
+    new.look();
+    assert!(new.in_force.is_some() && other.state().exists());
+}
+
+#[test]
+fn a_queue_root_that_goes_and_comes_back() {
+    let (setup, _, mut running) = running();
+    // Windows keeps a folder in place while a file in it is open.
+    let ready = setup.root().join("format");
+    let ready = if ready.exists() {
+        ready
+    } else {
+        setup.root().join("inbox")
+    };
+    let hidden = setup.settings().join("hidden");
+    fs::rename(&ready, &hidden).unwrap();
+    running.look();
+    assert_stands_still(&setup, &running, EDITED);
+    fs::rename(&hidden, &ready).unwrap();
+    running.look();
+    assert!(running.in_force.is_some());
+}
+
+/// Meanwhile the removals are saved once, not every second.
+#[test]
+fn an_accepted_root_that_is_away_costs_no_writes() {
+    let (setup, text, mut running) = running();
+    let root = setup.root().display().to_string().replace('\\', "/");
+    let other = format!("{root}-2");
+    Root::at(other.clone().into()).init().unwrap();
+    setup.write_edited(&without_result(&text).replace(&root, &other));
+    let (inbox, hidden) = (setup.root().join("inbox"), setup.root().join("hidden"));
+    fs::rename(&inbox, &hidden).unwrap();
+    running.look();
+    assert_stands_still(&setup, &running, "the accepted queue root ");
+    let path = setup.accepted_path();
+    assert_eq!(setup.read_accepted().allow[0].types.len(), 1);
+    running.look();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    fsutil::set_modified(&path, old).unwrap();
+    running.look();
+    let age = fsutil::modified(&path).unwrap().elapsed().unwrap();
+    assert!(age > LONG);
+    fs::rename(&hidden, &inbox).unwrap();
+    running.look();
+    assert_eq!(types(&running), [MsgType::Task]);
+}
+
+#[test]
+fn a_new_key_is_used_and_a_damaged_one_stops_everything() {
+    let (setup, _, mut running) = running();
+    let settings = setup.settings();
+    let first = running.identity.clone().unwrap();
+    running.look();
+    assert!(Arc::ptr_eq(&first, running.identity.as_ref().unwrap()));
+
+    keys::new(&settings, None).unwrap();
+    running.look();
+    assert!(Arc::ptr_eq(&first, running.identity.as_ref().unwrap()));
+    keys::use_next(&settings, None).unwrap();
+    running.look();
+    let second = running.identity.clone().unwrap();
+    assert_eq!(
+        second.fingerprint,
+        keys::fingerprint(&settings, false).unwrap()
+    );
+    assert_ne!(second.fingerprint, first.fingerprint);
+    let line = format!(" key changed fingerprint={}\n", second.fingerprint);
+    assert!(log(&setup).contains(&line));
+
+    let path = settings.join("keys").join(keys::CURRENT);
+    let good = fs::read(&path).unwrap();
+    setup.replace_key(keys::CURRENT, b"secret");
+    running.look();
+    assert_stands_still(&setup, &running, keys::CURRENT);
+    setup.replace_key(keys::CURRENT, &good);
+    running.look();
+    assert!(running.in_force.is_some());
+    assert!(Arc::ptr_eq(&second, running.identity.as_ref().unwrap()));
+    assert!(!log(&setup).contains("secret"));
+    let key = String::from_utf8(good).unwrap();
+    let key = key.lines().nth(1).unwrap();
+    assert!(!log(&setup).contains(key));
+}
+
+/// Nothing in the files shows that the access rights of the key are right
+/// again.
+#[test]
+fn a_key_that_others_could_read_is_looked_at_again() {
+    let (setup, text, mut running) = running();
+    let settings = setup.settings();
+    setup.open_up(&settings.join("keys").join(keys::CURRENT));
+    setup.write_edited(&format!("{text}\n"));
+    running.look();
+    assert!(running.in_force.is_none());
+    keys::protect(&settings).unwrap();
+    running.look();
+    assert!(running.in_force.is_some());
+}
+
+fn fail_every_try(disk: &Disk, path: &Path) {
+    for _ in 0..=fsutil::RETRIES {
+        disk.at(Step::Rename, path, || {
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+    }
+}
+
+#[test]
+fn a_removal_that_cannot_be_saved_stops_everything_and_is_tried_again() {
+    let (setup, text, mut running) = running();
+    setup.write_edited(&without_result(&text));
+    let disk = Disk::watch();
+    fail_every_try(&disk, &setup.accepted_path());
+    running.look();
+    assert_stands_still(&setup, &running, crate::update::NOT_SAVED);
+    assert!(state(&setup).rules.removal_not_saved);
+    assert!(log(&setup).contains(crate::update::NOT_SAVED));
+
+    // Once more, with the line back. No file changes after that.
+    setup.write_edited(&text);
+    fail_every_try(&disk, &setup.accepted_path());
+    running.look();
+    assert!(running.in_force.is_none());
+    running.look();
+    assert_eq!(types(&running), [MsgType::Task]);
+    let state = state(&setup);
+    assert!(!state.rules.removal_not_saved && state.rules.waiting == 1);
+}
+
+/// Another write than that of the accepted copy.
+#[test]
+fn a_list_that_cannot_be_written_is_tried_again() {
+    let (setup, text, mut running) = running();
+    setup.write_edited(&without_result(&text));
+    let disk = Disk::watch();
+    fail_every_try(&disk, &setup.bridge().names());
+    running.look();
+    assert_stands_still(&setup, &running, "names.json");
+    assert!(!state(&setup).rules.removal_not_saved);
+    running.look();
+    assert!(running.in_force.is_some());
+}
+
+#[test]
+fn a_repair_is_in_the_log() {
+    let (setup, _, mut running) = running();
+    fs::write(setup.bridge().remotes(), "{").unwrap();
+    running.look();
+    assert!(running.in_force.is_some());
+    assert!(
+        log(&setup).contains(" rules repaired problem=\""),
+        "{}",
+        log(&setup)
+    );
+}
+
+#[test]
+fn a_state_that_cannot_be_written_is_one_line_and_is_tried_again() {
+    let (setup, text, mut running) = running();
+    let path = setup.bridge().state();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    setup.write_edited(&without_result(&text));
+    running.look();
+    running.written = None;
+    running.look();
+    assert_eq!(log(&setup).matches(" state failed problem=").count(), 1);
+    assert!(running.in_force.is_some());
+    fs::remove_dir(&path).unwrap();
+    running.look();
+    assert_eq!(state(&setup).pid, std::process::id());
+}
+
+#[test]
+fn a_state_that_stays_the_same_is_written_every_10_seconds() {
+    let (setup, _, mut running) = running();
+    // Nothing new comes from the network.
+    running.network.apply(None, None);
+    until(|| running.network.status().listening.is_empty());
+    running.write_state();
+    let path = setup.bridge().state();
+    fs::remove_file(&path).unwrap();
+    running.write_state();
+    assert!(!path.exists());
+    let (_, at) = running.written.as_mut().unwrap();
+    *at -= STATE;
+    running.write_state();
+    assert!(path.exists());
+}
+
+#[test]
+fn old_temporary_files_go_at_the_start_and_then_every_hour() {
+    let (setup, _, mut running) = running();
+    let file = setup.bridge().folder(Folder::Tmp).join("old");
+    let put = || {
+        fs::write(&file, "x").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        fsutil::set_modified(&file, old).unwrap();
+    };
+    put();
+    running.look();
+    assert!(file.exists());
+    *running.swept.as_mut().unwrap() -= SWEEP;
+    running.look();
+    assert!(!file.exists());
+    assert!(log(&setup).contains(" temporary files deleted count=1\n"));
+
+    running.stop("a test");
+    put();
+    start(&setup).unwrap().unwrap().look();
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_stop_is_the_last_line_and_gives_the_lock_back() {
+    let (setup, _, running) = running();
+    running.stop("SIGTERM");
+    let log = log(&setup);
+    assert!(log.ends_with(" bridge stopped by=SIGTERM\n"), "{log}");
+    assert!(log.contains(" in-force=yes "));
+    assert!(locks::bridge(&setup.bridge()).unwrap().is_some());
+}
