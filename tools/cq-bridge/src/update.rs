@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::Path;
 
 use cq::bridge::aliases::{
@@ -20,6 +21,7 @@ use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
 use cq::fsutil::{self, step_done};
 use cq::members;
+use cq::message::line_text;
 use cq::root::Root;
 
 use crate::accept::LEFT;
@@ -164,8 +166,7 @@ pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
     bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
     bridge.make_durable(&[])?;
     let _lock = locks::aliases(&bridge)?;
-    let known = Known::read(&bridge)?;
-    let mut history = known.history;
+    let mut history = Known::read(&bridge)?.history;
     let now = history.accepted.as_ref().map(|s| &s.id);
     // Without one, or with the own one, the next update writes it.
     if now.is_some_and(|id| *id != own.id && id != other) {
@@ -174,9 +175,8 @@ pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
         ));
     }
     history.accepted = Some(own.clone());
-    let list = known.list.unwrap_or_else(empty_list);
     let path = bridge.names();
-    history.write_before(&bridge, &list).map_err(|e| {
+    bridge.write(&path, &history).map_err(|e| {
         CqError::error(format!(
             "write {}: {e}. The queue is not taken over yet, so nothing is in force. Run accept again",
             path.display()
@@ -206,13 +206,13 @@ pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
     if let Some(old) = &known.list {
         known.history.remove(old, |_, _| true);
     }
-    let all = removed(new_list(None, accepted, &known, |_| false));
-    known.history.add(&all);
+    let all = new_list(None, accepted, &known, |_| false);
+    known.history.remove(&all, |_, _| true);
     let list = AliasList {
         reserved: known.history.reserved.iter().cloned().collect(),
         outgoing: Vec::new(),
         outgoing_control: Vec::new(),
-        ..all
+        ..old_list(&known)
     };
     let failed = |path: &Path, e, left: &str| {
         CqError::error(format!(
@@ -222,9 +222,8 @@ pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
     };
     let path = bridge.names();
     let may_be = "the remote sessions in the old queue root may be marked as removed already, and then nothing is in force";
-    known
-        .history
-        .write_before(&bridge, &list)
+    bridge
+        .write(&path, &known.history)
         .map_err(|e| failed(&path, e, may_be))?;
     step_done("leave.history");
     let path = bridge.remotes();
@@ -333,9 +332,12 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
         ))
     };
     let path = bridge.names();
-    known
-        .history
-        .write_before(&bridge, &list)
+    known.history.check_room(&list).map_err(|e| {
+        let new = new_names(known.list.as_ref(), &list);
+        failed(&path, io::Error::new(e.kind(), format!("{e}. {new}")))
+    })?;
+    bridge
+        .write(&path, &known.history)
         .map_err(|e| failed(&path, e))?;
     step_done("update.history");
     let path = bridge.remotes();
@@ -366,6 +368,28 @@ fn registrations(list: &AliasList) -> BTreeSet<&Registration> {
     computers.chain(aliases).flatten().collect()
 }
 
+/// What `list` has that `old` did not have, for the error of a full history.
+/// Without the old one, only what is prepared is known to be new.
+fn new_names(old: Option<&AliasList>, list: &AliasList) -> String {
+    let states = |list: &AliasList| -> BTreeMap<String, State> {
+        let computers = list.computers.iter();
+        let aliases = list.aliases.iter().map(|(name, a)| (name.clone(), a.state));
+        let computers = computers.map(|(name, c)| (name.to_string(), c.state));
+        computers.chain(aliases).collect()
+    };
+    let before = old.map(states);
+    let mut new = states(list);
+    new.retain(|name, state| match &before {
+        Some(old) if *state == State::Active => {
+            old.get(name).is_none_or(|was| *was == State::Removed)
+        }
+        Some(old) => *state == State::Prepared && old.get(name) != Some(state),
+        None => *state == State::Prepared,
+    });
+    let names: Vec<String> = new.into_keys().collect();
+    format!("New here are: {}", line_text(&names.join(", "), 300))
+}
+
 /// `rules` without the sessions that are `hidden`, and without their rules.
 fn without(rules: &Rules, hidden: impl Fn(&str) -> bool) -> Rules {
     let mut rest = rules.clone();
@@ -373,21 +397,19 @@ fn without(rules: &Rules, hidden: impl Fn(&str) -> bool) -> Rules {
     in_force(rules, &rest)
 }
 
-/// For a damaged or lost list: its names are in the history.
-fn empty_list() -> AliasList {
-    AliasList {
+/// The old alias list with everything removed. A damaged or lost one gives an
+/// empty list: its names are in the history.
+fn old_list(known: &Known) -> AliasList {
+    let mut list = known.list.clone().unwrap_or_else(|| AliasList {
         format: FORMATS[0],
-        written_by: THIS_BRIDGE.to_owned(),
+        written_by: String::new(),
         reserved: Vec::new(),
         computers: BTreeMap::new(),
         aliases: BTreeMap::new(),
         outgoing: Vec::new(),
         outgoing_control: Vec::new(),
-    }
-}
-
-/// `list` with everything in it removed.
-fn removed(mut list: AliasList) -> AliasList {
+    });
+    THIS_BRIDGE.clone_into(&mut list.written_by);
     let computers = list.computers.values_mut();
     computers.for_each(|c| c.state = State::Removed);
     let aliases = list.aliases.values_mut();
@@ -408,7 +430,7 @@ fn new_list(
         mut computers,
         mut aliases,
         ..
-    } = removed(known.list.clone().unwrap_or_else(empty_list));
+    } = old_list(known);
     if let (None, Some(old)) = (edited, &known.list) {
         let prepared = |state| state == State::Prepared;
         let old_computers = old.computers.iter().filter(|(_, c)| prepared(c.state));

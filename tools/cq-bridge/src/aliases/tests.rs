@@ -14,7 +14,6 @@ use cq::faults::Disk;
 use cq::remote::clean;
 use cq::root::Root;
 
-use super::Known;
 use crate::change::{self, Change, Removal};
 use crate::fixtures::{Setup, edit};
 use crate::update::tests::{Owner, STEPS};
@@ -42,12 +41,18 @@ fn fill<T: Record>(record: &mut T, add: impl Fn(&mut T, usize)) {
     assert!(left < each, "{left}");
 }
 
-/// Fill the history of `setup`, which was updated, with removed sessions.
+/// Fill the history of `setup`, which was updated, with removed sessions, up
+/// to the room that it keeps to remove what is in force.
 pub(crate) fn fill_history(setup: &Setup) -> History {
     let list = setup.list();
     let mac = list.computers.values().next().unwrap();
     let mac = mac.registration.clone().unwrap();
     let mut history = setup.history();
+    let now = history.clone();
+    history.remove(&list, |_, _| true);
+    if let Some(stamp) = &mut history.accepted {
+        stamp.revision = u64::MAX;
+    }
     fill(&mut history, |history, n| {
         let alias = format!("mac-{n:0>28}");
         history.reserved.insert(alias.clone());
@@ -62,6 +67,14 @@ pub(crate) fn fill_history(setup: &Setup) -> History {
     for n in 0..(LIMIT - file_bytes(&history).len()) / 40 {
         history.reserved.insert(format!("nas-{n:0>27}"));
     }
+    history.accepted = now.accepted;
+    history.removed.retain(|r, _| {
+        !list
+            .aliases
+            .values()
+            .any(|a| a.registration.as_ref() == Some(r))
+            && *r != mac
+    });
     let bridge = setup.bridge();
     bridge.write(&bridge.names(), &history).unwrap();
     history
@@ -100,21 +113,17 @@ fn a_full_history_takes_no_new_name_and_loses_none() {
     assert!(setup.history() == history);
 }
 
-/// `removed` has no access any more, and `cq` and every later update know it.
-/// The history is still `full`, with the new stamp.
+/// `removed` has no access any more, and `full` has each of them now.
 fn assert_ended(setup: &Setup, full: &History, removed: &[Registration], what: &str) {
     let accepted = setup.read_accepted();
     let history = setup.history();
-    let stamped = History {
-        accepted: accepted.stamp.clone(),
-        ..full.clone()
-    };
-    assert!(history == stamped, "{what}");
-    let known = Known::read(&setup.bridge()).unwrap();
+    assert_eq!(history.accepted, accepted.stamp, "{what}");
+    assert!(history.reserved == full.reserved, "{what}");
     assert!(
-        removed.iter().all(|r| known.history.is_removed(r)),
+        removed.iter().all(|r| history.removed.contains_key(r)),
         "{what}"
     );
+    assert_eq!(history.removed.len(), full.removed.len() + removed.len());
     let list = setup.list();
     assert!(list.reserved.iter().eq(&full.reserved), "{what}");
     let active = list.aliases.values().filter(|a| a.state == State::Active);
@@ -167,36 +176,49 @@ fn a_removal_ends_with_a_full_history_and_a_broken_file() {
     assert_ended(&setup, &full, &builder, "bridge.toml is broken");
 }
 
-/// `cq remote clean` too. It does not change `bridge.toml`, so there the
-/// computer is a new one, and for a new one there is no room.
+/// `cq remote clean` too, and whatever happens to the list after it. It does
+/// not change `bridge.toml`, so there the computer is a new one, and for a
+/// new one there is no room.
 #[test]
-fn a_clean_ends_with_a_full_history() {
-    let setup = Setup::accepted();
-    setup.update().unwrap();
-    let mac = setup
-        .read_accepted()
-        .computers
-        .into_values()
-        .next()
-        .unwrap();
-    let mac = mac.registration.unwrap();
-    let full = fill_history(&setup);
-    clean(&Root::at(setup.root()), &mut Owner, "mac").unwrap();
-    assert!(setup.history() == full);
-    let known = Known::read(&setup.bridge()).unwrap();
-    assert!(known.history.is_removed(&mac));
-    assert!(setup.read().in_force.unwrap().computers.is_empty());
+fn a_cleaned_computer_stays_out_with_a_full_history_and_another_list() {
+    for what in ["lost", "damaged", "an older one"] {
+        let setup = Setup::accepted();
+        setup.update().unwrap();
+        let accepted = setup.read_accepted();
+        let mac = accepted.computers.values().next().unwrap();
+        let mac = mac.registration.clone().unwrap();
+        let full = fill_history(&setup);
+        // New names do not get the room for the removals.
+        setup.write_edited(&with_new_sessions(&setup.pc()));
+        let _ = setup.update();
+        setup.write_edited(&setup.pc());
+        let list = setup.bridge().remotes();
+        let older = fs::read(&list).unwrap();
+        clean(&Root::at(setup.root()), &mut Owner, "mac").unwrap();
+        match what {
+            "lost" => fs::remove_file(&list).unwrap(),
+            "damaged" => fs::write(&list, "{").unwrap(),
+            _ => fs::write(&list, older).unwrap(),
+        }
+        assert!(setup.history().is_removed(&mac), "{what}");
+        let in_force = setup.read().in_force;
+        assert!(in_force.is_none_or(|r| r.computers.is_empty()), "{what}");
 
-    let e = setup.update().err().unwrap();
-    for part in ["names.json: it is full", "take them out of it by hand"] {
-        assert!(e.message.contains(part), "{part}: {e}");
+        let e = setup.update().err().unwrap();
+        for part in [
+            "names.json: it is full",
+            "New here are: mac, mac-admin, mac-builder",
+            "out of bridge.toml by hand",
+        ] {
+            assert!(e.message.contains(part), "{part}: {e}");
+        }
+        assert!(setup.read_accepted().computers.is_empty());
+        setup.write_edited(&without(&setup.pc(), "mac"));
+        let in_force = setup.update().unwrap().in_force.unwrap();
+        assert!(in_force.computers.is_empty(), "{what}");
+        assert!(setup.history().is_removed(&mac), "{what}");
+        assert!(setup.history().reserved == full.reserved);
     }
-    assert!(setup.read_accepted().computers.is_empty());
-    setup.write_edited(&without(&setup.pc(), "mac"));
-    assert!(setup.update().unwrap().in_force.is_some());
-    let known = Known::read(&setup.bridge()).unwrap();
-    assert!(known.history.is_removed(&mac));
-    assert!(setup.history().reserved == full.reserved);
 }
 
 /// The way out that the error names: the history has everything that must

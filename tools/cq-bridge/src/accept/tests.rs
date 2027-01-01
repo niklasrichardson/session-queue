@@ -595,21 +595,34 @@ fn a_new_queue_root_leaves_nothing_active_in_the_old_one() {
     assert_all_in_force(&setup);
 }
 
-/// The way out for more computers that the error of a full history names.
+/// The way out for more computers that the error of a full history names. What
+/// is removed there stays out when the move ends early and the list is lost.
 #[test]
 fn a_queue_root_with_a_full_history_can_be_left() {
-    let setup = published();
-    let before = ids(&setup.read_accepted());
-    let full = fill_history(&setup);
-    setup.write_edited(&pc_in(&second_root(&setup)));
-    accept(&setup, &["accept"]);
-    assert_all_in_force(&setup);
-    let old = setup.list();
-    assert!(old.aliases.values().all(|a| a.state == State::Removed));
-    assert!(old.computers.values().all(|c| c.state == State::Removed));
-    assert!(setup.history().reserved == full.reserved);
-    let known = Known::read(&setup.bridge()).unwrap();
-    assert!(before.iter().all(|id| known.history.is_removed(id)));
+    for ends_early in [false, true] {
+        let setup = published();
+        let before = ids(&setup.read_accepted());
+        let full = fill_history(&setup);
+        setup.write_edited(&pc_in(&second_root(&setup)));
+        if ends_early {
+            let disk = Disk::watch();
+            let run = || run_by(&setup, &mut typing(&["accept"]));
+            assert!(disk.crash_after("leave.list", run).is_none());
+            std::fs::remove_file(setup.bridge().remotes()).unwrap();
+            setup.write_edited(&setup.pc());
+            let in_force = setup.read().in_force;
+            assert!(in_force.is_none_or(|r| r.computers.is_empty()));
+        } else {
+            accept(&setup, &["accept"]);
+            assert_all_in_force(&setup);
+            let old = setup.list();
+            assert!(old.aliases.values().all(|a| a.state == State::Removed));
+            assert!(old.computers.values().all(|c| c.state == State::Removed));
+        }
+        let history = setup.history();
+        assert!(history.reserved == full.reserved);
+        assert!(before.iter().all(|id| history.removed.contains_key(id)));
+    }
 }
 
 /// The list there is lost or damaged, and the history is not. What was

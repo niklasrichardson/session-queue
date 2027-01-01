@@ -380,7 +380,7 @@ fn mark(root: &Root, bridge: &Bridge, computer: &ComputerName, left: &Left) -> R
         _ => format!("; run cq remote clean {computer} again"),
     };
     let path = bridge.names();
-    history.write_before(bridge, &list).map_err(|e| {
+    bridge.write(&path, &history).map_err(|e| {
         CqError::error(format!(
             "write {}: {e}. {computer} is not marked as removed in remotes.json, but it may already have no access, and no file was removed{}",
             path.display(),
