@@ -212,6 +212,9 @@ fn waits(files: &Files) -> String {
     match files.accepted {
         Accepted::Missing => "prepared, but nothing is accepted yet",
         Accepted::Unusable(_) => "the accepted copy cannot be used, so nothing is in force",
+        Accepted::Copy(_) if files.unknown_removals.is_some() => {
+            "the alias list of the accepted queue root cannot be used, so nothing is in force"
+        }
         Accepted::Copy(_) if files.in_force.is_none() => {
             "the accepted queue root cannot be used, so nothing is in force"
         }
@@ -560,5 +563,31 @@ mod tests {
             }
         }
         assert!(seen > 400, "{seen}");
+    }
+
+    #[test]
+    fn a_removed_session_waits_and_nothing_is_written() {
+        let t = Setup::accepted();
+        t.update().unwrap();
+        let question = "queue-admin control wake mac-builder";
+        assert!(ask(&t, question).starts_with("yes: "));
+        t.mark_removed("mac-builder");
+        let before = t.content();
+        assert!(
+            ask(&t, question).starts_with("no: prepared"),
+            "{}",
+            ask(&t, question)
+        );
+        assert!(ask(&t, "mac-admin to queue-admin task").starts_with("yes: "));
+        std::fs::write(t.bridge().names(), "{").unwrap();
+        assert_eq!(
+            ask(&t, question),
+            "no: the alias list of the accepted queue root cannot be used, so nothing is in force"
+        );
+        std::fs::remove_file(t.bridge().names()).unwrap();
+        // The list alone says it too.
+        assert!(ask(&t, question).starts_with("no: prepared"));
+        let now = t.content().len();
+        assert_eq!(now, before.len() - 1);
     }
 }

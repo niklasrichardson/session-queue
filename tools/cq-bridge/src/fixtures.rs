@@ -3,11 +3,17 @@
 
 use std::path::{Path, PathBuf};
 
+use cq::bridge::Bridge;
+use cq::bridge::aliases::{AliasList, State};
+use cq::bridge::history::History;
+use cq::error::Result;
 use cq::root::Root;
 
 use crate::files::Files;
+use crate::folders::{Folders, roots};
 use crate::init;
 use crate::rules::{File, Rules, parse};
+use crate::update::update;
 
 const SPEC: &str = include_str!("../../../docs/BRIDGE.md");
 /// A path that is absolute on this system. There is no queue at it.
@@ -196,5 +202,36 @@ impl Setup {
     pub fn read_accepted(&self) -> Rules {
         let bytes = std::fs::read(self.accepted_path()).unwrap();
         parse(&bytes, File::Accepted).unwrap_or_else(|p| panic!("{p:?}"))
+    }
+
+    pub fn bridge(&self) -> Bridge {
+        Bridge::of(&Root::at(self.root()))
+    }
+
+    /// The alias list, which must be valid.
+    pub fn list(&self) -> AliasList {
+        AliasList::read(&self.bridge()).expect("a valid alias list")
+    }
+
+    pub fn history(&self) -> History {
+        let history = History::usable(&self.bridge()).unwrap();
+        history.expect("there is a history")
+    }
+
+    /// Mark the session `alias` as removed in the list.
+    pub fn mark_removed(&self, alias: &str) {
+        let mut list = self.list();
+        list.aliases.get_mut(alias).unwrap().state = State::Removed;
+        list.outgoing.retain(|r| r.to != alias);
+        list.outgoing_control.retain(|r| r.target != alias);
+        let bridge = self.bridge();
+        bridge.write(&bridge.remotes(), &list).unwrap();
+    }
+
+    /// Take the rules lock and do the steps of section 2.5.
+    pub fn update(&self) -> Result<Files> {
+        let settings = self.settings();
+        let lock = Folders::open(&settings, &roots(&self.read(), Some(&self.root())))?;
+        update(&settings, &lock)
     }
 }

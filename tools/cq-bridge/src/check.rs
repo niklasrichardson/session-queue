@@ -56,6 +56,10 @@ pub fn report(files: &Files) -> Report {
             files.accepted_path.display().to_string(),
         ),
     }
+    if let Some(e) = &files.unknown_removals {
+        let fix = "nothing is in force until the files in bridge/ of the queue root can be used";
+        r.fail("rules.removed", None, e.message.as_str(), fix);
+    }
     if let Ok(rules) = &files.edited {
         let waiting = list(&mut r, rules, files.in_force.as_ref());
         r.group("Warnings");
@@ -559,5 +563,39 @@ mod tests {
                     .to_owned(),
             ]
         );
+    }
+
+    /// `update` has not seen it yet.
+    #[test]
+    fn a_removed_session_waits_and_nothing_is_written() {
+        let t = Setup::accepted();
+        t.update().unwrap();
+        t.mark_removed("mac-builder");
+        let before = t.content();
+        let warnings = lines(&t, Status::Warn);
+        assert!(
+            warnings.contains(&"rules.waiting -: 3 changes are prepared and not in force".into()),
+            "{warnings:?}"
+        );
+        let ok = lines(&t, Status::Ok).join("\n");
+        assert!(
+            ok.contains("waits for accept: new session mac-builder"),
+            "{ok}"
+        );
+        assert_eq!(lines(&t, Status::Fail), Vec::<String>::new());
+        assert!(t.content() == before);
+    }
+
+    #[test]
+    fn an_alias_list_that_cannot_be_used_fails() {
+        let t = Setup::accepted();
+        std::fs::create_dir_all(t.root().join("bridge")).unwrap();
+        std::fs::write(t.bridge().remotes(), "{").unwrap();
+        let before = t.content();
+        let failed = lines(&t, Status::Fail);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("rules.removed -: "), "{failed:?}");
+        assert!(!lines(&t, Status::Ok).join("\n").contains("in force: "));
+        assert!(t.content() == before);
     }
 }

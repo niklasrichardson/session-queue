@@ -1,5 +1,6 @@
 //! The two rules files on the disk, and what is in force because of them.
-//! The own keys are read too, to refuse them as the key of another computer.
+//! The own keys are read too, to refuse them as the key of another computer,
+//! and the alias list of the queue, to leave out what was removed there.
 //! Nothing here writes or takes a lock: a reader sees the old or the new
 //! content of each file, and every mix of the two allows only what both
 //! allow.
@@ -7,9 +8,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cq::bridge::Bridge;
+use cq::error::{CqError, Result as CqResult};
 use cq::root::Root;
 use cq::{fsutil, members, settings_dir};
 
+use crate::aliases::Known;
 use crate::rules::{File, MAX_BYTES, NETWORK_PATH, Problem, Rules, looks_local, parse};
 use crate::{force, keys};
 
@@ -32,7 +36,13 @@ pub struct Files {
     /// What is wrong with the accepted queue root, when `bridge.toml` names
     /// another one.
     pub accepted_root: Vec<Problem>,
-    /// `None` when nothing is.
+    /// Why nobody can tell what was removed from the alias list of the
+    /// accepted queue root. Then nothing is in force.
+    pub unknown_removals: Option<CqError>,
+    /// What both files have, without what is known as removed. `None` when
+    /// one of them cannot be used.
+    pub overlap: Option<Rules>,
+    /// The overlap, or `None` when nothing is in force.
     pub in_force: Option<Rules>,
 }
 
@@ -93,22 +103,34 @@ impl Files {
             accepted = Accepted::Unusable(problems);
         }
         let mut accepted_root = Vec::new();
-        let mut in_force = None;
+        let mut unknown_removals = None;
+        let mut overlap = None;
         if let (Ok(edited), Accepted::Copy(accepted)) = (&edited, &accepted) {
-            let rules = force::in_force(edited, accepted);
+            let mut rules = force::in_force(edited, accepted);
             if rules.queue_root.path != edited.queue_root.path {
                 accepted_root = place_problems(&rules, settings);
             }
             if accepted_root.is_empty() {
-                in_force = Some(rules);
+                let root = Root::at(rules.queue_root.path.clone());
+                match Known::read(&Bridge::of(&root)) {
+                    Ok(known) => {
+                        rules = force::in_force(edited, &known.without_removed(accepted));
+                    }
+                    Err(e) => unknown_removals = Some(e),
+                }
             }
+            overlap = Some(rules);
         }
+        let usable = accepted_root.is_empty() && unknown_removals.is_none();
+        let in_force = overlap.clone().filter(|_| usable);
         Self {
             edited_path,
             accepted_path,
             edited,
             accepted,
             accepted_root,
+            unknown_removals,
+            overlap,
             in_force,
         }
     }
@@ -197,22 +219,47 @@ pub fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
         }
     };
     for (alias, session) in &rules.sessions {
-        let mut add = |rule: String| {
-            out.push(Problem {
-                line: Some(session.line),
-                field: format!("sessions.{alias}"),
-                rule,
-            });
+        let rule = match is_local(&root, &names, alias) {
+            Ok(false) => continue,
+            Ok(true) => "is the name of a session on this computer".to_owned(),
+            Err(e) => format!("may be a session on this computer: {e}"),
         };
-        let local = "is the name of a session on this computer";
-        match std::fs::symlink_metadata(root.inbox(alias)) {
-            _ if names.contains(alias) => add(local.to_owned()),
-            Ok(_) => add(local.to_owned()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => add(format!("may be a session on this computer: {e}")),
-        }
+        out.push(Problem {
+            line: Some(session.line),
+            field: format!("sessions.{alias}"),
+            rule,
+        });
     }
     out
+}
+
+/// `alias` is the name of a session on this computer: it has an inbox, or is
+/// one of `members`, all names in `members/`.
+fn is_local(root: &Root, members: &[String], alias: &str) -> io::Result<bool> {
+    if members.iter().any(|name| name == alias) {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(root.inbox(alias)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Which of `aliases` are names of sessions on this computer.
+pub fn local_aliases<'a>(
+    root: &Root,
+    aliases: impl Iterator<Item = &'a String>,
+) -> CqResult<Vec<&'a String>> {
+    let members = members::all_names(root)?;
+    let mut out = Vec::new();
+    for alias in aliases {
+        let local = is_local(root, &members, alias);
+        if local.map_err(|e| CqError::io(format!("look for the inbox of {alias}"), e))? {
+            out.push(alias);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
