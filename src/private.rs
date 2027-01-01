@@ -26,7 +26,8 @@ pub enum PrivateError {
     /// names the file or folder and says why.
     Open(String),
     /// Refused too, but for the owner to repair: a link, something of another
-    /// kind, or access rights that this program cannot change.
+    /// kind or of another user, or access rights that this program cannot
+    /// change.
     Unfit(String),
     Io(io::Error),
 }
@@ -184,6 +185,14 @@ fn protect(f: &File, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// To take it over would make a key of somebody else look like the owner's.
+fn of_another_user(path: &Path, user: impl fmt::Display) -> PrivateError {
+    PrivateError::Unfit(format!(
+        "{} belongs to another user ({user}), so a key in it may not be yours. Move it away, then make a new key",
+        path.display()
+    ))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     File,
@@ -238,17 +247,21 @@ mod imp {
         READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     };
 
-    use super::PrivateError;
+    use super::{PrivateError, of_another_user};
     use crate::exchange::imp::{
         ACCESS_ALLOWED_ACE_TYPE, Ace, DENY_TYPES, Descriptor, INHERIT,
         SECURITY_DESCRIPTOR_REVISION, SYSTEM_SID, allow, build_acl, current_user, descriptor,
         parse_sid, reopen,
     };
 
+    /// BUILTIN\Administrators, the owner of what an elevated shell makes.
+    pub const ADMINISTRATORS: &str = "S-1-5-32-544";
+
     /// Enough to see the rights.
     pub const LOOK: u32 = READ_CONTROL | FILE_READ_ATTRIBUTES;
     pub const READ: u32 = GENERIC_READ;
-    /// Enough to see and change the rights.
+    /// Enough to see and change the rights. Without access to the content, it
+    /// also opens a file that another program shares with nobody.
     pub const CHANGE: u32 = LOOK | WRITE_DAC;
 
     pub fn open(path: &Path, access: u32) -> io::Result<File> {
@@ -354,10 +367,20 @@ mod imp {
 
     pub fn check(f: &File, path: &Path) -> Result<(), PrivateError> {
         let d = descriptor(&OwnedHandle::from(f.try_clone()?))?;
-        match open_to(&d, &current_user()?) {
+        let user = current_user()?;
+        if is_of_another(&d.owner, &user) {
+            return Err(of_another_user(path, &d.owner));
+        }
+        match open_to(&d, &user) {
             Some(why) => Err(PrivateError::Open(format!("{} {why}", path.display()))),
             None => Ok(()),
         }
+    }
+
+    /// True unless the owner is `user`, or the administrators, whose place
+    /// `protect` gives to `user`.
+    pub fn is_of_another(owner: &str, user: &str) -> bool {
+        owner != user && owner != ADMINISTRATORS
     }
 
     /// Why somebody else than `user` and SYSTEM has access with the
@@ -390,10 +413,11 @@ mod imp {
         // The list first: it can give the right to change the owner.
         let list = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
         set_rights(f, list)?;
-        if descriptor(&f.try_clone()?.into())?.owner == current_user()? {
-            return Ok(());
+        // Another new owner is refused by the check after this.
+        if descriptor(&f.try_clone()?.into())?.owner == ADMINISTRATORS {
+            set_owner(f)?;
         }
-        set_owner(f)
+        Ok(())
     }
 
     pub fn set_owner(f: &File) -> io::Result<()> {
@@ -426,7 +450,7 @@ mod imp {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
-    use super::PrivateError;
+    use super::{PrivateError, of_another_user};
     use crate::exchange::imp::euid;
     #[cfg(target_os = "macos")]
     use crate::exchange::imp::macos_acl;
@@ -476,11 +500,7 @@ mod imp {
         let m = f.metadata()?;
         // Only root can change the owner.
         if m.uid() != euid() {
-            return Err(PrivateError::Unfit(format!(
-                "{} belongs to the user with the number {}",
-                path.display(),
-                m.uid()
-            )));
+            return Err(of_another_user(path, format_args!("number {}", m.uid())));
         }
         #[cfg(target_os = "macos")]
         let fd = OwnedFd::from(f.try_clone()?);
@@ -887,7 +907,7 @@ mod tests {
 
         let refused = |d: Descriptor| open_to(&d, ME).unwrap();
         // Administrators too, and an entry that only children get.
-        for (sid, flags) in [(EVERYONE, 0), ("S-1-5-32-544", 0), (EVERYONE, 0x0B)] {
+        for (sid, flags) in [(EVERYONE, 0), (imp::ADMINISTRATORS, 0), (EVERYONE, 0x0B)] {
             let d = with(&[allow(1, 0, ME), allow(1, flags, sid)]);
             assert_eq!(refused(d), format!("is open to {sid}"));
         }
@@ -910,10 +930,47 @@ mod tests {
             })
             .contains("takes over")
         );
-        let owner = "S-1-5-32-544".to_owned();
+        let owner = imp::ADMINISTRATORS.to_owned();
         assert_eq!(
             refused(Descriptor { owner, ..good }),
             "belongs to S-1-5-32-544"
         );
+    }
+
+    /// A file of somebody else cannot be made here, so this is the decision
+    /// only.
+    #[cfg(windows)]
+    #[test]
+    fn only_the_user_and_the_administrators_are_no_other_owner() {
+        use crate::exchange::imp::SYSTEM_SID;
+        const ME: &str = "S-1-5-21-1-2-3-1001";
+        for owner in [ME, "S-1-5-32-544"] {
+            assert!(!imp::is_of_another(owner, ME), "{owner}");
+        }
+        for owner in ["S-1-5-21-1-2-3-1002", "S-1-5-32-545", SYSTEM_SID, EVERYONE] {
+            assert!(imp::is_of_another(owner, ME), "{owner}");
+        }
+        let text = unfit(Err::<(), _>(of_another_user(Path::new("key"), SYSTEM_SID)));
+        assert!(text.contains("may not be yours. Move it away"), "{text}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_another_command_writes_stops_nothing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_parent, keys) = setup();
+        durable_dir(&keys).unwrap();
+        let path = keys.join("key");
+        let f = imp::create_file(&path).unwrap();
+        assert!(File::open(&path).is_err());
+        let (own, _) = protect_dir(&keys).unwrap();
+        assert!(!own.protect("key").unwrap());
+        drop(f);
+        // Also when there is something to change.
+        open_up(&path);
+        let mut alone = std::fs::OpenOptions::new();
+        let _f = alone.write(true).share_mode(0).open(&path).unwrap();
+        assert!(File::open(&path).is_err());
+        assert!(own.protect("key").unwrap());
     }
 }
