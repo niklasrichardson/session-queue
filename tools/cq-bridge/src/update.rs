@@ -16,6 +16,7 @@ use cq::bridge::aliases::{
     Alias, AliasList, Computer as Listed, ControlRule, FORMATS, MessageRule, State,
 };
 use cq::bridge::history::{History, Stamp};
+use cq::bridge::names::is_unused;
 use cq::bridge::values::{CopyId, Registration};
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
@@ -27,7 +28,7 @@ use cq::root::Root;
 use crate::accept::LEFT;
 use crate::accepted::{Left, replace, same_access};
 use crate::aliases::{Known, THIS_BRIDGE};
-use crate::files::{Accepted, Files, is_unused, local_aliases, root_problems};
+use crate::files::{Accepted, Files, local_aliases, root_problems};
 use crate::folders::Folders;
 use crate::force::{in_force, taken_away};
 use crate::rules::Rules;

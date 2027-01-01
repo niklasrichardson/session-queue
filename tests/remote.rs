@@ -209,16 +209,15 @@ fn a_send_to_a_reserved_name_is_refused_and_creates_nothing() {
 fn a_list_that_cannot_be_read_refuses_only_names_without_an_inbox() {
     let env = Env::new();
     env.send("a", "b", "task", "s", "b");
+    env.send("b", "a", "task", "s", "b");
     fs::create_dir_all(env.path("bridge")).unwrap();
     fs::write(env.path("bridge/remotes.json"), "{ damaged").unwrap();
     env.send("a", "b", "task", "s", "b");
-    let out = env.send_raw(
-        &["--from", "b", "--to", "mac-admin", "--type", "task"],
-        "s",
-        "b",
-    );
-    assert_eq!(code(&out), 5, "{}", stderr(&out));
-    assert!(stderr(&out).contains("remotes.json"), "{}", stderr(&out));
+    for (from, to) in [("b", "mac-admin"), ("mac-admin", "b")] {
+        let out = env.send_raw(&["--from", from, "--to", to, "--type", "task"], "s", "b");
+        assert_eq!(code(&out), 5, "{}", stderr(&out));
+        assert!(stderr(&out).contains("remotes.json"), "{}", stderr(&out));
+    }
     let out = env.claim("mac-admin", &fake_id("a", "00aa"));
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     no_alias_folder(&env);

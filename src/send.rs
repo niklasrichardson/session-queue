@@ -12,7 +12,7 @@ use crate::bridge::MAX_SUBJECT_BYTES;
 use crate::bridge::aliases::{AliasList, BRIDGE_NAME};
 use crate::bridge::incoming::Origin;
 use crate::bridge::locks;
-use crate::bridge::names::{Aliases, check_local, make_local, make_session};
+use crate::bridge::names::{Aliases, check_owned, make_local, make_session};
 use crate::bridge::values::TransferId;
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
@@ -98,7 +98,7 @@ pub fn send(root: &Root, out: Outgoing, hops: Hops) -> Result<Sent> {
 /// Every check of `cq send`, in its order. Writes nothing.
 pub fn check(root: &Root, out: &Outgoing, hops: Hops) -> Result<Checked> {
     check_args(out)?;
-    check_local(root, "--from", &out.from)?;
+    check_owned(root, "--from", &out.from)?;
     let remote = remote_recipient(root, &out.to)?;
     // Checked after the arguments, so a bad command is still a usage error.
     pause::check(root, "send")?;
@@ -230,7 +230,7 @@ fn remote_recipient(root: &Root, to: &str) -> Result<Option<(AliasList, Route)>>
     }
     aliases.usable(root).map_err(|e| match &aliases {
         Aliases::Unreadable { .. } => CqError::refused(format!(
-            "{e}. {to} can be a remote session, because it has no inbox here, so nothing was sent"
+            "{e}. {to} can be a remote session, because no session here uses this name, so nothing was sent"
         )),
         _ => e,
     })?;

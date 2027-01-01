@@ -10,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cq::bridge::Bridge;
-use cq::bridge::names::Aliases;
+use cq::bridge::names::{Aliases, is_unused};
 use cq::error::{CqError, Result as CqResult};
 use cq::root::Root;
 use cq::{fsutil, members, settings_dir};
@@ -337,32 +337,6 @@ fn is_local(root: &Root, members: &[String], alias: &str) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
-}
-
-/// The inbox of `name` is an empty folder, and nothing else shows that a
-/// session ever had this name; the caller looks in `members/`. A command of
-/// `cq` leaves that when it ends between its two looks at a new name.
-pub fn is_unused(root: &Root, name: &str) -> io::Result<bool> {
-    let inbox = root.inbox(name);
-    if !std::fs::symlink_metadata(&inbox)?.is_dir() || std::fs::read_dir(&inbox)?.next().is_some() {
-        return Ok(false);
-    }
-    for path in [
-        root.done(name),
-        root.rejected(name),
-        root.dlq(name),
-        root.heartbeat(name),
-        root.lock_file(name),
-        root.watcher_record(name),
-        root.sleep_file(name),
-    ] {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => return Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
 }
 
 /// Which of `aliases` are names of sessions on this computer.

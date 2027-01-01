@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart, THIS_CQ};
@@ -11,6 +12,7 @@ use super::history::{History, history_names, readable_names};
 use super::{Bridge, ReadError, locks, read_bytes};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil;
+use crate::members;
 use crate::message::line_text;
 use crate::names::check_name;
 use crate::root::Root;
@@ -112,11 +114,10 @@ impl Aliases {
     }
 
     /// `name` stands for a remote session, or nobody can tell: the list
-    /// or its history cannot be read, and `name` has no inbox. An alias never
-    /// has one.
+    /// or its history cannot be read, and no session here uses `name`.
     pub fn may_be_remote(&self, root: &Root, name: &str) -> bool {
         let unknown = matches!(self, Aliases::Unreadable { .. });
-        self.is_reserved(name) || (unknown && !root.inbox(name).is_dir())
+        self.is_reserved(name) || (unknown && !is_in_use(root, name))
     }
 
     /// The list, for an action that needs it. Refused (exit 5) when it has
@@ -169,24 +170,52 @@ pub fn check_local(root: &Root, what: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `check_local` for a command that creates the folders of the session. A new
-/// name is refused too while the alias list or its history cannot be read,
-/// because an alias must never get an inbox.
+/// `check_local` for a command that creates the folders of the session, or
+/// sends as it. A name that is not in use is refused too while the alias list
+/// or its history cannot be read, because it can be an alias.
 pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
     check_name(what, name)?;
-    check_new(root, what, name, !root.inbox(name).is_dir())
-}
-
-/// The rest of `check_owned`. `new` is a name without an inbox.
-fn check_new(root: &Root, what: &str, name: &str, new: bool) -> Result<()> {
     let aliases = Aliases::of(root);
     if aliases.is_reserved(name) {
         return Err(reserved_for(what, name));
     }
-    if new && matches!(aliases, Aliases::Unreadable { .. }) {
+    if aliases.may_be_remote(root, name) {
         aliases.usable(root)?;
     }
     Ok(())
+}
+
+/// A session on this computer uses `name`: it has an inbox, and not one that
+/// a command left which was stopped. An alias can have only such a one.
+fn is_in_use(root: &Root, name: &str) -> bool {
+    let is_member = || members::all_names(root).is_ok_and(|all| all.iter().any(|n| n == name));
+    root.inbox(name).is_dir() && (matches!(is_unused(root, name), Ok(false)) || is_member())
+}
+
+/// The inbox of `name` is an empty folder, and nothing else shows that a
+/// session ever had this name; the caller looks in `members/`. A command of
+/// `cq` leaves that when it ends between its two looks at a new name.
+pub fn is_unused(root: &Root, name: &str) -> io::Result<bool> {
+    let inbox = root.inbox(name);
+    if !fs::symlink_metadata(&inbox)?.is_dir() || fs::read_dir(&inbox)?.next().is_some() {
+        return Ok(false);
+    }
+    for path in [
+        root.done(name),
+        root.rejected(name),
+        root.dlq(name),
+        root.heartbeat(name),
+        root.lock_file(name),
+        root.watcher_record(name),
+        root.sleep_file(name),
+    ] {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 
 /// Give the local session `name` its folders, as `make_local` does with the
@@ -231,16 +260,15 @@ pub fn make_local(root: &Root, what: &str, name: &str) -> Result<()> {
     if !new {
         return Ok(());
     }
-    let checked = locks::aliases(&bridge).and_then(|lock| {
-        check_new(root, what, name, made || !inbox.is_dir())?;
-        Ok(lock)
-    });
-    let _lock = checked.inspect_err(|_| {
+    let undo = |_: &CqError| {
         // Only when it is empty.
         if made {
+            fsutil::step("local.undo");
             let _ = fs::remove_dir(&inbox);
         }
-    })?;
+    };
+    let _lock = locks::aliases(&bridge).inspect_err(undo)?;
+    check_owned(root, what, name).inspect_err(undo)?;
     create()
 }
 
@@ -273,6 +301,10 @@ fn reserved_for(what: impl Display, name: &str) -> CqError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::fs::TryLockError;
+    use std::rc::Rc;
+
     use super::super::Folder;
     use super::super::fixtures::{MAC_ADMIN, alias_list};
     use super::*;
@@ -351,6 +383,61 @@ mod tests {
             assert!(!root.inbox("b").exists() && !root.done("b").exists());
             make_session(&root, "--as", "a").unwrap();
         }
+    }
+
+    /// Else another command that found it would use it at that moment.
+    #[test]
+    fn a_new_inbox_is_removed_under_the_lock() {
+        let (_dir, root) = root();
+        let bridge = Bridge::of(&root);
+        let start = move || {
+            bridge.make_durable(&[]).unwrap();
+            drop(locks::aliases(&bridge).unwrap());
+            fs::write(bridge.remotes(), "{").unwrap();
+        };
+        let disk = Disk::watch();
+        disk.at_step("local.no_bridge", start);
+        let held = Rc::new(Cell::new(false));
+        let (seen, lock) = (held.clone(), Bridge::of(&root).remotes_lock());
+        disk.at_step("local.undo", move || {
+            let file = fsutil::open_lock_file(&lock).unwrap();
+            seen.set(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+        });
+        make_local(&root, "--as", "b").unwrap_err();
+        assert!(held.get() && !root.inbox("b").exists());
+    }
+
+    /// A command that crashed can leave one for an alias.
+    #[test]
+    fn an_empty_inbox_does_not_show_a_local_name_when_the_list_cannot_be_read() {
+        let (_dir, root) = root();
+        put(&root, "{");
+        drop(locks::aliases(&Bridge::of(&root)).unwrap());
+        let refused = || {
+            assert!(Aliases::of(&root).may_be_remote(&root, "b"));
+            for check in [check_owned, make_local] {
+                let e = check(&root, "--as", "b").unwrap_err();
+                assert_eq!(e.code, exit::REFUSED, "{e}");
+            }
+        };
+        let in_use = || {
+            assert!(!Aliases::of(&root).may_be_remote(&root, "b"));
+            check_owned(&root, "--as", "b").unwrap();
+            make_local(&root, "--as", "b").unwrap();
+        };
+        fs::create_dir_all(root.inbox("b")).unwrap();
+        refused();
+        fs::create_dir_all(root.members()).unwrap();
+        fs::write(root.members().join("key"), "b\n").unwrap();
+        in_use();
+        fs::remove_file(root.members().join("key")).unwrap();
+        refused();
+        fs::create_dir_all(root.dlq("b")).unwrap();
+        in_use();
+        fs::remove_dir(root.dlq("b")).unwrap();
+        refused();
+        fs::create_dir(root.processing("b")).unwrap();
+        in_use();
     }
 
     #[test]
