@@ -143,6 +143,11 @@ fn queue(root: &Root, out: Outgoing, remote: ToRemote) -> Result<Sent> {
     let task = match &answers {
         Some(id) => {
             let (transfer, path) = answered(root, &from, id, &route)?;
+            if remote.task.as_ref() != Some(&transfer) {
+                return Err(CqError::refused(format!(
+                    "the task {id} was replaced by another one in the meantime, nothing was sent"
+                )));
+            }
             keep_finished(root, &from, id, &path)?;
             Some(transfer)
         }

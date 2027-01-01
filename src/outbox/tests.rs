@@ -903,6 +903,37 @@ fn an_answer_by_hand_looks_for_its_task_under_the_claim_lock() {
     assert_eq!(fx.temporary(), 0);
 }
 
+/// Another task with the same ID, from the same session, takes the place of
+/// the first one between the first look and the lock of the session.
+#[test]
+fn an_answer_by_hand_is_only_for_the_task_that_it_found_first() {
+    let fx = fx();
+    let path = message_file(&fx.root.done("queue-admin"), TASK_IN_ID);
+    fs::rename(
+        message_file(&fx.root.processing("queue-admin"), TASK_IN_ID),
+        &path,
+    )
+    .unwrap();
+    let lock = locks::claim(&fx.root, "queue-admin").unwrap();
+    let root = fx.root.path().to_owned();
+    let sender = std::thread::spawn(move || {
+        let sent = send::send(&Root::at(root), out(MsgType::Result), Hops::Lookup);
+        sent.map(|sent| sent.id).map_err(|e| (e.code, e.message))
+    });
+    // It has looked, and waits for the lock.
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!sender.is_finished());
+    let mut other = task_in();
+    other.remote.transfer_id = value(&"e".repeat(32));
+    fs::write(&path, bridge::file_bytes(&other)).unwrap();
+    drop(lock);
+    let (code, text) = sender.join().unwrap().unwrap_err();
+    assert_eq!(code, exit::REFUSED, "{text}");
+    assert!(text.contains("was replaced by another one"), "{text}");
+    assert!(fx.queued().is_empty());
+    assert_eq!(fx.temporary(), 0);
+}
+
 /// `requeue` cannot run while the entry of the answer is on its way.
 #[test]
 fn an_answer_by_hand_holds_the_claim_lock_until_it_is_queued() {

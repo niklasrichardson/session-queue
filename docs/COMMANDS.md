@@ -364,7 +364,7 @@ It refuses the message with exit 5, and writes nothing, in these cases:
 
 - The alias is not accepted yet, was removed, or changed while `cq` was working.
 - No rule in `remotes.json` lets this sender send this type to the alias. The error gives the `cq-bridge allow` command.
-- `--parent` is given. A `result` has no `--reply-to`, or another type has one. The task that `--reply-to` names is not from that session.
+- `--parent` is given. A `result` has no `--reply-to`, or another type has one. The task that `--reply-to` names is not from that session, or another task took its place while `cq` was working.
 - The subject is over 1024 bytes, or an [hourly limit](PROTOCOL.md#storm-limits) is reached. Messages in the outbox and in `sent/` count.
 - The outbox of that computer is full: `max_waiting` entries in `remotes.json`, or 8 MiB.
 - An answer to the same task is queued or was sent. Another one is possible only after a `refused` or `expired` one.
