@@ -15,10 +15,10 @@ use crate::force::tests::{plain, rows};
 const NEW_SESSION: &str =
     "[sessions.mac-new]\ncomputer = \"mac\"\nremote_name = \"new\"\n\n[scopes]";
 /// Every durable step, in order.
-const STEPS: [&str; 3] = ["update.accepted", "update.history", "update.list"];
+pub(crate) const STEPS: [&str; 3] = ["update.accepted", "update.history", "update.list"];
 
 /// The owner, who types the name of the computer.
-struct Owner;
+pub(crate) struct Owner;
 
 impl Terminal for Owner {
     fn is_there(&self) -> bool {

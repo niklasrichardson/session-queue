@@ -9,6 +9,7 @@ use cq::fsutil;
 use cq::message::MsgType;
 
 use super::*;
+use crate::aliases::tests::fill_history;
 use crate::change::tests::rights;
 use crate::change::{self, Change, Removal};
 use crate::fixtures::{COPY, ROOT, Setup, as_accepted, edit, example};
@@ -592,6 +593,23 @@ fn a_new_queue_root_leaves_nothing_active_in_the_old_one() {
     let (_, shown) = accept(&setup, &["mac", "accept"]);
     assert!(!shown.contains("TAKE OVER"), "{shown}");
     assert_all_in_force(&setup);
+}
+
+/// The way out for more computers that the error of a full history names.
+#[test]
+fn a_queue_root_with_a_full_history_can_be_left() {
+    let setup = published();
+    let before = ids(&setup.read_accepted());
+    let full = fill_history(&setup);
+    setup.write_edited(&pc_in(&second_root(&setup)));
+    accept(&setup, &["accept"]);
+    assert_all_in_force(&setup);
+    let old = setup.list();
+    assert!(old.aliases.values().all(|a| a.state == State::Removed));
+    assert!(old.computers.values().all(|c| c.state == State::Removed));
+    assert!(setup.history().reserved == full.reserved);
+    let known = Known::read(&setup.bridge()).unwrap();
+    assert!(before.iter().all(|id| known.history.is_removed(id)));
 }
 
 /// The list there is lost or damaged, and the history is not. What was

@@ -164,7 +164,8 @@ pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
     bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
     bridge.make_durable(&[])?;
     let _lock = locks::aliases(&bridge)?;
-    let mut history = Known::read(&bridge)?.history;
+    let known = Known::read(&bridge)?;
+    let mut history = known.history;
     let now = history.accepted.as_ref().map(|s| &s.id);
     // Without one, or with the own one, the next update writes it.
     if now.is_some_and(|id| *id != own.id && id != other) {
@@ -173,8 +174,9 @@ pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
         ));
     }
     history.accepted = Some(own.clone());
+    let list = known.list.unwrap_or_else(empty_list);
     let path = bridge.names();
-    bridge.write(&path, &history).map_err(|e| {
+    history.write_before(&bridge, &list).map_err(|e| {
         CqError::error(format!(
             "write {}: {e}. The queue is not taken over yet, so nothing is in force. Run accept again",
             path.display()
@@ -204,13 +206,13 @@ pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
     if let Some(old) = &known.list {
         known.history.remove(old, |_, _| true);
     }
-    let all = new_list(None, accepted, &known, |_| false);
-    known.history.remove(&all, |_, _| true);
+    let all = removed(new_list(None, accepted, &known, |_| false));
+    known.history.add(&all);
     let list = AliasList {
         reserved: known.history.reserved.iter().cloned().collect(),
         outgoing: Vec::new(),
         outgoing_control: Vec::new(),
-        ..old_list(&known)
+        ..all
     };
     let failed = |path: &Path, e, left: &str| {
         CqError::error(format!(
@@ -220,8 +222,9 @@ pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
     };
     let path = bridge.names();
     let may_be = "the remote sessions in the old queue root may be marked as removed already, and then nothing is in force";
-    bridge
-        .write(&path, &known.history)
+    known
+        .history
+        .write_before(&bridge, &list)
         .map_err(|e| failed(&path, e, may_be))?;
     step_done("leave.history");
     let path = bridge.remotes();
@@ -330,8 +333,9 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
         ))
     };
     let path = bridge.names();
-    bridge
-        .write(&path, &known.history)
+    known
+        .history
+        .write_before(&bridge, &list)
         .map_err(|e| failed(&path, e))?;
     step_done("update.history");
     let path = bridge.remotes();
@@ -369,19 +373,21 @@ fn without(rules: &Rules, hidden: impl Fn(&str) -> bool) -> Rules {
     in_force(rules, &rest)
 }
 
-/// The old alias list with everything removed. A damaged or lost one gives an
-/// empty list: its names are in the history.
-fn old_list(known: &Known) -> AliasList {
-    let mut list = known.list.clone().unwrap_or_else(|| AliasList {
+/// For a damaged or lost list: its names are in the history.
+fn empty_list() -> AliasList {
+    AliasList {
         format: FORMATS[0],
-        written_by: String::new(),
+        written_by: THIS_BRIDGE.to_owned(),
         reserved: Vec::new(),
         computers: BTreeMap::new(),
         aliases: BTreeMap::new(),
         outgoing: Vec::new(),
         outgoing_control: Vec::new(),
-    });
-    THIS_BRIDGE.clone_into(&mut list.written_by);
+    }
+}
+
+/// `list` with everything in it removed.
+fn removed(mut list: AliasList) -> AliasList {
     let computers = list.computers.values_mut();
     computers.for_each(|c| c.state = State::Removed);
     let aliases = list.aliases.values_mut();
@@ -402,7 +408,7 @@ fn new_list(
         mut computers,
         mut aliases,
         ..
-    } = old_list(known);
+    } = removed(known.list.clone().unwrap_or_else(empty_list));
     if let (None, Some(old)) = (edited, &known.list) {
         let prepared = |state| state == State::Prepared;
         let old_computers = old.computers.iter().filter(|(_, c)| prepared(c.state));
@@ -468,4 +474,4 @@ fn new_list(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

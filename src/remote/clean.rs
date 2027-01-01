@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::io;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -373,19 +374,26 @@ fn mark(root: &Root, bridge: &Bridge, computer: &ComputerName, left: &Left) -> R
     list.written_by = THIS_CQ.to_owned();
     let mut history = History::usable(bridge)?.unwrap_or_default();
     history.add(&list);
+    // The same again does not help with a full file, which says what does.
+    let again = |e: &io::Error| match e.kind() {
+        io::ErrorKind::FileTooLarge => String::new(),
+        _ => format!("; run cq remote clean {computer} again"),
+    };
     let path = bridge.names();
-    bridge.write(&path, &history).map_err(|e| {
+    history.write_before(bridge, &list).map_err(|e| {
         CqError::error(format!(
-            "write {}: {e}. {computer} is not marked as removed in remotes.json, but it may already have no access, and no file was removed; run cq remote clean {computer} again",
-            path.display()
+            "write {}: {e}. {computer} is not marked as removed in remotes.json, but it may already have no access, and no file was removed{}",
+            path.display(),
+            again(&e)
         ))
     })?;
     fsutil::step_done("clean.history");
     let path = bridge.remotes();
     bridge.write(&path, &list).map_err(|e| {
         CqError::error(format!(
-            "write {}: {e}. {computer} may not be marked as removed, or not after a power cut, so no file was removed; run cq remote clean {computer} again",
-            path.display()
+            "write {}: {e}. {computer} may not be marked as removed, or not after a power cut, so no file was removed{}",
+            path.display(),
+            again(&e)
         ))
     })?;
     fsutil::step_done("clean.marked");

@@ -3,10 +3,12 @@
 //! reserved is here too, and every registration that must not come back, with
 //! its name. It also says which accepted copy of the rules the queue follows.
 //! Both programs write it before the list that needs it, under the lock of
-//! the list, and no name and no registration ever leaves it.
+//! the list, and no name and no registration ever leaves it. When it is full,
+//! the registrations of the last removals are only in the list.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +16,7 @@ use serde_json::Value;
 
 use super::aliases::{AliasList, BRIDGE_NAME, FORMATS, State, no_repeats};
 use super::values::{ComputerName, CopyId, Registration};
-use super::{Bridge, ReadError, Record, ensure, parse, read_bytes};
+use super::{Bridge, ReadError, Record, bytes_to_write, ensure, parse, read_bytes};
 use crate::error::{CqError, Result};
 use crate::message::line_text;
 use crate::names::is_valid_name;
@@ -150,6 +152,38 @@ impl History {
         }
     }
 
+    /// Write it, before `list`. The caller has the lock of the list.
+    ///
+    /// When it is full, a removal must still be possible. Then the file keeps
+    /// what it has and gets only the stamp, as long as `list` has the rest:
+    /// whoever reads the two knows the same as from this one. A name that is
+    /// not in the file yet is refused, because the list can be lost.
+    pub fn write_before(&self, bridge: &Bridge, list: &AliasList) -> io::Result<()> {
+        let path = bridge.names();
+        // Room for each later stamp, so that the file always takes one.
+        let longest = Stamp {
+            id: CopyId::try_from("0".repeat(32)).expect("it is an ID"),
+            revision: u64::MAX,
+        };
+        let with_room = Self {
+            accepted: Some(longest),
+            ..self.clone()
+        };
+        let Err(full) = bytes_to_write(&with_room) else {
+            return bridge.write(&path, self);
+        };
+        let Ok(Some(mut old)) = Self::usable(bridge) else {
+            return Err(full);
+        };
+        old.accepted.clone_from(&self.accepted);
+        let mut both = old.clone();
+        both.add(list);
+        if old.reserved != self.reserved || both != *self {
+            return Err(full);
+        }
+        bridge.write(&path, &old)
+    }
+
     /// `registration` must not come back. A session goes with its computer.
     pub fn is_removed(&self, registration: &Registration) -> bool {
         self.removed.contains_key(registration)
@@ -167,7 +201,7 @@ impl History {
 }
 
 impl Record for History {
-    const WHEN_FULL: &str = ", and it goes on to protect this queue. Do not move it away or shorten it: that would free old names and registrations. Use a new queue root, or a version of cq and cq-bridge that reads more";
+    const WHEN_FULL: &str = ", and it goes on to protect this queue. Do not move it away or shorten it: that would free old names and registrations. Removals still work, but it takes nothing new: if bridge.toml has new computers or sessions, take them out of it by hand. For new ones, use a new queue root, or a version of cq and cq-bridge that reads more";
 
     fn check(&self, _path: &Path) -> std::result::Result<(), String> {
         ensure(
@@ -319,6 +353,98 @@ mod tests {
         assert_eq!(history.removed, BTreeMap::from([(old, removed)]));
         assert_eq!(history.computer_of(&value(MAC)), Some(&value("mac")));
         assert!(!history.is_removed(&value(MAC_ADMIN)));
+    }
+
+    /// Full means that the next removed session has no place in it.
+    fn full() -> History {
+        let mut history = History::default();
+        history.add(&alias_list());
+        let add = |history: &mut History, n: usize| {
+            let alias = format!("mac-{n:0>28}");
+            history.reserved.insert(alias.clone());
+            let removed = Removed {
+                computer: value("mac"),
+                alias: Some(alias),
+            };
+            let registration = value(&format!("{MAC}-f{n:0>31}"));
+            history.removed.insert(registration, removed);
+        };
+        add(&mut history, 0);
+        let one = file_bytes(&history).len();
+        add(&mut history, 1);
+        let each = file_bytes(&history).len() - one;
+        let last = (super::super::MAX_FILE_BYTES - one) / each;
+        (2..=last).for_each(|n| add(&mut history, n));
+        history
+    }
+
+    #[test]
+    fn a_full_history_takes_a_removal_that_the_list_has() {
+        let (_dir, bridge) = bridge();
+        let mut old = full();
+        // Room for the stamp.
+        old.removed.pop_last();
+        bridge.write(&bridge.names(), &old).unwrap();
+        let mut list = alias_list();
+        for alias in list.aliases.values_mut() {
+            alias.state = State::Removed;
+        }
+        let mut history = old.clone();
+        history.add(&list);
+        history.accepted = Some(Stamp::first().unwrap());
+        history.write_before(&bridge, &list).unwrap();
+        let mut now = History::usable(&bridge).unwrap().unwrap();
+        assert!(now.removed == old.removed && now.reserved == old.reserved);
+        now.add(&list);
+        assert!(now == history);
+
+        let assert_full = |history: &History, list: &AliasList| {
+            let before = fs::read(bridge.names()).unwrap();
+            let e = history.write_before(&bridge, list).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::FileTooLarge, "{e}");
+            assert!(fs::read(bridge.names()).unwrap() == before);
+        };
+        // Not in the list: it would be forgotten.
+        assert_full(&history, &alias_list());
+        // A new name, also when the list has it.
+        list.reserved.push("mac-new".to_owned());
+        history.add(&list);
+        assert_full(&history, &list);
+    }
+
+    /// A revision gets longer, and the first stamp comes late.
+    #[test]
+    fn a_history_always_has_room_for_a_stamp() {
+        let (_dir, bridge) = bridge();
+        let list = alias_list();
+        let longest = Stamp {
+            revision: u64::MAX,
+            ..Stamp::first().unwrap()
+        };
+        let stamped = |history: &History| History {
+            accepted: Some(longest.clone()),
+            ..history.clone()
+        };
+        let mut history = full();
+        history.removed.pop_last();
+        // Names fill it to the last byte. Each takes 8 more than its length.
+        for first in 'a'.. {
+            let left = super::super::MAX_FILE_BYTES - file_bytes(&stamped(&history)).len();
+            let len = match left {
+                0 => break,
+                1..=39 => left - 8,
+                _ => (left - 8 - 9).min(31),
+            };
+            let name = format!("{first}{}", "0".repeat(len - 1));
+            assert!(history.reserved.insert(name));
+        }
+        let mut more = history.clone();
+        more.reserved.insert("z".to_owned());
+        let e = more.write_before(&bridge, &list).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge, "{e}");
+        history.write_before(&bridge, &list).unwrap();
+        stamped(&history).write_before(&bridge, &list).unwrap();
+        assert!(History::usable(&bridge).unwrap().unwrap() == stamped(&history));
     }
 
     #[test]
