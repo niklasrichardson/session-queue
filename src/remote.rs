@@ -215,21 +215,40 @@ impl View {
         }
     }
 
-    /// Whose the file with the contents `bytes` is. `place` is the computer
-    /// that its folder or its name stands for. `valid` is whether the file
-    /// could be read as a record: else its contents can show that it is of
-    /// another computer, but not that it is of this one.
+    /// Whose the file with the contents `bytes` is. `folder` is the one in
+    /// `bridge/` that it is in, and `place` the computer that its subfolder or
+    /// its name stands for. `valid` is whether the file could be read as a
+    /// record: else its contents can show that it is of another computer, but
+    /// not that it is of this one.
     fn whose(
         &self,
         computer: &ComputerName,
+        folder: Folder,
         place: Option<&ComputerName>,
         bytes: &[u8],
         valid: bool,
     ) -> Whose {
         let value: Value = serde_json::from_slice(bytes).unwrap_or_default();
         let text = |path: &str| value.pointer(path).and_then(Value::as_str);
-        let by = text("/by").and_then(|by| by.split_once('-')).map(|b| b.0);
-        let named = [text("/computer"), text("/remote/computer"), by];
+        // Every alias starts with its computer, so this needs no alias list,
+        // which may not have the alias any more. The name at the local end is
+        // one of this computer, whatever it looks like, and says nothing.
+        let remote_end: &[&str] = match folder {
+            Folder::Outbox | Folder::Sent => &["/message/to", "/control/target"],
+            Folder::Staging | Folder::Held => &["/from"],
+            Folder::Holds | Folder::Stops => &["/by"],
+            _ => &[],
+        };
+        let aliases = remote_end
+            .iter()
+            .filter_map(|path| Some(text(path)?.split_once('-')?.0));
+        // A target without `-` is a computer, as for `pause`. No computer
+        // name has one.
+        let named = [
+            text("/computer"),
+            text("/remote/computer"),
+            text("/control/target"),
+        ];
         let registered = [text("/registration"), text("/remote/registration")]
             .into_iter()
             .flatten()
@@ -237,6 +256,7 @@ impl View {
         let says: Vec<ComputerName> = named
             .into_iter()
             .flatten()
+            .chain(aliases)
             .filter_map(|name| ComputerName::try_from(name.to_owned()).ok())
             .chain(registered)
             .collect();
@@ -814,7 +834,7 @@ fn to_lift(view: &View, computer: &ComputerName) -> Result<Vec<Seen>> {
         let place = view.registered_name(&stem);
         let bytes = seen.bytes.as_deref().unwrap_or_default();
         let valid = seen.held.hold.is_some();
-        match view.whose(computer, place.as_ref(), bytes, valid) {
+        match view.whose(computer, Folder::Holds, place.as_ref(), bytes, valid) {
             Whose::Own => out.push(seen),
             Whose::Unknown if !valid => out.push(seen),
             Whose::Unknown | Whose::Another => {}

@@ -453,7 +453,7 @@ It works also while this queue is paused. It needs a rule for this command, else
 - Messages in local folders stay. They can no longer be answered. Finish a claimed one with `cq done --as NAME ID`.
 - The records of received transfers stay, so no message can arrive twice. The aliases stay reserved.
 - When something changed while the owner was reading, or there is no `remotes.json`, it exits 5 and changes nothing.
-- A file is removed only when nothing in it names another computer. When its place and its contents name different computers, or when a folder that `clean` uses is a link or a junction, it exits 5 and changes nothing. The error names the path.
+- A file is removed only when nothing in it names another computer. When its place and its contents name different computers (also in the name of the remote session), or when a folder that `clean` uses is a link or a junction, it exits 5 and changes nothing. The error names the path.
 - When a folder cannot be listed, it exits 70 and changes nothing. Only a missing folder counts as empty.
 - After a crash or exit 70, run it again. It does the rest. When nothing is left, it does not ask.
 - A hold that cannot be read and has an unknown registration stays. `cq remote lift` removes it.

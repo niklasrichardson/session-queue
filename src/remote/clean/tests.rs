@@ -432,8 +432,31 @@ fn clean_refuses_a_file_that_names_another_computer() {
         transfer_id: value(CONTROL_IN),
         reason: format!("asked by {computer}"),
     };
+    // The other end alone, in files that no program can read as a record.
+    let mut sent_to_lab = entry();
+    let Content::Message { message, .. } = &mut sent_to_lab.content else {
+        panic!("a control command")
+    };
+    message.to = "lab-admin".into();
+    let mut stop_lab = control_out();
+    stop_lab.transfer_id = value(&id);
+    let mut pause_lab = stop_lab.clone();
+    for (entry, target) in [(&mut stop_lab, "lab-admin"), (&mut pause_lab, "lab")] {
+        let Content::Control { control } = &mut entry.content else {
+            panic!("a message")
+        };
+        control.target = target.into();
+    }
+    let mut from_lab = result_in();
+    from_lab.message.from = "lab-admin".into();
     let own = |folder: &str| format!("{folder}/mac/{id}.json");
     for (path, bytes) in [
+        (own("outbox"), bridge::file_bytes(&sent_to_lab)),
+        (own("sent"), bridge::file_bytes(&sent_to_lab)),
+        (own("outbox"), bridge::file_bytes(&stop_lab)),
+        (own("outbox"), bridge::file_bytes(&pause_lab)),
+        (own("staging"), bridge::file_bytes(&from_lab)),
+        (own("held"), bridge::file_bytes(&from_lab)),
         (own("outbox"), bridge::file_bytes(&misplaced)),
         (own("outbox"), bridge::file_bytes(&registered)),
         (own("outbox"), br#"{"computer":"lab"}"#.to_vec()),
@@ -466,6 +489,43 @@ fn clean_refuses_a_file_that_names_another_computer() {
         assert_refused(&full, file.file_name().unwrap().to_str().unwrap());
         assert!(file.exists(), "{path}");
     }
+}
+
+/// An alias that the list does not have any more still starts with its
+/// computer. A local session can have a name that looks like an alias.
+#[test]
+fn clean_removes_files_of_a_lost_alias_and_of_any_local_session() {
+    let full = Full::new();
+    full.fx.register_lab();
+    let id = "a".repeat(32);
+    let gone = || value(&format!("{}-{}", "7".repeat(32), "1".repeat(32)));
+    let mut entry = task_out();
+    entry.transfer_id = value(&id);
+    entry.registration = gone();
+    let Content::Message { message, .. } = &mut entry.content else {
+        panic!("a control command")
+    };
+    message.to = "mac-lost".into();
+    message.from = "lab-worker".into();
+    let mut held = result_in();
+    held.message.from = "mac-lost".into();
+    held.message.to = "lab-worker".into();
+    held.remote.from = "lab-admin".into();
+    held.remote.registration = gone();
+    let mut files = Vec::new();
+    for (folder, bytes) in [
+        (Folder::Outbox, bridge::file_bytes(&entry)),
+        (Folder::Sent, bridge::file_bytes(&entry)),
+        (Folder::Staging, bridge::file_bytes(&held)),
+        (Folder::Held, bridge::file_bytes(&held)),
+    ] {
+        let file = message_file(&full.fx.bridge.folder(folder).join("mac"), &id);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        files.push(file);
+    }
+    full.clean().unwrap();
+    assert!(files.iter().all(|file| !file.exists()));
 }
 
 /// Files that name only another computer are none of its business.

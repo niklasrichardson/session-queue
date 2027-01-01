@@ -99,10 +99,12 @@ fn check_folders(bridge: &Bridge, computer: &ComputerName) -> Result<()> {
     bridge.check_not_redirected(stop_folders(bridge)?.iter().map(|name| stops.join(name)))
 }
 
+/// The folders that have a folder for each computer.
+const OWN: [Folder; 4] = [Folder::Outbox, Folder::Sent, Folder::Staging, Folder::Held];
+
 /// The folders of `computer` in `bridge/`, in which each file is its own.
 fn own_folders(bridge: &Bridge, computer: &ComputerName) -> [PathBuf; 4] {
-    [Folder::Outbox, Folder::Sent, Folder::Staging, Folder::Held]
-        .map(|folder| bridge.folder(folder).join(computer.as_str()))
+    OWN.map(|folder| bridge.folder(folder).join(computer.as_str()))
 }
 
 fn limits(bridge: &Bridge, computer: &ComputerName) -> PathBuf {
@@ -117,39 +119,51 @@ fn files(view: &View, computer: &ComputerName) -> Result<BTreeMap<PathBuf, Sha>>
     let bridge = &view.bridge;
     check_folders(bridge, computer)?;
     let mut files = BTreeMap::new();
-    let mut add = |path: PathBuf, place: Option<&ComputerName>, valid: fn(&Path) -> bool| {
-        let Some(bytes) = contents(&path)? else {
-            return Ok(());
+    let mut add =
+        |folder: Folder, path: PathBuf, place: Option<&ComputerName>, valid: fn(&Path) -> bool| {
+            let Some(bytes) = contents(&path)? else {
+                return Ok(());
+            };
+            match view.whose(computer, folder, place, &bytes, valid(&path)) {
+                Whose::Own => drop(files.insert(path, digest(&bytes))),
+                Whose::Another | Whose::Unknown => {}
+                Whose::Unclear => return Err(not_only_of(computer, &path)),
+            }
+            Ok(())
         };
-        match view.whose(computer, place, &bytes, valid(&path)) {
-            Whose::Own => drop(files.insert(path, digest(&bytes))),
-            Whose::Another | Whose::Unknown => {}
-            Whose::Unclear => return Err(not_only_of(computer, &path)),
-        }
-        Ok(())
-    };
     // Whether they are valid does not matter: their place names the computer.
-    for dir in own_folders(bridge, computer) {
+    for (folder, dir) in OWN.into_iter().zip(own_folders(bridge, computer)) {
         for stem in stems(&dir)? {
-            add(message_file(&dir, &stem), Some(computer), |_| false)?;
+            add(folder, message_file(&dir, &stem), Some(computer), |_| false)?;
         }
     }
-    add(limits(bridge, computer), Some(computer), |_| false)?;
+    add(
+        Folder::Limits,
+        limits(bridge, computer),
+        Some(computer),
+        |_| false,
+    )?;
     let holds = bridge.folder(Folder::Holds);
     for stem in stems(&holds)? {
         let place = view.registered_name(&stem);
-        add(message_file(&holds, &stem), place.as_ref(), |path| {
-            bridge::read::<Hold>(path).is_ok()
-        })?;
+        add(
+            Folder::Holds,
+            message_file(&holds, &stem),
+            place.as_ref(),
+            |path| bridge::read::<Hold>(path).is_ok(),
+        )?;
     }
     let stops = bridge.folder(Folder::Stops);
     for registration in stop_folders(bridge)? {
         let place = view.registered_name(&registration);
         let dir = stops.join(&registration);
         for stem in stems(&dir)? {
-            add(message_file(&dir, &stem), place.as_ref(), |path| {
-                bridge::read::<Stop>(path).is_ok()
-            })?;
+            add(
+                Folder::Stops,
+                message_file(&dir, &stem),
+                place.as_ref(),
+                |path| bridge::read::<Stop>(path).is_ok(),
+            )?;
         }
     }
     Ok(files)
