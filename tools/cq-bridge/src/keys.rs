@@ -4,6 +4,7 @@
 //! certificate, so one replace changes both. No output, error or `Debug`
 //! text has anything of a private key.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
@@ -30,6 +31,9 @@ const NOT_YET: &str = "not in this version yet";
 /// For a computer with a key but without `bridge.toml`, where `init` refuses.
 pub const WITHOUT_RULES: &str =
     "Bring it back or write it by hand, or move the keys folder away to start again with a new key";
+
+/// After `key protect` changed something.
+const WAS_OPEN: &str = "somebody else may have read or replaced the key before this. Compare cq-bridge fingerprint with the one that the other computers have. If it is not the same, or if somebody may have read the key, change it: cq-bridge key new";
 
 /// A key and its certificate that belong together.
 pub struct KeyFile {
@@ -75,12 +79,14 @@ impl KeyFile {
     pub fn read(settings: &Path, name: &str) -> Result<Option<Self>> {
         let folder = settings.join(FOLDER);
         let path = folder.join(name);
-        let invalid =
-            |why: String| CqError::new(exit::INVALID, format!("{} {why}", path.display()));
+        let invalid = |why: String| {
+            let fix = instead_of(settings, name);
+            CqError::new(exit::INVALID, format!("{} {why}. {fix}", path.display()))
+        };
         match private::check_dir(&folder).and_then(|()| private::read(&path, MAX_BYTES)) {
             Ok(bytes) => Self::parse(bytes).map(Some).map_err(invalid),
             Err(e) if e.is_missing() => Ok(None),
-            Err(PrivateError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+            Err(PrivateError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
                 Err(invalid(format!("is {e}")))
             }
             Err(e) => Err(refused(&path, e)),
@@ -88,11 +94,25 @@ impl KeyFile {
     }
 }
 
+/// How to get another key in the place of `name`, which is not valid.
+fn instead_of(settings: &Path, name: &str) -> String {
+    let there = |path: &Path| path.symlink_metadata().is_ok();
+    if !there(&settings.join(EDITED)) {
+        format!("{EDITED} does not exist. {WITHOUT_RULES}")
+    } else if name == NEXT {
+        "Delete it. For another next key after that: cq-bridge key new".to_owned()
+    } else if there(&settings.join(FOLDER).join(NEXT)) {
+        "To put the next key in its place: cq-bridge key use".to_owned()
+    } else {
+        "To put a new key in its place: cq-bridge key new, then cq-bridge key use".to_owned()
+    }
+}
+
 /// The error for a key file or its folder that cannot be used.
 pub fn refused(path: &Path, e: PrivateError) -> CqError {
     match e {
         PrivateError::Open(why) => CqError::refused(format!(
-            "{why}. Only the owner may have access to the keys. To repair that: cq-bridge key protect. If somebody may have read the key, change it then"
+            "{why}. Only the owner may have access to the keys. To repair that: cq-bridge key protect. If somebody may have read or replaced the key, change it then"
         )),
         PrivateError::Unfit(why) => CqError::refused(format!(
             "{why}. The keys must be real files of the owner, in a real folder. cq-bridge key protect cannot repair that"
@@ -102,18 +122,19 @@ pub fn refused(path: &Path, e: PrivateError) -> CqError {
 }
 
 /// The public key in a certificate, as its `SubjectPublicKeyInfo` in DER.
-/// `None` unless the certificate is complete (RFC 5280, section 4.1) and
-/// signed with the Ed25519 key that belongs to it. The signature covers what
-/// this does not look at, such as the dates.
+/// `None` unless the certificate is complete (RFC 5280, section 4.1), of
+/// version 3 as the ones that `KeyFile::make` makes, and signed with the
+/// Ed25519 key that belongs to it. The signature covers what this does not
+/// look at, such as the dates.
 fn public_key(certificate: &[u8]) -> Option<&[u8]> {
     const SEQUENCE: u8 = 0x30;
     const INTEGER: u8 = 0x02;
     const BIT_STRING: u8 = 0x03;
-    const VERSION: u8 = 0xA0;
+    const VERSION_3: [u8; 5] = [0xA0, 0x03, 0x02, 0x01, 0x02];
     /// The `AlgorithmIdentifier` of Ed25519 (RFC 8410, section 3).
     const ALGORITHM: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70];
     let (content, rest) = element(certificate, SEQUENCE)?;
-    let (mut fields, after) = element(content, SEQUENCE)?;
+    let (fields, after) = element(content, SEQUENCE)?;
     let signed = &content[..content.len() - after.len()];
     let (signature, more) = element(after.strip_prefix(&ALGORITHM)?, BIT_STRING)?;
     // No bits are unused.
@@ -121,12 +142,12 @@ fn public_key(certificate: &[u8]) -> Option<&[u8]> {
     if !rest.is_empty() || !more.is_empty() {
         return None;
     }
-    if let Some((_, rest)) = element(fields, VERSION) {
-        fields = rest;
-    }
-    // Serial number, signature algorithm, issuer, dates and subject.
-    for tag in [INTEGER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE] {
-        (_, fields) = element(fields, tag)?;
+    let (_, fields) = element(fields.strip_prefix(&VERSION_3)?, INTEGER)?;
+    // The same algorithm as outside the signed part.
+    let mut fields = fields.strip_prefix(&ALGORITHM)?;
+    // Issuer, dates and subject.
+    for _ in 0..3 {
+        (_, fields) = element(fields, SEQUENCE)?;
     }
     let (key, rest) = element(fields, SEQUENCE)?;
     let (bits, more) = element(key.strip_prefix(&ALGORITHM)?, BIT_STRING)?;
@@ -245,7 +266,7 @@ fn start(settings: &Path, own: Option<&Path>) -> Result<(Folders, Files)> {
     // `init` from working.
     let edited = settings.join(EDITED);
     if let Err(e) = edited.symlink_metadata() {
-        return Err(if e.kind() == std::io::ErrorKind::NotFound {
+        return Err(if e.kind() == io::ErrorKind::NotFound {
             let fix = if has_key(settings) {
                 WITHOUT_RULES
             } else {
@@ -331,8 +352,10 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
         let Some(key) = old? else {
             return Err(missing(&next, "cq-bridge key new makes it"));
         };
-        private::rewrite_durable(&path, &key.bytes)
-            .map_err(|e| again(CqError::io(format!("save {}", path.display()), e)))?;
+        private::rewrite_durable(&path, &key.bytes).map_err(|e| {
+            let way = way_on(&path, &e);
+            with(CqError::io(format!("save {}", path.display()), e), way)
+        })?;
         return Err(CqError::new(
             exit::INVALID,
             format!(
@@ -354,7 +377,13 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
             path.display()
         )));
     }
-    moved(fsutil::replace_with(&next, &path), &path, &key).map_err(again)?;
+    let result = fsutil::replace_with(&next, &path);
+    let way = match &result {
+        Err(DurableMoveError::NotMoved(MoveError::Failed(e))) => way_on(&path, e),
+        Err(DurableMoveError::NotMoved(_)) => "",
+        _ => AGAIN,
+    };
+    moved(result, &path, &key).map_err(|e| with(e, way))?;
     step_done("key-use.moved");
 
     let mut done = Done::new(Outcome::Applied);
@@ -383,16 +412,32 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
     Ok(done)
 }
 
-/// For an error of `key use` that the same command can repair.
-fn again(e: CqError) -> CqError {
-    CqError::new(
-        e.code,
-        format!("{}. Run cq-bridge key use again", e.message),
-    )
+const AGAIN: &str = ". Run cq-bridge key use again";
+
+/// What to do when `key use` cannot write `path`. The same command helps only
+/// when the cause can end.
+fn way_on(path: &Path, e: &io::Error) -> &'static str {
+    use io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
+    match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => {
+            ". A folder is in its place. Move that away, then run cq-bridge key use again"
+        }
+        Ok(m) if cfg!(windows) && m.permissions().readonly() => {
+            ". The file is read-only. Change that, then run cq-bridge key use again"
+        }
+        // On Windows, another program can have the file open.
+        _ if cfg!(unix) && matches!(e.kind(), PermissionDenied | ReadOnlyFilesystem) => "",
+        _ => AGAIN,
+    }
+}
+
+fn with(e: CqError, more: &str) -> CqError {
+    CqError::new(e.code, format!("{}{more}", e.message))
 }
 
 /// `cq-bridge key protect`: take the access of others to `keys/` away. It
 /// goes on after an error with a file, so that it protects as much as it can.
+/// The error says what was done too: the next call does not see it any more.
 pub fn protect(settings: &Path) -> Result<Done> {
     let folder = settings.join(FOLDER);
     let mut done = Done::new(Outcome::Unchanged);
@@ -413,7 +458,10 @@ pub fn protect(settings: &Path) -> Result<Done> {
     if changed {
         done.changes.push(only_owner(&folder));
     }
-    let all = keys.entries().map_err(|e| failed(&folder, e.into()))?;
+    let all = keys.entries().unwrap_or_else(|e| {
+        errors.push(failed(&folder, e.into()));
+        Vec::new()
+    });
     for entry in all {
         let path = folder.join(&entry.name);
         if entry.dir && !entry.link {
@@ -437,18 +485,16 @@ pub fn protect(settings: &Path) -> Result<Done> {
     }
     if let Some(first) = errors.first() {
         let all: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
-        return Err(CqError::new(
-            first.code,
-            format!("not everything is protected: {}", all.join("; ")),
-        ));
+        let mut text = format!("not everything is protected: {}", all.join("; "));
+        if !done.changes.is_empty() {
+            text.push_str(&format!(". {}. Note: {WAS_OPEN}", done.changes.join(". ")));
+        }
+        return Err(CqError::new(first.code, text));
     }
     if !done.changes.is_empty() {
         done.result = Outcome::Applied;
         done.in_force = true;
-        done.notes.push(
-            "somebody else may have read the key before this. If that is possible, change it: cq-bridge key new"
-                .to_owned(),
-        );
+        done.notes.push(WAS_OPEN.to_owned());
     } else {
         done.notes
             .push("only the owner has access already".to_owned());
@@ -460,7 +506,7 @@ pub fn protect(settings: &Path) -> Result<Done> {
 #[cfg(test)]
 mod tests {
     use cq::faults::Disk;
-    use rcgen::PKCS_ECDSA_P256_SHA256;
+    use rcgen::{PKCS_ECDSA_P256_SHA256, SigningKey};
 
     use super::*;
     use crate::fixtures::{Setup, edit};
@@ -509,6 +555,18 @@ mod tests {
         pem::read(std::str::from_utf8(&key.bytes).unwrap()).unwrap()
     }
 
+    /// A DER sequence of at least 128 bytes.
+    fn sequence(parts: &[&[u8]]) -> Vec<u8> {
+        let content = parts.concat();
+        let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
+        let len = if high == 0 {
+            vec![0x30, 0x81, low]
+        } else {
+            vec![0x30, 0x82, high, low]
+        };
+        [len, content].concat()
+    }
+
     /// Not the file itself, so a failed test prints no key.
     fn why(key: &[u8], certificate: &[u8]) -> String {
         let text = pem::write(key, certificate);
@@ -531,18 +589,8 @@ mod tests {
         let (content, _) = element(&der, 0x30).unwrap();
         let (_, after) = element(content, 0x30).unwrap();
         let signed = &content[..content.len() - after.len()];
-        let whole = |parts: &[&[u8]]| {
-            let content = parts.concat();
-            let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
-            let len = if high == 0 {
-                vec![0x30, 0x81, low]
-            } else {
-                vec![0x30, 0x82, high, low]
-            };
-            [len, content].concat()
-        };
         let (algorithm, signature) = after.split_at(after.len() - LAST - 3);
-        assert_eq!(whole(&[signed, algorithm, signature]), der);
+        assert_eq!(sequence(&[signed, algorithm, signature]), der);
         for parts in [
             &[signed][..],
             &[signed, algorithm],
@@ -550,12 +598,40 @@ mod tests {
             &[signed, algorithm, signature, &[0x05, 0x00]],
             &[signed, algorithm, &[0x03, 0x01, 0x00]],
         ] {
-            assert_eq!(public_key(&whole(parts)), None);
+            assert_eq!(public_key(&sequence(parts)), None);
         }
         // The same length, written with one byte more than it needs.
         let (len, bits) = signature.split_at(2);
         let long = [&[len[0], 0x81, len[1]], bits].concat();
-        assert_eq!(public_key(&whole(&[signed, algorithm, &long])), None);
+        assert_eq!(public_key(&sequence(&[signed, algorithm, &long])), None);
+    }
+
+    #[test]
+    fn a_certificate_must_be_of_version_3_with_one_algorithm() {
+        const VERSION: [u8; 5] = [0xA0, 0x03, 0x02, 0x01, 0x02];
+        const ED25519: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70];
+        const ED448: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x71];
+        let (key, der) = pair();
+        let key = KeyPair::try_from(key).unwrap();
+        let (content, _) = element(&der, 0x30).unwrap();
+        let (fields, _) = element(content, 0x30).unwrap();
+        let (serial, _) = element(&fields[VERSION.len()..], 0x02).unwrap();
+        let (serial, rest) = fields[VERSION.len()..].split_at(2 + serial.len());
+        let rest = rest.strip_prefix(&ED25519).unwrap();
+        // Each one has a good signature.
+        let signed = |version: &[u8], algorithm: &[u8]| {
+            let signed = sequence(&[version, serial, algorithm, rest]);
+            let signature = key.sign(&signed).unwrap();
+            sequence(&[&signed, &ED25519, &[0x03, 0x41, 0x00], &signature])
+        };
+        assert_eq!(signed(&VERSION, &ED25519), der);
+        assert!(public_key(&der).is_some());
+        let version_2 = [0xA0, 0x03, 0x02, 0x01, 0x01];
+        // Version 1 is the one that is not written.
+        for version in [&version_2[..], &[]] {
+            assert_eq!(public_key(&signed(version, &ED25519)), None);
+        }
+        assert_eq!(public_key(&signed(&VERSION, &ED448)), None);
     }
 
     #[test]
@@ -760,6 +836,79 @@ mod tests {
     }
 
     #[test]
+    fn a_key_that_is_not_valid_gets_advice_that_works() {
+        let (t, _) = setup();
+        let (settings, root) = (t.settings(), t.root());
+        let keys = settings.join(FOLDER);
+        // With a computer, `bridge.toml` is not valid either then.
+        t.write_edited(&t.pc());
+        let advice = |next: bool| {
+            let e = fingerprint(&settings, next).unwrap_err();
+            assert_eq!(e.code, exit::INVALID);
+            e.message
+        };
+        t.replace_key(CURRENT, b"not a key");
+        assert!(advice(false).ends_with("cq-bridge key new, then cq-bridge key use"));
+        new(&settings, Some(&root)).unwrap();
+        assert!(advice(false).ends_with("in its place: cq-bridge key use"));
+        t.replace_key(NEXT, b"not a key");
+        assert!(advice(true).contains("Delete it"));
+        std::fs::remove_file(keys.join(NEXT)).unwrap();
+        let made = new(&settings, Some(&root)).unwrap().fingerprint;
+        use_next(&settings, Some(&root)).unwrap();
+        assert_eq!(current(&t), made);
+        t.replace_key(CURRENT, b"not a key");
+        std::fs::remove_file(settings.join(EDITED)).unwrap();
+        assert!(advice(false).ends_with(WITHOUT_RULES));
+    }
+
+    #[test]
+    fn key_use_says_why_it_cannot_write_and_what_to_do() {
+        let (t, _) = setup();
+        let path = t.settings().join(FOLDER).join(CURRENT);
+        let new = new_key(&t).unwrap().fingerprint;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        // So that it cannot be replaced by a file on any system.
+        std::fs::write(path.join("file"), "").unwrap();
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::ERROR);
+        assert!(e.message.contains("A folder is in its place"), "{e}");
+        assert_eq!(next(&t), new);
+        std::fs::remove_dir_all(&path).unwrap();
+        assert_eq!(use_key(&t).unwrap().fingerprint, new);
+
+        #[cfg(windows)]
+        {
+            let read_only = |on| {
+                let mut p = path.metadata().unwrap().permissions();
+                p.set_readonly(on);
+                std::fs::set_permissions(&path, p).unwrap();
+            };
+            let says = |text: &str| {
+                let e = use_key(&t).unwrap_err();
+                assert_eq!(e.code, exit::ERROR);
+                assert!(e.message.contains(text), "{e}");
+            };
+            read_only(true);
+            // With nothing to change, it only saves the key in use.
+            says("The file is read-only");
+            let new = new_key(&t).unwrap().fingerprint;
+            says("The file is read-only");
+            read_only(false);
+            // Somebody reads it: that ends.
+            use std::os::windows::fs::OpenOptionsExt;
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&path);
+            says(AGAIN);
+            drop(open);
+            assert_eq!(use_key(&t).unwrap().fingerprint, new);
+        }
+    }
+
+    #[test]
     fn without_bridge_toml_no_key_is_made() {
         let t = Setup::new();
         for result in [new_key(&t), use_key(&t)] {
@@ -824,7 +973,7 @@ mod tests {
         let done = protect(&t.settings()).unwrap();
         assert_eq!(done.result, Outcome::Applied);
         assert_eq!(done.changes.len(), 3, "{done:?}");
-        assert!(done.notes[0].contains("cq-bridge key new"));
+        assert_eq!(done.notes, [WAS_OPEN]);
         assert_eq!(fingerprint(&t.settings(), false).unwrap(), old);
         assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
     }
@@ -841,6 +990,11 @@ mod tests {
         let e = protect(&t.settings()).unwrap_err();
         assert_eq!(e.code, exit::REFUSED);
         assert!(e.message.contains("has another name too"), "{e}");
+        // What it did, because the next call does not see that.
+        let did = |path: &Path| format!("Only the owner has access to {} now", path.display());
+        assert!(e.message.contains(&did(&keys.join(CURRENT))), "{e}");
+        assert!(!e.message.contains(&did(&keys)), "{e}");
+        assert!(e.message.ends_with(WAS_OPEN), "{e}");
         assert_eq!(current(&t), Some(old));
 
         // A folder in it can stay open to others, so this is no success.
@@ -850,10 +1004,14 @@ mod tests {
         for path in [&folder, &keys, &keys.join(CURRENT)] {
             t.open_up(path);
         }
-        for _ in 0..2 {
+        for changed in [true, false] {
             let e = protect(&t.settings()).unwrap_err();
             assert_eq!(e.code, exit::REFUSED);
             assert!(e.message.contains("Move it out of"), "{e}");
+            for path in [&keys, &keys.join(CURRENT)] {
+                assert_eq!(e.message.contains(&did(path)), changed, "{e}");
+            }
+            assert_eq!(e.message.contains(WAS_OPEN), changed, "{e}");
             assert_eq!(current(&t), Some(old));
         }
         std::fs::rename(&folder, t.settings().join("folder")).unwrap();
