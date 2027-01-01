@@ -290,6 +290,10 @@ impl Running {
         self.write_state();
         if self.swept.is_none_or(|at| at.elapsed() >= SWEEP) {
             self.swept = Some(Instant::now());
+            // Also when the last try has failed.
+            if self.is_recovered && self.pruner.is_none() {
+                self.start_pruner();
+            }
             let count = sweep(&self.settings, &self.bridge, SystemTime::now());
             if count > 0 {
                 self.log
@@ -307,10 +311,12 @@ impl Running {
         // force.
         let mut lock = None;
         let mut result = files.usable(&self.root);
+        // Once, so that no rules come into force without the lock.
+        let key = self.load_key();
+        fsutil::step("run.key");
         // Without an overlap there is nothing to save but an old removal.
         // Without `is_new` a key that cannot be used is no reason to write.
-        let has_overlap =
-            files.overlap.is_some() && (is_new || (result.is_ok() && self.load_key().is_ok()));
+        let has_overlap = files.overlap.is_some() && (is_new || (result.is_ok() && key.is_ok()));
         let can_save = has_overlap || self.receiver.unsaved().is_some();
         if can_save {
             let all_roots = roots(&files, self.own.as_deref());
@@ -352,7 +358,7 @@ impl Running {
                 }
             }
         }
-        let result = result.and_then(|rules| match self.load_key() {
+        let result = result.and_then(|rules| match key {
             Ok(()) => Ok(rules),
             Err(why) => {
                 self.next = Next::Read;
@@ -365,10 +371,8 @@ impl Running {
         {
             self.receiver.recover_all(rules);
             self.is_recovered = true;
-            match Pruner::start(&self.settings, &self.root, self.log.clone()) {
-                Ok(pruner) => self.pruner = Some(pruner),
-                Err(e) => self.log.problem("receipts not pruned", &e.message),
-            }
+            // The pruner starts at the end of this look.
+            self.swept = None;
         }
         let (now, problem) = match result {
             Ok(rules) => (Some(rules), None),
@@ -385,6 +389,13 @@ impl Running {
             removal_not_saved: self.receiver.unsaved().is_some(),
         };
         self.put_in_force(now, shown);
+    }
+
+    fn start_pruner(&mut self) {
+        match Pruner::start(&self.settings, &self.root, self.log.clone()) {
+            Ok(pruner) => self.pruner = Some(pruner),
+            Err(e) => self.log.problem("receipts not pruned", &e.message),
+        }
     }
 
     /// Make the identity when the key in use is another one.

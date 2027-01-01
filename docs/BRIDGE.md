@@ -1273,9 +1273,9 @@ A computer that breaks the protocol can always send the same text under a new tr
 
 ### 8.4 Pruning receipt records
 
-At its start, after the recovery, and then once a day, the bridge removes records that are more than 30 days old, except `unclear` ones. It compares its own clock with the time in the record, not with the file time, because a file can be written again as it is.
+At its start, after the recovery, and then once a day, the bridge removes records that are more than 30 days old, except `unclear` ones. It compares its own clock with the time in the record, not with the file time, because a file can be written again as it is. This runs in a thread of its own. When the system gives no thread, the log says `receipts not pruned`, and the bridge tries again within an hour. A stop of the bridge ends the look for old records at once, and the removal after the records in hand.
 
-`replay.json` has one field, `time`. A missing file means that nothing was pruned yet. Only the bridge uses it, under the rules lock. The bridge looks for old records without a lock, because a record that is not `unclear` never gets other content. It does both steps under the rules lock and takes no computer lock. It takes at most 500 records at a time, the ones that were queued first, and then gives the lock back for a moment:
+`replay.json` has one field, `time`. A missing file means that nothing was pruned yet. Only the bridge uses it, under the rules lock. The bridge looks for old records without a lock, because a record that is not `unclear` never gets other content. It does both steps under the rules lock and takes no computer lock. It takes at most 500 records at a time, the ones that were queued first, and then gives the lock back for 100 ms, so that others get it:
 
 1. It takes the latest `queued_at` of the records that it will delete. It writes the later one of that and the present time in `replay.json` to that file, durably, also when nothing changes. So the time never goes back.
 2. Only when that write is durable, it deletes the records. If `replay.json` cannot be read or written, it deletes nothing.

@@ -496,6 +496,39 @@ fn a_new_key_is_used_and_a_damaged_one_stops_everything() {
     assert!(!log(&setup).contains(key));
 }
 
+/// Section 8.3: also when a key comes back in the middle of a look.
+#[test]
+fn nothing_is_in_force_before_the_recovery() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let mut running = start(&setup).unwrap().unwrap();
+    let path = setup.settings().join("keys").join(keys::CURRENT);
+    let good = fs::read(&path).unwrap();
+    setup.replace_key(keys::CURRENT, b"secret");
+    running.look();
+    running.look();
+    assert!(running.in_force.is_none() && !running.is_recovered);
+
+    let disk = Disk::watch();
+    disk.at_step("run.key", move || fs::write(path, good).unwrap());
+    running.look();
+    assert!(running.in_force.is_none() && !running.is_recovered);
+    running.look();
+    assert!(running.in_force.is_some() && running.is_recovered);
+    assert!(running.pruner.is_some());
+}
+
+#[test]
+fn a_pruner_that_did_not_start_is_tried_again() {
+    let (_setup, _, mut running) = running();
+    assert!(running.pruner.take().is_some());
+    running.look();
+    assert!(running.pruner.is_none());
+    running.swept = None;
+    running.look();
+    assert!(running.pruner.is_some());
+}
+
 /// Meanwhile the removals are saved once, not every second.
 #[test]
 fn a_key_that_is_away_costs_no_writes() {
