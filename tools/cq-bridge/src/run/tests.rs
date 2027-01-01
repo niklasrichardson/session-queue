@@ -1,5 +1,6 @@
 //! The loop, one look at a time. `tests/run.rs` has the real program.
 
+use std::fs;
 use std::io;
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -60,6 +61,14 @@ fn running() -> (Setup, String, Running) {
     let (setup, text) = prepared();
     setup.write_accepted(&text);
     let mut running = start(&setup).unwrap().expect("something is accepted");
+    running.look();
+    (setup, text, running)
+}
+
+/// The same, when nothing is new any more. The second look finds the files
+/// that the first one wrote.
+fn at_rest() -> (Setup, String, Running) {
+    let (setup, text, mut running) = running();
     running.look();
     (setup, text, running)
 }
@@ -505,19 +514,34 @@ fn a_key_that_is_away_costs_no_writes() {
     assert_eq!(types(&running), [MsgType::Task]);
 }
 
-/// Nothing in the files shows that the access rights of the key are right
-/// again.
+/// No other file changes with the access rights of the key.
 #[test]
-fn a_key_that_others_could_read_is_looked_at_again() {
-    let (setup, text, mut running) = running();
+fn a_key_that_others_can_read_stops_everything_until_it_is_repaired() {
+    let (setup, _, mut running) = at_rest();
     let settings = setup.settings();
     setup.open_up(&settings.join("keys").join(keys::CURRENT));
-    setup.write_edited(&format!("{text}\n"));
     running.look();
-    assert!(running.in_force.is_none());
+    assert_stands_still(&setup, &running, "cq-bridge key protect");
     keys::protect(&settings).unwrap();
     running.look();
     assert!(running.in_force.is_some());
+}
+
+/// Each key file has the same size.
+#[test]
+fn another_key_with_the_same_time_is_noticed() {
+    let (setup, _, mut running) = at_rest();
+    let settings = setup.settings();
+    let path = settings.join("keys").join(keys::CURRENT);
+    let time = fsutil::modified(&path).unwrap();
+    let old = fs::read(&path).unwrap();
+    let new = KeyFile::make().unwrap();
+    assert_eq!(new.bytes.len(), old.len());
+    setup.replace_key(keys::CURRENT, &new.bytes);
+    fsutil::set_modified(&path, time).unwrap();
+    running.look();
+    let used = running.identity.as_ref().unwrap().fingerprint;
+    assert!(used == new.fingerprint && running.in_force.is_some());
 }
 
 fn fail_every_try(disk: &Disk, path: &Path) {

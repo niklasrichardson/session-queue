@@ -4,7 +4,7 @@
 //! no message yet.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,6 +32,7 @@ use crate::rules::Rules;
 use crate::state::{self, State};
 use crate::sweep::sweep;
 use crate::update::{Unsaved, not_saved, remember, update_again};
+use crate::values::Fingerprint;
 
 /// Between two looks at the rules files.
 const LOOK: Duration = Duration::from_secs(1);
@@ -103,12 +104,13 @@ fn wait(time: Duration) -> bool {
     false
 }
 
-/// What the rules in force can depend on, to see a change. The keys are here
-/// with their time and size only, so they are not read each time.
+/// What the rules in force can depend on, to see a change.
 #[derive(PartialEq)]
 struct Seen {
     files: [Option<Vec<u8>>; 4],
-    keys: [Option<(SystemTime, u64)>; 2],
+    /// `None` for a key that is not there or cannot be used, also because
+    /// others have access to it.
+    keys: [Option<Fingerprint>; 2],
     /// The sessions on this computer.
     sessions: Option<BTreeSet<String>>,
     is_ready: bool,
@@ -127,8 +129,8 @@ impl Seen {
             bridge.remotes(),
         ];
         let key = |name| {
-            let meta = fs::metadata(settings.join(keys::FOLDER).join(name)).ok()?;
-            Some((meta.modified().ok()?, meta.len()))
+            let key = KeyFile::read(settings, name).ok()??;
+            Some(key.fingerprint)
         };
         let inboxes = fsutil::try_folders(&root.path().join("inbox")).ok();
         let sessions = inboxes
