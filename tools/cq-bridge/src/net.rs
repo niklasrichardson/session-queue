@@ -595,13 +595,21 @@ impl Shared {
         builder.spawn(run).map(drop)
     }
 
-    /// A number for a new connection, and how others end it.
-    fn register(self: &Arc<Self>) -> Registered {
+    /// A number for a login that was accepted with the key `identity`, and how
+    /// others end it. It ends at once when `end_what_changed` came before it.
+    fn register_login(self: &Arc<Self>, identity: &Identity) -> Registered {
         let mut state = self.state();
-        self.register_in(&mut state)
+        let me = self.register_in(&mut state);
+        let key = state.identity.as_ref().map(|i| i.fingerprint);
+        if state.access.is_none() {
+            me.ending.end(CloseReason::Rules);
+        } else if key != Some(identity.fingerprint) {
+            me.ending.end(CloseReason::Stopping);
+        }
+        me
     }
 
-    /// The same for one that is dialled, when what is in force is still what
+    /// The same for a connection that is dialled, when what is in force is still what
     /// it was at `change`. The next change ends it.
     fn register_attempt(self: &Arc<Self>, attempt: Attempt, change: u64) -> Option<Registered> {
         let mut state = self.state();

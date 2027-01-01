@@ -340,7 +340,7 @@ struct Login {
 impl Login {
     fn run(self, shared: &Arc<Shared>) {
         let (source, accepted) = (self.source.ip(), self.accepted);
-        let me = shared.register();
+        let me = shared.register_login(&self.identity);
         match self.login(shared, &me) {
             Ok((session, about, place)) => serve(shared, &me, session, about, place, accepted),
             Err((computer, end)) => {
@@ -500,8 +500,9 @@ fn free_dialler(shared: &Shared, computer: &ComputerName, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::Network;
-    use crate::net::tests::setup::{Notes, address, times};
+    use crate::net::fixtures::Side;
+    use crate::net::tests::setup::{Node, Notes, access, address, ms, peer, times};
+    use crate::net::{Network, Times};
     use socket2::SockRef;
     use std::io::Read;
 
@@ -555,6 +556,39 @@ mod tests {
         assert!(
             matches!(&events[..], [Event::NotListening { .. }, Event::Listening(a)] if *a == at)
         );
+    }
+
+    /// It was accepted before the change, and its thread comes after it.
+    #[test]
+    fn a_login_that_comes_after_a_change_ends_at_once() {
+        let mac = Side::new();
+        let new = Arc::new(Side::new().identity());
+        let rules = || access(&[("mac", peer(&mac, 1))]);
+        for (now, key, reason) in [
+            (None, None, CloseReason::Rules),
+            (Some(rules()), None, CloseReason::Stopping),
+            (Some(rules()), Some(new), CloseReason::Stopping),
+        ] {
+            let login = ms(300);
+            let pc = Node::new(Times { login, ..times() });
+            pc.network.apply(now, key);
+            let waiting = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _silent = TcpStream::connect(waiting.local_addr().unwrap()).unwrap();
+            let (tcp, source) = waiting.accept().unwrap();
+            let (shared, accepted) = (&pc.network.0, Instant::now());
+            let login = Login {
+                tcp,
+                source,
+                accepted,
+                place: shared.gate.admit(source.ip(), accepted).unwrap(),
+                access: Arc::new(rules()),
+                identity: pc.identity.clone(),
+            };
+            login.run(shared);
+            // Without that, it is `slow`.
+            let ended = Refusal::Login(None, End::Ours(reason));
+            assert_eq!(pc.notes.refusals(), [ended]);
+        }
     }
 
     #[test]
