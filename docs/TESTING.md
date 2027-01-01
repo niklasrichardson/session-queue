@@ -19,7 +19,7 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 4 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq send` and `cq done` for remote sessions, `cq list --outgoing`, and `cq remote ask`, `settle` and `clean`. `cq-bridge` cannot connect yet, so the tests write the states that a bridge leaves themselves.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (851 tests with cq-top, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (954 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
 - `src/outbox/tests.rs`: each refusal of `send` and `done` and their order, limits, a full outbox, a second answer, a damaged entry, a crash after each step of `send`, `done --reply` and `done --reject`, failed and lost moves on the pretend disk, a power cut, and both locks while `done` works. Also: a move of the task whose flush fails twice, up to the power cut; a failed rename into the outbox after the move, with the resend command run twice; a requeue, and another task with the same ID, while `send --type result` waits; and overdue entries, `waiting` and `tried`, for a second answer and for room.
 - `src/remote/control.rs`: each command of `ask`, its refusals, a change just before the lock, and a crash after each step.

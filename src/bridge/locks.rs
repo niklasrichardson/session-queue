@@ -1,7 +1,8 @@
 //! The locks around the files in `bridge/`, always taken in this order:
 //!
 //! 1. The rules lock in the settings folder. Only `cq-bridge` uses it.
-//! 2. The claim lock of a local session, when `cq done` needs it.
+//! 2. The claim lock of a local session, when `cq done` or `cq send --type
+//!    result` needs it.
 //! 3. The computer lock, for every lookup and change in the files of one
 //!    remote computer, by both programs, with the exceptions below.
 //! 4. The lock of the alias list.

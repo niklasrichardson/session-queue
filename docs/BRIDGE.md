@@ -433,8 +433,8 @@ CQ_ROOT/bridge/
 | Path | Created by | Changed or moved by | Removed by |
 | --- | --- | --- | --- |
 | `remotes.json` | `cq-bridge` | `cq-bridge`, `cq remote clean` | nobody |
-| `outbox/` | `cq` | bridge; `cq remote settle` | bridge, by moving it to `sent/` |
-| `sent/` | bridge, by a move | bridge (result received) | bridge, 14 days after the entry finished |
+| `outbox/` | `cq` | bridge; `cq remote settle`; `cq send` and `cq done`, which write an overdue `waiting` entry as `expired` | bridge, `cq remote settle`, `cq send` and `cq done`, by moving it to `sent/` |
+| `sent/` | bridge, `cq remote settle`, `cq send` and `cq done`, by a move | bridge (result received); `cq send` and `cq done`, which write a `refused` or `expired` entry again with the same content to make it durable | bridge, 14 days after the entry finished |
 | `staging/` | bridge | bridge | bridge |
 | `prepared/` | bridge | bridge | bridge |
 | `receipts/` | bridge | `cq remote settle` | bridge, 30 days after it was written; never when `unclear` |

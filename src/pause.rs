@@ -134,7 +134,7 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
         ),
         None => (
             format!("a hold that cannot be read ({})", held.path.display()),
-            "run cq remote lift COMPUTER, which also removes such a hold".to_owned(),
+            "run cq remote lift COMPUTER, which also removes such a hold unless its file name or its contents name another computer".to_owned(),
         ),
     };
     match (Aliases::of(root), &held.hold) {
