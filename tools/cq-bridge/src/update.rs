@@ -59,7 +59,7 @@ pub struct Updated {
 /// or the accepted copy is not the one that the queue follows. That copy
 /// stays as it is.
 pub fn update(settings: &Path, lock: &Folders) -> Result<Updated> {
-    update_again(settings, lock, &mut None)
+    update_again(settings, lock, None, &mut None)
 }
 
 /// A removal that may not be saved yet, as far as the running bridge knows.
@@ -74,14 +74,22 @@ pub struct Unsaved {
 /// `unsaved`, and the next call saves it, also when the line is back in
 /// `bridge.toml` by then, or when that file cannot be used. Only `accept`
 /// cancels it: what the accepted copy got meanwhile, the owner has confirmed.
+///
+/// The bridge has the lock of the queue root `own` only. When the accepted
+/// queue root is another one, the removal is saved in the accepted copy, and
+/// nothing is written in either root. Only the files read here, under the
+/// rules lock, show that: `accept` may have changed them a moment ago.
 pub fn update_again(
     settings: &Path,
     _lock: &Folders,
+    own: Option<&Root>,
     unsaved: &mut Option<Unsaved>,
 ) -> Result<Updated> {
     loop {
         let mut files = Files::read(settings);
-        if let Some(e) = files.not_followed {
+        let is_elsewhere = own.is_some_and(|root| files.is_elsewhere(root));
+        // There the restart says what is wrong.
+        if let Some(e) = files.not_followed.take_if(|_| !is_elsewhere) {
             return Err(e);
         }
         if files.edited.is_err() && unsaved.is_some() {
@@ -96,12 +104,13 @@ pub fn update_again(
             return Ok(Updated { files, repairs });
         };
         // Only then does the history get what is saved here.
-        let compared = files.accepted_root.is_empty() && files.unknown_removals.is_none();
+        let compared =
+            !is_elsewhere && files.accepted_root.is_empty() && files.unknown_removals.is_none();
         let saved = save(&files, overlap, compared)
             .map_err(|e| if unsaved.is_some() { not_saved(&e) } else { e })?;
         *unsaved = None;
         step_done("update.accepted");
-        if files.accepted_root.is_empty() {
+        if !is_elsewhere && files.accepted_root.is_empty() {
             if let Some(e) = files.unknown_removals {
                 return Err(e);
             }

@@ -148,6 +148,14 @@ impl Files {
             in_force,
         }
     }
+
+    /// The accepted queue root is another one than `root`.
+    pub fn is_elsewhere(&self, root: &Root) -> bool {
+        match &self.accepted {
+            Accepted::Copy(rules) => rules.queue_root.path != root.path(),
+            _ => false,
+        }
+    }
 }
 
 /// The rules in the `bytes` of `bridge.toml`, where the disk allows them.

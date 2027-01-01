@@ -274,11 +274,12 @@ impl Running {
         let has_overlap =
             files.overlap.is_some() && (is_new || (result.is_ok() && self.load_key().is_ok()));
         let can_save = has_overlap || self.unsaved.is_some();
-        if can_save && !self.is_elsewhere(&files) {
+        if can_save {
             let all_roots = roots(&files, self.own.as_deref());
             match Folders::open(&self.settings, &all_roots) {
                 Ok(held) => {
-                    let updated = update_again(&self.settings, &held, &mut self.unsaved);
+                    let updated =
+                        update_again(&self.settings, &held, Some(&self.root), &mut self.unsaved);
                     _lock = Some(held);
                     match updated {
                         Ok(updated) => {
@@ -333,19 +334,12 @@ impl Running {
         self.put_in_force(now, shown);
     }
 
-    fn is_elsewhere(&self, files: &Files) -> bool {
-        match &files.accepted {
-            Accepted::Copy(rules) => rules.queue_root.path != self.root.path(),
-            _ => false,
-        }
-    }
-
     /// What is in force by `files`, or why nothing is.
     fn usable(&self, files: &Files) -> std::result::Result<Rules, String> {
         match &files.accepted {
             Accepted::Missing => return Err(NOTHING_ACCEPTED.to_owned()),
             Accepted::Unusable(problems) => return Err(unusable(problems)),
-            Accepted::Copy(_) if self.is_elsewhere(files) => return Err(MOVED.to_owned()),
+            Accepted::Copy(_) if files.is_elsewhere(&self.root) => return Err(MOVED.to_owned()),
             Accepted::Copy(_) => {}
         }
         if let Err(problems) = &files.edited {

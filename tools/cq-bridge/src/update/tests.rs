@@ -888,7 +888,7 @@ fn a_new_registration_is_named_as_new() {
 fn again(setup: &Setup, unsaved: &mut Option<Unsaved>) -> Result<Updated> {
     let settings = setup.settings();
     let lock = Folders::open(&settings, &[setup.root()]).unwrap();
-    update_again(&settings, &lock, unsaved)
+    update_again(&settings, &lock, Some(&Root::at(setup.root())), unsaved)
 }
 
 /// A removal that the running bridge could not save.
@@ -975,6 +975,29 @@ fn an_unsaved_removal_is_saved_also_when_the_rules_file_is_broken() {
         setup.write_edited(&setup.pc());
         assert_only_prepared(&setup, &builder);
         assert_eq!(stamp(&setup), (2, false));
+    }
+}
+
+/// `accept` can change the queue root while the bridge waits for the lock.
+#[test]
+fn a_removal_is_saved_without_a_file_in_another_queue_root() {
+    for is_broken in [false, true] {
+        let (setup, _, mut unsaved) = unsaved_removal();
+        let root = setup.root().display().to_string().replace('\\', "/");
+        let other = format!("{root}-2");
+        Root::at(other.clone().into()).init().unwrap();
+        let edited = edit(&setup.pc(), &root, &other);
+        setup.write_edited(if is_broken { "format = " } else { &edited });
+        let accepted = std::fs::read_to_string(setup.accepted_path()).unwrap();
+        setup.write_accepted_raw(&edit(&accepted, &root, &other));
+        let old = (setup.list(), setup.history());
+
+        let files = again(&setup, &mut unsaved).unwrap().files;
+        assert!(unsaved.is_none() && files.in_force.is_none() == is_broken);
+        assert!(!setup.read_accepted().sessions.contains_key("mac-builder"));
+        assert_eq!(stamp(&setup), (1, true));
+        assert!(!Bridge::of(&Root::at(other.into())).dir().exists());
+        assert!((setup.list(), setup.history()) == old);
     }
 }
 

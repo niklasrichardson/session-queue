@@ -378,7 +378,7 @@ fn an_accepted_copy_that_the_queue_does_not_follow_stops_everything() {
     );
 }
 
-/// Nothing is written in either of the two.
+/// Nothing is written in either of the two, but a removal is saved.
 #[test]
 fn another_queue_root_needs_a_restart() {
     let (setup, text, mut running) = running();
@@ -393,12 +393,17 @@ fn another_queue_root_needs_a_restart() {
     assert_stands_still(&setup, &running, "another one now");
     assert!(fs::read(setup.accepted_path()).unwrap() == accepted);
     let other = Bridge::of(&Root::at(other.into()));
+    setup.write_edited(&without_result(&text));
+    running.look();
+    assert_stands_still(&setup, &running, "another one now");
+    setup.write_edited(&text);
+    running.look();
     assert!(!other.dir().exists());
 
     running.stop("a test");
     let mut new = start(&setup).unwrap().unwrap();
     new.look();
-    assert!(new.in_force.is_some() && other.state().exists());
+    assert!(types(&new) == [MsgType::Task] && other.state().exists());
 }
 
 #[test]

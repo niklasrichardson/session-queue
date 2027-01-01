@@ -450,7 +450,7 @@ All prepared changes are accepted together. To leave one out, take it back first
 - A new listen address or port opens and closes only the listeners that changed. A connection that came in on the old port stays open while the own address, the computer, its fingerprint and its address are still in force. The port is no proof of anything.
 - What the bridge has dialled is different: it closes when the port of that computer changes, because the bridge would not dial that place any more.
 - An attempt to dial ends too when something changes that it began with: that computer's entry, the own addresses or the own key. Nothing more is dialled with the old rules. While no rules are in force, every connection, login and attempt ends, with `rules`.
-- An accepted new `queue_root` needs a restart. Until then nothing is in force, and the state says why.
+- An accepted new `queue_root` needs a restart. Until then nothing is in force, and the state says why. The running bridge has `bridge.lock` only in the old queue root, so it writes nothing in the new one. It still saves a removal in the accepted copy, with the mark `uncompared` ([2.5](#25-the-accepted-copy-and-what-is-in-force)).
 
 ## 3. Files and folders
 
