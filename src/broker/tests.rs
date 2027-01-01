@@ -2,8 +2,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::*;
-use crate::bridge::fixtures::{PAUSES, no_look_for_stops};
+use crate::bridge::fixtures::{PAUSES, no_look_for_stops, unanswerable};
 use crate::inbox::fake_clock::FakeClock;
+use crate::message::RATE_LIMIT;
+use crate::root::reason_file;
 use crate::send::{self, Hops, Outgoing};
 
 const SID: &str = "S-1-15-3-1024-1-2-3-4-5-6-7-8";
@@ -204,7 +206,7 @@ impl Env {
             parent: None,
             status: None,
         };
-        send::send(&self.root, out, Hops::Lookup).unwrap()
+        send::send(&self.root, out, Hops::Lookup).unwrap().id
     }
 
     fn record(&self, id: &str) -> PathBuf {
@@ -649,6 +651,56 @@ fn a_sender_outside_the_allow_list_gets_no_turn() {
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].body, NOT_ALLOWED);
     assert_eq!(env.state(&info).phase, Phase::Completed);
+}
+
+/// A rejection that the watcher makes itself never stops it, whether the
+/// answer is refused before the message moves (a remote sender without a
+/// rule) or after (the rate limit).
+#[test]
+fn a_rejection_that_cannot_be_answered_does_not_stop_the_watcher() {
+    let env = Env::new();
+    let remote = unanswerable(&env.root, NAME);
+    for _ in 0..RATE_LIMIT {
+        let out = Outgoing {
+            from: NAME.into(),
+            to: "stranger".into(),
+            kind: MsgType::Info,
+            subject: "s".into(),
+            body: "b".into(),
+            reply_to: None,
+            parent: None,
+            status: None,
+        };
+        send::send(&env.root, out, Hops::Lookup).unwrap();
+    }
+    let mut b = env.broker();
+    b.tick().unwrap();
+    let local = env.send("stranger", MsgType::Task);
+    b.line(&format!("CQ-NEW {local}")).unwrap();
+    b.tick().unwrap();
+    for (id, why) in [(&remote, "no rule lets"), (&local, "rate limit")] {
+        assert!(message_file(&env.root.rejected(NAME), id).exists());
+        let reason = fs::read_to_string(reason_file(&env.root.rejected(NAME), id)).unwrap();
+        assert!(reason.contains(NOT_ALLOWED), "{reason}");
+        let state = env.state(id);
+        assert_eq!(state.phase, Phase::Completed);
+        let reason = state.reason.unwrap();
+        assert!(reason.contains("reply not sent"), "{reason}");
+        assert!(reason.contains(why), "{reason}");
+        let line = format!("agy job {id} status=rejected reply=not-sent");
+        assert!(env.log.text().contains(&line), "{}", env.log.text());
+    }
+    assert_eq!(env.inbox("stranger").len(), RATE_LIMIT);
+    assert!(!env.root.path().join("bridge/outbox/mac").exists());
+    assert!(env.fake.0.borrow().specs.is_empty());
+
+    // It goes on with other work.
+    env.fake
+        .set(|s| s.reply = Some(answer("reply", Some("ok"), Some("fine"))));
+    let task = env.send("boss", MsgType::Task);
+    b.line(&format!("CQ-NEW {task}")).unwrap();
+    b.tick().unwrap();
+    assert_eq!(env.fake.0.borrow().specs.len(), 1);
 }
 
 #[test]

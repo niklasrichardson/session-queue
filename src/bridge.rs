@@ -1,7 +1,7 @@
-//! The files in `bridge/` in the queue root, which `cq` shares with
-//! `cq-bridge` (issue #157, docs/BRIDGE.md). `cq` reads them, and
-//! removes a hold or a stop flag; it writes no entry yet. The folder exists
-//! only once the owner has accepted a remote computer.
+//! The files in `bridge/` in the queue root, which `cq` shares with the
+//! `cq-bridge` (issue #157, docs/BRIDGE.md). `cq` reads them,
+//! writes the entries of the outbox, and removes a hold or a stop flag. The
+//! folder exists only once the owner has accepted a remote computer.
 //!
 //! ```text
 //! bridge/remotes.json                   the alias list (`aliases`)
@@ -37,6 +37,7 @@ pub mod outgoing;
 pub mod receipt;
 pub mod values;
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -135,6 +136,30 @@ impl Bridge {
         for dir in [self.dir.clone()].into_iter().chain(paths) {
             fsutil::durable_dir(&dir)
                 .map_err(|e| CqError::io(format!("make {} durable", dir.display()), e))?;
+        }
+        Ok(())
+    }
+
+    /// Refuse (exit 5) a folder in `paths` that is a link or a junction, also
+    /// when that is a folder above it, up to `bridge/`. What is in such a
+    /// folder is somewhere else, for example in the folder of another
+    /// computer, so its name does not say whose it is. A missing folder is
+    /// fine.
+    pub fn check_not_redirected(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<()> {
+        for path in paths {
+            for dir in path.ancestors().take_while(|p| p.starts_with(&self.dir)) {
+                match fs::symlink_metadata(dir) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(CqError::refused(format!(
+                            "{} is a link or a junction to another folder, so nobody can tell whose files are in it. Nothing was changed. Replace it by a real folder first",
+                            dir.display()
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(CqError::io(format!("look at {}", dir.display()), e)),
+                }
+            }
         }
         Ok(())
     }

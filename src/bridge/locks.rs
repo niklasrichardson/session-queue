@@ -1,7 +1,8 @@
 //! The locks around the files in `bridge/`, always taken in this order:
 //!
 //! 1. The rules lock in the settings folder. Only `cq-bridge` uses it.
-//! 2. The claim lock of a local session, when `cq done` needs it.
+//! 2. The claim lock of a local session, when `cq done` or `cq send --type
+//!    result` needs it.
 //! 3. The computer lock, for every lookup and change in the files of one
 //!    remote computer, by both programs, with the exceptions below.
 //! 4. The lock of the alias list.
@@ -23,10 +24,6 @@
 //! taking one that does not come after all that this thread holds fails at
 //! once, also when nobody else holds it. That includes a second lock of the
 //! same kind. No lock may be held while waiting for the network or the owner.
-//!
-//! `cq claim`, `cq done` and `cq requeue` still take the claim lock
-//! themselves, so this check does not see it. Slice 4 of issue #157, the
-//! first that takes a computer lock under it, must move them to `claim`.
 
 use std::cell::RefCell;
 use std::fs::{File, TryLockError};

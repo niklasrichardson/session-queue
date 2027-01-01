@@ -36,7 +36,7 @@ use crate::codex::found;
 use crate::error::{CqError, Result, exit};
 use crate::exchange::{Exchange, FileRead, JobDir};
 use crate::inbox::{Clock, POST_TRIES, RETRY_FIRST, SOCKET_VAR, SystemClock, TOKEN_VAR};
-use crate::job::{self, Finish};
+use crate::job::{self, Finish, Rejected};
 use crate::message::{MAX_BODY_BYTES, Message, MsgType, Status};
 use crate::names::{check_name, is_valid_id};
 use crate::platform::{self, Agent};
@@ -1202,16 +1202,31 @@ impl<L: Launcher, C: Clock> AgyBroker<L, C> {
                     return Ok(Step::Wait);
                 }
                 let finish = finish.clone();
-                self.finish(job, &finish)?;
-                Ok(Step::Finished)
+                self.finish(job, &finish)
             }
         }
     }
 
-    fn finish(&mut self, job: &mut Job, finish: &Finish) -> Result<()> {
+    fn finish(&mut self, job: &mut Job, finish: &Finish) -> Result<Step> {
         let id = job.state.id.clone();
-        if let Err(e) = done::done(&self.root, job::done_request(&self.cfg.name, &id, finish)) {
-            return Err(self.hold(job, format!("completion exit={}: {e}", e.code)));
+        let mut not_told = false;
+        let finished = match finish {
+            // Without a verdict, no turn ran: the sender is not in
+            // `--agy-allow-from`. That never stops the watcher.
+            Finish::Reject { text } if job.state.verdict.is_none() => {
+                job::reject_unlisted(&self.root, &self.cfg.name, &id, text)
+            }
+            _ => done::done(&self.root, job::done_request(&self.cfg.name, &id, finish))
+                .map(|_| Rejected::Told),
+        };
+        match finished {
+            Ok(Rejected::Told) => {}
+            Ok(Rejected::NotTold(why)) => {
+                not_told = true;
+                job.state.reason = Some(format!("reply not sent: {why}"));
+            }
+            Ok(Rejected::Paused) => return Ok(Step::Wait),
+            Err(e) => return Err(self.hold(job, format!("completion exit={}: {e}", e.code))),
         }
         self.set_phase(job, Phase::Completed)?;
         if let Some(folder) = job.folder.take()
@@ -1231,7 +1246,8 @@ impl<L: Launcher, C: Clock> AgyBroker<L, C> {
             Finish::Done if was_read(job.state.verdict.as_ref()) => "read",
             Finish::Done => "unread",
         };
-        self.say(&format!("agy job {id} status={label}"));
+        let reply = if not_told { " reply=not-sent" } else { "" };
+        self.say(&format!("agy job {id} status={label}{reply}"));
         if let Some(v) = &job.state.verdict {
             if v.reply_check == ReplyCheck::Valid && was_success(v) {
                 self.failures = 0;
@@ -1248,7 +1264,7 @@ impl<L: Launcher, C: Clock> AgyBroker<L, C> {
                 }
             }
         }
-        Ok(())
+        Ok(Step::Finished)
     }
 
     /// Run the current job until it must wait.

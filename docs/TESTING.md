@@ -35,6 +35,25 @@ Not verified:
 - The fingerprint on two lines in a real terminal. A test checks the text.
 - A real power cut, and a settings folder on a volume without access rights, such as FAT.
 
+## Outbox, answers and owner commands for remote computers on Windows, 31 December 2026
+
+Slice 4 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq send` and `cq done` for remote sessions, `cq list --outgoing`, and `cq remote ask`, `settle` and `clean`. `cq-bridge` cannot connect yet, so the tests write the states that a bridge leaves themselves.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (954 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `src/outbox/tests.rs`: each refusal of `send` and `done` and their order, limits, a full outbox, a second answer, a damaged entry, a crash after each step of `send`, `done --reply` and `done --reject`, failed and lost moves on the pretend disk, a power cut, and both locks while `done` works. Also: a move of the task whose flush fails twice, up to the power cut; a failed rename into the outbox after the move, with the resend command run twice; a requeue, and another task with the same ID, while `send --type result` waits; and overdue entries, `waiting` and `tried`, for a second answer and for room.
+- `src/remote/control.rs`: each command of `ask`, its refusals, a change just before the lock, and a crash after each step.
+- `src/remote/settle/tests.rs`: each kind of transfer with each outcome, an outcome that does not fit, a transfer that is not unclear, a change while the owner reads, a second outcome, a crash, a failed write, a failed flush and a power cut. Also: a redirected folder, files that name another computer, a record of an unknown computer, and a `drop` that runs again after its record is gone.
+- `src/remote/clean/tests.rs`: which files go and which stay, a bridge that runs or starts while the owner reads, seven changes while the owner reads, no usable alias list, a mark that may not last, a crash after the mark and after the first removal, and a removal that may not last. Also: redirected folders (a junction on Windows, a symlink on Unix), files in the wrong place, files whose remote session is of another computer, an alias that the list has lost, a folder that cannot be listed, and a bridge lock that is held for a moment.
+- `tests/remote.rs` and `tests/dispatch.rs` run the real `cq`: a message, an answer and a command through the outbox and `cq list --outgoing`, `lift`, `settle` and `clean` without a terminal, a queue without a bridge that gets no `bridge/` folder, the dispatcher with a remote sender outside `--allow-from`, with and without a rule for the answer, and `cq remote ask` with closed output.
+- `src/job.rs`, `src/broker/tests.rs` and `src/broker/session/tests.rs`: a rejection by the worker itself that nobody can answer does not stop it. After a short failure, the second try tells the sender.
+
+Not verified:
+
+- `settle` and `clean` in a real terminal. The tests use a pretend one, and a pipe for the refusal.
+- That a bridge delivers what is in the outbox, or that a different result arrives after `settle`: that code does not exist yet.
+- macOS and Linux: the code was not compiled or run there locally. That includes the refusal of a symlink.
+
 ## Frames of cq-bridge on Windows, 31 December 2026
 
 Slice 8 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the reader and writer of frames and the digest, in `tools/cq-bridge/src/wire/`. No command uses them yet, and there is still no network code.
