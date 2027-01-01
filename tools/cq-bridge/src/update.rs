@@ -13,7 +13,6 @@ use std::path::Path;
 use cq::bridge::aliases::{
     Alias, AliasList, Computer as Listed, ControlRule, FORMATS, MessageRule, State,
 };
-use cq::bridge::history::Stamp;
 use cq::bridge::values::Registration;
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
@@ -61,7 +60,9 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
         let (Ok(edited), Some(overlap)) = (&files.edited, &files.overlap) else {
             return Ok(Updated { files, repairs });
         };
-        let saved = save(&files, overlap)?;
+        // Only then does the history get what is saved here.
+        let compared = files.accepted_root.is_empty() && files.unknown_removals.is_none();
+        let saved = save(&files, overlap, compared)?;
         step_done("update.accepted");
         if files.accepted_root.is_empty() {
             if let Some(e) = files.unknown_removals {
@@ -82,7 +83,12 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
 /// Step 2: make `overlap` the accepted copy. When it takes nothing out, write
 /// the same content again, because an earlier run may have left it without a
 /// flush. Returns what is saved, with its stamp.
-fn save(files: &Files, overlap: &Rules) -> Result<Rules> {
+///
+/// The revision rises only when this copy was `compared` with the one that
+/// the queue follows, and is about to go into its history. Else an old copy
+/// could take removals until it looks as new as the queue expects. It gets a
+/// mark instead, and rises at the next save after a comparison.
+fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
     let path = &files.accepted_path;
     let Accepted::Copy(accepted) = &files.accepted else {
         unreachable!("the overlap is that of two usable files");
@@ -93,17 +99,25 @@ fn save(files: &Files, overlap: &Rules) -> Result<Rules> {
             path.display()
         ))
     };
-    if same_access(overlap, accepted) {
+    let same = same_access(overlap, accepted);
+    if same && !(compared && accepted.uncompared) {
         let folder = path.parent().expect("the path has a folder");
         fsutil::rewrite_durable(path, folder)
             .map_err(|e| failed(e, "Nothing shows that the last removal in it is saved."))?;
         Ok(overlap.clone())
     } else {
+        let stamp = overlap.stamp.as_ref();
         let saved = Rules {
-            stamp: overlap.stamp.as_ref().map(Stamp::next),
+            stamp: stamp.map(|s| if compared { s.next() } else { s.clone() }),
+            uncompared: !compared,
             ..overlap.clone()
         };
-        write(path, &saved).map_err(|e| failed(e, NOT_SAVED))?;
+        let problem = if same {
+            "Nothing shows that the last removal in it is saved."
+        } else {
+            NOT_SAVED
+        };
+        write(path, &saved).map_err(|e| failed(e, problem))?;
         Ok(saved)
     }
 }

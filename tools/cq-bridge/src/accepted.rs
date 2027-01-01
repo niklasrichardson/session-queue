@@ -40,12 +40,13 @@ fn invalid(problem: String) -> io::Error {
     )
 }
 
-/// Both allow the same. The stamp, lines, the order, and the notes in
+/// Both allow the same. The stamp and its mark, lines, the order, and the notes in
 /// `scopes` do not count.
 pub fn same_access(a: &Rules, b: &Rules) -> bool {
     let sorted = |rules: &Rules| {
         let mut rules = rules.clone();
         rules.stamp = None;
+        rules.uncompared = false;
         rules.queue_root.line = 0;
         rules.scopes.clear();
         rules.listen.addresses.sort_by_key(ToString::to_string);
@@ -86,6 +87,7 @@ fn list<T: Display>(values: impl IntoIterator<Item = T>) -> String {
 fn text(rules: &Rules) -> Result<String, String> {
     let Rules {
         stamp,
+        uncompared,
         name,
         queue_root: QueueRoot { path, line: _ },
         listen: Listen { addresses, port },
@@ -108,8 +110,13 @@ fn text(rules: &Rules) -> Result<String, String> {
         None => Err(format!("{of} has no registration")),
     };
     let mut out = format!(
-        "format = 1\nid = {}\nrevision = {revision}\nname = {}\nqueue_root = {}\n\n[listen]\naddresses = {}\nport = {port}\n",
+        "format = 1\nid = {}\nrevision = {revision}\n{}name = {}\nqueue_root = {}\n\n[listen]\naddresses = {}\nport = {port}\n",
         quoted(id.as_str()),
+        if *uncompared {
+            "uncompared = true\n"
+        } else {
+            ""
+        },
         quoted(name),
         quoted(path),
         list(addresses)
@@ -205,6 +212,10 @@ mod tests {
         let path = setup.accepted_path();
         let odd_root = format!("{ROOT}/it's a \u{e9} [x] # y");
         let odd = edit(&pc(), &format!("\"{ROOT}\""), &format!("\"{odd_root}\""));
+        let mut marked = accepted(&pc());
+        marked.uncompared = true;
+        write(&path, &marked).unwrap();
+        assert_eq!(kept(setup.read_accepted()), kept(marked));
         let mut texts = vec![pc(), example("mac", ROOT), odd];
         texts.extend(rows().into_iter().flat_map(|(a, b, _)| [a, b]));
         for text in texts {

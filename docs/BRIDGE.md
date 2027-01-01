@@ -294,7 +294,7 @@ More rules:
 **Writing a removal into the accepted copy.** A removal must stay a removal when someone puts the line back later. So the accepted copy is reduced too. `run` and every command that changes a rules file start with the same steps, under the rules lock. `accept` makes the comparison of step 1 itself and does not stop there, and its one write takes the place of step 2 ([2.6](#26-accepting)):
 
 1. Read both files, the alias list and its history. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is. If the queue does not follow this accepted copy (see below), exit 5: nothing is in force, and no file is changed.
-2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy with the next `revision`, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is, with the same `revision`: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
+2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. It gets the next `revision` when step 1 could compare the copy with the queue, and else the mark `uncompared = true` (see below). A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, and no mark to take away, write the accepted copy again as it is, with the same `revision`: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
 3. Bring the history and then the alias list up to date, each durably. The history gets the `id` and the `revision` of the accepted copy. If the list is damaged or lost, repair it as in [3.3](#33-alias-list-remotesjson), never from the rules alone, and report the repair. If `cq remote clean` has removed something in the meantime, if an alias in force has become the name of a local session, or if the queue follows another copy now, start again at step 1. If a write fails or is not durable, exit 70, and nothing is in force. If the list or the history cannot be used or repaired, or has another format, or `bridge/` or `bridge/tmp/` is a link, exit 5 in the same way. The removal of step 2 is saved even then.
 
 Commands that only read, such as `check`, `can`, `status` and `doctor`, work out the overlap and never save a removal.
@@ -309,12 +309,14 @@ Only after these steps does a command make its own change. So no command can bri
 - **`id`**: a random 128-bit number, written as 32 hex digits. The first `accept` makes it, and it stays for the life of the copy.
 - **`revision`**: a whole number from 1. Each change of the content makes it one higher. Writing the same content again does not.
 
+**The `revision` rises only directly before the copy goes into `names.json`.** When the accepted queue root, the list or the history cannot be read, nothing shows whether the copy is an old one. A removal is saved then too, but the copy keeps its `revision` and gets the mark `uncompared = true`. The next save that could compare it takes the mark away and makes the `revision` one higher, before it writes `names.json`. So an old copy can take any number of removals while the queue root is away, and is still seen as old when the queue root is back.
+
 `names.json` in the queue root has the `id` and the `revision` of the copy that wrote it last ([3.3](#33-alias-list-remotesjson)). Every program compares the two:
 
 | `names.json` has | Meaning | Result |
 | --- | --- | --- |
 | No `id` and `revision`, or there is no `names.json` | First use; or `cq remote clean` made the history; or it was moved away | Good. The next update writes them |
-| The same `id`, and the same or a lower `revision` | The normal case. Lower is normal after a crash between steps 2 and 3, or after a removal that was saved while the queue root could not be used | Good. The next update writes the higher one |
+| The same `id`, and the same or a lower `revision` | The normal case. Lower is normal after a crash between steps 2 and 3 | Good. The next update writes the higher one |
 | The same `id`, and a higher `revision` | The accepted copy is out of date, for example from a backup. It can have what was removed since, such as a stolen fingerprint | Nothing in force, exit 5, no file changed |
 | Another `id` | Another settings folder manages this queue, or the copy was lost and made again. Two settings folders would take out of each other's copies what the other one does not have | Nothing in force, exit 5, no file changed |
 
@@ -326,7 +328,7 @@ Only after these steps does a command make its own change. So no command can bri
 - Only the queue root restored, or only `names.json`. The accepted copy is then the newer one and counts. That is right: it has every removal.
 - `names.json` moved away at the same time as an old copy comes back.
 - A copied settings folder. It has the same `id`, so only a lower `revision` shows it.
-- An old copy that takes a new removal while the accepted queue root, the list or the history cannot be read. The removal is saved without a comparison, and the `revision` goes up. So do not restore an old copy while the queue root is away.
+- An old copy that has the same `revision` as the good one. That is so only for a copy from before a removal that was saved without a comparison, or before a save that did not reach `names.json`, and only until the next update. `names.json` never heard of that removal. So do not restore a copy while the good one has the mark `uncompared`.
 
 **A removal counts once it is saved.** If step 2 fails, for example on a full disk, or if the new copy is in its place but not durable:
 

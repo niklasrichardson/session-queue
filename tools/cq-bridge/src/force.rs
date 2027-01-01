@@ -18,6 +18,7 @@ use crate::values::Subnet;
 pub fn in_force(edited: &Rules, accepted: &Rules) -> Rules {
     let Rules {
         stamp,
+        uncompared,
         name,
         queue_root,
         listen,
@@ -86,6 +87,7 @@ pub fn in_force(edited: &Rules, accepted: &Rules) -> Rules {
 
     Rules {
         stamp: stamp.clone(),
+        uncompared: *uncompared,
         name: name.clone(),
         queue_root: queue_root.clone(),
         listen: Listen {
@@ -179,8 +181,9 @@ pub fn same_control(a: &Control, b: &Control) -> bool {
 /// force.
 pub fn prepared_settings(edited: &Rules, in_force: Option<&Rules>) -> Vec<String> {
     let Rules {
-        // `bridge.toml` has none.
+        // `bridge.toml` has neither.
         stamp: _,
+        uncompared: _,
         name,
         queue_root: QueueRoot { path, line: _ },
         listen: Listen { addresses, port },
