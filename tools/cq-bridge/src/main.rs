@@ -10,6 +10,7 @@ mod accepted;
 mod aliases;
 mod can;
 mod check;
+mod edit;
 mod files;
 #[cfg(test)]
 mod fixtures;
