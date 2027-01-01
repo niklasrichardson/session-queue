@@ -23,6 +23,13 @@ mod listen;
 mod poll;
 pub mod session;
 mod socket;
+#[cfg(test)]
+mod tests {
+    mod dialling;
+    mod listening;
+    mod login;
+    mod setup;
+}
 pub mod tls;
 
 use std::collections::BTreeMap;

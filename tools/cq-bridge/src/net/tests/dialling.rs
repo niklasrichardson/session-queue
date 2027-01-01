@@ -1,0 +1,344 @@
+//! Dialling, and the life of a connection on the side that dials
+//! (`docs/BRIDGE.md`, sections 5.4 and 5.5).
+
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::thread;
+use std::time::Instant;
+
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
+use super::setup::*;
+use crate::net::fixtures::{CLASSIC, Side};
+use crate::net::session::End;
+use crate::net::tls::{self, Problem};
+use crate::net::{Direction, Failure, Times, hello};
+use crate::values::Fingerprint;
+use crate::wire::stream::{Deadline, Reader};
+use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
+
+/// Two computers that know each other, both with a running network part.
+fn two(pc_times: Times, mac_times: Times) -> (Node, Node) {
+    let (pc, mac) = (Node::new(pc_times), Node::new(mac_times));
+    pc.apply(access(&[("mac", peer(&mac.side, 1))]));
+    mac.apply(access(&[("pc", peer(&pc.side, pc.at().port()))]));
+    pc.apply(access(&[("mac", peer(&mac.side, mac.at().port()))]));
+    (pc, mac)
+}
+
+#[test]
+fn each_direction_has_its_own_connection() {
+    let (pc, mac) = two(times(), times());
+    thread::sleep(ms(30));
+    assert!(pc.notes.ends().is_empty() && !mac.contacts("pc").has_incoming);
+    pc.network.wake(&name("mac"));
+    until(|| pc.contacts("mac").has_outgoing && mac.contacts("pc").has_incoming);
+    assert!(!pc.contacts("mac").has_incoming && !mac.contacts("pc").has_outgoing);
+    mac.network.wake(&name("pc"));
+    until(|| mac.contacts("pc").has_outgoing && pc.contacts("mac").has_incoming);
+    assert!(pc.contacts("mac").has_outgoing);
+    let dialled = pc.contacts("mac").last_dial.unwrap();
+    assert_eq!(dialled.failure, None);
+    assert_eq!(dialled.address, Some(address("127.0.0.1")));
+
+    mac.network.stop();
+    until(|| pc.notes.ends().len() == 2);
+    for (about, end) in pc.notes.ends() {
+        let other_way = match about.direction {
+            Direction::In => Direction::Out,
+            Direction::Out => Direction::In,
+        };
+        assert_eq!(end, End::Theirs(CloseReason::Stopping));
+        let ends = mac.notes.ends();
+        assert!(ends.iter().any(|(a, _)| a.direction == other_way));
+    }
+}
+
+/// Section 2.7, on the side that has dialled.
+#[test]
+fn a_removed_computer_loses_the_connection_to_it() {
+    let (pc, mac) = two(times(), times());
+    pc.network.wake(&name("mac"));
+    until(|| mac.contacts("pc").has_incoming && pc.contacts("mac").has_outgoing);
+    pc.apply(access(&[]));
+    assert_eq!(mac.notes.end(), End::Theirs(CloseReason::Removed));
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Removed));
+    // Only the keeper is left.
+    until(|| pc.network.0.state().threads == 1);
+}
+
+#[test]
+fn a_new_port_of_the_other_side_ends_the_connection_to_the_old_one() {
+    let (pc, mac) = two(times(), times());
+    pc.network.wake(&name("mac"));
+    until(|| pc.contacts("mac").has_outgoing);
+    pc.apply(access(&[("mac", peer(&mac.side, 1))]));
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Address));
+}
+
+#[test]
+fn an_open_connection_has_pings_and_ends_when_it_is_idle() {
+    let quick = Times {
+        ping: ms(20),
+        idle: ms(300),
+        ..times()
+    };
+    // The listener would call it idle much earlier without the pings.
+    let listener = Times {
+        idle: LONG,
+        ..times()
+    };
+    let (pc, mac) = two(quick, listener);
+    let start = Instant::now();
+    pc.network.wake(&name("mac"));
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Idle));
+    assert!(start.elapsed() >= ms(300));
+    assert_eq!(mac.notes.end(), End::Theirs(CloseReason::Idle));
+    // Nothing waits, so it stays closed.
+    thread::sleep(ms(50));
+    assert!(!pc.contacts("mac").has_outgoing);
+    assert_eq!(pc.notes.ends().len(), 1);
+}
+
+/// A listener of the test, and a `pc` that dials it as `mac`.
+struct Trap {
+    pc: Node,
+    mac: Side,
+    listener: TcpListener,
+}
+
+type Accepted = (StreamOwned<ServerConnection, TcpStream>, Reader);
+
+impl Trap {
+    fn new(times: Times) -> Self {
+        let (pc, mac) = (Node::new(times), Side::new());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        pc.apply(access(&[("mac", peer(&mac, port))]));
+        pc.network.wake(&name("mac"));
+        Self { pc, mac, listener }
+    }
+
+    fn config(&self) -> ServerConfig {
+        tls::listener(&self.mac.identity(), self.pc.side.pinned()).unwrap()
+    }
+
+    fn tcp(&self) -> TcpStream {
+        let (tcp, _) = self.listener.accept().unwrap();
+        tcp.set_read_timeout(Some(LONG)).unwrap();
+        tcp
+    }
+
+    /// Take a connection and its `hello`.
+    fn accept(&self) -> Accepted {
+        let tls = ServerConnection::new(Arc::new(self.config())).unwrap();
+        let mut accepted = (StreamOwned::new(tls, self.tcp()), Reader::new());
+        let first = next(&mut accepted);
+        assert!(matches!(first, Frame::Hello(h) if h.purpose == Purpose::Queue));
+        accepted
+    }
+
+    /// The same, and answer it.
+    fn open(&self) -> Accepted {
+        let mut accepted = self.accept();
+        send(&mut accepted, &Frame::Hello(hello(Purpose::Queue)));
+        accepted
+    }
+}
+
+fn send((tls, _): &mut Accepted, frame: &Frame) {
+    let deadline = Deadline::after(LONG);
+    frame.encode().unwrap().write_to(tls, &deadline).unwrap();
+}
+
+#[track_caller]
+fn next((tls, reader): &mut Accepted) -> Frame {
+    let deadline = Deadline::after(LONG);
+    reader.read(tls, &Kind::ALL, &deadline).unwrap()
+}
+
+#[test]
+fn a_listener_with_another_certificate_is_not_trusted() {
+    let mut trap = Trap::new(times());
+    let imposter = Side::new();
+    trap.mac = imposter;
+    let tls = ServerConnection::new(Arc::new(trap.config())).unwrap();
+    let mut tls = StreamOwned::new(tls, trap.tcp());
+    assert!(tls.conn.complete_io(&mut tls.sock).is_err());
+    // It never saw who was calling.
+    assert!(tls.conn.peer_certificates().is_none());
+    let unknown = Problem::UnknownCertificate(trap.mac.pin());
+    assert_eq!(trap.pc.notes.failure(), Failure::Login(End::Tls(unknown)));
+}
+
+#[test]
+fn a_listener_with_only_classic_groups_is_not_used() {
+    let trap = Trap::new(times());
+    let old = trap.mac.offering(CLASSIC);
+    let config = tls::listener(&old, trap.pc.side.pinned()).unwrap();
+    let tls = ServerConnection::new(Arc::new(config)).unwrap();
+    let mut tls = StreamOwned::new(tls, trap.tcp());
+    assert!(tls.conn.complete_io(&mut tls.sock).is_err());
+    let no_group = Failure::Login(End::Tls(Problem::NoCommonGroup));
+    assert_eq!(trap.pc.notes.failure(), no_group);
+}
+
+/// The end of its own handshake is no success (section 5.5).
+#[test]
+fn a_listener_that_does_not_know_this_computer_is_a_failure() {
+    let trap = Trap::new(times());
+    let nobody = vec![Fingerprint::of(b"another computer")];
+    let config = tls::listener(&trap.mac.identity(), tls::Pins::new(nobody)).unwrap();
+    let tls = ServerConnection::new(Arc::new(config)).unwrap();
+    let mut tls = StreamOwned::new(tls, trap.tcp());
+    assert!(tls.conn.complete_io(&mut tls.sock).is_err());
+    let refused = Failure::Login(End::Tls(Problem::CertificateRefused));
+    assert_eq!(trap.pc.notes.failure(), refused);
+    assert!(trap.pc.notes.ends().is_empty());
+    assert!(!trap.pc.contacts("mac").has_outgoing);
+}
+
+#[test]
+fn a_silent_listener_gets_a_limited_time_before_and_after_the_handshake() {
+    let slow = Failure::Login(End::Ours(CloseReason::Slow));
+    let answer = ms(200);
+    let trap = Trap::new(Times { answer, ..times() });
+    let (tcp, start) = (trap.tcp(), Instant::now());
+    assert_eq!(trap.pc.notes.failure(), slow);
+    assert!(start.elapsed() < LONG / 2);
+    drop(tcp);
+
+    let trap = Trap::new(Times {
+        answer: ms(1000),
+        ..times()
+    });
+    let mut accepted = trap.accept();
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Slow));
+    assert_eq!(trap.pc.notes.failure(), slow);
+}
+
+#[test]
+fn a_hello_of_the_listener_is_checked() {
+    let good = || hello(Purpose::Queue);
+    for (answer, reason) in [
+        (
+            Hello {
+                protocol: 2,
+                ..good()
+            },
+            CloseReason::Protocol,
+        ),
+        (hello(Purpose::Test), CloseReason::BadFrame),
+    ] {
+        let trap = Trap::new(times());
+        let mut accepted = trap.accept();
+        send(&mut accepted, &Frame::Hello(answer));
+        assert_eq!(next(&mut accepted), Frame::Close(reason));
+        let failure = Failure::Login(End::Ours(reason));
+        assert_eq!(trap.pc.notes.failure(), failure);
+        assert!(trap.pc.notes.ends().is_empty());
+    }
+}
+
+/// A `close` of the other side is noticed without a ping.
+#[test]
+fn the_end_of_an_open_connection_is_noticed_at_once() {
+    let trap = Trap::new(times());
+    let mut accepted = trap.open();
+    until(|| trap.pc.contacts("mac").has_outgoing);
+    send(&mut accepted, &Frame::Close(CloseReason::Replaced));
+    assert_eq!(trap.pc.notes.end(), End::Theirs(CloseReason::Replaced));
+
+    let trap = Trap::new(times());
+    drop(trap.open());
+    assert!(matches!(trap.pc.notes.end(), End::Lost(_)));
+}
+
+#[test]
+fn a_frame_that_nobody_asked_for_ends_the_connection() {
+    let trap = Trap::new(times());
+    let mut accepted = trap.open();
+    send(&mut accepted, &Frame::Pong);
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::BadOrder));
+}
+
+#[test]
+fn a_ping_without_an_answer_ends_the_connection() {
+    let trap = Trap::new(Times {
+        ping: ms(20),
+        pong: ms(100),
+        ..times()
+    });
+    let mut accepted = trap.open();
+    assert_eq!(next(&mut accepted), Frame::Ping);
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Slow));
+    assert_eq!(trap.pc.notes.end(), End::Ours(CloseReason::Slow));
+}
+
+/// The waits themselves are tested in `dial`, without a clock.
+#[test]
+fn a_failure_is_tried_again_after_its_wait_and_logged_once() {
+    let trap = Trap::new(Times {
+        after_failure: [ms(10); 4],
+        ..times()
+    });
+    for _ in 0..3 {
+        let mut accepted = trap.accept();
+        send(&mut accepted, &Frame::Close(CloseReason::Stopping));
+    }
+    let mut accepted = trap.open();
+    until(|| trap.pc.contacts("mac").has_outgoing);
+    let stopping = Failure::Login(End::Theirs(CloseReason::Stopping));
+    assert_eq!(trap.pc.notes.failures(), [stopping]);
+    send(&mut accepted, &Frame::Close(CloseReason::Stopping));
+}
+
+#[test]
+fn a_refusal_has_a_long_wait_also_for_something_new() {
+    let short = [ms(1); 4];
+    let trap = Trap::new(Times {
+        after_failure: short,
+        after_failure_new: ms(1),
+        ..times()
+    });
+    let mut accepted = trap.accept();
+    send(&mut accepted, &Frame::Close(CloseReason::Removed));
+    let removed = Failure::Login(End::Theirs(CloseReason::Removed));
+    assert_eq!(trap.pc.notes.failure(), removed);
+    trap.pc.network.wake(&name("mac"));
+    trap.listener.set_nonblocking(true).unwrap();
+    thread::sleep(ms(100));
+    assert!(trap.listener.accept().is_err());
+    trap.listener.set_nonblocking(false).unwrap();
+
+    // The owner changes something here: that ends the wait.
+    let port = trap.listener.local_addr().unwrap().port();
+    let mut changed = peer(&trap.mac, port);
+    changed.fingerprints.push(Fingerprint::of(b"the next key"));
+    trap.pc.apply(access(&[("mac", changed)]));
+    trap.open();
+}
+
+#[test]
+fn the_next_address_is_tried_when_one_does_not_work() {
+    let pc = Node::new(times());
+    let mac = Node::listening(times(), &[("pc", peer(&pc.side, 1))]);
+    let mut two = peer(&mac.side, mac.at().port());
+    // No own address of its family, so nothing is sent there.
+    two.addresses.insert(0, address("::1"));
+    pc.apply(access(&[("mac", two)]));
+    pc.network.wake(&name("mac"));
+    until(|| pc.contacts("mac").has_outgoing);
+    assert_eq!(pc.notes.failures(), [Failure::NoOwnAddress]);
+}
+
+#[test]
+fn it_dials_from_its_own_address_in_the_rules_only() {
+    let trap = Trap::new(times());
+    let mut rules = access(&[("mac", peer(&trap.mac, 1))]);
+    rules.own = vec![address("10.255.254.253")];
+    let pc = Node::new(times());
+    pc.apply(rules);
+    pc.network.wake(&name("mac"));
+    assert_eq!(pc.notes.failure(), Failure::NoOwnAddress);
+}
