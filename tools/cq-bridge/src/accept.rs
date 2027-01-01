@@ -500,7 +500,7 @@ impl Plan {
         {
             let (path, seen) = (&accepted.queue_root.path, &old.known.history);
             let as_seen = if old.own {
-                leave(path, seen)?
+                leave(accepted, seen)?
             } else {
                 Known::read(&Bridge::of(&Root::at(path.clone())))?.is_as_in(seen)
             };

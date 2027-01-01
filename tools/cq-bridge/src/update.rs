@@ -182,15 +182,16 @@ pub fn take_over(root: &Path, other: &CopyId, own: &Stamp) -> Result<()> {
     Ok(())
 }
 
-/// Mark every computer and session in the alias list of `root` as removed,
-/// because the queue root will be another one. Else `cq` would go on to
-/// accept messages for them there, which nobody sends.
+/// Mark every computer and session in the alias list of the queue root of
+/// `accepted` as removed, because the queue root will be another one. Else
+/// `cq` would go on to accept messages for them there, which nobody sends.
+/// The history gets those in `accepted` too, because the list may be lost.
 ///
 /// False, and nothing is changed, when the queue is not as it was in `seen`:
 /// another settings folder took it over meanwhile, or something was removed
 /// with `cq remote clean`.
-pub fn leave(root: &Path, seen: &History) -> Result<bool> {
-    let bridge = Bridge::of(&Root::at(root.to_owned()));
+pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
+    let bridge = Bridge::of(&Root::at(accepted.queue_root.path.clone()));
     bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
     bridge.make_durable(&[])?;
     let _lock = locks::aliases(&bridge)?;
@@ -201,6 +202,8 @@ pub fn leave(root: &Path, seen: &History) -> Result<bool> {
     if let Some(old) = &known.list {
         known.history.remove(old, |_, _| true);
     }
+    let all = new_list(None, accepted, &known, |_| false);
+    known.history.remove(&all, |_, _| true);
     let list = AliasList {
         reserved: known.history.reserved.iter().cloned().collect(),
         outgoing: Vec::new(),

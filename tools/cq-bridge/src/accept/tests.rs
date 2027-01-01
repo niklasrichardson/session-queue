@@ -593,6 +593,44 @@ fn a_new_queue_root_leaves_nothing_active_in_the_old_one() {
     assert_all_in_force(&setup);
 }
 
+/// The list there is lost or damaged, and the history is not. What was
+/// accepted is marked as removed all the same, for when the move ends early
+/// and the old text comes back.
+#[test]
+fn an_old_queue_root_without_its_list_is_left_with_everything_removed() {
+    for (step, damaged) in [
+        ("leave.history", false),
+        ("leave.history", true),
+        ("leave.list", false),
+        ("leave.list", true),
+    ] {
+        let setup = published();
+        let before = ids(&setup.read_accepted());
+        setup.write_edited(&pc_in(&second_root(&setup)));
+        let list = setup.bridge().remotes();
+        if damaged {
+            std::fs::write(&list, "{").unwrap();
+        } else {
+            std::fs::remove_file(&list).unwrap();
+        }
+        let disk = Disk::watch();
+        let ended = disk.crash_after(step, || run_by(&setup, &mut typing(&["accept"])));
+        assert!(ended.is_none(), "{step}: {ended:?}");
+        disk.power_cut();
+
+        setup.write_edited(&setup.pc());
+        let in_force = setup.read().in_force.unwrap();
+        assert!(in_force.computers.is_empty(), "{step}, {damaged}");
+        let (_, shown) = accept(&setup, &["mac", "accept"]);
+        for new in ["NEW COMPUTER mac\n", "NEW SESSION mac-admin, "] {
+            assert!(shown.contains(new), "{shown}");
+        }
+        assert_all_in_force(&setup);
+        let now = ids(&setup.read_accepted());
+        assert!(now.iter().all(|id| !before.contains(id)));
+    }
+}
+
 /// Its own list would be marked as removed else.
 #[test]
 fn another_name_of_the_same_queue_root_removes_nothing() {
