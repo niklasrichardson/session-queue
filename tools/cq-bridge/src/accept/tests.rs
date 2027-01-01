@@ -1226,3 +1226,31 @@ fn an_error_after_the_old_queue_root_was_left_says_so() {
         assert_all_in_force(&setup);
     }
 }
+
+/// Also when nobody can read what the accepted copy has now.
+#[test]
+fn an_unreadable_copy_after_a_move_says_that_the_old_queue_root_was_left() {
+    for moves in [false, true] {
+        let setup = published();
+        let before = setup.read_accepted();
+        setup.write_edited(&if moves {
+            pc_in(&second_root(&setup))
+        } else {
+            edit(&setup.pc(), "[listen]\n", "[listen]\nport = 5000\n")
+        });
+        let (path, disk) = (setup.accepted_path(), Disk::watch());
+        let gone = path.clone();
+        disk.at(Step::Renamed, &path, move || {
+            std::fs::remove_file(gone)?;
+            Err(io::Error::other("the drive is away"))
+        });
+        let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+        let unknown = "Nothing shows which rules the file has now";
+        assert!(e.message.contains(unknown), "{e}");
+        assert!(e.message.ends_with(". Run accept again"), "{e}");
+        assert_eq!(e.message.contains(LEFT), moves, "{e}");
+        let removed = ids(&before).iter().all(|id| setup.history().is_removed(id));
+        assert_eq!(removed, moves);
+    }
+}

@@ -594,10 +594,15 @@ impl Plan {
 
     /// The end of an error between `leave` and the save.
     fn not_accepted(&self) -> String {
+        format!("Nothing was accepted{}. Run accept again", self.and_left())
+    }
+
+    /// What `leave` did, after the first half of a sentence.
+    fn and_left(&self) -> String {
         if self.leaves_old_root() {
-            format!("Nothing was accepted, and {LEFT}. Run accept again")
+            format!(", and {LEFT}")
         } else {
-            "Nothing was accepted. Run accept again".to_owned()
+            String::new()
         }
     }
 
@@ -611,7 +616,10 @@ impl Plan {
         let result = match left {
             Left::Old => self.not_accepted(),
             Left::New => "The new rules are in the file, but nothing shows that they are saved. Run accept again, which saves them".to_owned(),
-            Left::Unknown => "Nothing shows which rules the file has now. Run accept again".to_owned(),
+            Left::Unknown => format!(
+                "Nothing shows which rules the file has now{}. Run accept again",
+                self.and_left()
+            ),
         };
         Err(CqError::error(format!(
             "write {}: {e}. {result}",
