@@ -19,6 +19,8 @@ cargo test
 
 `cargo test` takes about 70 seconds (one test runs a watcher for 65 seconds). Run it in the background or with a long timeout.
 
+These commands leave out [`cq-bridge`](tools/cq-bridge/README.md), which is in development. If you change it, or library code that it uses, add `--workspace` to the build, clippy and test commands, and `--all` to `cargo fmt`. CI checks it in a step of its own.
+
 ## Do not break a live install
 
 The person you work for may have Claude Code sessions running `cq watch` from this checkout.
