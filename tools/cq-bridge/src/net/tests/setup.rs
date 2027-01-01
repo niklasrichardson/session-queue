@@ -209,7 +209,29 @@ impl Node {
 
     /// What a well-behaved dialler gets.
     pub fn call(&self, from: &Side, purpose: Purpose) -> Result<Called, Failure> {
-        let at = self.at();
+        self.call_at(self.at(), from, purpose, &times())
+    }
+
+    /// It does not listen at `at` any more. Another test can have the port by
+    /// now, so a connection alone says nothing.
+    #[track_caller]
+    pub fn has_left(&self, at: SocketAddr, mac: &Side) {
+        let (connect, answer) = (ms(300), ms(1000));
+        let short = Times {
+            connect,
+            answer,
+            ..times()
+        };
+        assert!(self.call_at(at, mac, Purpose::Test, &short).is_err());
+    }
+
+    fn call_at(
+        &self,
+        at: SocketAddr,
+        from: &Side,
+        purpose: Purpose,
+        times: &Times,
+    ) -> Result<Called, Failure> {
         let target = Target {
             address: &address("127.0.0.1"),
             port: at.port(),
@@ -217,7 +239,7 @@ impl Node {
         };
         let own = [address("127.0.0.1")];
         let ending = Ending::default();
-        call(&own, &from.identity(), &target, purpose, &ending, &times())
+        call(&own, &from.identity(), &target, purpose, &ending, times)
     }
 
     /// A computer can connect, as soon as the connections before it have

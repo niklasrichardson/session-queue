@@ -1,7 +1,7 @@
 //! Where the bridge listens, and what a change of the rules does to it and
 //! to the open connections (`docs/BRIDGE.md`, sections 2.7 and 5.2).
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -50,7 +50,7 @@ fn it_listens_on_the_addresses_in_the_rules_only() {
     rules.own.clear();
     pc.apply(rules);
     until(|| states().is_empty());
-    assert!(TcpStream::connect_timeout(&at, ms(300)).is_err());
+    pc.has_left(at, &mac);
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn every_connection_and_thread_ends_when_the_program_stops() {
     assert_eq!(connection.close_reason(), Some(CloseReason::Stopping));
     assert_eq!(rest(&mut silent), 0);
     assert_eq!(pc.network.0.state().threads, 0);
-    assert!(TcpStream::connect_timeout(&at, ms(300)).is_err());
+    pc.has_left(at, &mac);
 }
 
 /// A mistake in this program ends one connection, and nothing else.

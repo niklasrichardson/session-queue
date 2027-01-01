@@ -194,14 +194,14 @@ fn a_listener_with_another_certificate_is_not_trusted() {
 #[test]
 fn a_listener_that_is_another_computer_is_not_trusted() {
     let mut trap = Trap::new(times());
+    // The one that `Trap` has started, before there is another.
+    let _other = trap.tcp();
     let port = trap.listener.local_addr().unwrap().port();
     let nas = Side::new();
     let rules = [("mac", peer(&trap.mac, port)), ("nas", peer(&nas, 1))];
     let pc = Node::new(times());
     pc.apply(access(&rules));
     pc.network.wake(&name("mac"));
-    // The one that `Trap` has started.
-    let _other = trap.tcp();
     trap.pc = pc;
     trap.mac = nas;
     let tls = ServerConnection::new(Arc::new(trap.config())).unwrap();
