@@ -19,7 +19,7 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 9a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the network part in `tools/cq-bridge/src/net/`. No command starts it yet, so the tests call it.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1264 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The 110 tests of the network part take about 4 seconds. They ran 20 times in a row, and 90 times with 6 runs at once, without a failure. With 24 runs at once, tests fail with error 10048 after some hundred runs, because Windows then has no free port left (about 50,000 closed connections in `TIME_WAIT`).
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1300 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored, after the merge with the late fixes of slices 6 and 7a). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The 110 tests of the network part take about 4 seconds. They ran 20 times in a row, and 90 times with 6 runs at once, without a failure. With 24 runs at once, tests fail with error 10048 after some hundred runs, because Windows then has no free port left (about 50,000 closed connections in `TIME_WAIT`).
 
 All of them connect over 127.0.0.1 with ports that the system chooses, or in memory. The waits are shorter than the real ones.
 
