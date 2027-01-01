@@ -187,7 +187,14 @@ impl Edit {
             o.messages_per_hour,
             n.messages_per_hour,
             d.messages_per_hour,
-        )
+        )?;
+        // The last limit was unset. A table of its own stays, with its
+        // comments.
+        let limits = limits.as_inline_table();
+        if limits.is_some_and(InlineTable::is_empty) {
+            table.remove("limits");
+        }
+        Some(())
     }
 
     fn sessions(&self, root: &mut Table, before: &Rules, after: &Rules) -> Option<()> {
@@ -650,6 +657,8 @@ queue-admin = \"reviews\"
         let new = edited(&without, false, |r| mac(r).limits.expire_hours = 2);
         let limits = format!("{prints}limits = {{ expire_hours = 2 }}\n");
         assert_eq!(new, without.replace(&prints, &limits));
+        let new = edited(&new, true, |r| mac(r).limits = Limits::default());
+        assert_eq!(new, without);
 
         let net = Subnet::parse("192.168.1.0/24").unwrap();
         let new = edited(&sample(), false, |r| mac(r).allow_from = vec![net]);

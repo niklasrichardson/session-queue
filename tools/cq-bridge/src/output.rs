@@ -36,6 +36,10 @@ pub struct Done {
     pub in_force: bool,
     /// What a person or a session does after this, in order.
     pub next: Vec<String>,
+    /// Goes to stderr in the place of all other text, when the change is only
+    /// half of what is needed (section 2.5).
+    #[serde(skip)]
+    pub warning: Option<String>,
 }
 
 impl Done {
@@ -50,13 +54,21 @@ impl Done {
             fingerprint: None,
             in_force: false,
             next: Vec::new(),
+            warning: None,
         }
     }
 
     pub fn text(&self) -> String {
         let mut out = String::new();
         for change in &self.changes {
-            out.push_str(&format!("{change}.\n"));
+            // These words begin a sentence. A name keeps its small letter.
+            let start = ["new ", "the ", "this "];
+            if start.iter().any(|word| change.starts_with(word)) {
+                out.push_str(&change[..1].to_uppercase());
+                out.push_str(&format!("{}.\n", &change[1..]));
+            } else {
+                out.push_str(&format!("{change}.\n"));
+            }
         }
         if let Some(f) = &self.fingerprint {
             out.push_str(&format!("Fingerprint:\n{}\n", shown(f)));
@@ -64,14 +76,24 @@ impl Done {
         for note in &self.notes {
             out.push_str(&format!("Note: {note}.\n"));
         }
-        out.push_str(match self.result {
-            Outcome::Applied if self.in_force => "In force now.\n",
-            Outcome::Applied => "",
+        let waiting = match self.waiting {
+            0 => String::new(),
+            1 => " 1 change waits.".to_owned(),
+            n => format!(" {n} changes wait."),
+        };
+        match self.result {
+            Outcome::Applied if self.in_force => out.push_str("In force now.\n"),
+            Outcome::Applied => {}
             Outcome::Prepared => {
-                "Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal.\n"
+                out.push_str(if self.in_force {
+                    "What it takes away is in force now. The rest is prepared, and waits until the owner runs cq-bridge accept in a terminal."
+                } else {
+                    "Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal."
+                });
+                out.push_str(&format!("{waiting}\n"));
             }
-            Outcome::Unchanged => "Nothing changed.\n",
-        });
+            Outcome::Unchanged => out.push_str(&format!("Nothing changed.{waiting}\n")),
+        }
         for step in &self.next {
             out.push_str(&format!("Next: {step}.\n"));
         }

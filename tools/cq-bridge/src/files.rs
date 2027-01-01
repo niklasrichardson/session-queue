@@ -19,6 +19,8 @@ use crate::rules::{File, MAX_BYTES, NETWORK_PATH, Problem, Rules, looks_local, p
 use crate::{force, keys};
 
 pub const EDITED: &str = "bridge.toml";
+/// What is wrong with a `bridge.toml` that is not there.
+const MISSING: &str = "does not exist";
 
 /// The accepted copy.
 pub enum Accepted {
@@ -70,7 +72,7 @@ impl Files {
                 edited_bytes = bytes;
                 in_place(&edited_bytes, settings)
             }
-            Ok(None) => Err(vec![Problem::file("does not exist")]),
+            Ok(None) => Err(vec![Problem::file(MISSING)]),
             Err(p) => Err(vec![p]),
         };
         let mut accepted = match read(&accepted_path) {
@@ -180,6 +182,19 @@ fn safe(
 fn inside(path: &Path, roots: &[PathBuf]) -> Option<Vec<Problem>> {
     let found = roots.iter().find_map(|r| outside(path, r).err())?;
     Some(vec![Problem::file(format!("cannot be used: {found}"))])
+}
+
+/// What is wrong with `bridge.toml`, in short, and what to do about it.
+pub fn trouble(problems: &[Problem]) -> (String, &'static str) {
+    const REPAIR: &str = "Repair it first. To see every problem: cq-bridge check";
+    match &problems[0] {
+        Problem { line: Some(n), .. } => (format!("{EDITED} has an error in line {n}"), REPAIR),
+        p if p.rule == MISSING => (
+            format!("{EDITED} {MISSING}"),
+            "Bring it back first, or make one with cq-bridge init",
+        ),
+        p => (format!("{EDITED} cannot be used ({p})"), REPAIR),
+    }
 }
 
 /// What `bridge.toml` would say with the content `bytes`. The checks are all

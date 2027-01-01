@@ -1,14 +1,12 @@
 //! `cq-bridge`: the bridge between the queues of two computers
-//! (`docs/BRIDGE.md`). So far it makes the first rules file and the keys of
-//! this computer, and reads the rules files: `check` and `can`. It has no
-//! network code.
+//! (`docs/BRIDGE.md`). So far it makes the rules files and the keys of this
+//! computer, changes and shows the rules, and lets the owner accept them. It
+//! has no network code.
 
-// Nothing accepts or runs yet: those commands are the first to use it, as for
-// `update`.
-#[allow(dead_code)]
 mod accepted;
 mod aliases;
 mod can;
+mod change;
 mod check;
 mod edit;
 mod files;
@@ -18,20 +16,22 @@ mod folders;
 mod force;
 mod init;
 mod keys;
+mod list;
 mod output;
 mod pem;
 mod rules;
-#[allow(dead_code)]
 mod update;
 mod values;
 // Nothing connects yet: the network part is the first to use it.
 #[allow(dead_code)]
 mod wire;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use cq::bridge::values::ComputerName;
 use cq::check::Report;
 use cq::error::{CqError, Result, exit};
 use cq::message::MsgType;
@@ -41,9 +41,11 @@ use cq::settings_dir;
 use serde::Serialize;
 
 use can::Question;
+use change::{Change, Removal, Setting};
 use files::Files;
 use output::{Done, shown};
-use rules::{COMMANDS, command_name};
+use rules::{COMMANDS, Computer, Control, DEFAULT_PORT, Limits, command_name, computer_name};
+use values::{Address, Fingerprint, Subnet};
 
 /// Goes up when a field of the JSON output changes its meaning.
 const JSON_SCHEMA: u32 = 1;
@@ -103,6 +105,76 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Change the addresses of this computer that the bridge listens on
+    Listen {
+        #[command(flatten)]
+        value: AddOrRemove,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one setting, or put its default back. A lower limit and a
+    /// smaller allow_from are in force at once; all else waits for accept
+    Set {
+        /// name, queue_root, listen.port, computers.NAME.port,
+        /// computers.NAME.allow_from (subnets with a comma between them), or
+        /// computers.NAME.limits. with expire_hours, max_waiting or
+        /// messages_per_hour
+        key: String,
+        #[arg(required_unless_present = "unset", conflicts_with = "unset")]
+        value: Option<String>,
+        /// Put the default back
+        #[arg(long)]
+        unset: bool,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register another computer, change it, or take all its access away
+    Computer {
+        #[command(subcommand)]
+        cmd: ComputerCmd,
+    },
+    /// Register a session on another computer, or take its access away
+    Session {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    },
+    /// Prepare a rule. It waits until the owner runs accept
+    #[command(
+        override_usage = "cq-bridge allow [--json] FROM to TO --types LIST [--both-ways] [--scope TEXT]
+       cq-bridge allow [--json] FROM control COMMAND TARGET"
+    )]
+    Allow {
+        #[command(flatten)]
+        rule: RuleArgs,
+        /// task, info or result, with commas between them
+        #[arg(long, value_name = "LIST", value_delimiter = ',')]
+        types: Vec<MsgType>,
+        /// The same types in the other direction too
+        #[arg(long)]
+        both_ways: bool,
+        /// A note about what the remote session may ask, or where that is
+        /// written. It gives no access
+        #[arg(long, value_name = "TEXT")]
+        scope: Option<String>,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a rule away, in force at once. Without --types, all of it
+    #[command(override_usage = "cq-bridge deny [--json] FROM to TO [--types LIST]
+       cq-bridge deny [--json] FROM control COMMAND TARGET")]
+    Deny {
+        #[command(flatten)]
+        rule: RuleArgs,
+        /// task, info or result, with commas between them
+        #[arg(long, value_name = "LIST", value_delimiter = ',')]
+        types: Vec<MsgType>,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
     /// Is this allowed on this computer now, and why? Exit 0 for yes, 5
     /// for no
     #[command(override_usage = "cq-bridge can [--json] FROM to TO TYPE
@@ -120,6 +192,118 @@ enum Cmd {
         /// resume, a session for stop and wake
         #[arg(value_name = "TYPE|TARGET")]
         fourth: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(clap::Args)]
+#[group(required = true, multiple = false)]
+struct AddOrRemove {
+    /// Prepare one more. It waits for accept
+    #[arg(long, value_name = "VALUE")]
+    add: Option<String>,
+    /// Take one away, in force at once
+    #[arg(long, value_name = "VALUE")]
+    remove: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct RuleArgs {
+    /// The session that sends or asks
+    from: String,
+    /// `to` for a message, `control` for a control command
+    kind: Kind,
+    /// TO: the session that gets the message. COMMAND: pause, resume, stop or
+    /// wake
+    #[arg(value_name = "TO|COMMAND")]
+    third: String,
+    /// A computer for pause and resume, a session for stop and wake
+    target: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ComputerCmd {
+    /// Prepare a new computer, without any right
+    Add {
+        /// 1 to 15 lowercase letters and digits, as init on it has them
+        name: String,
+        /// One or more addresses of it
+        #[arg(long, value_name = "IP", num_args = 1.., required = true)]
+        address: Vec<String>,
+        /// What cq-bridge fingerprint prints on it
+        #[arg(long, value_name = "FP")]
+        fingerprint: String,
+        /// The port that it listens on [default: 47810]
+        #[arg(long)]
+        port: Option<u16>,
+        /// Subnets that it may connect from, besides its addresses
+        #[arg(long, value_name = "NET", num_args = 1..)]
+        allow_from: Vec<String>,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or remove an address
+    Address {
+        name: String,
+        #[command(flatten)]
+        value: AddOrRemove,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or remove a fingerprint, for a key change
+    Key {
+        name: String,
+        #[command(flatten)]
+        value: AddOrRemove,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the computers, and what of them is in force
+    List {
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a computer away with its sessions and their rules, in force at
+    /// once
+    Remove {
+        name: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Prepare a new session, without any right
+    Add {
+        /// Its name on this computer: the name of the computer, a hyphen and
+        /// more
+        alias: String,
+        #[arg(long, value_name = "NAME")]
+        computer: String,
+        /// Its queue name on that computer
+        #[arg(long, value_name = "NAME")]
+        remote_name: String,
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the sessions on other computers, and which are in force
+    List {
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take a session away with its rules, in force at once
+    Remove {
+        alias: String,
         /// Print one JSON object
         #[arg(long)]
         json: bool,
@@ -188,6 +372,30 @@ fn main() -> ExitCode {
         Cmd::Fingerprint { next, json } => (json, run_fingerprint(next, json)),
         Cmd::Key { cmd } => run_key(&cmd),
         Cmd::Check { json } => (json, run_check(json)),
+        Cmd::Listen { value, json } => {
+            let change = value.change(address, Change::Listen, Removal::Listen);
+            (json, run_change(change, json))
+        }
+        Cmd::Set {
+            key,
+            value,
+            unset,
+            json,
+        } => {
+            let change = if unset { Change::Unset } else { Change::Set };
+            let setting = Setting::parse(&key, value.as_deref());
+            (json, run_change(setting.map(change), json))
+        }
+        Cmd::Computer { cmd } => run_computer(cmd),
+        Cmd::Session { cmd } => run_session(cmd),
+        Cmd::Allow {
+            rule,
+            types,
+            both_ways,
+            scope,
+            json,
+        } => (json, run_change(rule.allow(types, both_ways, scope), json)),
+        Cmd::Deny { rule, types, json } => (json, run_change(rule.deny(types), json)),
         Cmd::Can {
             from,
             kind,
@@ -298,9 +506,248 @@ fn run_key(cmd: &KeyCmd) -> (bool, Result<i32>) {
     (json, result)
 }
 
+fn computer(name: &str) -> Result<ComputerName> {
+    computer_name(name)
+        .map_err(|rule| CqError::usage(format!("{name:?}: the computer name {rule}")))
+}
+
+fn address(s: &str) -> Result<Address> {
+    Address::parse(s, cfg!(windows)).map_err(|rule| CqError::usage(format!("{s:?}: {rule}")))
+}
+
+fn fingerprint(s: &str) -> Result<Fingerprint> {
+    Fingerprint::parse(s).map_err(|rule| CqError::usage(format!("{s:?}: {rule}")))
+}
+
+fn queue_name(s: String) -> Result<String> {
+    if is_valid_name(&s) {
+        Ok(s)
+    } else {
+        Err(CqError::usage(format!("{s:?} is not a queue name")))
+    }
+}
+
+fn control_rule(from: String, command: &str, target: String) -> Result<Control> {
+    let command = COMMANDS
+        .into_iter()
+        .find(|c| command_name(*c) == command)
+        .ok_or_else(|| {
+            CqError::usage(format!(
+                "{command:?} is not a command: pause, resume, stop or wake"
+            ))
+        })?;
+    Ok(Control {
+        from: queue_name(from)?,
+        command,
+        target: queue_name(target)?,
+        line: 0,
+    })
+}
+
+impl AddOrRemove {
+    fn change<T>(
+        self,
+        read: impl Fn(&str) -> Result<T>,
+        add: impl Fn(T) -> Change,
+        remove: impl Fn(T) -> Removal,
+    ) -> Result<Change> {
+        match (self.add, self.remove) {
+            (Some(value), _) => read(&value).map(add),
+            (None, value) => {
+                let value = value.expect("clap needs one of the two");
+                read(&value).map(remove).map(Change::Remove)
+            }
+        }
+    }
+}
+
+impl RuleArgs {
+    /// The two sessions of a message rule.
+    fn pair(self) -> Result<(String, String)> {
+        match self.target {
+            None => Ok((queue_name(self.from)?, queue_name(self.third)?)),
+            Some(more) => Err(CqError::usage(format!("{more:?} is one word too many"))),
+        }
+    }
+
+    fn control(self, options: bool) -> Result<Control> {
+        if options {
+            return Err(CqError::usage(
+                "--types, --both-ways and --scope are not for a control rule",
+            ));
+        }
+        let target = self.target.ok_or_else(|| {
+            CqError::usage("a control rule needs a TARGET: a computer for pause and resume, a session for stop and wake")
+        })?;
+        control_rule(self.from, &self.third, target)
+    }
+
+    fn allow(self, types: Vec<MsgType>, both_ways: bool, scope: Option<String>) -> Result<Change> {
+        if matches!(self.kind, Kind::Control) {
+            let options = !types.is_empty() || both_ways || scope.is_some();
+            return self.control(options).map(Change::Control);
+        }
+        if types.is_empty() {
+            return Err(CqError::usage(
+                "a rule needs --types with task, info or result",
+            ));
+        }
+        let (from, to) = self.pair()?;
+        Ok(Change::Allow {
+            from,
+            to,
+            types,
+            both_ways,
+            scope,
+        })
+    }
+
+    fn deny(self, mut types: Vec<MsgType>) -> Result<Change> {
+        let removal = if matches!(self.kind, Kind::Control) {
+            Removal::Control(self.control(!types.is_empty())?)
+        } else {
+            if types.is_empty() {
+                types = vec![MsgType::Task, MsgType::Info, MsgType::Result];
+            }
+            let (from, to) = self.pair()?;
+            Removal::Allow { from, to, types }
+        };
+        Ok(Change::Remove(removal))
+    }
+}
+
+fn run_change(change: Result<Change>, json: bool) -> Result<i32> {
+    let change = change?;
+    // Only to keep the files out of it, so it is no error without one.
+    let root = Root::from_env().ok();
+    let done = change::run(&settings()?, root.as_ref().map(Root::path), &change)?;
+    print_done(&done, json);
+    Ok(exit::OK)
+}
+
+fn run_computer(cmd: ComputerCmd) -> (bool, Result<i32>) {
+    let (change, json) = match cmd {
+        ComputerCmd::Add {
+            name,
+            address,
+            fingerprint,
+            port,
+            allow_from,
+            json,
+        } => (
+            new_computer(&name, &address, &fingerprint, port, &allow_from),
+            json,
+        ),
+        ComputerCmd::Address { name, value, json } => {
+            let change = computer(&name).and_then(|name| {
+                let add = |a| Change::Address(name.clone(), a);
+                value.change(address, add, |a| Removal::Address(name.clone(), a))
+            });
+            (change, json)
+        }
+        ComputerCmd::Key { name, value, json } => {
+            let change = computer(&name).and_then(|name| {
+                let add = |f| Change::Fingerprint(name.clone(), f);
+                value.change(fingerprint, add, |f| Removal::Fingerprint(name.clone(), f))
+            });
+            (change, json)
+        }
+        ComputerCmd::Remove { name, json } => {
+            let removal = computer(&name).map(Removal::Computer);
+            (removal.map(Change::Remove), json)
+        }
+        ComputerCmd::List { json } => {
+            let all = read_files().and_then(|files| list::computers(&files));
+            let show = |all: Vec<list::Computer>| {
+                print_list("computers", &all, list::Computer::text, json);
+            };
+            return (json, all.map(show).map(|()| exit::OK));
+        }
+    };
+    (json, run_change(change, json))
+}
+
+fn new_computer(
+    name: &str,
+    addresses: &[String],
+    print: &str,
+    port: Option<u16>,
+    allow_from: &[String],
+) -> Result<Change> {
+    let nets = allow_from
+        .iter()
+        .map(|n| Subnet::parse(n).map_err(|rule| CqError::usage(format!("{n:?}: {rule}"))));
+    let new = Computer {
+        registration: None,
+        addresses: addresses
+            .iter()
+            .map(|a| address(a))
+            .collect::<Result<_>>()?,
+        allow_from: nets.collect::<Result<_>>()?,
+        port: port.unwrap_or(DEFAULT_PORT),
+        fingerprints: vec![fingerprint(print)?],
+        limits: Limits::default(),
+    };
+    Ok(Change::Computer(computer(name)?, Box::new(new)))
+}
+
+fn run_session(cmd: SessionCmd) -> (bool, Result<i32>) {
+    let (change, json) = match cmd {
+        SessionCmd::Add {
+            alias,
+            computer: of,
+            remote_name,
+            json,
+        } => {
+            let change = computer(&of).and_then(|computer| {
+                Ok(Change::Session {
+                    alias: queue_name(alias)?,
+                    computer,
+                    remote_name: queue_name(remote_name)?,
+                })
+            });
+            (change, json)
+        }
+        SessionCmd::Remove { alias, json } => {
+            let removal = queue_name(alias).map(Removal::Session);
+            (removal.map(Change::Remove), json)
+        }
+        SessionCmd::List { json } => {
+            let all = read_files().and_then(|files| list::sessions(&files));
+            let show = |all: Vec<list::Session>| {
+                print_list("sessions", &all, list::Session::text, json);
+            };
+            return (json, all.map(show).map(|()| exit::OK));
+        }
+    };
+    (json, run_change(change, json))
+}
+
+/// One JSON object with the list `what`, or the text of each.
+fn print_list<T: Serialize>(what: &str, all: &[T], text: impl Fn(&T) -> String, json: bool) {
+    if json {
+        #[derive(Serialize)]
+        struct List<'a, T> {
+            schema: u32,
+            #[serde(flatten)]
+            all: BTreeMap<&'a str, &'a [T]>,
+        }
+        print_json(&List {
+            schema: JSON_SCHEMA,
+            all: BTreeMap::from([(what, all)]),
+        });
+    } else if all.is_empty() {
+        println!("No {what} are registered.");
+    } else {
+        print!("{}", all.iter().map(text).collect::<String>());
+    }
+}
+
 fn print_done(done: &Done, json: bool) {
     if json {
         print_json(done);
+    } else if let Some(warning) = &done.warning {
+        eprintln!("cq-bridge: {warning}");
     } else {
         print!("{}", done.text());
     }
@@ -332,34 +779,27 @@ fn run_check(json: bool) -> Result<i32> {
 
 /// A wrong word in the question is a usage error: exit 5 would read as "no".
 fn question(from: String, kind: Kind, third: String, fourth: String) -> Result<Question> {
-    let name = |s: String| {
-        if is_valid_name(&s) {
-            Ok(s)
-        } else {
-            Err(CqError::usage(format!("{s:?} is not a queue name")))
-        }
-    };
-    let from = name(from)?;
     match kind {
         Kind::To => Ok(Question::Send {
-            from,
-            to: name(third)?,
+            from: queue_name(from)?,
+            to: queue_name(third)?,
             kind: MsgType::from_str(&fourth, false).map_err(|_| {
                 CqError::usage(format!("{fourth:?} is not a type: task, info or result"))
             })?,
         }),
-        Kind::Control => Ok(Question::Control {
-            from,
-            command: COMMANDS
-                .into_iter()
-                .find(|c| command_name(*c) == third)
-                .ok_or_else(|| {
-                    CqError::usage(format!(
-                        "{third:?} is not a command: pause, resume, stop or wake"
-                    ))
-                })?,
-            target: name(fourth)?,
-        }),
+        Kind::Control => {
+            let Control {
+                from,
+                command,
+                target,
+                line: _,
+            } = control_rule(from, &third, fourth)?;
+            Ok(Question::Control {
+                from,
+                command,
+                target,
+            })
+        }
     }
 }
 

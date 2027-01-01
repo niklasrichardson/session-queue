@@ -465,11 +465,17 @@ fn a_key_is_made_compared_and_used() {
     let (code, v) = json(&["key", "protect"]);
     assert_eq!((code, &v["result"]), (0, &json!("unchanged")));
 
-    // An error says what was done before it. Others can read a file that is
-    // made in the usual way, or it takes over the rights of its folder.
+    // An error says what was done before it. Others can read the file on
+    // macOS and Linux. On Windows it takes over the rights of its folder.
     let keys = t.path("settings").join("keys");
     std::fs::create_dir(keys.join("folder")).unwrap();
     std::fs::write(keys.join("file"), "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let open = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(keys.join("file"), open).unwrap();
+    }
     for done in [true, false] {
         let (code, v) = json(&["key", "protect"]);
         assert_eq!((code, &v["code"]), (5, &json!(5)));
@@ -535,4 +541,224 @@ fn a_program_that_ends_early_leaves_a_whole_key() {
     assert_eq!(r.code, CRASHED);
     assert_eq!(t.run(&["fingerprint"]).stdout, new);
     assert_eq!(t.run(&["fingerprint", "--next"]).code, 3);
+}
+
+const FP: &str =
+    "SHA256:0333-A932-52A5-DAC8-20A4-B8F3-D13B-E337-E9DE-4891-636F-E00C-570F-2316-CFE9-AA34";
+
+/// The steps of a person who sets this computer up, as text.
+#[test]
+fn rules_are_prepared_listed_and_taken_back() {
+    let t = Setup::new();
+    let none = "cq-bridge: bridge.toml does not exist, so nothing is in force. Bring it back first, or make one with cq-bridge init\n";
+    let r = t.run(&["computer", "list"]);
+    assert_eq!((r.code, r.stderr.as_str()), (3, none));
+    let ok = |args: &[&str]| {
+        let r = t.run(args);
+        assert_eq!((r.code, r.stderr.as_str()), (0, ""), "{args:?}");
+        r.stdout
+    };
+    ok(&INIT);
+    assert_eq!(ok(&["computer", "list"]), "No computers are registered.\n");
+    let add = [
+        "computer",
+        "add",
+        "mac",
+        "--address",
+        "192.168.1.20",
+        "10.0.0.5",
+    ];
+    let out = ok(&[&add[..], &["--fingerprint", FP, "--port", "5000"]].concat());
+    assert!(
+        out.starts_with("New computer mac.\nPrepared. Nothing changes until"),
+        "{out}"
+    );
+    assert!(
+        out.contains("5 changes wait.\nNext: add a session"),
+        "{out}"
+    );
+    ok(&[
+        "session",
+        "add",
+        "mac-admin",
+        "--computer",
+        "mac",
+        "--remote-name",
+        "admin",
+    ]);
+
+    let allow = ["allow", "mac-admin", "to", "queue-admin", "--types", "task"];
+    assert_eq!(
+        ok(&allow),
+        "mac-admin may send tasks to queue-admin.\n\
+         Note: queue-admin may not send results to mac-admin, so it cannot answer. To allow that: cq-bridge allow queue-admin to mac-admin --types result.\n\
+         Note: no note is saved about the queue scope of queue-admin (--scope).\n\
+         Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal. 7 changes wait.\n"
+    );
+    let again = ok(&allow);
+    assert!(again.contains("has this rule already"), "{again}");
+    assert!(
+        again.ends_with("Nothing changed. 7 changes wait.\n"),
+        "{again}"
+    );
+    ok(&["allow", "mac-admin", "control", "wake", "queue-admin"]);
+    assert_eq!(
+        ok(&["session", "list"]),
+        "mac-admin, the session \"admin\" on mac (waits for accept)\n"
+    );
+    let list: Value = serde_json::from_str(&ok(&["computer", "list", "--json"])).unwrap();
+    let mac = &list["computers"][0];
+    assert_eq!(mac["addresses"], json!(["192.168.1.20", "10.0.0.5"]));
+    assert_eq!(
+        (&mac["port"], &mac["in_force"]),
+        (&json!(5000), &json!(false))
+    );
+    assert_eq!(mac["waiting"], json!(["new computer mac"]));
+
+    let r = t.run(&["can", "mac-admin", "to", "queue-admin", "task"]);
+    assert_eq!(r.code, 5);
+    let out = ok(&["computer", "remove", "mac"]);
+    assert!(out.starts_with("The computer mac is removed.\n"), "{out}");
+    assert!(out.contains("cq remote clean mac"), "{out}");
+    let r = t.run(&["computer", "remove", "mac"]);
+    assert_eq!(r.code, 6, "{}", r.stderr);
+}
+
+/// As above, but what is removed was in force.
+#[test]
+fn a_removal_is_in_force_at_once_also_with_a_broken_file() {
+    let t = Setup::new();
+    t.write_edited("\"task\", \"info\"");
+    t.write_accepted("\"task\", \"info\"");
+    let json = |args: &[&str]| -> (i32, Value) {
+        let r = t.run(&with_json(args));
+        assert_eq!(r.stderr, "");
+        (r.code, serde_json::from_str(&r.stdout).unwrap())
+    };
+    let r = t.run(&["deny", "mac-admin", "to", "queue-admin", "--types", "info"]);
+    assert_eq!(
+        (r.code, r.stdout.as_str()),
+        (
+            0,
+            "mac-admin may no longer send info messages to queue-admin.\nIn force now.\n"
+        )
+    );
+    let (code, v) = json(&["deny", "mac-admin", "to", "queue-admin", "--types", "info"]);
+    assert_eq!(
+        (code, &v["result"], &v["waiting"]),
+        (0, &json!("unchanged"), &json!(0))
+    );
+    let (code, v) = json(&[
+        "allow",
+        "mac-admin",
+        "to",
+        "queue-admin",
+        "--types",
+        "info,task",
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        v["changes"],
+        json!(["mac-admin may send info messages to queue-admin"])
+    );
+    assert_eq!(
+        (&v["schema"], &v["result"]),
+        (&json!(1), &json!("prepared"))
+    );
+    assert_eq!(
+        (&v["waiting"], &v["file_changed"]),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(t.run(&TASK).code, 0);
+
+    let good = std::fs::read_to_string(t.path("settings/bridge.toml")).unwrap();
+    std::fs::write(t.path("settings/bridge.toml"), format!("{good}name =\n")).unwrap();
+    let (code, v) = json(&["allow", "mac-admin", "to", "queue-admin", "--types", "info"]);
+    assert_eq!((code, &v["code"]), (3, &json!(3)));
+    let r = t.run(&["session", "remove", "mac-admin"]);
+    assert_eq!((r.code, r.stdout.as_str()), (0, ""));
+    let start =
+        "cq-bridge: mac-admin is removed and has no access now.\nbridge.toml has an error in line ";
+    assert!(r.stderr.starts_with(start), "{}", r.stderr);
+    let (code, v) = json(&["session", "remove", "mac-admin"]);
+    assert_eq!(code, 3, "{v}");
+    let (code, v) = json(&["computer", "remove", "mac"]);
+    assert_eq!(
+        (code, &v["result"], &v["file_changed"]),
+        (0, &json!("applied"), &json!(false))
+    );
+    std::fs::write(t.path("settings/bridge.toml"), good).unwrap();
+    let r = t.run(&TASK);
+    assert_eq!(r.code, 5, "{}", r.stdout);
+}
+
+/// Words that make no change are exit 64, and nothing is written.
+#[test]
+fn a_change_with_wrong_words_is_a_usage_error() {
+    let t = Setup::new();
+    t.write_edited("\"task\"");
+    t.write_accepted("\"task\"");
+    let before = t.listing();
+    let all = "listen
+        listen --add 192.168.1.11 --remove 192.168.1.10
+        listen --add 8.8.8.8
+        set name
+        set name pc --unset
+        set name --unset
+        set queue_root --unset
+        set listen.addresses x
+        set computers.mac.limits.size 3
+        set computers.mac.limits.max_waiting many
+        set computers.Mac.port 3
+        computer add mac2 --address 192.168.1.30
+        computer add mac-2 --address 192.168.1.30 --fingerprint FP
+        computer add mac2 --address 192.168.1.30 --fingerprint SHA256:00
+        computer address mac
+        computer key mac --add x
+        session add mac-x --computer mac
+        session add Mac-X --computer mac --remote-name x
+        allow mac-admin to worker
+        allow mac-admin to worker --types tasks
+        allow mac-admin to worker now --types task
+        allow mac-admin stop worker
+        allow mac-admin control stop
+        allow mac-admin control halt worker
+        allow mac-admin control stop worker --types task
+        allow mac-admin control stop worker --both-ways
+        deny mac-admin to
+        deny mac-admin control stop worker --types task";
+    for line in all.lines() {
+        let args: Vec<&str> = line.split_whitespace().collect();
+        let args: Vec<&str> = args
+            .into_iter()
+            .map(|a| if a == "FP" { FP } else { a })
+            .collect();
+        let r = t.run(&with_json(&args));
+        assert_eq!((r.code, r.stderr.as_str()), (64, ""), "{line}");
+        let v: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(
+            (&v["schema"], &v["code"]),
+            (&json!(1), &json!(64)),
+            "{line}"
+        );
+    }
+    assert_eq!(t.listing(), before);
+}
+
+/// The real program ends after a step, without the clean-up of its locks.
+#[test]
+fn a_removal_that_ends_early_is_finished_by_the_next_one() {
+    for step in ["change.accepted", "change.file"] {
+        let t = Setup::new();
+        t.write_edited("\"task\", \"info\"");
+        t.write_accepted("\"task\", \"info\"");
+        let deny = ["deny", "mac-admin", "to", "queue-admin", "--types", "task"];
+        let r = t.run_until(&t.path("settings"), &deny, step);
+        assert_eq!(r.code, CRASHED);
+        assert_eq!(t.run(&TASK).code, 5, "{step}");
+        assert_eq!(t.run(&deny).code, 0, "{step}");
+        let text = std::fs::read_to_string(t.path("settings/bridge.toml")).unwrap();
+        assert!(text.contains("types = [\"info\"]"), "{text}");
+        assert_eq!(t.run(&TASK).code, 5, "{step}");
+    }
 }
