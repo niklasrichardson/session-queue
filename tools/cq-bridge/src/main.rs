@@ -1,7 +1,7 @@
 //! `cq-bridge`: the bridge between the queues of two computers
 //! (`docs/BRIDGE.md`). So far it makes the rules files and the keys of this
 //! computer, changes and shows the rules, lets the owner accept them, and
-//! connects to the other computers. It passes no message yet.
+//! connects to the other computers. It takes messages, and sends none yet.
 
 mod accept;
 mod accepted;
@@ -62,7 +62,7 @@ const JSON_SCHEMA: u32 = 1;
 #[command(
     name = "cq-bridge",
     version,
-    about = "Bridge between the cq queues of two computers. In development: it connects, but it passes no message yet"
+    about = "Bridge between the cq queues of two computers. In development: it connects and takes messages, but it sends none yet"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -208,7 +208,7 @@ enum Cmd {
         json: bool,
     },
     /// Connect to the computers in the accepted rules, until Ctrl+C. It
-    /// passes no message yet
+    /// takes messages from them, and sends none yet
     Run,
     /// Show the running bridge and its connections. Exit 10 when none runs
     Status {
