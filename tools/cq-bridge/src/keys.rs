@@ -348,7 +348,8 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
     let old = KeyFile::read(settings, CURRENT);
     let Some(key) = KeyFile::read(settings, NEXT)? else {
         // An earlier call can have done the replace and then failed to save
-        // it (exit 70).
+        // it (exit 70). This call cannot know that: a save of the old key
+        // fails in the same way.
         let Some(key) = old? else {
             return Err(missing(&next, "cq-bridge key new makes it"));
         };
@@ -359,7 +360,7 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
         return Err(CqError::new(
             exit::INVALID,
             format!(
-                "the key in use is {}, and it is saved now. If cq-bridge key use exited 70 before this, that key is the new one and the change is complete. There is no next key: {} does not exist. To start another change: cq-bridge key new",
+                "the key in use is {}, and it is saved now. There is no next key: {} does not exist. Compare this fingerprint with the one that cq-bridge key new printed. If it is the same, the change is complete. If not, or if key new was not run, this is still the old key: remove its fingerprint nowhere. To start a change: cq-bridge key new",
                 key.fingerprint,
                 next.display()
             ),
@@ -512,7 +513,7 @@ pub fn protect(settings: &Path) -> Result<Done> {
 
 #[cfg(test)]
 mod tests {
-    use cq::faults::Disk;
+    use cq::faults::{Disk, Step};
     use rcgen::{PKCS_ECDSA_P256_SHA256, SigningKey};
 
     use super::*;
@@ -813,6 +814,28 @@ mod tests {
         drop(disk);
         protect(&t.settings()).unwrap();
         assert_eq!((current(&t), next(&t)), (new, None));
+    }
+
+    /// Exit 70 comes here too when there was never a next key, so it does not
+    /// say that the key was changed.
+    #[test]
+    fn a_failed_save_of_the_old_key_does_not_make_it_the_new_one() {
+        let (t, old) = setup();
+        let disk = Disk::watch();
+        disk.at(
+            Step::Rename,
+            &t.settings().join(FOLDER).join(CURRENT),
+            || Err(io::Error::from(io::ErrorKind::StorageFull)),
+        );
+        assert_eq!(use_key(&t).unwrap_err().code, exit::ERROR);
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::INVALID);
+        let start = format!("the key in use is {old}, and it is saved now. There is no next key");
+        assert!(e.message.starts_with(&start), "{e}");
+        assert!(!e.message.contains("that key is the new one"), "{e}");
+        let compare = "Compare this fingerprint with the one that cq-bridge key new printed";
+        assert!(e.message.contains(compare), "{e}");
+        assert_eq!((current(&t), next(&t)), (Some(old), None));
     }
 
     #[test]

@@ -721,7 +721,7 @@ The new fingerprint is approved before the old one is removed, so there is no ga
 
 `key new` and `key use` need a `bridge.toml`; without it they exit 3. `key use` changes nothing and exits 5 when the next key has the fingerprint of the key in use, for example because the file is a copy. Nobody may remove that fingerprint then.
 
-After exit 70, run `key use` again when its text says so. When a repeat cannot help, the text names the cause, for example a folder in the place of `bridge.pem`. If the next key is still there, it is taken into use as in step 3, and the exit code is 0. If the replace was done, this call saves it, says which key is in use, and exits 3, because there is no next key. It exits 70 again if it cannot save it.
+After exit 70, run `key use` again when its text says so. When a repeat cannot help, the text names the cause, for example a folder in the place of `bridge.pem`. If the next key is still there, it is taken into use as in step 3, and the exit code is 0. If there is no next key, this call saves the key in use, prints its fingerprint and exits 3. It exits 70 again if it cannot save it. It cannot know whether an earlier call did the replace, so it does not say that this is the new key. The owner compares the fingerprint with the one that `key new` printed: if it is the same, the change is complete; if not, the old key is still in use, and its fingerprint must stay on the other computers.
 
 **A key file that is not valid** exits 3, and the text names the repair. For the key in use that is `key new`, then `key use`. A next key that is not valid must be deleted first.
 
