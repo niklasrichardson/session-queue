@@ -401,7 +401,7 @@ All prepared changes are accepted together. To leave one out, take it back first
 | `keys/bridge.pem` | The private key and the certificate, in one file | `init`, `key use` |
 | `keys/bridge-next.pem` | The next key, during a key change | `key new` |
 
-The folder comes from `src/settings_dir.rs` of [#159](https://github.com/niklasrichardson/session-queue/issues/159). It must be outside the queue root. `keys/` and its files are for the owner only: no rights for group and others on macOS and Linux (made with mode 0700 and 0600, but an owner's own `x` bit is no error), on macOS also no entry in the extended ACL that allows another user or group, and a protected DACL with the owner and SYSTEM on Windows. `cq-bridge run` refuses to start (exit 5) when anyone else has access to the key file.
+The folder comes from `src/settings_dir.rs` of [#159](https://github.com/niklasrichardson/session-queue/issues/159). It must be outside the queue root. `keys/` and its files are for the owner only: no rights for group and others on macOS and Linux (made with mode 0700 and 0600, but an owner's own `x` bit is no error), on macOS also no entry in the extended ACL that allows another user or group (an entry for root is accepted), and a protected DACL with the owner and SYSTEM on Windows. `cq-bridge run` refuses to start (exit 5) when anyone else has access to the key file.
 
 ### 3.2 Queue root
 
@@ -1555,7 +1555,7 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
 | 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
-| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `can`: no |
+| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link) or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered |
 | 10 | `status`: no bridge runs |
 | 12 | `doctor`: at least one FAIL |
