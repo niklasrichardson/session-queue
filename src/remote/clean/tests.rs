@@ -130,6 +130,18 @@ impl Full {
         assert!(expected.written_by.starts_with("cq "));
         // The registrations and the reserved names too.
         assert_eq!(list, expected);
+        self.assert_in_history();
+    }
+
+    /// Every name of the list, and each registration of `mac`.
+    fn assert_in_history(&self) {
+        let history = History::usable(&self.fx.bridge).unwrap().unwrap();
+        assert!(history.reserved.iter().eq(&alias_list().reserved));
+        for alias in alias_list().aliases.values() {
+            let registration = alias.registration.as_ref();
+            assert!(registration.is_none_or(|r| history.removed.contains(r)));
+        }
+        assert!(history.removed.contains(&value(MAC)));
     }
 }
 
@@ -623,9 +635,19 @@ fn a_change_of_another_computer_does_not_stop_clean() {
 
 #[test]
 fn nothing_is_removed_before_the_mark_lasts() {
-    for at in [Step::Rename, Step::Renamed] {
+    for (at, history) in [
+        (Step::Rename, false),
+        (Step::Renamed, false),
+        (Step::Rename, true),
+        (Step::Renamed, true),
+    ] {
         let full = Full::new();
-        let path = full.fx.bridge.remotes();
+        let bridge = &full.fx.bridge;
+        let path = if history {
+            bridge.names()
+        } else {
+            bridge.remotes()
+        };
         let disk = Disk::watch();
         for _ in 0..if at == Step::Rename { 4 } else { 1 } {
             disk.at(at, &path, || Err(std::io::Error::other("no disk")));
@@ -634,6 +656,13 @@ fn nothing_is_removed_before_the_mark_lasts() {
         assert_eq!(e.code, exit::ERROR, "{e}");
         assert!(e.message.contains("no file was removed"), "{e}");
         assert!(full.own.iter().chain(&full.others).all(|p| p.exists()));
+        if history {
+            // The list does not say what the history may not have.
+            assert!(e.message.contains("is not marked as removed"), "{e}");
+            full.assert_untouched();
+        } else {
+            full.assert_in_history();
+        }
         full.clean().unwrap();
         disk.power_cut();
         full.assert_cleaned();
@@ -659,13 +688,71 @@ fn a_crash_leaves_the_rest_for_the_next_run() {
     }
 }
 
+/// The registrations are in the history before the list has the mark.
+#[test]
+fn a_crash_after_the_history_leaves_the_list() {
+    let full = Full::new();
+    let disk = Disk::watch();
+    let clean = || full.clean();
+    assert!(disk.crash_after("clean.history", clean).is_none());
+    disk.power_cut();
+    full.assert_untouched();
+    full.assert_in_history();
+    full.clean().unwrap();
+    full.assert_cleaned();
+}
+
+/// What only the history knows stays in it, and it stays as it is when it
+/// cannot be read.
+#[test]
+fn clean_adds_to_the_history_and_never_replaces_a_damaged_one() {
+    let full = Full::new();
+    let path = full.fx.bridge.names();
+    fs::write(&path, "{").unwrap();
+    assert_refused(&full, "names.json");
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+
+    // Damaged while the owner reads.
+    fs::remove_file(&path).unwrap();
+    let mut t = Pretend::typing("mac");
+    let inner = path.clone();
+    t.meanwhile = Box::new(move || fs::write(&inner, "{").unwrap());
+    let e = full.clean_with(&mut t).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED, "{e}");
+    full.assert_untouched();
+
+    let mut history = History::default();
+    history.reserved.insert("nas-admin".to_owned());
+    history.removed.insert(value(LAB));
+    full.fx.bridge.write(&path, &history).unwrap();
+    full.clean().unwrap();
+    let after = History::usable(&full.fx.bridge).unwrap().unwrap();
+    assert!(after.reserved.is_superset(&history.reserved));
+    assert!(after.removed.is_superset(&history.removed));
+    assert!(after.is_removed(&value(MAC)));
+}
+
+/// The names stay reserved when the list is lost after `clean`.
+#[test]
+fn a_list_lost_after_clean_counts_as_damaged() {
+    let full = Full::new();
+    full.clean().unwrap();
+    fs::remove_file(full.fx.bridge.remotes()).unwrap();
+    let aliases = Aliases::of(&full.fx.root);
+    assert!(aliases.reserved().iter().eq(&alias_list().reserved));
+    let e = full.clean().unwrap_err();
+    assert_eq!(e.code, exit::REFUSED, "{e}");
+    assert!(e.message.contains("it is missing"), "{e}");
+}
+
 /// One removal may not last. That does not keep the others.
 #[test]
 fn a_file_that_may_come_back_is_named() {
     let full = Full::new();
     let disk = Disk::watch();
     let tmp = full.fx.bridge.folder(Folder::Tmp);
-    // The first flush can be that of the mark.
+    // The first two can be those of the history and the mark.
+    disk.at(Step::Flush, &tmp, || Ok(()));
     disk.at(Step::Flush, &tmp, || Ok(()));
     disk.fail_flush(&tmp);
     let e = full.clean().unwrap_err();
