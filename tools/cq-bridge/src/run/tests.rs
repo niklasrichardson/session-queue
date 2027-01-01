@@ -3,14 +3,23 @@
 use std::io;
 use std::net::TcpListener;
 
+use cq::bridge::file_bytes;
+use cq::bridge::fixtures::{
+    QUEUED, TASK_IN, TASK_IN_ID, finished, task_in, task_in_prepared, value,
+};
+use cq::bridge::incoming::Finished;
+use cq::bridge::receipt::Outcome;
 use cq::bridge::values::ComputerName;
 use cq::faults::{Disk, Step};
 use cq::message::MsgType;
+use cq::root::message_file;
 
 use super::*;
 use crate::files::EDITED;
 use crate::fixtures::{Setup, as_accepted, edit};
 use crate::init;
+use crate::net::{Caller, Queue, Request};
+use crate::wire::{Frame, Query, QueryKind};
 
 /// Much longer than anything here takes, also on a slow computer.
 const LONG: Duration = Duration::from_secs(60);
@@ -619,6 +628,71 @@ fn a_removal_without_the_lock_is_not_forgotten() {
     running.look();
     assert_eq!(types(&running), [MsgType::Task]);
     assert_eq!(state(&setup).rules.waiting, 1);
+}
+
+/// A request reads the rules too. The line is back before the next look.
+#[test]
+fn a_removal_that_only_a_request_saw_is_saved() {
+    let (setup, text, mut running) = at_rest();
+    setup.write_edited(&without_result(&text));
+    let caller = Caller {
+        computer: mac(),
+        fingerprint: running.in_force.as_ref().unwrap().computers[&mac()].fingerprints[0],
+        address: "127.0.0.1:50000".parse().unwrap(),
+    };
+    let frame = Frame::Query(Query {
+        transfer_id: value(TASK_IN),
+        kind: QueryKind::Message,
+        queued_at: value(QUEUED),
+    });
+    let request = Request {
+        caller: &caller,
+        frame: &frame,
+        bytes: 100,
+        check_live: &|| Ok(()),
+    };
+    let answer = running.receiver.answer(&request).unwrap();
+    assert_eq!(answer.outcome, Outcome::Unknown);
+
+    setup.write_edited(&text);
+    running.look();
+    assert!(running.receiver.unsaved().is_none());
+    assert_eq!(types(&running), [MsgType::Task]);
+    assert_eq!(state(&setup).rules.waiting, 1);
+}
+
+/// The last bridge had put a message in the queue and ended before the record
+/// of that. Another record is old.
+#[test]
+fn a_start_finishes_what_was_left_and_removes_old_records() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let bridge = setup.bridge();
+    let inbox = Root::at(setup.root()).inbox("queue-admin");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::write(message_file(&inbox, TASK_IN_ID), file_bytes(&task_in())).unwrap();
+    let prepared = bridge.transfer(Folder::Prepared, &mac(), &value(TASK_IN));
+    fs::create_dir_all(prepared.parent().unwrap()).unwrap();
+    fs::write(&prepared, file_bytes(&task_in_prepared())).unwrap();
+    let mut old = finished(task_in_prepared(), Outcome::Stored, None);
+    old.transfer.transfer_id = value(&"0d".repeat(16));
+    old.stored_at = (timefmt::now() - Duration::from_secs(31 * 24 * 3600)).into();
+    let old_path = bridge.receipt(&old.transfer.transfer_id);
+    fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    fs::write(&old_path, file_bytes(&old)).unwrap();
+
+    let mut running = start(&setup).unwrap().unwrap();
+    assert!(prepared.exists());
+    running.look();
+    assert!(!prepared.exists());
+    let record: Finished = bridge::read(&bridge.receipt(&value(TASK_IN))).unwrap();
+    assert_eq!(record.outcome, Outcome::Stored);
+    until(|| log(&setup).contains(" receipts pruned count=1\n"));
+    assert!(!old_path.exists());
+    until(|| {
+        running.look();
+        state(&setup).replay.is_some()
+    });
 }
 
 /// Another write than that of the accepted copy.
