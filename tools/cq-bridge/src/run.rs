@@ -226,9 +226,10 @@ impl Running {
         // this one. Nothing that can wait comes before this.
         let removed = fs::remove_file(bridge.state());
         let log = LogFile::of(&bridge);
-        if let Err(e) = removed
-            && e.kind() != io::ErrorKind::NotFound
-        {
+        let failed = removed
+            .err()
+            .filter(|e| e.kind() != io::ErrorKind::NotFound);
+        if let Some(e) = &failed {
             log.problem("state failed", &e.to_string());
         }
         let network = Network::start(log.clone(), Times::default())
@@ -254,7 +255,7 @@ impl Running {
             in_force: None,
             rules: None,
             written: None,
-            is_state_failing: false,
+            is_state_failing: failed.is_some(),
             swept: None,
         }))
     }

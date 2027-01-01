@@ -666,6 +666,23 @@ fn a_state_that_cannot_be_written_is_one_line_and_is_tried_again() {
     assert_eq!(state(&setup).pid, std::process::id());
 }
 
+/// The start could not remove it, and the first look cannot replace it.
+#[test]
+fn a_state_that_cannot_go_at_the_start_is_one_line_too() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let path = setup.bridge().state();
+    fs::create_dir_all(&path).unwrap();
+    let mut running = start(&setup).unwrap().unwrap();
+    assert!(running.is_state_failing);
+    running.look();
+    assert!(running.written.is_none());
+    assert_eq!(log(&setup).matches(" state failed problem=").count(), 1);
+    fs::remove_dir(&path).unwrap();
+    running.look();
+    assert!(!running.is_state_failing && state(&setup).pid == std::process::id());
+}
+
 #[test]
 fn a_state_that_stays_the_same_is_written_every_10_seconds() {
     let (setup, _, mut running) = running();
