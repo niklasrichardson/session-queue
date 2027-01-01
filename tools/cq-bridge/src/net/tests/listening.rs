@@ -127,6 +127,24 @@ fn a_connection_ends_when_the_rules_do_not_allow_it_any_more() {
     }
 }
 
+/// Section 2.7: only the listener is another one. The computer, its
+/// fingerprint and the addresses are still in the rules.
+#[test]
+fn a_connection_stays_when_only_the_port_changes() {
+    let mac = Side::new();
+    let pc = Node::listening(times(), &[("mac", peer(&mac, 1))]);
+    let old = pc.at();
+    let mut connection = pc.hostile(&mac).logged_in(Purpose::Queue);
+    // A free port, a moment ago.
+    let free = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let mut rules = access(&[("mac", peer(&mac, 1))]);
+    rules.port = free.unwrap().port();
+    pc.apply(rules);
+    until(|| pc.network.status().listening[0].state != Ok(old));
+    connection.is_alive();
+    assert!(pc.notes.ends().is_empty());
+}
+
 #[test]
 fn a_connection_ends_when_the_rules_cannot_be_used() {
     let mac = Side::new();
