@@ -102,6 +102,12 @@ impl Address {
     pub fn is_of(&self, other: SocketAddr) -> bool {
         other.ip() == self.ip && self.socket(other.port()).is_ok_and(|own| own == other)
     }
+
+    /// `other` can have had this address, but the system does not know the
+    /// interface now.
+    pub fn is_gone_from(&self, other: SocketAddr) -> bool {
+        other.ip() == self.ip && self.socket(other.port()).is_err()
+    }
 }
 
 /// Windows writes the number itself. Whether there is such an interface shows

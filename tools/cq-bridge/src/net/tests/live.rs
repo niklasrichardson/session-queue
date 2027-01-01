@@ -8,6 +8,7 @@ use crate::net::access::{Access, Peer};
 use crate::net::fixtures::Side;
 use crate::net::socket::Ending;
 use crate::net::{About, Direction, Link, State};
+use crate::values::Address;
 use crate::wire::{CloseReason, Purpose};
 
 #[test]
@@ -85,4 +86,16 @@ fn the_live_check_looks_at_everything_that_is_in_force() {
     let mut state = open(Purpose::Queue, Direction::Out);
     mac_of(&mut state).port = 10;
     assert_eq!(state.not_live(1), Some(CloseReason::Address));
+
+    // An interface that does not exist, in the form that is no number.
+    for direction in [Direction::In, Direction::Out] {
+        let mut state = open(Purpose::Queue, direction);
+        mac_of(&mut state).addresses = vec![Address::parse("fe80::1%gone9", false).unwrap()];
+        let links = &mut state.links;
+        links.get_mut(&1).unwrap().other = "[fe80::1%7]:9".parse().unwrap();
+        assert_eq!(state.not_live(1), Some(CloseReason::Stopping));
+        let links = &mut state.links;
+        links.get_mut(&1).unwrap().other = "[fe80::2%7]:9".parse().unwrap();
+        assert_eq!(state.not_live(1), Some(CloseReason::Address));
+    }
 }

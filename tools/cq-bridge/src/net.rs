@@ -441,7 +441,14 @@ impl State {
             }
         };
         if !is_listed {
-            return Some(CloseReason::Address);
+            // Without its interface the connection is lost. Nothing was
+            // dropped, so nobody has to wait long.
+            let is_gone = peer.addresses.iter().any(|a| a.is_gone_from(link.other));
+            return Some(if is_gone {
+                CloseReason::Stopping
+            } else {
+                CloseReason::Address
+            });
         }
         // Our own address or key has changed: the other side can connect
         // again, and need not wait.
