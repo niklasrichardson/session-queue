@@ -22,12 +22,13 @@ use crate::files::{Accepted, EDITED, Files, check_edited, local_aliases, trouble
 use crate::folders::{Folders, roots};
 use crate::force::{added, in_force, same_control, taken_away};
 use crate::init::{root_path, usage};
+use crate::keys;
 use crate::output::{Done, Outcome};
 use crate::rules::{
     Allow, Computer, Control, DEFAULT_PORT, Limits, Problem, Rules, Session, command_name,
     computer_name,
 };
-use crate::update::{Updated, reduce, save, update};
+use crate::update::{Reduced, Updated, reduce, save, update};
 use crate::values::{Address, Fingerprint, Subnet};
 
 /// What a command changes, after its words were checked.
@@ -110,33 +111,63 @@ pub enum Removal {
 /// that `cq` uses, only to keep the files out of it.
 pub fn run(settings: &Path, own: Option<&Path>, change: &Change) -> Result<Done> {
     let lock = Folders::open(settings, &roots(&Files::read(settings), own))?;
-    let Updated { files, repairs } = update(settings, &lock)?;
-    let before = match &files.edited {
-        Ok(rules) => rules.clone(),
-        Err(problems) => return while_broken(settings, &lock, change, problems),
+    let Updated { files, repairs } = update(settings, &lock).map_err(|e| match e.code {
+        exit::ERROR => and_then(e, "This command changed nothing. Run it again"),
+        _ => e,
+    })?;
+    let mut done = match &files.edited {
+        Ok(before) => with_both(settings, &lock, change, &files, before),
+        Err(problems) => while_broken(settings, &lock, change, problems),
     };
+    match &mut done {
+        Ok(done) => done.notes = [repairs, std::mem::take(&mut done.notes)].concat(),
+        Err(e) => e.message.push_str(&as_notes(&repairs)),
+    }
+    done
+}
+
+/// `e` with one more sentence.
+fn and_then(mut e: CqError, more: &str) -> CqError {
+    e.message = format!("{}. {more}", e.message.trim_end_matches('.'));
+    e
+}
+
+/// The repairs, for the end of an error.
+fn as_notes(repairs: &[String]) -> String {
+    repairs.iter().map(|r| format!(". Note: {r}")).collect()
+}
+
+/// Both files can be used, or nothing was ever accepted. `before` is what
+/// `bridge.toml` has.
+fn with_both(
+    settings: &Path,
+    lock: &Folders,
+    change: &Change,
+    files: &Files,
+    before: &Rules,
+) -> Result<Done> {
     if let Accepted::Unusable(problems) = &files.accepted {
-        return Err(CqError::new(
-            exit::INVALID,
-            format!(
-                "the accepted copy cannot be used ({}), so nothing is in force. Nothing was changed. The owner runs cq-bridge accept in a terminal, which starts from an empty copy",
-                problems[0]
-            ),
-        ));
+        return Err(not_usable(&problems[0], change, before));
     }
     let mut after = before.clone();
-    if let Some(why) = change.apply(&mut after)? {
-        known_to_cq(&files, change, false)?;
+    let same = change.apply(&mut after).or_else(|e| {
+        // An earlier run took it out, and cq may not know that.
+        if e.code == exit::NOT_FOUND {
+            known_to_cq(files, change, false)?;
+        }
+        Err(e)
+    })?;
+    if let Some(why) = same {
+        known_to_cq(files, change, false)?;
         let mut done = Done::new(Outcome::Unchanged);
-        done.notes = repairs;
         done.notes.push(why);
-        done.waiting = check::waiting(&files);
+        done.waiting = check::waiting(files);
         return Ok(done);
     }
-    let text = new_text(settings, &files, change, &before, &after)?;
+    let text = new_text(settings, files, change, before, &after)?;
 
     // What goes away, first in the accepted copy.
-    not_edited_meanwhile(&files)?;
+    not_edited_meanwhile(files)?;
     let accepted = match &files.accepted {
         Accepted::Copy(accepted) => Some(&**accepted),
         _ => None,
@@ -145,12 +176,13 @@ pub fn run(settings: &Path, own: Option<&Path>, change: &Change) -> Result<Done>
         .map(|accepted| in_force(&after, accepted))
         .filter(|less| accepted.is_some_and(|accepted| !same_access(less, accepted)));
     if let Some(less) = &less {
-        save(&files, less, files.in_force.is_some())?;
+        save(files, less, files.in_force.is_some()).map_err(|e| and_then(e, AGAIN))?;
         step_done("change.accepted");
     }
-    if let Err(mut e) = not_edited_meanwhile(&files).and_then(|()| write(&files, &text)) {
+    let was_a_link = files.edited_path.is_symlink();
+    if let Err(mut e) = not_edited_meanwhile(files).and_then(|()| write(files, &text)) {
         if less.is_some() {
-            update(settings, &lock)?;
+            update(settings, lock)?;
             e.message.push_str(&format!(
                 ". What the command takes away has no access any more, but {EDITED} may still have it. Do not accept it; run the same command again"
             ));
@@ -160,15 +192,15 @@ pub fn run(settings: &Path, own: Option<&Path>, change: &Change) -> Result<Done>
     step_done("change.file");
     let Updated {
         files: now,
-        repairs: more,
-    } = update(settings, &lock).map_err(|e| {
+        repairs,
+    } = update(settings, lock).map_err(|e| {
         let message = format!("{EDITED} has the change, but: {}", e.message);
         CqError::new(e.code, message)
     })?;
     known_to_cq(&now, change, less.is_some())?;
 
-    let gone = taken_away(&before, &after);
-    let new: Vec<String> = added(&before, &after);
+    let gone = taken_away(before, &after);
+    let new: Vec<String> = added(before, &after);
     let waits = match accepted {
         None => new.clone(),
         Some(accepted) => {
@@ -191,7 +223,11 @@ pub fn run(settings: &Path, own: Option<&Path>, change: &Change) -> Result<Done>
     done.waiting = check::waiting(&now);
     done.file_changed = true;
     done.notes = repairs;
-    done.notes.extend(more);
+    if was_a_link {
+        done.notes.push(format!(
+            "{EDITED} was a link, and is a file of its own now. The file that it pointed to stays as it was"
+        ));
+    }
     if waits.is_empty() && less.is_none() {
         let what = match change {
             Change::Remove(_) => "it was not in force, so what is in force stays as it is",
@@ -203,6 +239,30 @@ pub fn run(settings: &Path, own: Option<&Path>, change: &Change) -> Result<Done>
     done.notes.extend(change.notes(&after, &now));
     done.next = change.next();
     Ok(done)
+}
+
+/// The end of an error after which the same command does the rest.
+const AGAIN: &str = "Run the same command again";
+
+/// The accepted copy cannot be used. `accept` shows everything in
+/// `bridge.toml` as new then, also what this removal names.
+fn not_usable(problem: &Problem, change: &Change, before: &Rules) -> CqError {
+    let mut message = format!(
+        "the accepted copy cannot be used ({problem}), so nothing is in force. Nothing was changed. "
+    );
+    if let Change::Remove(removal) = change {
+        let mut after = before.clone();
+        removal.take(&mut after);
+        if after != *before {
+            message.push_str(&format!(
+                "{EDITED} still has {}. Take that out by hand first, because accept shows everything in the file as new. ",
+                removal.what()
+            ));
+        }
+    }
+    message
+        .push_str("The owner runs cq-bridge accept in a terminal, which starts from an empty copy");
+    CqError::new(exit::INVALID, message)
 }
 
 /// The new `bridge.toml`. It is read like the file itself, and has to say
@@ -226,10 +286,15 @@ fn new_text(
         Accepted::Copy(accepted) => Some(accepted.queue_root.path.as_path()),
         _ => None,
     };
+    // A key that is no good is no wrong word in the command.
+    if !after.computers.is_empty() {
+        keys::own(settings).map_err(|e| and_then(e, "Nothing was changed"))?;
+    }
     let rules = check_edited(text.as_bytes(), settings, accepted_root).map_err(|problems| {
         let mut e = usage(&problems);
         e.message.push_str(". Nothing was changed");
-        if matches!(change, Change::Set(Setting::Name(_))) && !before.control.is_empty() {
+        let names_it = |r: &Control| !r.command.for_session() && r.target == before.name.as_str();
+        if matches!(change, Change::Set(Setting::Name(_))) && before.control.iter().any(names_it) {
             e.message.push_str(
                 ". A control rule for pause or resume names this computer: take it back with cq-bridge deny first, and allow it again with the new name",
             );
@@ -293,7 +358,7 @@ fn known_to_cq(files: &Files, change: &Change, took_away: bool) -> Result<()> {
     Err(CqError::new(
         code,
         format!(
-            "the removal is saved in {EDITED} and in the accepted copy, and nothing is in force now. But cq does not know of it yet: {why}. Bring the accepted queue root back and run the command again, or let the owner accept the new one"
+            "everything that was removed is saved in {EDITED} and in the accepted copy, and nothing is in force now. But cq may not know of it yet: {why}. Bring the accepted queue root back and run the command again, or let the owner accept the new one"
         ),
     ))
 }
@@ -314,17 +379,21 @@ fn while_broken(
         let mut rules = rules.clone();
         removal.take(&mut rules);
         rules
+    })
+    .map_err(|e| match e.code {
+        exit::ERROR => and_then(e, AGAIN),
+        _ => e,
     })?;
-    let Some(taken) = taken else {
+    let Some(Reduced { gone, repairs }) = taken else {
         return invalid(format!(
             "{trouble}, so nothing was changed, and there is no accepted copy that can be used. So nothing is in force. {repair}"
         ));
     };
-    let gone = taken_away(&taken.before, &taken.after);
     let what = removal.what();
     if gone.is_empty() {
         return invalid(format!(
-            "{what} is not in the accepted copy, and that is saved. {trouble}, so it was not changed. If it has {what}, take that out when you repair it"
+            "{what} is not in the accepted copy, and that is saved. {trouble}, so it was not changed. If it has {what}, take that out when you repair it{}",
+            as_notes(&repairs)
         ));
     }
     let mut done = Done::new(Outcome::Applied);
@@ -336,7 +405,8 @@ fn while_broken(
     };
     done.changes = gone;
     done.in_force = true;
-    done.notes = taken.repairs;
+    let repaired: String = repairs.iter().map(|r| format!("\nNote: {r}.")).collect();
+    done.notes = repairs;
     done.notes.extend([
         format!(
             "{trouble}, so it could not be changed, and the bridge stands still until it is repaired"
@@ -346,7 +416,7 @@ fn while_broken(
         ),
     ]);
     done.warning = Some(format!(
-        "{first}.\n{trouble}, so it could not be changed, and the bridge stands still until it is repaired.\nRepair the file and take {what} out of it. If {what} stays in it, it shows as a prepared change. Do not accept that one."
+        "{first}.\n{trouble}, so it could not be changed, and the bridge stands still until it is repaired.\nRepair the file and take {what} out of it. If {what} stays in it, it shows as a prepared change. Do not accept that one.{repaired}"
     ));
     Ok(done)
 }
@@ -756,9 +826,12 @@ impl Removal {
     }
 
     /// Take it out of `rules` with everything that names it. Nothing happens
-    /// when it is not there.
+    /// when it is not there: the name of this computer, or of a session here,
+    /// is in rules too.
     fn take(&self, rules: &mut Rules) {
         match self {
+            Self::Computer(name) if !rules.computers.contains_key(name) => {}
+            Self::Session(alias) if !rules.is_alias(alias) => {}
             Self::Listen(a) => rules.listen.addresses.retain(|old| old != a),
             Self::Address(name, a) => {
                 if let Some(c) = rules.computers.get_mut(name) {

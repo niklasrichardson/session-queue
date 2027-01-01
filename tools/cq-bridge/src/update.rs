@@ -25,8 +25,8 @@ use crate::accepted::{same_access, write};
 use crate::aliases::{Known, THIS_BRIDGE};
 use crate::files::{Accepted, Files, local_aliases, root_problems};
 use crate::folders::Folders;
-use crate::force::in_force;
-use crate::rules::Rules;
+use crate::force::{in_force, taken_away};
+use crate::rules::{MAX_BYTES, Rules};
 
 /// What `status` and `doctor` say too (section 2.5).
 pub const NOT_SAVED: &str =
@@ -65,7 +65,16 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
         };
         // Only then does the history get what is saved here.
         let compared = files.accepted_root.is_empty() && files.unknown_removals.is_none();
-        let saved = save(&files, overlap, compared)?;
+        let saved = save(&files, overlap, compared).map_err(|e| {
+            let Accepted::Copy(accepted) = &files.accepted else {
+                return e;
+            };
+            if same_access(overlap, accepted) {
+                e
+            } else {
+                CqError::new(e.code, format!("{}. {NOT_SAVED}", e.message))
+            }
+        })?;
         step_done("update.accepted");
         if files.accepted_root.is_empty() {
             if let Some(e) = files.unknown_removals {
@@ -85,9 +94,8 @@ pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
 
 /// What `reduce` did.
 pub struct Reduced {
-    /// The accepted copy without what was removed from the queue before.
-    pub before: Rules,
-    pub after: Rules,
+    /// What `take` took out, in words.
+    pub gone: Vec<String>,
     pub repairs: Vec<String>,
 }
 
@@ -95,13 +103,15 @@ pub struct Reduced {
 /// work with the accepted copy alone (section 2.5). `take` takes out what the
 /// command names. In the alias list, what is only prepared stays as it is.
 ///
-/// After an error the removal may be saved, and the text says so. The same
-/// call then does the rest.
+/// After an error the text says whether the removal is saved. The same call
+/// does the rest.
 pub fn reduce(
     settings: &Path,
     _lock: &Folders,
     take: impl Fn(&Rules) -> Rules,
 ) -> Result<Option<Reduced>> {
+    // The second time around it is gone already.
+    let mut gone = Vec::new();
     loop {
         let files = Files::read(settings);
         let Accepted::Copy(accepted) = &files.accepted else {
@@ -126,6 +136,9 @@ pub fn reduce(
         let after = take(&before);
         let saved = save(&files, &after, known.is_ok())?;
         step_done("update.accepted");
+        if gone.is_empty() {
+            gone = taken_away(&before, &after);
+        }
         if let Err(e) = known {
             return Err(CqError::new(
                 e.code,
@@ -136,11 +149,7 @@ pub fn reduce(
             ));
         }
         if let Some(repairs) = publish(None, &saved)? {
-            return Ok(Some(Reduced {
-                before,
-                after,
-                repairs,
-            }));
+            return Ok(Some(Reduced { gone, repairs }));
         }
     }
 }
@@ -220,7 +229,8 @@ pub fn leave(root: &Path, seen: &History) -> Result<bool> {
 
 /// Step 2: make `overlap` the accepted copy. When it takes nothing out, write
 /// the same content again, because an earlier run may have left it without a
-/// flush. Returns what is saved, with its stamp.
+/// flush. Returns what is saved, with its stamp. An error says which content
+/// is there.
 ///
 /// The revision rises only when this copy was `compared` with the one that
 /// the queue follows, and is about to go into its history. Else an old copy
@@ -231,17 +241,21 @@ pub fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
     let Accepted::Copy(accepted) = &files.accepted else {
         unreachable!("the overlap is that of two usable files");
     };
-    let failed = |e, problem: &str| {
-        CqError::error(format!(
-            "write {}: {e}. {problem} Nothing is in force now",
-            path.display()
-        ))
-    };
     let same = same_access(overlap, accepted);
+    let failed = |e| {
+        let now = fsutil::read_regular(path, MAX_BYTES).unwrap_or_default();
+        let result = if same {
+            "Nothing shows that the last removal in it is saved"
+        } else if now == files.accepted_bytes {
+            "It has the old content, so nothing was taken out of it"
+        } else {
+            "It has the new content, but nothing shows that it is saved"
+        };
+        CqError::error(format!("write {}: {e}. {result}", path.display()))
+    };
     if same && !(compared && accepted.uncompared) {
         let folder = path.parent().expect("the path has a folder");
-        fsutil::rewrite_durable(path, folder)
-            .map_err(|e| failed(e, "Nothing shows that the last removal in it is saved."))?;
+        fsutil::rewrite_durable(path, folder).map_err(failed)?;
         Ok(overlap.clone())
     } else {
         let stamp = overlap.stamp.as_ref();
@@ -250,12 +264,7 @@ pub fn save(files: &Files, overlap: &Rules, compared: bool) -> Result<Rules> {
             uncompared: !compared,
             ..overlap.clone()
         };
-        let problem = if same {
-            "Nothing shows that the last removal in it is saved."
-        } else {
-            NOT_SAVED
-        };
-        write(path, &saved).map_err(|e| failed(e, problem))?;
+        write(path, &saved).map_err(failed)?;
         Ok(saved)
     }
 }

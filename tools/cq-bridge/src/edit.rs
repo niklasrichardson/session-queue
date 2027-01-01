@@ -21,9 +21,11 @@ pub fn apply(text: &str, before: &Rules, after: &Rules, unset: bool) -> Option<S
     const MARK: char = '\u{feff}';
     let plain = text.trim_start_matches(MARK).replace("\r\n", "\n");
     let mut doc: DocumentMut = plain.parse().ok()?;
+    // Not in a new value either, or that one is cut out too.
+    let values = format!("{after:?}");
     let marker = (0..)
         .map(|n| format!("removed-by-cq-bridge-{n}"))
-        .find(|m| !text.contains(m))?;
+        .find(|m| !text.contains(m) && !values.contains(m))?;
     let edit = Edit { marker, unset };
     edit.rules(doc.as_table_mut(), before, after)?;
     let mut out = edit.cut(&doc.to_string());

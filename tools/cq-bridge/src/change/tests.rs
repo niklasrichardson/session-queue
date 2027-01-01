@@ -476,7 +476,7 @@ fn another_queue_root_waits_and_the_old_one_stays_in_use() {
         let removal = deny("mac-admin", "queue-admin", &[Task]);
         let e = run_in(&setup, &removal).unwrap_err();
         assert_eq!(e.code, exit::REFUSED, "{e:?}");
-        assert!(e.message.contains("cq does not know of it yet"), "{e:?}");
+        assert!(e.message.contains("cq may not know of it yet"), "{e:?}");
         assert_eq!(setup.read_accepted().allow[0].types, [Answer]);
     }
     std::fs::rename(setup.root().with_file_name("moved"), setup.root()).unwrap();
@@ -1029,4 +1029,276 @@ fn commands_at_once_take_turns() {
         9
     );
     assert_eq!(setup.temporary_files(), 0);
+}
+
+/// The name of a session here, or of this computer, is in rules too. None of
+/// them goes because of a wrong word in a removal.
+#[test]
+fn a_removal_of_a_name_that_is_not_registered_takes_nothing() {
+    let setup = published();
+    setup.write_edited(&broken(&setup));
+    let before = rights(&setup.read_accepted());
+    for removal in [
+        remove_session("queue-admin"),
+        remove_computer("pc"),
+        remove_session("pc"),
+        remove_computer("worker"),
+        remove_session("mac"),
+    ] {
+        let e = run_in(&setup, &removal).unwrap_err();
+        assert_eq!(e.code, exit::INVALID, "{removal:?}: {e:?}");
+        assert!(e.message.contains("is not in the accepted copy"), "{e:?}");
+        assert_eq!(rights(&setup.read_accepted()), before, "{removal:?}");
+    }
+}
+
+/// The accepted root is gone, and `cq` still has all of it as active. Exit 6
+/// would say that everything is done.
+#[test]
+fn a_removal_that_cq_does_not_know_is_never_exit_6() {
+    let setup = published();
+    let new = setup.root().with_file_name("other");
+    Root::at(new.clone()).init().unwrap();
+    let two = edit(
+        &setup.pc(),
+        &format!("\"{FP}\""),
+        &format!("\"{FP}\", \"{FP2}\""),
+    );
+    setup.write_edited(&two);
+    setup.write_accepted(&two);
+    setup.update().unwrap();
+    run_in(&setup, &Change::Set(Setting::QueueRoot(new))).unwrap();
+    let moved = setup.root().with_file_name("moved");
+    std::fs::rename(setup.root(), &moved).unwrap();
+    for removal in [
+        Change::Remove(Removal::Fingerprint(name("mac"), print(FP2))),
+        remove_session("mac-builder"),
+        remove_computer("mac"),
+    ] {
+        for _ in 0..2 {
+            let e = run_in(&setup, &removal).unwrap_err();
+            assert_eq!(e.code, exit::REFUSED, "{removal:?}: {e:?}");
+            assert!(e.message.contains("is saved in bridge.toml"), "{e:?}");
+        }
+    }
+    std::fs::rename(&moved, setup.root()).unwrap();
+    let e = run_in(&setup, &remove_computer("mac")).unwrap_err();
+    assert_eq!(e.code, exit::NOT_FOUND, "{e:?}");
+    assert_eq!(setup.list().computers[&name("mac")].state, State::Removed);
+}
+
+/// `accept` shows everything in `bridge.toml` as new then, also what the
+/// owner wanted to remove.
+#[test]
+fn with_a_damaged_accepted_copy_a_removal_says_what_to_take_out() {
+    let setup = published();
+    setup.write_accepted_raw("format = 1\n");
+    let before = setup.content();
+    for (change, still) in [
+        (remove_computer("mac"), Some("mac")),
+        (
+            deny("mac-admin", "queue-admin", &[Task]),
+            Some("a rule from mac-admin to queue-admin for task"),
+        ),
+        (remove_computer("nas"), None),
+        (allow("mac-builder", "worker", &[Task]), None),
+    ] {
+        let e = run_in(&setup, &change).unwrap_err();
+        assert_eq!(e.code, exit::INVALID, "{e:?}");
+        assert!(e.message.contains("cq-bridge accept"), "{e:?}");
+        match still {
+            Some(what) => {
+                let words = format!("bridge.toml still has {what}. Take that out by hand first");
+                assert!(e.message.contains(&words), "{e:?}");
+            }
+            None => assert!(!e.message.contains("still has"), "{e:?}"),
+        }
+    }
+    assert!(setup.content() == before);
+}
+
+/// The own key decides what a new computer may have, so it has to be good.
+#[test]
+fn an_own_key_that_cannot_be_used_is_not_a_usage_error() {
+    let setup = Setup::new();
+    crate::init::run(&setup.settings(), &setup.init()).unwrap();
+    let add = Change::Computer(name("nas"), new_computer("192.168.1.30", FP2));
+    setup.replace_key("bridge.pem", b"not a key");
+    let before = setup.content();
+    let e = run_in(&setup, &add).unwrap_err();
+    assert_eq!(e.code, exit::INVALID, "{e:?}");
+    assert!(e.message.contains("bridge.pem"), "{e:?}");
+    assert!(e.message.ends_with("Nothing was changed"), "{e:?}");
+    assert!(setup.content() == before);
+}
+
+/// The hint is about pause and resume, which name this computer.
+#[test]
+fn a_new_name_has_a_hint_only_for_a_rule_that_names_the_old_one() {
+    let pause_and_resume = |text: &str| {
+        let blocks: Vec<&str> = text.split("[[control]]").collect();
+        let kept = blocks.iter().filter(|b| !b.contains("target = \"pc\""));
+        kept.copied().collect::<Vec<_>>().join("[[control]]")
+    };
+    let hint = "A control rule for pause or resume names this computer";
+    let setup = published();
+    let e = run_in(&setup, &set("name", "desk")).unwrap_err();
+    assert_eq!(e.code, exit::USAGE, "{e:?}");
+    assert!(e.message.contains(hint), "{e:?}");
+
+    // This name is not free, and no rule here names the old one.
+    let setup = published();
+    setup.write_edited(&pause_and_resume(&setup.pc()));
+    assert!(!setup.read().edited.unwrap().control.is_empty());
+    let e = run_in(&setup, &set("name", "mac")).unwrap_err();
+    assert_eq!(e.code, exit::USAGE, "{e:?}");
+    assert!(!e.message.contains(hint), "{e:?}");
+}
+
+/// Another program holds the accepted copy open, which Windows does not let
+/// anyone replace.
+fn hold(setup: &Setup, disk: &Disk, writes_before: usize) {
+    let path = setup.accepted_path();
+    for _ in 0..writes_before {
+        disk.at(Step::Rename, &path, || Ok(()));
+    }
+    for _ in 0..=fsutil::RETRIES {
+        disk.at(Step::Rename, &path, || {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+    }
+}
+
+#[test]
+fn a_removal_that_was_not_made_says_so() {
+    for (bad, writes_before) in [(false, 0), (false, 1), (true, 0)] {
+        let setup = published();
+        if bad {
+            setup.write_edited(&broken(&setup));
+        }
+        let before = rights(&setup.read_accepted());
+        let text_then = text(&setup);
+        let disk = Disk::watch();
+        hold(&setup, &disk, writes_before);
+        let e = run_in(&setup, &remove_computer("mac")).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e:?}");
+        let first = !bad && writes_before == 0;
+        let words = if first {
+            "This command changed nothing. Run it again"
+        } else {
+            "It has the old content, so nothing was taken out of it. Run the same command again"
+        };
+        assert!(e.message.ends_with(words), "{e:?}");
+        assert!(!e.message.contains("in force now"), "{e:?}");
+        assert_eq!(rights(&setup.read_accepted()), before);
+        assert_eq!(text(&setup), text_then);
+        if !bad {
+            assert_eq!(rights(&setup.read().in_force.unwrap()), before);
+        }
+
+        let done = run_in(&setup, &remove_computer("mac")).unwrap();
+        assert!(done.in_force);
+
+        // In its place, and it may not last.
+        let setup = published();
+        if bad {
+            setup.write_edited(&broken(&setup));
+        }
+        for _ in 0..writes_before {
+            disk.at(Step::Renamed, &setup.accepted_path(), || Ok(()));
+        }
+        disk.at(Step::Renamed, &setup.accepted_path(), || {
+            Err(std::io::Error::other("flush failed"))
+        });
+        let e = run_in(&setup, &remove_computer("mac")).unwrap_err();
+        if !first {
+            let words = "It has the new content, but nothing shows that it is saved. Run the same command again";
+            assert!(e.message.ends_with(words), "{e:?}");
+        }
+    }
+}
+
+/// `cq remote clean` runs in the middle, so the steps are done again. What
+/// this command took out the first time was still taken out by it.
+#[test]
+fn a_clean_in_the_middle_of_a_removal_with_a_broken_file() {
+    let setup = published();
+    setup.write_edited(&broken(&setup));
+    let disk = Disk::watch();
+    let (bridge, mut list) = (setup.bridge(), setup.list());
+    disk.at(Step::Renamed, &setup.accepted_path(), move || {
+        list.aliases.get_mut("mac-admin").unwrap().state = State::Removed;
+        list.outgoing.clear();
+        bridge.write(&bridge.remotes(), &list).unwrap();
+        Ok(())
+    });
+    let done = run_in(&setup, &remove_session("mac-builder")).unwrap();
+    assert!(
+        done.changes[0].contains("the session mac-builder"),
+        "{done:?}"
+    );
+    assert!(setup.read_accepted().sessions.is_empty());
+}
+
+/// Section 3.3: whoever ran the command reads of each repair, also in the
+/// text of a warning or an error.
+#[test]
+fn a_repair_is_never_left_out() {
+    let note = "names.json was missing, and was made again from ";
+    for alias in ["mac-builder", "mac-other"] {
+        for bad in [false, true] {
+            let setup = published();
+            if bad {
+                setup.write_edited(&broken(&setup));
+            }
+            std::fs::remove_file(setup.bridge().names()).unwrap();
+            let text = match run_in(&setup, &remove_session(alias)) {
+                Ok(done) => done.warning.clone().unwrap_or_else(|| done.text()),
+                Err(e) => e.message,
+            };
+            assert!(text.contains("Note: "), "{alias} {bad}: {text}");
+            assert_eq!(text.matches(note).count(), 1, "{alias} {bad}: {text}");
+        }
+    }
+}
+
+/// A link gets a file in its place, and the command says so.
+#[test]
+fn a_linked_rules_file_becomes_a_file() {
+    let setup = published();
+    let path = setup.settings().join(EDITED);
+    let target = setup.settings().join("rules-of-pc.toml");
+    std::fs::rename(&path, &target).unwrap();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &path);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &path);
+    if made.is_err() {
+        eprintln!("skipped: this account cannot make a link");
+        return;
+    }
+    let before = std::fs::read(&target).unwrap();
+    let done = run_in(&setup, &remove_session("mac-builder")).unwrap();
+    assert!(!path.is_symlink() && !text(&setup).contains("mac-builder"));
+    assert!(std::fs::read(&target).unwrap() == before);
+    let note = "bridge.toml was a link, and is a file of its own now. The file that it pointed to stays as it was";
+    assert!(done.notes.contains(&note.to_owned()), "{done:?}");
+
+    let done = run_in(&setup, &remove_session("mac-admin")).unwrap();
+    assert!(!done.notes.contains(&note.to_owned()), "{done:?}");
+}
+
+#[test]
+fn a_note_may_have_any_words() {
+    let setup = published();
+    let note = "x removed-by-cq-bridge-0 and removed-by-cq-bridge-1";
+    let change = Change::Allow {
+        from: "mac-builder".to_owned(),
+        to: "worker".to_owned(),
+        types: vec![Task],
+        both_ways: false,
+        scope: Some(note.to_owned()),
+    };
+    run_in(&setup, &change).unwrap();
+    assert_eq!(setup.read().edited.unwrap().scopes["worker"], note);
 }
