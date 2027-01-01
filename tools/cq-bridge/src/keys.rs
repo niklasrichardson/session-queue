@@ -27,6 +27,9 @@ pub const NEXT: &str = "bridge-next.pem";
 
 const MAX_BYTES: u64 = 16 * 1024;
 const NOT_YET: &str = "not in this version yet";
+/// For a computer with a key but without `bridge.toml`, where `init` refuses.
+pub const WITHOUT_RULES: &str =
+    "Bring it back or write it by hand, or move the keys folder away to start again with a new key";
 
 /// A key and its certificate that belong together.
 pub struct KeyFile {
@@ -162,11 +165,11 @@ fn element(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(len)
 }
 
-/// The fingerprints of this computer: of the key in use, and of the next one
-/// when it can be read. No other computer may have one of them (section 2.1).
+/// The fingerprints of this computer: of the key in use and of the next one,
+/// where there is one. No other computer may have one of them (section 2.1).
 pub fn own(settings: &Path) -> Result<Vec<Fingerprint>> {
     let current = KeyFile::read(settings, CURRENT)?;
-    let next = KeyFile::read(settings, NEXT).ok().flatten();
+    let next = KeyFile::read(settings, NEXT)?;
     let both = current.into_iter().chain(next);
     Ok(both.map(|key| key.fingerprint).collect())
 }
@@ -176,16 +179,24 @@ pub fn fingerprint(settings: &Path, next: bool) -> Result<Fingerprint> {
     let name = if next { NEXT } else { CURRENT };
     let Some(key) = KeyFile::read(settings, name)? else {
         let path = settings.join(FOLDER).join(name);
-        let fix = if next {
-            "cq-bridge key new makes the next key"
-        } else if settings.join(EDITED).exists() {
-            "to make a key: cq-bridge key new, then cq-bridge key use"
-        } else {
-            "cq-bridge init makes the first key"
+        let rules = settings.join(EDITED).exists();
+        let fix = match (rules, next) {
+            (false, _) if has_key(settings) => {
+                &format!("{EDITED} does not exist either. {WITHOUT_RULES}")
+            }
+            (false, _) => "cq-bridge init makes the first key",
+            (true, true) => "cq-bridge key new makes the next key",
+            (true, false) if has_key(settings) => "cq-bridge key use takes the next key into use",
+            (true, false) => "to make a key: cq-bridge key new, then cq-bridge key use",
         };
         return Err(missing(&path, fix));
     };
     Ok(key.fingerprint)
+}
+
+fn has_key(settings: &Path) -> bool {
+    let there = |name| settings.join(FOLDER).join(name).symlink_metadata().is_ok();
+    there(CURRENT) || there(NEXT)
 }
 
 fn missing(path: &Path, fix: &str) -> CqError {
@@ -235,7 +246,12 @@ fn start(settings: &Path, own: Option<&Path>) -> Result<(Folders, Files)> {
     let edited = settings.join(EDITED);
     if let Err(e) = edited.symlink_metadata() {
         return Err(if e.kind() == std::io::ErrorKind::NotFound {
-            missing(&edited, "cq-bridge init makes it, with the first key")
+            let fix = if has_key(settings) {
+                WITHOUT_RULES
+            } else {
+                "cq-bridge init makes it, with the first key"
+            };
+            missing(&edited, fix)
         } else {
             CqError::io(edited.display(), e)
         });
@@ -316,16 +332,29 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
             return Err(missing(&next, "cq-bridge key new makes it"));
         };
         private::rewrite_durable(&path, &key.bytes)
-            .map_err(|e| CqError::io(format!("save {}", path.display()), e))?;
-        return Err(missing(
-            &next,
-            &format!(
-                "cq-bridge key new makes it. The key in use is {}, and it is saved",
-                key.fingerprint
+            .map_err(|e| again(CqError::io(format!("save {}", path.display()), e)))?;
+        return Err(CqError::new(
+            exit::INVALID,
+            format!(
+                "the key in use is {}, and it is saved now. If cq-bridge key use exited 70 before this, that key is the new one and the change is complete. There is no next key: {} does not exist. To start another change: cq-bridge key new",
+                key.fingerprint,
+                next.display()
             ),
         ));
     };
-    moved(fsutil::replace_with(&next, &path), &path, &key)?;
+    // On Unix, a rename over another name of the same file does nothing.
+    if let Ok(Some(old)) = &old
+        && old.fingerprint == key.fingerprint
+    {
+        return Err(CqError::refused(format!(
+            "{} has the key that is in use already, {}, so nothing was changed. No other computer may remove that fingerprint. Delete {} and keep {}. For a new key after that: cq-bridge key new",
+            next.display(),
+            key.fingerprint,
+            next.display(),
+            path.display()
+        )));
+    }
+    moved(fsutil::replace_with(&next, &path), &path, &key).map_err(again)?;
     step_done("key-use.moved");
 
     let mut done = Done::new(Outcome::Applied);
@@ -344,13 +373,22 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
         Ok(Some(old)) => done.next.push(remove(&old.fingerprint.to_string())),
         Ok(None) => {}
         Err(_) => {
-            done.notes.push(
-                "the old key could not be read, so its fingerprint is not known here".to_owned(),
-            );
+            done.notes.push(format!(
+                "the old key could not be read, so its fingerprint is not known here. OLD is the one that is not {}",
+                key.fingerprint
+            ));
             done.next.push(remove("OLD"));
         }
     }
     Ok(done)
+}
+
+/// For an error of `key use` that the same command can repair.
+fn again(e: CqError) -> CqError {
+    CqError::new(
+        e.code,
+        format!("{}. Run cq-bridge key use again", e.message),
+    )
 }
 
 /// `cq-bridge key protect`: take the access of others to `keys/` away. It
@@ -597,9 +635,37 @@ mod tests {
 
         let e = use_key(&t).unwrap_err();
         assert_eq!(e.code, exit::INVALID);
-        assert!(e.message.contains(&new.to_string()), "{e}");
+        let start = format!("the key in use is {new}, and it is saved now");
+        assert!(e.message.starts_with(&start), "{e}");
         assert_eq!((current(&t), next(&t)), (Some(new), None));
         assert_eq!(t.temporary_files(), 0);
+    }
+
+    #[test]
+    fn a_next_key_that_is_the_key_in_use_changes_nothing() {
+        let (t, old) = setup();
+        let keys = t.settings().join(FOLDER);
+        for copied in [true, false] {
+            let (from, to) = (keys.join(CURRENT), keys.join(NEXT));
+            if copied {
+                std::fs::copy(from, to).unwrap();
+                // On Windows it has the rights that its folder gives.
+                protect(&t.settings()).unwrap();
+            } else {
+                std::fs::hard_link(from, to).unwrap();
+            }
+            let before = t.content();
+            let e = use_key(&t).unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("so nothing was changed"), "{e}");
+            assert!(!e.message.contains("--remove"), "{e}");
+            assert!(t.content() == before);
+            // What the text says.
+            std::fs::remove_file(keys.join(NEXT)).unwrap();
+            assert_eq!(current(&t), Some(old));
+            new_key(&t).unwrap();
+            std::fs::remove_file(keys.join(NEXT)).unwrap();
+        }
     }
 
     #[test]
@@ -638,6 +704,7 @@ mod tests {
         let e = use_key(&t).unwrap_err();
         assert_eq!(e.code, exit::ERROR);
         assert!(e.message.contains("a power cut could undo that"), "{e}");
+        assert!(e.message.ends_with("Run cq-bridge key use again"), "{e}");
         assert_eq!((current(&t), next(&t)), (new, None));
         disk.power_cut();
         drop(disk);
@@ -649,6 +716,22 @@ mod tests {
         assert_eq!(use_key(&t).unwrap().fingerprint, new);
         disk.power_cut();
         assert_eq!(current(&t), new);
+        drop(disk);
+
+        // Without a power cut, the second call saves the change.
+        let (t, _) = setup();
+        let new = new_key(&t).unwrap().fingerprint;
+        let disk = Disk::watch();
+        disk.fail_flush(&t.settings().join(FOLDER));
+        disk.fail_flush(&t.settings().join(FOLDER));
+        assert_eq!(use_key(&t).unwrap_err().code, exit::ERROR);
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::INVALID);
+        assert!(e.message.contains("the change is complete"), "{e}");
+        disk.power_cut();
+        drop(disk);
+        protect(&t.settings()).unwrap();
+        assert_eq!((current(&t), next(&t)), (new, None));
     }
 
     #[test]
@@ -686,6 +769,35 @@ mod tests {
         }
         assert!(!t.settings().join(FOLDER).exists());
         init::run(&t.settings(), &t.init()).unwrap();
+    }
+
+    #[test]
+    fn a_key_without_bridge_toml_gets_advice_that_works() {
+        let (t, _) = setup();
+        let keys = t.settings().join(FOLDER);
+        std::fs::remove_file(t.settings().join(EDITED)).unwrap();
+        let advised = |result: Result<()>| {
+            let e = result.unwrap_err();
+            assert_eq!(e.code, exit::INVALID);
+            assert!(e.message.ends_with(WITHOUT_RULES), "{e}");
+        };
+        advised(new_key(&t).map(drop));
+        advised(use_key(&t).map(drop));
+        advised(fingerprint(&t.settings(), true).map(drop));
+        std::fs::rename(keys.join(CURRENT), keys.join(NEXT)).unwrap();
+        advised(fingerprint(&t.settings(), false).map(drop));
+        // `init` is the advice only without a key.
+        assert!(init::run(&t.settings(), &t.init()).is_err());
+        std::fs::rename(&keys, t.settings().join("old keys")).unwrap();
+        let e = fingerprint(&t.settings(), false).unwrap_err();
+        assert!(e.message.contains("cq-bridge init"), "{e}");
+        init::run(&t.settings(), &t.init()).unwrap();
+
+        // With a next key only, `key new` would refuse.
+        std::fs::rename(keys.join(CURRENT), keys.join(NEXT)).unwrap();
+        let e = fingerprint(&t.settings(), false).unwrap_err();
+        assert!(e.message.contains("cq-bridge key use"), "{e}");
+        assert!(use_key(&t).is_ok());
     }
 
     #[test]
@@ -764,14 +876,28 @@ mod tests {
             );
             assert!(files.in_force.is_none());
         }
-        // Without a readable key, nothing shows that it is another one.
+        // Without a readable key, nothing shows that it is another one. A
+        // key that is not there is no problem.
         t.write_edited(&t.pc());
-        t.replace_key(NEXT, b"not a key");
         assert!(t.read().in_force.is_some());
-        t.open_up(&t.settings().join(FOLDER).join(CURRENT));
-        let files = t.read();
-        let problems = files.edited.unwrap_err();
-        assert!(problems[0].rule.contains("cq-bridge key protect"));
-        assert!(files.in_force.is_none());
+        let refused = |text: &str| {
+            let files = t.read();
+            let problems = files.edited.unwrap_err();
+            assert!(problems[0].rule.contains(text), "{}", problems[0]);
+            assert!(files.in_force.is_none());
+        };
+        let keys = t.settings().join(FOLDER);
+        t.replace_key(NEXT, b"not a key");
+        refused(NEXT);
+        std::fs::remove_file(keys.join(NEXT)).unwrap();
+        assert!(t.read().in_force.is_some());
+        new_key(&t).unwrap();
+        t.open_up(&keys.join(NEXT));
+        refused("cq-bridge key protect");
+        std::fs::remove_file(keys.join(NEXT)).unwrap();
+        t.open_up(&keys.join(CURRENT));
+        refused("cq-bridge key protect");
+        std::fs::remove_file(keys.join(CURRENT)).unwrap();
+        assert!(t.read().in_force.is_some());
     }
 }

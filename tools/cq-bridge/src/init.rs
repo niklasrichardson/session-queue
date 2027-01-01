@@ -11,7 +11,7 @@ use cq::platform::local_addresses;
 use crate::check;
 use crate::files::{EDITED, Files, place_problems};
 use crate::folders::Folders;
-use crate::keys::{CURRENT, FOLDER, KeyFile, NEXT, moved, write_tmp};
+use crate::keys::{CURRENT, FOLDER, KeyFile, NEXT, WITHOUT_RULES, moved, write_tmp};
 use crate::output::{Done, Outcome};
 use crate::rules::{File, Problem, parse};
 use crate::values::Address;
@@ -185,6 +185,7 @@ fn nothing_there(settings: &Path) -> Result<()> {
     let next = settings.join(FOLDER).join(NEXT);
     // An error that is not "not found" counts as there.
     let there = |path: &Path| !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let no_rules = format!("but {EDITED} does not. {WITHOUT_RULES}");
     let (found, fix) = match (there(&edited), there(&current), there(&next)) {
         (false, false, false) => return Ok(()),
         (true, true, _) => (
@@ -199,14 +200,8 @@ fn nothing_there(settings: &Path) -> Result<()> {
             &edited,
             "but there is no key in use. To use the next one: cq-bridge key use",
         ),
-        (false, true, _) => (
-            &current,
-            "but bridge.toml does not. Bring it back or write it by hand, or move the keys folder away to start again with a new key",
-        ),
-        (false, false, true) => (
-            &next,
-            "but bridge.toml does not. Bring it back or write it by hand, or move the keys folder away to start again with a new key",
-        ),
+        (false, true, _) => (&current, no_rules.as_str()),
+        (false, false, true) => (&next, no_rules.as_str()),
     };
     Err(CqError::refused(format!(
         "{} exists already, {fix}. Nothing was changed",
