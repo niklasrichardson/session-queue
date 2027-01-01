@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use cq::fsutil;
 use cq::root::Root;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -34,6 +35,53 @@ impl Drop for Bridge {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+/// Windows ends every process in the job of this test program when its last
+/// handle goes, also when somebody kills the test program.
+#[cfg(windows)]
+mod job {
+    use std::io;
+    use std::mem::{size_of_val, zeroed};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::null;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    pub fn add(child: &Child) {
+        // A handle as a number. Nobody closes it.
+        static JOB: OnceLock<usize> = OnceLock::new();
+        let job = *JOB.get_or_init(|| make() as usize) as _;
+        // SAFETY: both handles are open.
+        let is_in = unsafe { AssignProcessToJobObject(job, child.as_raw_handle()) } != 0;
+        assert!(is_in, "{}", io::Error::last_os_error());
+    }
+
+    fn make() -> *mut std::ffi::c_void {
+        // SAFETY: a job without a name, which no child inherits.
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        assert!(!job.is_null(), "{}", io::Error::last_os_error());
+        // SAFETY: plain data, for which all zeros is valid.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the job is open, and the buffer has the size that is given.
+        let is_set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )
+        };
+        assert!(is_set != 0, "{}", io::Error::last_os_error());
+        job
     }
 }
 
@@ -139,9 +187,17 @@ remote_name = "admin"
         )
     }
 
+    /// As an editor does that never leaves half a file. A running bridge can
+    /// read at any time, and half the rules can be valid.
+    fn replace(&self, path: &str, text: &str) {
+        let path = self.path(path);
+        let folder = path.parent().unwrap();
+        fsutil::write_atomic(folder, &path, text.as_bytes()).unwrap();
+    }
+
     fn write_edited(&self, other: &Side) {
         let text = self.rules(other, "", ["", ""]);
-        fs::write(self.path("settings/bridge.toml"), text).unwrap();
+        self.replace("settings/bridge.toml", &text);
     }
 
     /// What `accept` writes. It needs a terminal, so it is not used here.
@@ -151,7 +207,7 @@ remote_name = "admin"
         let computer_line = format!("registration = \"{computer}\"");
         let session_line = format!("registration = \"{computer}-{session}\"");
         let text = self.rules(other, &stamp, [&computer_line, &session_line]);
-        fs::write(self.path("settings/state/bridge/accepted.toml"), text).unwrap();
+        self.replace("settings/state/bridge/accepted.toml", &text);
     }
 
     fn start(&self) -> Bridge {
@@ -166,8 +222,13 @@ remote_name = "admin"
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x200;
             command.creation_flags(CREATE_NEW_PROCESS_GROUP);
         }
-        let child = command.spawn().unwrap();
-        Bridge { child, screen }
+        let bridge = Bridge {
+            child: command.spawn().unwrap(),
+            screen,
+        };
+        #[cfg(windows)]
+        job::add(&bridge.child);
+        bridge
     }
 
     /// The state of the bridge. `None` while none runs or it has none yet.
@@ -179,10 +240,17 @@ remote_name = "admin"
         status.get("state").filter(|s| !s.is_null()).cloned()
     }
 
-    /// Whether it has this connection with `other`.
-    fn has(&self, direction: &str, other: &Side) -> bool {
-        let state = self.state();
-        state.is_some_and(|s| s["computers"][other.name][direction] == true)
+    /// Whether `bridge` has this connection with `other`. It waits for the
+    /// first state of this bridge, and does not take one of an earlier bridge.
+    fn has(&self, bridge: &Bridge, direction: &str, other: &Side) -> bool {
+        let mut state = Value::Null;
+        until("a state of this bridge", || {
+            // Not with `status`, which takes a second while a bridge runs.
+            let text = fs::read(self.path("queue/bridge/state.json")).unwrap_or_default();
+            state = serde_json::from_slice(&text).unwrap_or_default();
+            state["pid"] == bridge.child.id()
+        });
+        state["computers"][other.name][direction] == true
     }
 
     fn log(&self) -> String {
@@ -203,10 +271,7 @@ impl Bridge {
         let is_sent = unsafe { libc::kill(id as libc::pid_t, libc::SIGTERM) } == 0;
         #[cfg(windows)]
         let is_sent = {
-            unsafe extern "system" {
-                fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
-            }
-            const CTRL_BREAK_EVENT: u32 = 1;
+            use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
             // SAFETY: it takes two numbers. The child has a group of its own.
             unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id) != 0 }
         };
@@ -238,8 +303,10 @@ fn connected() -> ([Side; 2], [Bridge; 2]) {
                 state.is_some_and(|s| s["listening"][0]["problem"].is_string())
             };
             is_taken = has_problem(pc) || has_problem(mac);
-            let both = |own: &Side, other| own.has("incoming", other) && own.has("outgoing", other);
-            is_taken || both(pc, mac) && both(mac, pc)
+            let both = |own: &Side, bridge, other| {
+                own.has(bridge, "incoming", other) && own.has(bridge, "outgoing", other)
+            };
+            is_taken || both(pc, &bridges[0], mac) && both(mac, &bridges[1], pc)
         });
         if !is_taken {
             return (sides, bridges);
@@ -269,9 +336,9 @@ fn two_bridges_connect_and_status_shows_it() {
     // The owner of the PC takes the Mac out by hand.
     let rules = fs::read_to_string(pc.path("settings/bridge.toml")).unwrap();
     let own = &rules[..rules.find("[computers.").unwrap()];
-    fs::write(pc.path("settings/bridge.toml"), own).unwrap();
+    pc.replace("settings/bridge.toml", own);
     until("the end of the connections", || {
-        !mac.has("incoming", &pc) && !mac.has("outgoing", &pc)
+        !mac.has(&mac_bridge, "incoming", &pc) && !mac.has(&mac_bridge, "outgoing", &pc)
     });
     until("the new state", || {
         pc.state().unwrap()["computers"] == serde_json::json!({})
@@ -300,24 +367,24 @@ fn two_bridges_connect_and_status_shows_it() {
 /// The other side sees it at once, and connects again after a new start.
 #[test]
 fn a_bridge_that_stops_says_so_and_can_start_again() {
-    let ([pc, mac], [pc_bridge, _mac_bridge]) = connected();
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
     assert_eq!(pc_bridge.stop(), 0);
     until("the end of the connections", || {
-        !mac.has("incoming", &pc) && !mac.has("outgoing", &pc)
+        !mac.has(&mac_bridge, "incoming", &pc) && !mac.has(&mac_bridge, "outgoing", &pc)
     });
     assert!(mac.log().contains("code=stopping"), "{}", mac.log());
 
     let again = pc.start();
     until("a new connection", || {
-        pc.has("outgoing", &mac) && mac.has("incoming", &pc)
+        pc.has(&again, "outgoing", &mac) && mac.has(&mac_bridge, "incoming", &pc)
     });
     // And one without the time to say anything.
     drop(again);
     assert!(pc.state().is_none());
     assert_eq!(pc.run(&["status"]).0, 10);
-    let _again = pc.start();
+    let again = pc.start();
     until("a new connection", || {
-        pc.has("outgoing", &mac) && mac.has("incoming", &pc)
+        pc.has(&again, "outgoing", &mac) && mac.has(&mac_bridge, "incoming", &pc)
     });
 }
 
