@@ -518,6 +518,24 @@ fn a_removal_that_cannot_be_saved_stops_everything_and_is_tried_again() {
     assert!(!state.rules.removal_not_saved && state.rules.waiting == 1);
 }
 
+/// The lock cannot be taken, and the line is back before it can.
+#[test]
+fn a_removal_without_the_lock_is_not_forgotten() {
+    let (setup, text, mut running) = running();
+    let lock = setup.settings().join("state/bridge/rules.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    setup.write_edited(&without_result(&text));
+    running.look();
+    assert!(running.in_force.is_none() && running.unsaved.is_some());
+
+    setup.write_edited(&text);
+    fs::remove_dir(&lock).unwrap();
+    running.look();
+    assert_eq!(types(&running), [MsgType::Task]);
+    assert_eq!(state(&setup).rules.waiting, 1);
+}
+
 /// Another write than that of the accepted copy.
 #[test]
 fn a_list_that_cannot_be_written_is_tried_again() {
@@ -552,9 +570,10 @@ fn a_state_that_cannot_be_written_is_one_line_and_is_tried_again() {
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
     setup.write_edited(&without_result(&text));
-    running.look();
     running.written = None;
     running.look();
+    running.look();
+    assert!(running.written.is_none());
     assert_eq!(log(&setup).matches(" state failed problem=").count(), 1);
     assert!(running.in_force.is_some());
     fs::remove_dir(&path).unwrap();

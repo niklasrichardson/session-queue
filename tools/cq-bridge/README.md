@@ -1,6 +1,6 @@
 # cq-bridge
 
-> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, and lets the owner accept the rules. It cannot connect two computers: the code for that is there, but no command starts it.
+> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, and connects two computers. It passes no message yet.
 
 `cq-bridge` will pass messages between the `cq` queues of two computers of one owner. The [specification](../../docs/BRIDGE.md) says how, and the [threat model](../../SECURITY.md#cq-bridge-threat-model) says what it protects. The work is tracked in [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
@@ -28,10 +28,12 @@
 | `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error or the alias list cannot be used |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
+| `cq-bridge run` | Connects to the computers in the accepted rules, until Ctrl+C or a stop signal. It reads changed rules again within about a second. Before the first `accept` it waits. **It passes no message yet** | 0, 3 without a valid key or with an accepted copy or queue root that cannot be used, 5 when a bridge runs already or when others have access to the key |
+| `cq-bridge status [--json]` | Shows the running bridge, its connections and how many changes wait for `accept` | 0 when it runs, 10 when it does not |
 
-All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can` and the two `list` commands write nothing.
+All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can`, `status` and the two `list` commands write nothing.
 
-Every command except `accept` takes `--json`. The commands that change a rule also exit 3 when `bridge.toml` is invalid or missing, and 5 when an editor changed it in the meantime or when the queue follows another accepted copy. A removal also exits 5 when the accepted queue root cannot be used: it is saved, but `cq` may not know of it yet. After exit 70, run the command again: it finishes what was left.
+Every command except `accept` and `run` takes `--json`. The commands that change a rule also exit 3 when `bridge.toml` is invalid or missing, and 5 when an editor changed it in the meantime or when the queue follows another accepted copy. A removal also exits 5 when the accepted queue root cannot be used: it is saved, but `cq` may not know of it yet. After exit 70, run the command again: it finishes what was left.
 
 **What widens access waits for `accept`. What narrows it works at once.** `accept` is the only command that puts a wider rule in force. It needs a terminal, and no flag or variable skips that. This guards against mistakes; it is not a security boundary ([section 2.6](../../docs/BRIDGE.md#26-accepting)).
 
@@ -46,6 +48,24 @@ What `cq remote clean` has removed is not in force, also when both files still h
 A queue follows one accepted copy. Nothing is in force when `names.json` has the `id` of another copy (another settings folder manages the queue) or a higher `revision` (the accepted copy is an old one, for example from a backup). `check` shows both as an error. `accept` gets out of both: it takes the queue over, or starts from an empty copy. In both cases it shows that to the owner first, and then all of `bridge.toml` as new ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)).
 
 Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a session record in `members/` cannot be read. A network volume that is mounted under a local path is not noticed: keep the queue root on a local volume ([limits](../../docs/BRIDGE.md#21-fields)).
+
+## The running bridge
+
+`cq-bridge run` runs in the foreground. It listens on the addresses in `bridge.toml`, dials each computer in the accepted rules, and logs in with the pinned keys. Two computers stay connected only while there is something to send. There is nothing to send yet, so the connection ends after 5 minutes, and `status` then says `not connected`. Start `run` again to connect again.
+
+```text
+$ cq-bridge status
+running   pid 4120, cq-bridge 0.1.0, since 2026-12-31T08:00:11Z
+listening 192.168.1.10 port 47810
+rules     valid, 2 changes wait for cq-bridge accept
+mac       connected, X25519MLKEM768, last contact 12 seconds ago, clock +1 s, waiting 0, unclear 0, hold no
+```
+
+- **The log** is `bridge/bridge.log` in the queue root: one line for each connection, refusal and change of the rules. At 1 MiB it becomes `bridge.log.old` ([section 15.1](../../docs/BRIDGE.md#151-log)).
+- **The state** is `bridge/state.json`, for `status`. It is replaced on every change and every 10 seconds ([section 15.2](../../docs/BRIDGE.md#152-state-of-the-running-bridge)).
+- **Something is wrong with the rules, a key or the queue root.** Then nothing is in force and every connection ends, but the bridge goes on. `status` says why. It continues by itself after the repair.
+- **`A removal is not saved yet`.** Something was taken out of `bridge.toml`, and the disk refused the write. Do not restart the bridge until `status` does not say that any more.
+- **Another queue root** counts only after a restart of `run`.
 
 ## Keys
 
@@ -77,7 +97,9 @@ A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 - `src/edit.rs` changes the text of `bridge.toml` with `toml_edit`. `src/change.rs` has the commands that change rules. One test runs many of them and edits by hand in a random order, and checks after each step that nothing wider is in force.
 - `src/accept.rs` is `accept`. Its tests use a terminal that they make themselves.
 - `tests/cli.rs` runs the program with temporary folders. It also ends the program after each durable step.
-- `src/net.rs` is the network part ([section 5](../../docs/BRIDGE.md#5-network-and-tls)): `listen.rs` and `dial.rs` make the connections, `tls.rs` has the TLS settings, `limits.rs` the limits before login, and `socket.rs` the time limits. No command starts it yet. `src/net/tls/tests.rs` does handshakes in memory. `src/net/tests/` connects over 127.0.0.1, with ports that the system chooses, short times, and peers that break the rules.
+- `src/net.rs` is the network part ([section 5](../../docs/BRIDGE.md#5-network-and-tls)): `listen.rs` and `dial.rs` make the connections, `tls.rs` has the TLS settings, `limits.rs` the limits before login, and `socket.rs` the time limits. `src/net/tls/tests.rs` does handshakes in memory. `src/net/tests/` connects over 127.0.0.1, with ports that the system chooses, short times, and peers that break the rules.
+- `src/run.rs` is `run`: it looks at the rules files once a second and tells the network part what is in force. `src/log.rs`, `src/state.rs` and `src/sweep.rs` are the log, `state.json` and the clean-up of temporary files. `src/status.rs` is `status`. The tests of `run.rs` call one look after the other, also with writes that fail.
+- `tests/run.rs` starts two real programs that connect over 127.0.0.1, changes their rules, and ends them as the owner does. It ends every program that it started, also when a test fails.
 - `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. `cq-bridge` itself has a list too. It also checks that there are only the agreed features in `rustls` and `rcgen`.
 
 `rcgen` makes the certificates, `rustls` does TLS and `socket2` opens the sockets. The first two need a C compiler, as `cq` does, and no NASM.

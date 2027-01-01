@@ -308,13 +308,33 @@ fn a_bridge_that_stops_says_so_and_can_start_again() {
     assert!(mac.log().contains("code=stopping"), "{}", mac.log());
 
     let again = pc.start();
-    until("a new connection", || pc.has("outgoing", &mac));
+    until("a new connection", || {
+        pc.has("outgoing", &mac) && mac.has("incoming", &pc)
+    });
     // And one without the time to say anything.
     drop(again);
     assert!(pc.state().is_none());
     assert_eq!(pc.run(&["status"]).0, 10);
     let _again = pc.start();
-    until("a new connection", || pc.has("outgoing", &mac));
+    until("a new connection", || {
+        pc.has("outgoing", &mac) && mac.has("incoming", &pc)
+    });
+}
+
+/// The bridge goes on without its log, and says so once.
+#[test]
+fn a_log_that_cannot_be_written_is_said_once() {
+    let [pc, mac] = [Side::new("pc"), Side::new("mac")];
+    pc.write_edited(&mac);
+    pc.write_accepted(&mac);
+    fs::create_dir_all(pc.path("queue/bridge/bridge.log")).unwrap();
+    let bridge = pc.start();
+    until("the first state", || pc.state().is_some());
+    // The start, the rules and the stop are three lines.
+    let screen = bridge.screen.clone();
+    assert_eq!(bridge.stop(), 0);
+    let text = fs::read_to_string(screen).unwrap();
+    assert_eq!(text.matches("could not write").count(), 1, "{text}");
 }
 
 #[test]
