@@ -19,7 +19,8 @@ use super::session::{End, Session};
 use super::socket::{Ending, Socket};
 use super::tls::{self, Identity, Pins, Problem};
 use super::{
-    About, Dialled, Direction, Event, Failure, Greeting, Link, Registered, Shared, Times, hello,
+    About, Attempt, Dialled, Direction, Event, Failure, Greeting, Link, Registered, Shared, Times,
+    hello,
 };
 use crate::values::{Address, Fingerprint};
 use crate::wire::{CloseReason, Frame, Hello, Kind, PROTOCOL, Purpose};
@@ -67,6 +68,8 @@ struct Job {
     identity: Arc<Identity>,
     peer: Peer,
     change: u64,
+    /// The number of this thread.
+    dialler: u64,
 }
 
 /// How an attempt at all addresses ended.
@@ -155,6 +158,7 @@ fn wait_for_job(
                     identity,
                     peer,
                     change: computer.change,
+                    dialler: number,
                 });
             }
         }
@@ -175,6 +179,10 @@ fn dial_all(
         let computer = state.computers.get(computer);
         state.is_stopping || computer.is_none_or(|c| c.change != job.change)
     };
+    let attempt = || Attempt {
+        computer: computer.clone(),
+        dialler: job.dialler,
+    };
     let note = |address: &Address, failure: Option<Failure>| {
         if let Some(computer) = shared.state().computers.get_mut(computer) {
             computer.contacts.last_dial = Some(Dialled {
@@ -187,10 +195,9 @@ fn dial_all(
     let mut is_refused = false;
     logged.retain(|(a, _)| job.peer.addresses.contains(a));
     for address in &job.peer.addresses {
-        if is_changed() {
+        let Some(me) = shared.register_attempt(attempt(), job.change) else {
             return Outcome::Changed;
-        }
-        let me = shared.register();
+        };
         let failure = match dial(shared, &me, computer, job, address) {
             Ok((session, about)) => {
                 note(address, None);
@@ -302,6 +309,10 @@ pub fn call(
     let other = target.address.socket(target.port).map_err(connect)?;
     let source = source_for(other, own).ok_or(Failure::NoOwnAddress)?;
     let tcp = connect_from(source, other, times.connect)?;
+    // Nothing is said to an address that is not wanted any more.
+    if let Some(reason) = ending.reason() {
+        return Err(Failure::Login(End::Ours(reason)));
+    }
     let own = tcp.local_addr().map_err(connect)?;
 
     let until = Instant::now() + times.answer;

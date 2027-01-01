@@ -9,10 +9,12 @@ use std::time::Instant;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 use super::setup::*;
+use crate::net::dial::{Target, call};
 use crate::net::fixtures::{CLASSIC, Side};
 use crate::net::session::End;
+use crate::net::socket::Ending;
 use crate::net::tls::{self, Problem};
-use crate::net::{Direction, Failure, Times, hello};
+use crate::net::{Direction, Event, Failure, State, Times, hello};
 use crate::values::Fingerprint;
 use crate::wire::stream::{Deadline, Reader};
 use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
@@ -127,6 +129,15 @@ impl Trap {
         let (tcp, _) = self.listener.accept().unwrap();
         tcp.set_read_timeout(Some(LONG)).unwrap();
         tcp
+    }
+
+    /// Nobody dials it any more.
+    #[track_caller]
+    fn stays_quiet(&self) {
+        self.listener.set_nonblocking(true).unwrap();
+        thread::sleep(ms(100));
+        assert!(self.listener.accept().is_err());
+        self.listener.set_nonblocking(false).unwrap();
     }
 
     /// Take a connection and its `hello`.
@@ -275,6 +286,124 @@ fn a_ping_without_an_answer_ends_the_connection() {
     assert_eq!(trap.pc.notes.end(), End::Ours(CloseReason::Slow));
 }
 
+/// Both addresses lead to the same listener, so it sees each attempt.
+#[test]
+fn no_other_address_is_dialled_without_rules() {
+    let trap = Trap::new(times());
+    let port = trap.listener.local_addr().unwrap().port();
+    let mut two = peer(&trap.mac, port);
+    two.addresses.push(two.addresses[0].clone());
+    let pc = Node::new(times());
+    pc.apply(access(&[("mac", two)]));
+    // The one that `Trap` has started.
+    let _other = trap.tcp();
+    pc.network.wake(&name("mac"));
+    let first = trap.tcp();
+    pc.network.apply(None, Some(pc.identity.clone()));
+    drop(first);
+    trap.stays_quiet();
+    until(|| pc.network.0.state().endings.is_empty());
+    assert!(
+        pc.notes
+            .all()
+            .iter()
+            .all(|e| !matches!(e, Event::NotDialled { .. }))
+    );
+}
+
+/// Every change ends the attempt, because it began with the rules before.
+#[test]
+fn an_attempt_ends_when_the_rules_change() {
+    let trap = Trap::new(times());
+    let port = trap.listener.local_addr().unwrap().port();
+    let rules = || access(&[("mac", peer(&trap.mac, port))]);
+    let mut accepted = trap.accept();
+    // The same rules again change nothing.
+    trap.pc.apply(rules());
+    trap.pc.apply(access(&[]));
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Removed));
+
+    trap.pc.apply(rules());
+    trap.pc.network.wake(&name("mac"));
+    let mut accepted = trap.accept();
+    trap.pc.network.apply(None, Some(trap.pc.identity.clone()));
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Rules));
+
+    // What it was for still waits, so it is tried again.
+    trap.pc.apply(rules());
+    let mut accepted = trap.accept();
+    let mut changed = peer(&trap.mac, port);
+    changed.fingerprints.push(Fingerprint::of(b"the next key"));
+    trap.pc.apply(access(&[("mac", changed)]));
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Stopping));
+    let _open = trap.open();
+    until(|| trap.pc.contacts("mac").has_outgoing);
+    assert!(trap.pc.notes.failures().is_empty());
+}
+
+/// It was ended while the system was still connecting.
+#[test]
+fn nothing_is_said_on_a_connection_that_comes_too_late() {
+    let (pc, mac) = (Side::new(), Side::new());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let target = Target {
+        address: &address("127.0.0.1"),
+        port: listener.local_addr().unwrap().port(),
+        fingerprints: &[mac.pin()],
+    };
+    let (own, ending) = ([address("127.0.0.1")], Ending::default());
+    ending.end(CloseReason::Rules);
+    let called = call(
+        &own,
+        &pc.identity(),
+        &target,
+        Purpose::Queue,
+        &ending,
+        &times(),
+    );
+    let ended = Failure::Login(End::Ours(CloseReason::Rules));
+    assert_eq!(called.map(drop).unwrap_err(), ended);
+    assert_eq!(rest(&mut listener.accept().unwrap().0), 0);
+}
+
+/// The thread of this attempt has lost its computer to another one.
+#[test]
+fn only_the_dialler_of_the_computer_opens_a_connection() {
+    let trap = Trap::new(times());
+    let mut accepted = trap.accept();
+    let other = Some(u64::MAX);
+    let set = |state: &mut State| state.computers.get_mut(&name("mac")).unwrap().dialler = other;
+    set(&mut trap.pc.network.0.state());
+    send(&mut accepted, &Frame::Hello(hello(Purpose::Queue)));
+    assert_eq!(next(&mut accepted), Frame::Close(CloseReason::Replaced));
+    assert!(!trap.pc.contacts("mac").has_outgoing);
+}
+
+/// Step 3 of section 4.4. Nobody calls `wake` for it.
+#[test]
+fn a_connection_is_opened_again_with_a_new_own_key() {
+    let (pc, mac) = two(times(), times());
+    let new = Side::new();
+    let mut both = peer(&pc.side, pc.at().port());
+    both.fingerprints.push(new.pin());
+    mac.apply(access(&[("pc", both)]));
+    let rules = access(&[("mac", peer(&mac.side, mac.at().port()))]);
+    pc.network.wake(&name("mac"));
+    until(|| pc.contacts("mac").has_outgoing);
+    pc.network
+        .apply(Some(rules), Some(Arc::new(new.identity())));
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Stopping));
+    let is_open = |e: &&Event| matches!(e, Event::Opened { .. });
+    until(|| mac.notes.all().iter().filter(is_open).count() == 2);
+    until(|| pc.contacts("mac").has_outgoing);
+    assert!(
+        mac.notes
+            .ends()
+            .iter()
+            .all(|(a, _)| a.direction == Direction::In)
+    );
+}
+
 /// The waits themselves are tested in `dial`, without a clock.
 #[test]
 fn a_failure_is_tried_again_after_its_wait_and_logged_once() {
@@ -306,10 +435,7 @@ fn a_refusal_has_a_long_wait_also_for_something_new() {
     let removed = Failure::Login(End::Theirs(CloseReason::Removed));
     assert_eq!(trap.pc.notes.failure(), removed);
     trap.pc.network.wake(&name("mac"));
-    trap.listener.set_nonblocking(true).unwrap();
-    thread::sleep(ms(100));
-    assert!(trap.listener.accept().is_err());
-    trap.listener.set_nonblocking(false).unwrap();
+    trap.stays_quiet();
 
     // The owner changes something here: that ends the wait.
     let port = trap.listener.local_addr().unwrap().port();

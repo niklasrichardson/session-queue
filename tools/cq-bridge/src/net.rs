@@ -46,7 +46,7 @@ use cq::timefmt;
 
 use crate::values::{Address, Fingerprint};
 use crate::wire::{CloseReason, Hello, PROTOCOL, Purpose};
-use access::{Access, Peer};
+use access::Access;
 use limits::{Gate, Refusals, Refused};
 use session::{End, Session};
 use socket::Ending;
@@ -387,6 +387,13 @@ struct Computer {
     change: u64,
 }
 
+/// A connection that a dialler is trying to get.
+struct Attempt {
+    computer: ComputerName,
+    /// The number of its thread.
+    dialler: u64,
+}
+
 #[derive(Default)]
 struct State {
     /// `None` when `bridge.toml` cannot be used, and nothing is in force.
@@ -396,6 +403,8 @@ struct State {
     last_number: u64,
     /// Every connection with a thread, also before the login.
     endings: BTreeMap<u64, Ending>,
+    /// Those of them that are dialled and not open yet.
+    attempts: BTreeMap<u64, Attempt>,
     /// The open ones.
     links: BTreeMap<u64, Link>,
     computers: BTreeMap<ComputerName, Computer>,
@@ -456,6 +465,46 @@ impl State {
             || computer.is_some_and(|c| c.live(link.about.direction) == Some(number));
         self.refuses(link)
             .or((!is_live).then_some(CloseReason::Replaced))
+    }
+
+    /// The access, the key or a computer was changed, with the number
+    /// `change`. End each connection that began with something else, as far
+    /// as that can be known before its login.
+    fn end_what_changed(&mut self, change: u64, is_key_new: bool) {
+        for (number, link) in &self.links {
+            let Some(reason) = self.refuses(link) else {
+                continue;
+            };
+            if let Some(ending) = self.endings.get(number) {
+                ending.end(reason);
+            }
+            // The other side has nothing to change, so the connection is
+            // opened again (section 4.4).
+            if reason == CloseReason::Stopping
+                && link.about.direction == Direction::Out
+                && let Some(computer) = self.computers.get_mut(&link.about.computer)
+            {
+                computer.is_wanted = true;
+            }
+        }
+        let rules = self.access.is_none().then_some(CloseReason::Rules);
+        for (number, attempt) in &self.attempts {
+            let computer = self.computers.get(&attempt.computer);
+            if computer.is_some_and(|c| c.change == change)
+                && let Some(ending) = self.endings.get(number)
+            {
+                let in_force = self.access.as_ref().map(|a| &a.computers);
+                let is_removed = in_force.is_some_and(|c| !c.contains_key(&attempt.computer));
+                let removed = is_removed.then_some(CloseReason::Removed);
+                ending.end(rules.or(removed).unwrap_or(CloseReason::Stopping));
+            }
+        }
+        // And the logins on this side. A change of a computer is looked at
+        // when they open.
+        let new_key = is_key_new.then_some(CloseReason::Stopping);
+        if let Some(reason) = rules.or(new_key) {
+            self.end_all(reason);
+        }
     }
 
     fn end_all(&self, reason: CloseReason) {
@@ -548,12 +597,28 @@ impl Shared {
     /// A number for a new connection, and how others end it.
     fn register(self: &Arc<Self>) -> Registered {
         let mut state = self.state();
+        self.register_in(&mut state)
+    }
+
+    /// The same for one that is dialled, when what is in force is still what
+    /// it was at `change`. The next change ends it.
+    fn register_attempt(self: &Arc<Self>, attempt: Attempt, change: u64) -> Option<Registered> {
+        let mut state = self.state();
+        let computer = state.computers.get(&attempt.computer)?;
+        if state.is_stopping || computer.change != change {
+            return None;
+        }
+        let me = self.register_in(&mut state);
+        state.attempts.insert(me.number, attempt);
+        Some(me)
+    }
+
+    fn register_in(self: &Arc<Self>, state: &mut State) -> Registered {
         let (number, ending) = (state.number(), Ending::default());
         if state.is_stopping {
             ending.end(CloseReason::Stopping);
         }
         state.endings.insert(number, ending.clone());
-        drop(state);
         Registered {
             shared: self.clone(),
             number,
@@ -573,6 +638,14 @@ impl Shared {
         }
         let (direction, purpose) = (link.about.direction, link.about.purpose);
         let name = link.about.computer.clone();
+        if direction == Direction::Out {
+            // Another thread can have the computer now.
+            let attempt = state.attempts.remove(&number).map(|a| a.dialler);
+            let dialler = state.computers.get(&name).and_then(|c| c.dialler);
+            if attempt.is_none() || attempt != dialler {
+                return Err(CloseReason::Replaced);
+            }
+        }
         let computer = state.computers.entry(name).or_default();
         computer.contacts.last_hello = Some(greeting);
         let mut before = None;
@@ -630,6 +703,7 @@ impl Drop for Registered {
     fn drop(&mut self) {
         let mut state = self.shared.state();
         state.endings.remove(&self.number);
+        state.attempts.remove(&self.number);
         if let Some(link) = state.links.remove(&self.number)
             && let Some(computer) = state.computers.get_mut(&link.about.computer)
         {
@@ -683,40 +757,39 @@ impl Network {
     /// do not fit to it end, and none of them does another step. `access` is
     /// `None` when `bridge.toml` cannot be used. Without an `identity`,
     /// nothing listens or dials. Give the same one again while the key file
-    /// has not changed: it is made once for each key.
+    /// has not changed: it is made once for each key. A connection that this
+    /// side has dialled is opened again when only its own address or key has
+    /// dropped out.
     pub fn apply(&self, access: Option<Access>, identity: Option<Arc<Identity>>) {
-        let mut state = self.0.state();
+        let mut guard = self.0.state();
+        let state = &mut *guard;
         let change = state.number();
-        let before = state.access.take();
-        let same_key = |a: &Option<Arc<Identity>>, b: &Option<Arc<Identity>>| {
-            a.as_ref().map(|i| i.fingerprint) == b.as_ref().map(|i| i.fingerprint)
-        };
-        let is_ours_new = !same_key(&state.identity, &identity)
-            || before.as_ref().map(|a| &a.own) != access.as_ref().map(|a| &a.own);
+        let now = access.map(Arc::new);
+        let before = std::mem::replace(&mut state.access, now.clone());
+        let key = |own: &Option<Arc<Identity>>| own.as_ref().map(|i| i.fingerprint);
+        let is_key_new = key(&state.identity) != key(&identity);
         state.identity = identity;
-        state.access = access.map(Arc::new);
-        let peer = |access: &Option<Arc<Access>>, name: &ComputerName| -> Option<Peer> {
-            access.as_ref()?.computers.get(name).cloned()
-        };
-        // Without rules, what is known of the computers stays for the state.
-        let now = state.access.clone();
-        if let Some(now) = &now {
-            state.computers.retain(|n, _| now.computers.contains_key(n));
+        fn own(access: &Option<Arc<Access>>) -> Option<&[Address]> {
+            access.as_ref().map(|a| &*a.own)
         }
-        for (name, new) in now.iter().flat_map(|a| &a.computers) {
-            let computer = state.computers.entry(name.clone()).or_default();
-            if is_ours_new || peer(&before, name).as_ref() != Some(new) {
+        let is_ours_new = is_key_new || own(&before) != own(&now);
+        if let Some(now) = &now {
+            for name in now.computers.keys() {
+                state.computers.entry(name.clone()).or_default();
+            }
+        }
+        for (name, computer) in &mut state.computers {
+            let peer = |access: &Option<Arc<Access>>| access.as_ref()?.computers.get(name).cloned();
+            if is_ours_new || peer(&before) != peer(&now) {
                 computer.change = change;
             }
         }
-        for (number, link) in &state.links {
-            if let Some(reason) = state.refuses(link)
-                && let Some(ending) = state.endings.get(number)
-            {
-                ending.end(reason);
-            }
+        state.end_what_changed(change, is_key_new);
+        // Without rules, what is known of the computers stays for the state.
+        if let Some(now) = &now {
+            state.computers.retain(|n, _| now.computers.contains_key(n));
         }
-        drop(state);
+        drop(guard);
         if let Some(now) = now {
             self.0.gate.keep_tests(|n| now.computers.contains_key(n));
         }

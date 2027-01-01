@@ -138,6 +138,19 @@ fn a_connection_ends_when_the_rules_cannot_be_used() {
     assert!(pc.contacts("mac").last_contact.is_some());
 }
 
+/// Also one that has not said who it is.
+#[test]
+fn a_login_ends_when_the_rules_cannot_be_used() {
+    let mac = Side::new();
+    let pc = Node::listening(times(), &[("mac", peer(&mac, 1))]);
+    let mut silent = pc.tcp();
+    until(|| pc.network.0.state().endings.len() == 1);
+    pc.network.apply(None, Some(pc.identity.clone()));
+    assert_eq!(rest(&mut silent), 0);
+    let refused = Refusal::Login(None, End::Ours(CloseReason::Rules));
+    assert_eq!(pc.notes.refusal(), refused);
+}
+
 #[test]
 fn a_connection_ends_when_this_computer_has_a_new_key() {
     let mac = Side::new();
