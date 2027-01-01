@@ -577,7 +577,8 @@ The running bridge updates it after each change. The commands that change rules,
   | damaged | missing | refuses (exit 5), changes neither | damaged list |
   | usable | damaged | refuses (exit 5), changes neither | uses the list, and every name that the history still has (see below); `cq remote clean` is refused |
   | damaged or missing | damaged | refuses (exit 5), changes neither | damaged list |
-  | usable, or in another format | cannot be read now, or not one name can be read from it | exit 70 when it cannot be read now, else refuses (exit 5); changes neither | as with a damaged list: new names are refused, and so are messages to a name without an inbox. Names with an inbox go on |
+  | usable | cannot be read now, or not one name can be read from it | exit 70 when it cannot be read now, else refuses (exit 5); changes neither | as with a damaged list: new names are refused, and so are messages to or from a name that is not in use ([3.4](#34-format-version)). Names in use go on |
+  | in another format | the same | refuses (exit 5), changes neither | the same |
   | missing | missing | first use: writes both | no bridge |
 
   A list in another format is never repaired. `cq` adds the names of the history to those in its fixed part.
@@ -615,7 +616,7 @@ The running bridge updates it after each change. The commands that change rules,
 - Within one format, no field is added. An unknown field makes a file in `bridge/` damaged, because a program would lose it when it writes the file again. Only `state.json` is free of this: it is for display, and a reader ignores what it does not know.
 - That covers the message inside an outbox entry too, and the message files in `staging/` and `held/`. If a later `cq` adds a field to its own messages, both programs leave it out of these files, or the format gets a new number. Such a field would not cross anyway, because the frame has its own list of fields ([6.3](#63-fields)).
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
-- When the file exists but cannot be read, or its history cannot ([3.3](#33-alias-list-remotesjson)), `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
+- When the file exists but cannot be read, or its history cannot ([3.3](#33-alias-list-remotesjson)), `cq` refuses to send to any name that is not in use here, and as one. A name is in use when it has a folder in `inbox/`. An empty one does not count when nothing else shows that a session had the name: a command that crashed can leave it for an alias ([10.1](#101-reserved-names)). So no message for a remote session can go to a local inbox by mistake, and no local session can act as one. Names in use keep working.
 - `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, the fixed part and the history have all reserved names, so only those are refused.
 - In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` repairs it, or says why it cannot ([3.3](#33-alias-list-remotesjson)). For another format, the owner updates the older program. The error that a hold causes names this step.
 
@@ -1342,7 +1343,7 @@ Names are reserved once the alias list or its history exists ([3.3](#33-alias-li
 
 1. `remotes.lock` is missing: make the inbox, then look for `remotes.lock` again. Still missing: done. The first `cq-bridge` will find the inbox. So a queue without the bridge gets no lock and no new file.
 2. The inbox was there before and has something in it: done. So a name that is in use never waits.
-3. Otherwise take `remotes.lock` and check the name again. If it is reserved now, or the list cannot be read, exit 5 and remove the inbox that step 1 made. When `cq send` finds that the name belongs to an active alias now, its error says that the same command would send to that remote session. If not, make the inbox under the lock.
+3. Otherwise take `remotes.lock` and check the name again. If it is reserved now, or the list cannot be read, remove the inbox that step 1 made, still under the lock, and exit 5. When `cq send` finds that the name belongs to an active alias now, its error says that the same command would send to that remote session. If not, make the inbox under the lock.
 
 When the lock is busy, `cq` waits, as for the claim lock. When it cannot take the lock, it also removes the inbox that step 1 made, and exits 70. Whoever holds the lock only reads and writes a few small local files.
 
@@ -1385,6 +1386,7 @@ Refused **before the move**, exit 5, message stays claimed:
 | The outbox is full | The numbers, and to run the command again later |
 | An answer to this task is queued or was sent | Its ID and state, and the plain `cq done` command |
 | The claimed file cannot be read | That no answer can be sent, and the plain `cq done` command |
+| The list or its history cannot be read | To run the command again when the file can be read, and the plain `cq done` command |
 
 - Every one of these errors ends with `Nothing was moved; the message is still claimed.`
 - Rejecting a remote `info` or `result` needs no outbox, so only the format check applies.
@@ -2036,7 +2038,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **9, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
 - **9.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
 - **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)).
-- **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list (3.4), and `cq-bridge` can refuse to repair it.
+- **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list and a history that cannot be read (3.4), and `cq-bridge` can refuse to repair the list and never repairs the history.
 
 **At the same time:**
 
