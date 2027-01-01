@@ -1,6 +1,6 @@
 # cq-bridge
 
-> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, and lets the owner accept the rules. It has no network code, so it cannot connect two computers.
+> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, and lets the owner accept the rules. It cannot connect two computers: the code for that is there, but no command starts it.
 
 `cq-bridge` will pass messages between the `cq` queues of two computers of one owner. The [specification](../../docs/BRIDGE.md) says how, and the [threat model](../../SECURITY.md#cq-bridge-threat-model) says what it protects. The work is tracked in [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
@@ -72,14 +72,14 @@ CQ_BRIDGE_FUZZ_SEED=7 CQ_BRIDGE_FUZZ_CASES=1000000 cargo test -p cq-bridge fuzz
 
 A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 
-- `src/wire/` reads and writes the frames of [section 6](../../docs/BRIDGE.md#6-wire-format), and works out the digest. No command uses it yet. `src/wire/fuzz.rs` tries many valid and broken frames, the same ones each time.
+- `src/wire/` reads and writes the frames of [section 6](../../docs/BRIDGE.md#6-wire-format), and works out the digest. The network part uses the frames that it needs. `src/wire/fuzz.rs` tries many valid and broken frames, the same ones each time.
 - `src/update.rs` saves a removal in the accepted copy and then writes the history and the alias list ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)). `src/accepted.rs` writes the accepted copy. The tests end the function after each durable step, and cut the power on a pretend disk.
 - `src/edit.rs` changes the text of `bridge.toml` with `toml_edit`. `src/change.rs` has the commands that change rules. One test runs many of them and edits by hand in a random order, and checks after each step that nothing wider is in force.
 - `src/accept.rs` is `accept`. Its tests use a terminal that they make themselves.
 - `tests/cli.rs` runs the program with temporary folders. It also ends the program after each durable step.
-- `tests/handshake.rs` does TLS handshakes in memory, with the settings of the specification and keys that it makes itself.
+- `src/net.rs` is the network part ([section 5](../../docs/BRIDGE.md#5-network-and-tls)): `listen.rs` and `dial.rs` make the connections, `tls.rs` has the TLS settings, `limits.rs` the limits before login, and `socket.rs` the time limits. No command starts it yet. `src/net/tls/tests.rs` does handshakes in memory. `src/net/tests/` connects over 127.0.0.1, with ports that the system chooses, short times, and peers that break the rules.
 - `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. `cq-bridge` itself has a list too. It also checks that there are only the agreed features in `rustls` and `rcgen`.
 
-`rcgen` makes the certificates. `rustls` is a dependency of the tests only, until the program has network code. Both need a C compiler, as `cq` does, and no NASM.
+`rcgen` makes the certificates, `rustls` does TLS and `socket2` opens the sockets. The first two need a C compiler, as `cq` does, and no NASM.
 
 The tests use the feature `faults` of `cq`, which does not build without debug assertions. So `cargo test --release` does not work for this crate.

@@ -7,6 +7,8 @@
 //! `Broken`. Only a bad name, length or hop count does not: `check_values`
 //! finds it, and the answer is a receipt `refused` with `bad-value`.
 
+// For the receipts of slice 10.
+#[allow(dead_code)]
 mod digest;
 #[cfg(test)]
 mod fuzz;
@@ -141,6 +143,26 @@ pub enum CloseReason {
     Slow,
 }
 
+impl CloseReason {
+    /// As in the frame.
+    pub fn name(self) -> &'static str {
+        match self {
+            CloseReason::Idle => "idle",
+            CloseReason::Stopping => "stopping",
+            CloseReason::Replaced => "replaced",
+            CloseReason::Removed => "removed",
+            CloseReason::Address => "address",
+            CloseReason::Limit => "limit",
+            CloseReason::Rules => "rules",
+            CloseReason::Protocol => "protocol",
+            CloseReason::BadFrame => "bad-frame",
+            CloseReason::BadOrder => "bad-order",
+            CloseReason::TooLarge => "too-large",
+            CloseReason::Slow => "slow",
+        }
+    }
+}
+
 /// A frame that breaks a rule. It holds only words of this program, never
 /// anything that was received, so it can be logged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,6 +275,8 @@ pub struct MessageValues<'a> {
     pub hops: u32,
 }
 
+// Slices 10 and 11 send and answer requests.
+#[allow(dead_code)]
 impl Message {
     /// `message` as it is sent. `to` is the name on the other computer, not
     /// the alias, and `reply_to` the transfer ID of the task. The session IDs
@@ -344,6 +368,8 @@ pub struct ControlValues<'a> {
     pub target: Option<&'a str>,
 }
 
+// Slices 10 and 11 send and answer requests.
+#[allow(dead_code)]
 impl Control {
     /// `target` is the name on the other computer, not the alias. `encode`
     /// checks that it fits the command.
@@ -406,6 +432,8 @@ pub struct Query {
     pub queued_at: Time,
 }
 
+// Slices 10 and 11 send and answer requests.
+#[allow(dead_code)]
 impl Query {
     /// `receipt` can be the answer to this query. `original` is what the
     /// outbox entry holds; the query does not say it.

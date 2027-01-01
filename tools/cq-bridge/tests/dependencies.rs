@@ -148,14 +148,21 @@ fn cq_has_only_the_crates_of_this_list() {
 fn the_default_build_has_no_tls_library() {
     let all = crates(&["--target", "all"]);
     assert!(all.contains_key("cq-top"));
-    for name in ["rustls", "rcgen", "aws-lc-rs", "aws-lc-sys", "ring"] {
+    for name in [
+        "rustls",
+        "rcgen",
+        "aws-lc-rs",
+        "aws-lc-sys",
+        "ring",
+        "socket2",
+    ] {
         assert!(!all.contains_key(name), "{name}");
     }
 }
 
 /// What `cq-bridge` has more than `cq`: `rcgen`, which makes the
-/// certificates, `toml_edit`, which changes `bridge.toml`, and what the two
-/// need.
+/// certificates, `rustls`, `socket2`, which opens the sockets, `toml_edit`,
+/// which changes `bridge.toml`, and what these need.
 const BRIDGE: &[&str] = &[
     "aws-lc-rs",
     "aws-lc-sys",
@@ -168,25 +175,29 @@ const BRIDGE: &[&str] = &[
     "indexmap",
     "jobserver",
     "num-conv",
+    "once_cell",
     "powerfmt",
     "rcgen",
+    "rustls",
     "rustls-pki-types",
+    "rustls-webpki",
+    "socket2",
+    "subtle",
     "time",
     "time-core",
     "toml_edit",
     "toml_writer",
+    "untrusted",
     "yasna",
     "zeroize",
 ];
 
-/// `cq-bridge` has no network code before slice 9, so it has no `rustls`.
 #[test]
 fn the_program_itself_has_only_the_crates_of_this_list() {
     assert_eq!(others(&["-p", "cq-bridge"]), BRIDGE);
 }
 
-/// A build on Windows needs no NASM (section 5.7). `rustls` turns that on
-/// too, but the program itself does not use it yet.
+/// A build on Windows needs no NASM (section 5.7). `rustls` turns that on.
 #[test]
 fn the_program_itself_has_the_prebuilt_objects() {
     let all = crates(&["-p", "cq-bridge", "--edges", "normal,build"]);

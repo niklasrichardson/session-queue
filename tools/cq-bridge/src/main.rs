@@ -1,7 +1,7 @@
 //! `cq-bridge`: the bridge between the queues of two computers
 //! (`docs/BRIDGE.md`). So far it makes the rules files and the keys of this
-//! computer, changes and shows the rules, and lets the owner accept them. It
-//! has no network code.
+//! computer, changes and shows the rules, and lets the owner accept them. The
+//! connection to another computer is in `net`, but no command starts it yet.
 
 mod accept;
 mod accepted;
@@ -18,13 +18,14 @@ mod force;
 mod init;
 mod keys;
 mod list;
+// Slice 9b starts it, with the command `run`.
+#[allow(dead_code)]
+mod net;
 mod output;
 mod pem;
 mod rules;
 mod update;
 mod values;
-// Nothing connects yet: the network part is the first to use it.
-#[allow(dead_code)]
 mod wire;
 
 use std::collections::BTreeMap;

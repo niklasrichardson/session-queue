@@ -7,7 +7,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use cq::error::{CqError, Result, exit};
 use cq::fsutil::{self, DurableMoveError, MoveError, step_done};
 use cq::private::{self, PrivateError};
@@ -16,6 +15,7 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ED25519,
 use crate::check;
 use crate::files::{EDITED, Files};
 use crate::folders::{Folders, roots};
+use crate::net::tls::only_ed25519;
 use crate::output::{Done, Outcome};
 use crate::pem;
 use crate::values::Fingerprint;
@@ -153,10 +153,10 @@ fn public_key(certificate: &[u8]) -> Option<&[u8]> {
     if !more.is_empty() {
         return None;
     }
-    UnparsedPublicKey::new(&ED25519, bits.strip_prefix(&[0])?)
-        .verify(signed, signature)
-        .ok()?;
-    Some(&fields[..fields.len() - rest.len()])
+    let bits = bits.strip_prefix(&[0])?;
+    let mut kinds = only_ed25519().all.iter();
+    let is_signed = kinds.any(|k| k.verify_signature(bits, signed, signature).is_ok());
+    is_signed.then(|| &fields[..fields.len() - rest.len()])
 }
 
 /// The content of the DER element with this tag at the start of `der`, and
