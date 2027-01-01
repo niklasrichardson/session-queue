@@ -154,7 +154,8 @@ fn the_default_build_has_no_tls_library() {
 }
 
 /// What `cq-bridge` has more than `cq`: `rcgen`, which makes the
-/// certificates, and what it needs.
+/// certificates, `toml_edit`, which changes `bridge.toml`, and what the two
+/// need.
 const BRIDGE: &[&str] = &[
     "aws-lc-rs",
     "aws-lc-sys",
@@ -162,6 +163,9 @@ const BRIDGE: &[&str] = &[
     "cq-bridge",
     "deranged",
     "dunce",
+    "equivalent",
+    "hashbrown",
+    "indexmap",
     "jobserver",
     "num-conv",
     "powerfmt",
@@ -169,6 +173,8 @@ const BRIDGE: &[&str] = &[
     "rustls-pki-types",
     "time",
     "time-core",
+    "toml_edit",
+    "toml_writer",
     "yasna",
     "zeroize",
 ];
