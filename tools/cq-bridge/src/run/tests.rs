@@ -496,7 +496,7 @@ fn a_new_key_is_used_and_a_damaged_one_stops_everything() {
     assert!(!log(&setup).contains(key));
 }
 
-/// Section 8.3: also when a key comes back in the middle of a look.
+/// Section 8.3: also when the key goes and comes back during a look.
 #[test]
 fn nothing_is_in_force_before_the_recovery() {
     let (setup, text) = prepared();
@@ -504,15 +504,19 @@ fn nothing_is_in_force_before_the_recovery() {
     let mut running = start(&setup).unwrap().unwrap();
     let path = setup.settings().join("keys").join(keys::CURRENT);
     let good = fs::read(&path).unwrap();
-    setup.replace_key(keys::CURRENT, b"secret");
-    running.look();
-    running.look();
-    assert!(running.in_force.is_none() && !running.is_recovered);
-
     let disk = Disk::watch();
-    disk.at_step("run.key", move || fs::write(path, good).unwrap());
-    running.look();
-    assert!(running.in_force.is_none() && !running.is_recovered);
+    // The third look finds no file that has changed.
+    for comes_back in [false, false, true] {
+        let (goes, comes, key) = (path.clone(), path.clone(), good.clone());
+        disk.at_step("run.files", move || fs::write(goes, b"secret").unwrap());
+        if comes_back {
+            disk.at_step("run.key", move || fs::write(comes, key).unwrap());
+        }
+        running.look();
+        assert!(running.in_force.is_none() && !running.is_recovered);
+        assert!(running.pruner.is_none());
+        fs::write(&path, &good).unwrap();
+    }
     running.look();
     assert!(running.in_force.is_some() && running.is_recovered);
     assert!(running.pruner.is_some());

@@ -312,6 +312,7 @@ impl Running {
         let mut lock = None;
         let mut result = files.usable(&self.root);
         // Once, so that no rules come into force without the lock.
+        fsutil::step("run.files");
         let key = self.load_key();
         fsutil::step("run.key");
         // Without an overlap there is nothing to save but an old removal.
