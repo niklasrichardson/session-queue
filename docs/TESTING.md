@@ -19,16 +19,17 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 7a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a removal is saved in the accepted copy, the alias list follows the rules, and the history `bridge/names.json` keeps reserved names and removed registrations. No command of `cq-bridge` does this yet, so the tests call the functions.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1060 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1085 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
-- `tools/cq-bridge/src/update/tests.rs` (22 tests): each row of the table in section 2.5 as a saved removal, which stays when the old text comes back. An end after each of the three durable steps, with and without a power cut on the pretend disk. Each of the three writes that fails, or is in place but not durable, also twice. A list that is lost, damaged or of another format, with and without a history, and a damaged history. `cq remote clean` before, and in the middle of, an update, also when the list is lost after it. A removed session never comes back with its old registration, also not with an old accepted copy. An alias with the name of a local session, in the queue root of `bridge.toml` and in the accepted one. Four threads at once.
-- `tools/cq-bridge/src/accepted.rs`: what is written reads back the same, for both examples of the specification and each row of the table. What the reader would refuse is not written.
-- `check` and `can`: a removed session waits for `accept`, an alias list that cannot be used puts nothing in force, and neither writes anything.
-- `src/bridge/history.rs`, `src/bridge/names.rs` and `src/remote/clean/tests.rs`: strict reading, nothing leaves the history, the names of a lost list stay reserved, and `clean` writes the history before the list.
+- `tools/cq-bridge/src/update/tests.rs` (30 tests): each row of the table in section 2.5 as a saved removal, which stays when the old text comes back. An end after each of the three durable steps, with and without a power cut on the pretend disk. Each of the three writes that fails, or is in place but not durable, also twice. A list that is lost, damaged or of another format, with and without a history, and a damaged history. `cq remote clean` before, and in the middle of, an update, also when the list is lost after it. A removed session never comes back with its old registration, also not with an old accepted copy, and a session with a changed `remote_name` is a new one. An older accepted copy and that of another settings folder are refused and no file changes, also when the other one comes in the middle of an update. Both ways out without a backup. A list or history that cannot be read is not repaired, and each repair is reported once. An alias with the name of a local session, in the queue root of `bridge.toml` and in the accepted one. Four threads at once.
+- `tools/cq-bridge/src/accepted.rs`: what is written reads back the same, for both examples of the specification and each row of the table. What the reader would refuse is not written. Every control character, and others, read back.
+- `check` and `can`: a removed session waits for `accept`, a local name that is reserved gives a warning and a no, an accepted copy that the queue does not follow is an error, an alias list that cannot be used puts nothing in force, and neither writes anything.
+- `src/bridge/history.rs`, `src/bridge/names.rs` and `src/remote/clean/tests.rs`: strict reading, nothing leaves the history, the names of a lost or an older list stay reserved, a history of another format asks for an update of the program, and `clean` writes the history before the list.
 
 Not verified:
 
 - **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- A FIFO in the place of `remotes.json` or `names.json`. That test runs only on macOS and Linux, so only in CI.
 - Two real programs at once. The test uses threads, each with its own lock.
 - A real power cut.
 

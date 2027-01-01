@@ -23,7 +23,9 @@ All of them also exit 64 for a wrong word in the command, and 70 when the settin
 
 The rules are in `bridge.toml` in the settings folder: `~/.cq`, or the folder in `CQ_CONFIG_DIR`. The format is in [section 2](../../docs/BRIDGE.md#2-rules-file-bridgetoml) of the specification. A rule that widens access is in force only when the accepted copy, `state/bridge/accepted.toml`, has it too. No command makes that copy yet, so on a real computer nothing is in force.
 
-What `cq remote clean` has removed is not in force, also when both files still have it. `check` and `can` read that from `bridge/remotes.json` and `bridge/names.json` in the accepted queue root. When these cannot be used, nothing is in force, and `check` says why ([section 3.3](../../docs/BRIDGE.md#33-alias-list-remotesjson)).
+What `cq remote clean` has removed is not in force, also when both files still have it. `check` and `can` read that from `bridge/remotes.json` and `bridge/names.json` in the accepted queue root. When these cannot be used, nothing is in force, and `check` says why ([section 3.3](../../docs/BRIDGE.md#33-alias-list-remotesjson)). `check` also warns of a rule with a local name that is reserved for a remote session, and `can` says no to it.
+
+A queue follows one accepted copy. Nothing is in force when `names.json` has the `id` of another copy (another settings folder manages the queue) or a higher `revision` (the accepted copy is an old one, for example from a backup). `check` shows both as an error ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)).
 
 Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a session record in `members/` cannot be read. A network volume that is mounted under a local path is not noticed: keep the queue root on a local volume ([limits](../../docs/BRIDGE.md#21-fields)).
 
