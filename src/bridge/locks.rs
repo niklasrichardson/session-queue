@@ -125,6 +125,7 @@ pub fn bridge(bridge: &Bridge) -> Result<Option<File>> {
 /// `bridge`, tried again for a second. `cq remote list` and others take the
 /// lock for a moment to look, so one try does not show that a bridge runs.
 pub fn bridge_again(of: &Bridge) -> Result<Option<File>> {
+    fsutil::step("bridge.lock");
     for _ in 0..fsutil::RETRIES {
         if let Some(lock) = bridge(of)? {
             return Ok(Some(lock));

@@ -4,7 +4,7 @@
 //! no message yet.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -217,7 +217,15 @@ impl Running {
                 root.path().display()
             ))
         })?;
+        // With the lock held, the state of an earlier bridge would be that of
+        // this one. Nothing that can wait comes before this.
+        let removed = fs::remove_file(bridge.state());
         let log = LogFile::of(&bridge);
+        if let Err(e) = removed
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            log.problem("state failed", &e.to_string());
+        }
         let network = Network::start(log.clone(), Times::default())
             .map_err(|e| CqError::io("start the network part", e))?;
         log.line(&format!(

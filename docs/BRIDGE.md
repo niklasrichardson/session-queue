@@ -1904,7 +1904,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 - Unlike the other files in `bridge/`, it has no `format`, and a reader ignores a field that it does not know. It is for display only.
 - When it cannot be written, the bridge goes on and tries again every second.
 
-A reader trusts it only while `bridge.lock` is held. The counts of a computer in `status` (`waiting`, `unclear`, `hold`) are not from this file. `status` reads them from the queue.
+A reader trusts it only while `bridge.lock` is held. A new bridge removes the file of the one before it as soon as it has the lock, before anything that can wait. `status` tries the lock for a second, and reads the file only after that. So it takes a second while a bridge runs, and it does not show a bridge that is about to end, or a program that only looks at the lock, as a running one. The counts of a computer in `status` (`waiting`, `unclear`, `hold`) are not from this file. `status` reads them from the queue.
 
 ```text
 $ cq-bridge status

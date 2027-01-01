@@ -10,7 +10,7 @@ use cq::error::{Result, exit};
 use cq::message::line_text;
 use cq::remote::{self, Counts};
 use cq::root::Root;
-use cq::{platform, timefmt};
+use cq::timefmt;
 use serde::Serialize;
 
 use crate::check;
@@ -96,17 +96,13 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
 /// The state of the bridge that runs there, or why it cannot be read. `None`
 /// when none runs. Looking must not make the lock file.
 fn running(bridge: &Bridge) -> Result<Option<std::result::Result<State, String>>> {
-    if !bridge.bridge_lock().exists() || locks::bridge(bridge)?.is_some() {
+    // Perhaps `cq remote list` has the lock for a moment, or a bridge that is
+    // about to end. A recent state does not show that this is not so. It is
+    // read last, because a new bridge removes that of the one before it.
+    if !bridge.bridge_lock().exists() || locks::bridge_again(bridge)?.is_some() {
         return Ok(None);
     }
-    // Perhaps `cq remote list` has the lock for a moment. A new state of a
-    // living process shows at once that this is not so.
-    let state = State::read(bridge);
-    let is_new = |s: &State| old(s).is_none() && platform::start_token(s.pid).is_some();
-    if state.as_ref().is_ok_and(is_new) || locks::bridge_again(bridge)?.is_none() {
-        return Ok(Some(state));
-    }
-    Ok(None)
+    Ok(Some(State::read(bridge)))
 }
 
 fn old(state: &State) -> Option<String> {

@@ -89,17 +89,19 @@ fn a_state_without_its_bridge_is_not_shown() {
     drop(lock);
 }
 
-/// `cq remote list` has the lock for a moment to look.
+/// `cq remote list` has the lock for a moment to look, or a bridge until it
+/// has ended. Its state is new, and this process lives.
 #[test]
-fn a_short_look_at_the_lock_is_no_bridge() {
+fn a_lock_that_is_held_for_a_moment_is_no_running_bridge() {
     let setup = Setup::accepted();
-    let lock = held(&setup);
-    let look = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(400));
-        drop(lock);
-    });
-    assert_eq!(of(&setup).code(), exit::NOT_RUNNING);
-    look.join().unwrap();
+    drop(held(&setup));
+    for has_state in [false, true] {
+        if has_state {
+            written(&setup, 0);
+        }
+        let status = setup.during_a_short_look(|| of(&setup));
+        assert_eq!(status.code(), exit::NOT_RUNNING);
+    }
 }
 
 #[test]

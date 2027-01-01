@@ -1,10 +1,7 @@
 //! The loop, one look at a time. `tests/run.rs` has the real program.
 
-use std::fs;
 use std::io;
 use std::net::TcpListener;
-use std::sync::mpsc;
-use std::thread;
 
 use cq::bridge::values::ComputerName;
 use cq::faults::{Disk, Step};
@@ -180,16 +177,19 @@ fn a_second_bridge_is_refused_and_a_short_look_is_not_one() {
     );
     running.stop("a test");
 
-    let (taken, is_taken) = mpsc::channel();
-    let bridge = setup.bridge();
-    let look = thread::spawn(move || {
-        let _lock = locks::bridge(&bridge).unwrap().expect("nobody has it");
-        taken.send(()).unwrap();
-        sleep(Duration::from_millis(400));
-    });
-    is_taken.recv().unwrap();
-    assert!(start(&setup).unwrap().is_some());
-    look.join().unwrap();
+    let result = setup.during_a_short_look(|| start(&setup));
+    assert!(result.unwrap().is_some());
+}
+
+/// `status` would show it as that of the new one.
+#[test]
+fn the_state_of_an_earlier_bridge_goes_at_the_start() {
+    let (setup, _, running) = running();
+    running.stop("a test");
+    assert!(setup.bridge().state().exists());
+    let _new = start(&setup).unwrap().unwrap();
+    assert!(!setup.bridge().state().exists());
+    assert!(!log(&setup).contains("state failed"));
 }
 
 #[test]

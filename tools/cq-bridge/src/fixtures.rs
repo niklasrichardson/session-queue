@@ -1,12 +1,18 @@
 //! Rules files for the unit tests, made from the two examples of
 //! `docs/BRIDGE.md`, section 2.4, so those stay valid too.
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use cq::bridge::Bridge;
 use cq::bridge::aliases::{AliasList, State};
 use cq::bridge::history::History;
+use cq::bridge::{Bridge, locks};
 use cq::error::Result;
+use cq::faults::Disk;
+use cq::fsutil;
 use cq::root::Root;
 
 use crate::files::Files;
@@ -249,6 +255,33 @@ impl Setup {
         list.outgoing_control.retain(|r| r.target != alias);
         let bridge = self.bridge();
         bridge.write(&bridge.remotes(), &list).unwrap();
+    }
+
+    /// What `act` returns when somebody takes `bridge.lock` for a moment, as
+    /// `cq remote list` does, right before `act` wants it. On a slow computer
+    /// the moment can be longer than `bridge_again` waits. Then it does not
+    /// count, and is done again.
+    pub fn during_a_short_look<T>(&self, mut act: impl FnMut() -> T) -> T {
+        loop {
+            let (bridge, look) = (self.bridge(), Rc::new(Cell::new(None)));
+            let disk = Disk::watch();
+            let held = Rc::clone(&look);
+            disk.at_step("bridge.lock", move || {
+                let start = Instant::now();
+                let lock = locks::bridge(&bridge).unwrap();
+                let lock = lock.expect("nobody has it");
+                held.set(Some(thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(400));
+                    drop(lock);
+                    start.elapsed()
+                })));
+            });
+            let result = act();
+            let look = look.take().expect("it asked for the lock");
+            if look.join().unwrap() < fsutil::RETRY_DELAY * fsutil::RETRIES {
+                return result;
+            }
+        }
     }
 
     /// Take the rules lock and do the steps of section 2.5.
