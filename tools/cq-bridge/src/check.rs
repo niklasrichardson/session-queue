@@ -12,8 +12,7 @@ use crate::force::{
 };
 use crate::rules::{Control, Problem, Rules};
 
-const ACCEPT: &str =
-    "the owner runs cq-bridge accept in a terminal (this version does not have that command yet)";
+const ACCEPT: &str = "the owner runs cq-bridge accept in a terminal";
 
 pub fn report(files: &Files) -> Report {
     let mut r = Report::new("cq-bridge", env!("CARGO_PKG_VERSION"));
@@ -110,7 +109,7 @@ fn list(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) -> usize {
     r.group("Prepared settings");
     let mut count = 0;
     for change in prepared_settings(rules, in_force) {
-        r.ok("setting.waiting", Some(WAITS), change);
+        r.ok("setting.waiting", Some(WAITS), change.to_string());
         count += 1;
     }
     r.group("Rules");

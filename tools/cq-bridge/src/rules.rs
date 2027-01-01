@@ -18,7 +18,7 @@ use toml::de::{DeTable, DeValue};
 use crate::values::{Address, Fingerprint, Subnet};
 
 pub const MAX_BYTES: usize = 256 * 1024;
-const DEFAULT_PORT: u16 = 47810;
+pub const DEFAULT_PORT: u16 = 47810;
 const MAX_COMPUTERS: usize = 16;
 const MAX_SESSIONS: usize = 64;
 const MAX_RULES: usize = 256;
@@ -157,6 +157,15 @@ pub struct Control {
 impl Rules {
     pub fn is_alias(&self, name: &str) -> bool {
         self.sessions.contains_key(name)
+    }
+
+    /// To compare two files: the same but for the lines.
+    pub fn without_lines(mut self) -> Self {
+        self.queue_root.line = 0;
+        self.sessions.values_mut().for_each(|s| s.line = 0);
+        self.allow.iter_mut().for_each(|r| r.line = 0);
+        self.control.iter_mut().for_each(|r| r.line = 0);
+        self
     }
 
     /// The sessions of this computer that a rule names.
@@ -915,7 +924,7 @@ pub fn looks_local(path: &Path) -> bool {
     }
 }
 
-fn computer_name(s: &str) -> Result<ComputerName, String> {
+pub fn computer_name(s: &str) -> Result<ComputerName, String> {
     ComputerName::try_from(s.to_owned()).map_err(|_| {
         "must be 1 to 15 lowercase letters and digits, and not a Windows device name".to_owned()
     })

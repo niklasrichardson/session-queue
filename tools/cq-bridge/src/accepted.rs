@@ -44,10 +44,9 @@ fn invalid(problem: String) -> io::Error {
 /// `scopes` do not count.
 pub fn same_access(a: &Rules, b: &Rules) -> bool {
     let sorted = |rules: &Rules| {
-        let mut rules = rules.clone();
+        let mut rules = rules.clone().without_lines();
         rules.stamp = None;
         rules.uncompared = false;
-        rules.queue_root.line = 0;
         rules.scopes.clear();
         rules.listen.addresses.sort_by_key(ToString::to_string);
         for c in rules.computers.values_mut() {
@@ -55,12 +54,9 @@ pub fn same_access(a: &Rules, b: &Rules) -> bool {
             c.allow_from.sort_by_key(ToString::to_string);
             c.fingerprints.sort();
         }
-        rules.sessions.values_mut().for_each(|s| s.line = 0);
         for rule in &mut rules.allow {
-            rule.line = 0;
             rule.types.sort_by_key(|t| t.as_str());
         }
-        rules.control.iter_mut().for_each(|rule| rule.line = 0);
         rules.allow.sort_by_key(|r| (r.from.clone(), r.to.clone()));
         rules
             .control
@@ -199,11 +195,7 @@ mod tests {
     /// Without what the copy does not keep.
     fn kept(mut rules: Rules) -> Rules {
         rules.scopes.clear();
-        rules.queue_root.line = 0;
-        rules.sessions.values_mut().for_each(|s| s.line = 0);
-        rules.allow.iter_mut().for_each(|r| r.line = 0);
-        rules.control.iter_mut().for_each(|r| r.line = 0);
-        rules
+        rules.without_lines()
     }
 
     #[test]
