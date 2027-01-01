@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1 to 8 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet: the connection is built, but no command starts it. Built so far: slices 1 to 9a of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -795,16 +795,28 @@ In this order, for each new connection:
 
 There is no ban list. A computer that failed can try again as soon as the rate allows.
 
+More about these limits:
+
+- The rate counts only connections that got past the other limits of step 2. So a connection that was refused there does not make the wait longer.
+- Until the `hello` is accepted, the other side may send 64 KiB in total. Two TLS flights and a `hello` need less than 10 KiB. More closes the connection with `too-large`.
+- After a refusal, the bridge takes up to 1 second more to send its `close` and to take what the other side has still sent. Without that, the system could throw the `close` away. The connection keeps its place during that time, so it holds one for 11 seconds at most.
+- The rate is kept for up to 1024 addresses. When an `allow_from` brings more in one minute, the address that was quiet for the longest time is forgotten.
+- **What stays possible:** a machine at a listed address needs no key to reach this code. Two connections that say nothing hold two of the 8 places for 10 seconds, and 20 connections a minute are enough to do that all the time. So four such machines can keep every other computer out. Somebody who has one address in a listed subnet can often take more. This delays messages and loses none. Use `allow_from` only when it is needed, and keep it small.
+
 ### 5.4 Dialling
 
 - The bridge dials when an entry is ready to send, or when an entry needs a receipt query. It uses `addresses` in order. Each has 5 seconds to connect, then 10 seconds in total for TLS and the listener's `hello`.
 - It binds the outgoing socket to one of its own `listen.addresses`: the one the system would choose for that target, or else the first one of the same family. Otherwise a computer with a VPN or changing IPv6 addresses could connect from an address that the other side does not list.
-- After a failure it waits 5 seconds, then 15, 60 and 300, and then 300 each time, plus up to 20% at random. A new entry starts an attempt at once if the last one is more than 5 seconds old.
-- It keeps the connection open for more entries, sends a `ping` every 30 seconds, and closes it after 5 minutes without other traffic.
+- After a failure it waits 5 seconds, then 15, 60 and 300, and then 300 each time, plus up to 20% at random. A new entry starts an attempt at once if the last one is more than 5 seconds old. An attempt is one try of every address, and its age counts from its end.
+- After `removed`, `address` or `protocol` it waits 300 seconds ([6.6](#66-close-reasons)). A new entry does not make this wait shorter.
+- All waits end when the addresses, the port or the fingerprints of that computer change in the rules in force here, or this computer's own addresses or key. What failed before can work then.
+- It keeps the connection open for more entries, sends a `ping` every 30 seconds, and closes it after 5 minutes without other traffic. The listener closes a connection with `idle` when no frame at all came for 5 minutes.
 - Each direction has its own connection. A connection carries messages, control commands and queries from the dialler, and the answers to them. The listener never sends a message on it.
 - One live connection per remote computer and direction. The listener makes a new connection the live one under the computer lock. Then it releases the lock, answers the `hello`, and closes the old one with `replaced`. A test connection never does this ([6.4](#64-hello-and-test-connections)).
 
 **The live check.** Before each lookup, recovery, publication or control command, the listener checks under the computer lock that its connection is still the live one, and that the computer's fingerprint and address of this connection are still in force. If not, it does nothing, answers nothing and closes. So a request that was still waiting on an old connection can never act after a new connection was answered.
+
+**When this computer changes.** When the own address or the own key of a connection drops out, it closes with `stopping`, and not with `address` or `removed`. The other side has nothing to change, so it may try again after the short wait.
 
 The dialler uses one thread per remote computer. It has one connection and one request at a time. When it gives up on an answer, it closes the connection.
 
@@ -849,6 +861,8 @@ The dialler uses one thread per remote computer. It has one connection and one r
 ### 5.7 Library
 
 `rustls` 0.23, at least 0.23.46, with the `aws-lc-rs` provider and `default-features = false, features = ["std", "aws_lc_rs"]`. `rcgen` makes the certificate, with its `aws_lc_rs` feature. Blocking sockets and threads, no async runtime: there are at most 16 computers.
+
+`socket2` opens the sockets, because the standard library cannot set `SO_EXCLUSIVEADDRUSE` before the bind ([5.2](#52-listening)), or connect from a chosen address with a time limit ([5.4](#54-dialling)). A thread waits for its socket with `WSAPoll` on Windows and `poll` elsewhere, and not with the time-out of the socket. On Windows, a read whose time-out ends at the moment that bytes arrive can fail with error 997. The tests showed that in 8 of 240 runs on a busy computer.
 
 Reasons, from the documentation on 31 Dec 2026:
 
@@ -982,13 +996,15 @@ A field that the table does not name for an outcome is an error with that outcom
 
 1. The dialler sends `hello`.
 2. The listener checks `protocol` and answers with its own `hello`. From here the connection is open.
-3. Any frame before that, or a second `hello`, is `bad-order`.
+3. The dialler checks the `protocol` of that answer, and that it repeats the purpose. Another purpose is `bad-frame`.
+4. Any frame before that, or a second `hello`, is `bad-order`. Only `close` may come at any time, also in place of a `hello`.
 
 `purpose = "test"` marks a connection from `cq-bridge doctor`. On a test connection:
 
 - Only `ping`, `pong` and `close` may follow. Another frame closes it with `bad-order`.
 - It does not replace the live connection, and does not count as "last contact".
-- It does not count against the message limits, and the log line says `test`, not a refusal. It has its own limit of 16 a minute per computer.
+- It does not count against the message limits, and the log line says `test`, not a refusal. It has its own limit of 16 a minute per computer. One more is closed with `limit`, in place of the `hello`.
+- Its life of 10 seconds counts from accepting the connection. Then it is closed with `limit`.
 
 A test that fails **before** login cannot be marked, because the listener does not know who is calling. It looks like any failed connection. It leads to no ban, only to the rate limit of 5.3.
 
@@ -1788,7 +1804,8 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Dialling an address | 5 seconds to connect, then 10 seconds for TLS and the `hello` | A silent listener cannot hold the dialler |
 | From accepting a connection to the answered `hello` | 10 seconds in total | A local network needs far less. One clock for TLS and `hello`, so neither can be left hanging. |
 | Life of a test connection | 10 seconds | `doctor` needs only one `hello` |
-| Time to read a frame | 10 seconds in total, from its first byte | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
+| Bytes before the `hello` is accepted | 64 KiB from the other side | [5.3](#53-before-login) |
+| Time to read a frame | 10 seconds in total, from its first byte, also when that is only a part of a TLS record | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
 | Time to write a frame | 10 seconds in total, from **before** the first write | The other side may stop reading, so that not even one byte can be written. No lock is held while writing. |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
@@ -1813,7 +1830,10 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 ```
 
 - Each accepted or refused message and control command has one line, on both computers.
-- Refusals before login are grouped: at most one line per address and minute, with a count. So a flood cannot push everything else out of the log.
+- Refusals before login are grouped: at most one line per address and minute, with a count. So a flood cannot push everything else out of the log. The first refusal of an address has its line at once, and the others of that minute share the next one. When one of them showed an unknown certificate, the line has its fingerprint, because the owner needs it to accept a new key.
+- 32 addresses in the rules and 16 others have lines of their own at the same time. The rest share one line, `address=others`. So strangers cannot take the lines of the listed ones.
+- An address that could not be dialled has a line when the problem is a new one for that address, not one for each attempt.
+- The version of the other side is shown only with printable ASCII. Every other character, `"` and `\` become `?`.
 
 ### 15.2 State of the running bridge
 
@@ -1985,7 +2005,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
 | 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
-| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` comes with slice 9, and that of `limits/` with slice 10. Nothing reads them before | Both programs are written against one tested base | 1 |
+| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` comes with slice 9b, and that of `limits/` with slice 10. Nothing reads them before | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
@@ -1993,27 +2013,30 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 7a | Steps 1 to 3 of 2.5 as one function: a removal is saved in the accepted copy, and the alias list follows; the writer of `accepted.toml`; the overlap leaves out registrations that were marked as removed; the history `names.json` and the repair of the list (3.3); the `id` and the `revision` of the accepted copy, and their comparison with `names.json` (2.5); `cq` reserves the names in the history, and `cq remote clean` writes to it first. No new command | `cq remote clean` counts in `check` and `can`; the rest is proven by tests | 3, 5, 6 |
 | 7b | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; new registrations. See the notes below the table | No hand edits needed; `cq` refuses and allows by the real rules | 7a |
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
-| 9 | Network part (5.8): listen, dial, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`; `run`, `status`, log, `state.json`. The handshake test of slice 5 then uses the product's own functions for its TLS settings | Two computers connect and show it. No message is passed | 6, 7b, 8 |
-| 10 | Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9 |
+| 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. No command starts one | 6, 7b, 8 |
+| 9b | `run` and `status`, the log file, `state.json`, the rules read again in a running bridge (2.7), clean-up of temporary files (3.5) | Two computers connect and show it. No message is passed | 9a |
+| 10 | Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
-| 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9 |
+| 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9b |
 | 15 | Setup page with firewall rules, travelling computers and start at login, `docs/TESTING.md`, a job that checks for security advisories, release packaging | Others can install it | 12, 13, 14 |
 | 16 | Live test on two computers, Windows with macOS | Allows use with real queues and the first release | 15 |
 
 **Notes for later slices, from the reviews of 7a:**
 
 - **7b** is built. The notes for it are now in 2.5 and 2.6.
-- **9, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
-- **9.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
+- **9a.** It knows no receipts yet, so it cannot say what happened to a transfer (6.5). A `message`, `query` or `control` on an open connection ends it without an answer and without a `close`, because no close reason fits. Slice 10 takes this out.
+- **9a, for 9b and later.** `Network` in `tools/cq-bridge/src/net.rs` is the whole interface: `apply` with what is in force, `wake`, `status`, `stop`, and `Log` for the lines. `net::dial::call` with the purpose `test` is for `doctor` (14). Slice 10 adds the computer lock around the step that makes a connection the live one, and around the live check.
+- **9b, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
+- **9b.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list (3.4), and `cq-bridge` can refuse to repair it.
 
 **At the same time:**
 
 - 1 and 5 can start together.
 - After 5: 6 and 8, next to 2, 3 and 4. 7 needs 3.
-- After 9: 14, next to 10 and 11.
+- After 9b: 14, next to 10 and 11.
 - After 11: 12 and 13.
 
 **From `feat/tray-app`:** only `src/settings_dir.rs`. If that branch is not merged when slice 5 starts, the file should go to `main` in a small pull request of its own, so that the bridge does not wait for the tray app.
