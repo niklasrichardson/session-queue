@@ -5,6 +5,7 @@
 //! content of each file, and every mix of the two allows only what both
 //! allow.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -39,6 +40,13 @@ pub struct Files {
     /// Why nobody can tell what was removed from the alias list of the
     /// accepted queue root. Then nothing is in force.
     pub unknown_removals: Option<CqError>,
+    /// Why the accepted copy is not the one that its queue follows: it is
+    /// another one, or an older one. Then nothing is in force, and it stays
+    /// as it is.
+    pub not_followed: Option<CqError>,
+    /// Every name that is or was one of a remote session in the accepted
+    /// queue root, as far as it is known.
+    pub reserved: BTreeSet<String>,
     /// What both files have, without what is known as removed. `None` when
     /// one of them cannot be used.
     pub overlap: Option<Rules>,
@@ -104,22 +112,30 @@ impl Files {
         }
         let mut accepted_root = Vec::new();
         let mut unknown_removals = None;
+        let mut not_followed = None;
+        let mut reserved = BTreeSet::new();
         let mut overlap = None;
         if let (Ok(edited), Accepted::Copy(accepted)) = (&edited, &accepted) {
             let mut rules = force::in_force(edited, accepted);
-            if rules.queue_root.path != edited.queue_root.path {
-                accepted_root = place_problems(&rules, settings);
+            let elsewhere = rules.queue_root.path != edited.queue_root.path;
+            if elsewhere {
+                accepted_root = root_problems(&rules, settings);
             }
             if accepted_root.is_empty() {
                 let root = Root::at(rules.queue_root.path.clone());
                 match Known::read(&Bridge::of(&root)) {
                     Ok(known) => {
+                        not_followed = known.check_followed(accepted).err();
                         rules = force::in_force(edited, &known.without_removed(accepted));
+                        if elsewhere {
+                            accepted_root = alias_problems(&rules, &root);
+                        }
+                        reserved = known.history.reserved;
                     }
                     Err(e) => unknown_removals = Some(e),
                 }
             }
-            overlap = Some(rules);
+            overlap = not_followed.is_none().then_some(rules);
         }
         let usable = accepted_root.is_empty() && unknown_removals.is_none();
         let in_force = overlap.clone().filter(|_| usable);
@@ -130,6 +146,8 @@ impl Files {
             accepted,
             accepted_root,
             unknown_removals,
+            not_followed,
+            reserved,
             overlap,
             in_force,
         }
@@ -190,11 +208,23 @@ fn own_key_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
 /// holds a queue, the settings folder is outside it, and no alias is the
 /// name of a session on this computer.
 pub fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
-    let at_root = |rule: String| Problem {
+    let mut problems = root_problems(rules, settings);
+    if problems.is_empty() {
+        problems = alias_problems(rules, &Root::at(rules.queue_root.path.clone()));
+    }
+    problems
+}
+
+fn at_root(rules: &Rules, rule: String) -> Problem {
+    Problem {
         line: Some(rules.queue_root.line),
         field: "queue_root".to_owned(),
         rule,
-    };
+    }
+}
+
+fn root_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
+    let at_root = |rule| at_root(rules, rule);
     let root = Root::at(rules.queue_root.path.clone());
     if !root.ready() {
         return vec![at_root("must be the folder of a queue".to_owned())];
@@ -206,20 +236,21 @@ pub fn place_problems(rules: &Rules, settings: &Path) -> Vec<Problem> {
         Ok(_) => return vec![at_root(NETWORK_PATH.to_owned())],
         Err(e) => return vec![at_root(format!("cannot be used: {e}"))],
     }
-    let mut out = Vec::new();
-    if let Err(e) = settings_dir::check_outside(settings, root.path()) {
-        out.push(at_root(format!("cannot be used: {e}")));
+    match settings_dir::check_outside(settings, root.path()) {
+        Ok(()) => Vec::new(),
+        Err(e) => vec![at_root(format!("cannot be used: {e}"))],
     }
+}
+
+fn alias_problems(rules: &Rules, root: &Root) -> Vec<Problem> {
     // A look that fails does not show that there is no session.
-    let names = match members::all_names(&root) {
+    let names = match members::all_names(root) {
         Ok(names) => names,
-        Err(e) => {
-            out.push(at_root(format!("cannot be used: {e}")));
-            return out;
-        }
+        Err(e) => return vec![at_root(rules, format!("cannot be used: {e}"))],
     };
+    let mut out = Vec::new();
     for (alias, session) in &rules.sessions {
-        let rule = match is_local(&root, &names, alias) {
+        let rule = match is_local(root, &names, alias) {
             Ok(false) => continue,
             Ok(true) => "is the name of a session on this computer".to_owned(),
             Err(e) => format!("may be a session on this computer: {e}"),
@@ -402,6 +433,22 @@ mod tests {
         assert!(files.edited.is_ok());
         assert_eq!(files.accepted_root.len(), 1);
         assert!(files.in_force.is_none());
+    }
+
+    /// Its aliases are not in force, so they stop nothing else.
+    #[test]
+    fn a_removed_computer_in_the_accepted_root_is_not_compared() {
+        let t = Setup::accepted();
+        t.update().unwrap();
+        for alias in ["mac-admin", "mac-builder"] {
+            t.mark_removed(alias);
+        }
+        let new = Setup::new();
+        t.write_edited(&new.pc());
+        std::fs::create_dir(t.root().join("inbox/mac-admin")).unwrap();
+        let files = t.read();
+        assert!(files.accepted_root.is_empty());
+        assert!(files.in_force.unwrap().sessions.is_empty());
     }
 
     #[test]

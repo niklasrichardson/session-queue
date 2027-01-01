@@ -8,6 +8,7 @@ use std::fmt::{Display, Write};
 use std::io;
 use std::path::Path;
 
+use cq::bridge::history::Stamp;
 use cq::bridge::values::Registration;
 use cq::fsutil;
 
@@ -16,7 +17,8 @@ use crate::rules::{
 };
 
 /// Write `rules` as the accepted copy at `path`, so that it survives a power
-/// cut once this returns without an error. Every computer and session needs
+/// cut once this returns without an error. It needs its stamp, which the
+/// caller raises for another content, and every computer and session needs
 /// its registration. What `parse` would refuse is not written. The caller
 /// holds the rules lock.
 pub fn write(path: &Path, rules: &Rules) -> io::Result<()> {
@@ -38,11 +40,12 @@ fn invalid(problem: String) -> io::Error {
     )
 }
 
-/// Both allow the same. Lines, the order, and the notes in `scopes` do not
-/// count.
+/// Both allow the same. The stamp, lines, the order, and the notes in
+/// `scopes` do not count.
 pub fn same_access(a: &Rules, b: &Rules) -> bool {
     let sorted = |rules: &Rules| {
         let mut rules = rules.clone();
+        rules.stamp = None;
         rules.queue_root.line = 0;
         rules.scopes.clear();
         rules.listen.addresses.sort_by_key(ToString::to_string);
@@ -66,9 +69,11 @@ pub fn same_access(a: &Rules, b: &Rules) -> bool {
     sorted(a) == sorted(b)
 }
 
-/// A JSON string is a TOML string too.
+/// A JSON string is a TOML string too, but for U+007F, which TOML wants to be
+/// escaped.
 fn quoted(value: impl Display) -> String {
-    serde_json::Value::from(value.to_string()).to_string()
+    let json = serde_json::Value::from(value.to_string()).to_string();
+    json.replace('\u{7f}', "\\u007f")
 }
 
 fn list<T: Display>(values: impl IntoIterator<Item = T>) -> String {
@@ -80,6 +85,7 @@ fn list<T: Display>(values: impl IntoIterator<Item = T>) -> String {
 /// the default, so a later version with another default reads the same.
 fn text(rules: &Rules) -> Result<String, String> {
     let Rules {
+        stamp,
         name,
         queue_root: QueueRoot { path, line: _ },
         listen: Listen { addresses, port },
@@ -94,12 +100,16 @@ fn text(rules: &Rules) -> Result<String, String> {
     let path = path
         .to_str()
         .ok_or_else(|| format!("the queue root {} is not valid Unicode", path.display()))?;
+    let Some(Stamp { id, revision }) = stamp else {
+        return Err("it has no id".to_owned());
+    };
     let registered = |of: &str, registration: &Option<Registration>| match registration {
         Some(r) => Ok(quoted(r.as_str())),
         None => Err(format!("{of} has no registration")),
     };
     let mut out = format!(
-        "format = 1\nname = {}\nqueue_root = {}\n\n[listen]\naddresses = {}\nport = {port}\n",
+        "format = 1\nid = {}\nrevision = {revision}\nname = {}\nqueue_root = {}\n\n[listen]\naddresses = {}\nport = {port}\n",
+        quoted(id.as_str()),
         quoted(name),
         quoted(path),
         list(addresses)
@@ -216,10 +226,27 @@ mod tests {
             .for_each(|s| s.registration = None);
         let mut relative = accepted(&pc());
         relative.queue_root.path = "queue".into();
-        for rules in [unregistered, relative] {
+        let mut unstamped = accepted(&pc());
+        unstamped.stamp = None;
+        // TOML has no larger number.
+        let mut last = accepted(&pc());
+        last.stamp.as_mut().unwrap().revision = i64::MAX as u64 + 1;
+        for rules in [unregistered, relative, unstamped, last] {
             let e = write(&setup.accepted_path(), &rules).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
             assert!(setup.content() == before);
+        }
+    }
+
+    #[test]
+    fn every_character_reads_back() {
+        for c in (0..=0x3_ffff).filter_map(char::from_u32) {
+            // Each alone: one that is refused must not hide behind another.
+            if c.is_control() || (c as u32).is_multiple_of(97) || "\"\\'\u{feff}".contains(c) {
+                let text = format!("a = {}", quoted(format!("x{c}y")));
+                let table: toml::Table = text.parse().unwrap_or_else(|e| panic!("{c:?}: {e}"));
+                assert_eq!(table["a"].as_str(), Some(&*format!("x{c}y")));
+            }
         }
     }
 

@@ -9,7 +9,7 @@ use cq::message::MsgType;
 use cq::remote::clean;
 
 use super::*;
-use crate::fixtures::{ROOT, Setup, as_accepted, edit, edited};
+use crate::fixtures::{COPY, ROOT, Setup, as_accepted, edit, edited};
 use crate::force::tests::{plain, rows};
 
 const NEW_SESSION: &str =
@@ -201,12 +201,159 @@ fn a_removed_session_never_comes_back_with_its_registration() {
         (State::Prepared, &None)
     );
 
-    // Also when somebody brings back the old accepted copy.
+    // An old accepted copy is refused. Also with the revision raised by hand,
+    // the registration stays out.
     setup.write_accepted_raw(&old_copy);
+    assert_not_followed(&setup, "the accepted copy is out of date");
+    setup.raise_revision();
     assert_eq!(in_force(&setup), ["mac-admin"]);
     setup.update().unwrap();
     assert_eq!(state(&setup, "mac-builder"), State::Prepared);
     assert!(!setup.read_accepted().sessions.contains_key("mac-builder"));
+}
+
+/// Exit 5, nothing in force, and no file is changed.
+fn assert_not_followed(setup: &Setup, text: &str) {
+    let before = setup.content();
+    let files = setup.read();
+    assert!(files.in_force.is_none() && files.overlap.is_none());
+    let e = setup.update().err().expect("refused");
+    assert_eq!(e.code, exit::REFUSED, "{e:?}");
+    assert!(e.message.contains(text), "{e:?}");
+    assert!(setup.content() == before);
+}
+
+fn revision(setup: &Setup) -> u64 {
+    let own = setup.read_accepted().stamp.unwrap();
+    assert_eq!(setup.history().accepted, Some(own.clone()));
+    own.revision
+}
+
+#[test]
+fn an_older_accepted_copy_is_refused() {
+    let setup = Setup::new();
+    let stolen = "SHA256:0333A93252A5DAC820A4B8F3D13BE337E9DE4891636FE00C570F2316CFE9AA34";
+    let two = edit(
+        &setup.pc(),
+        "fingerprints = [\"",
+        &format!("fingerprints = [\"{stolen}\", \""),
+    );
+    setup.write_edited(&two);
+    setup.write_accepted(&two);
+    setup.update().unwrap();
+    setup.update().unwrap();
+    // Written again as it was, so nothing newer.
+    assert_eq!(revision(&setup), 1);
+    let old_copy = std::fs::read_to_string(setup.accepted_path()).unwrap();
+
+    setup.write_edited(&setup.pc());
+    setup.update().unwrap();
+    assert_eq!(revision(&setup), 2);
+    let good_copy = std::fs::read_to_string(setup.accepted_path()).unwrap();
+
+    // The registration of the computer is the same in both copies.
+    setup.write_edited(&two);
+    setup.write_accepted_raw(&old_copy);
+    assert_not_followed(&setup, "it has revision 1, and names.json has 2");
+    setup.write_accepted_raw(&good_copy);
+    let files = setup.update().unwrap();
+    for (name, c) in files.in_force.unwrap().computers {
+        assert_eq!(c.fingerprints.len(), 1, "{name}");
+    }
+    assert_eq!(revision(&setup), 2);
+}
+
+/// Each would take out of its copy what the other one does not have.
+#[test]
+fn a_second_settings_folder_changes_nothing() {
+    let setup = Setup::accepted();
+    setup.update().unwrap();
+    let first = std::fs::read_to_string(setup.accepted_path()).unwrap();
+    let second = first.replace(COPY, &"e".repeat(32));
+    setup.write_accepted_raw(&second);
+    setup.write_edited(&without_builder(&setup.pc()));
+    assert_not_followed(&setup, "another settings folder manages this queue");
+
+    setup.write_edited(&setup.pc());
+    setup.write_accepted_raw(&first);
+    assert_eq!(setup.update().unwrap().in_force.unwrap().sessions.len(), 2);
+}
+
+/// Two settings folders have two rules locks, so the lock of the alias list
+/// decides.
+#[test]
+fn a_second_settings_folder_at_the_same_time_loses() {
+    let setup = Setup::accepted();
+    let bridge = setup.bridge();
+    let disk = Disk::watch();
+    disk.at(Step::Renamed, &setup.accepted_path(), move || {
+        let other = History {
+            accepted: Some(Stamp::first().unwrap()),
+            ..History::default()
+        };
+        bridge.make_durable(&[]).unwrap();
+        bridge.write(&bridge.names(), &other).unwrap();
+        Ok(())
+    });
+    let e = setup.update().err().expect("refused");
+    assert_eq!(e.code, exit::REFUSED, "{e:?}");
+    assert!(!setup.bridge().remotes().exists());
+}
+
+/// The copy may be newer than the history says. A correct setup must work.
+#[test]
+fn a_removal_that_was_saved_without_the_queue_root_is_no_problem_later() {
+    let (setup, builder) = removal();
+    let root = setup.root().display().to_string().replace('\\', "/");
+    let other = format!("{root}-2");
+    Root::at(other.clone().into()).init().unwrap();
+    let away = setup.root().with_extension("away");
+    std::fs::rename(setup.root(), &away).unwrap();
+    setup.write_edited(&without_builder(&setup.pc()).replace(&root, &other));
+    let files = setup.update().unwrap();
+    assert!(files.in_force.is_none() && !files.accepted_root.is_empty());
+    std::fs::rename(&away, setup.root()).unwrap();
+    setup.write_edited(&without_builder(&setup.pc()));
+    assert_finished(&setup, &builder);
+    assert_eq!(revision(&setup), 2);
+}
+
+/// The alias is another session now, which the owner has not accepted.
+#[test]
+fn a_changed_remote_name_ends_the_old_registration() {
+    let (setup, builder) = removal();
+    let old_copy = as_accepted(&setup.pc());
+    let renamed = edit(
+        &setup.pc(),
+        "remote_name = \"builder\"",
+        "remote_name = \"other\"",
+    );
+    setup.write_edited(&renamed);
+    setup.update().unwrap();
+    let check = |setup: &Setup, remote_name: &str| {
+        assert_eq!(in_force(setup), ["mac-admin"]);
+        let saved = setup.read_accepted();
+        assert!(!saved.sessions.contains_key("mac-builder"));
+        let allow = saved.allow.iter().flat_map(|r| [&r.from, &r.to]);
+        let control = saved.control.iter().flat_map(|r| [&r.from, &r.target]);
+        assert!(allow.chain(control).all(|name| name != "mac-builder"));
+        let listed = &setup.list().aliases["mac-builder"];
+        assert_eq!(
+            (listed.state, &listed.registration, &*listed.remote_name),
+            (State::Prepared, &None, remote_name)
+        );
+        let history = setup.history();
+        assert!(history.removed.keys().any(|r| r.as_str() == builder));
+    };
+    check(&setup, "other");
+
+    // The old text and the old copy together.
+    setup.write_edited(&setup.pc());
+    setup.write_accepted_raw(&old_copy);
+    assert_not_followed(&setup, "the accepted copy is out of date");
+    setup.raise_revision();
+    setup.update().unwrap();
+    check(&setup, "builder");
 }
 
 #[test]
@@ -338,11 +485,17 @@ fn a_lost_or_damaged_list_is_repaired_from_the_history() {
         setup.update().unwrap();
         let (before, history) = (setup.list(), setup.history());
         let path = setup.bridge().remotes();
-        match damage {
-            None => std::fs::remove_file(&path).unwrap(),
-            Some(text) => std::fs::write(&path, text).unwrap(),
-        }
-        setup.update().unwrap();
+        let word = match damage {
+            None => {
+                std::fs::remove_file(&path).unwrap();
+                "remotes.json was missing"
+            }
+            Some(text) => {
+                std::fs::write(&path, text).unwrap();
+                "remotes.json was damaged"
+            }
+        };
+        assert_repairs(&setup, word);
         let list = setup.list();
         assert_eq!(list.reserved, before.reserved);
         assert_eq!(list.aliases["mac-admin"], before.aliases["mac-admin"]);
@@ -354,6 +507,54 @@ fn a_lost_or_damaged_list_is_repaired_from_the_history() {
     }
 }
 
+/// `update` reports one repair, and the next one has nothing to report.
+fn assert_repairs(setup: &Setup, text: &str) {
+    let repairs = setup.update_noting().unwrap().repairs;
+    assert_eq!(repairs.len(), 1, "{repairs:?}");
+    assert!(repairs[0].contains(text), "{repairs:?}");
+    assert!(setup.update_noting().unwrap().repairs.is_empty());
+}
+
+/// What cannot be read now may be good, so it is not made again.
+#[test]
+fn a_list_or_history_that_cannot_be_read_is_not_repaired() {
+    for history in [false, true] {
+        let (setup, builder) = removal();
+        let bridge = setup.bridge();
+        let path = if history {
+            bridge.names()
+        } else {
+            bridge.remotes()
+        };
+        let good = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(setup.read().in_force.is_none());
+        let e = setup.update().err().expect("it cannot be read");
+        assert_eq!(e.code, exit::ERROR, "{e:?}");
+        assert!(path.is_dir());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, good).unwrap();
+        assert_finished(&setup, &builder);
+    }
+}
+
+/// A session here got the name of an alias in force after the files were
+/// read.
+#[test]
+fn an_inbox_with_the_name_of_an_alias_in_the_middle_of_an_update_is_seen() {
+    let (setup, _) = removal();
+    let before = setup.list();
+    let disk = Disk::watch();
+    let inbox = setup.root().join("inbox/mac-admin");
+    disk.at(Step::Renamed, &setup.accepted_path(), move || {
+        std::fs::create_dir(inbox)
+    });
+    let files = setup.update().unwrap();
+    assert!(files.edited.is_err() && files.in_force.is_none());
+    assert_eq!(setup.list(), before);
+}
+
 #[test]
 fn a_damaged_list_without_a_history_is_refused() {
     let (setup, _) = removal();
@@ -361,10 +562,11 @@ fn a_damaged_list_without_a_history_is_refused() {
     std::fs::remove_file(bridge.names()).unwrap();
     std::fs::write(bridge.remotes(), "{").unwrap();
     assert_refused(&setup, "to repair it from");
+    assert_refused(&setup, "move remotes.json out of bridge/");
 
-    // Without both, nothing shows that there ever was a list.
+    // The way out. Nothing shows that there ever was a list.
     std::fs::remove_file(bridge.remotes()).unwrap();
-    setup.update().unwrap();
+    assert!(setup.update_noting().unwrap().repairs.is_empty());
     assert_eq!(setup.list().aliases.len(), 1);
 }
 
@@ -387,10 +589,25 @@ fn a_damaged_history_is_refused_with_any_list() {
     let bridge = setup.bridge();
     std::fs::write(bridge.names(), "{\"format\": 1}").unwrap();
     assert_refused(&setup, "Bring back an undamaged copy");
+    assert_refused(&setup, "move names.json out of bridge/");
     std::fs::write(bridge.remotes(), "{").unwrap();
     assert_refused(&setup, "Bring back an undamaged copy");
+    assert_refused(&setup, "move names.json and remotes.json out of bridge/");
     std::fs::remove_file(bridge.remotes()).unwrap();
     assert_refused(&setup, "Bring back an undamaged copy");
+}
+
+#[test]
+fn a_damaged_history_that_was_moved_away_is_made_again_from_the_list() {
+    let (setup, builder) = removal();
+    setup.update().unwrap();
+    let before = setup.history();
+    std::fs::write(setup.bridge().names(), "{").unwrap();
+    assert_refused(&setup, "move names.json out of bridge/");
+    std::fs::remove_file(setup.bridge().names()).unwrap();
+    assert_repairs(&setup, "names.json was missing");
+    assert_eq!(setup.history(), before);
+    assert_finished(&setup, &builder);
 }
 
 #[test]
@@ -498,11 +715,7 @@ fn a_new_alias_with_the_name_of_a_session_in_the_accepted_root_is_not_reserved()
 #[test]
 fn a_rule_for_a_local_session_with_an_old_alias_name_is_left_out() {
     let setup = Setup::accepted();
-    let mut history = History::default();
-    history.reserved.insert("queue-admin".to_owned());
-    let bridge = setup.bridge();
-    bridge.make_durable(&[]).unwrap();
-    bridge.write(&bridge.names(), &history).unwrap();
+    setup.reserve("queue-admin");
     setup.update().unwrap();
     let list = setup.list();
     assert!(list.outgoing.is_empty() && list.outgoing_control.is_empty());
@@ -526,6 +739,10 @@ fn a_folder_that_leads_elsewhere_is_refused() {
             .arg(&elsewhere);
         assert!(mklink.output().unwrap().status.success());
     }
+    // The readers say the same.
+    let files = setup.read();
+    assert!(files.in_force.is_none());
+    assert_eq!(files.unknown_removals.unwrap().code, exit::REFUSED);
     let e = setup.update().err().expect("refused");
     assert_eq!(e.code, exit::REFUSED, "{e:?}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);

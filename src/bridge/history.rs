@@ -110,7 +110,7 @@ impl History {
         let way_out = if AliasList::read(bridge).is_ok() {
             "Without one, move names.json out of bridge/: the next change makes it again from remotes.json. Then what only names.json had is lost: names of old remote sessions, which a session here could get, registrations that were removed, and which accepted copy the queue follows"
         } else {
-            "Without one, move names.json and remotes.json out of bridge/, which counts as a first use. Then everything that they had is lost: the names of old remote sessions, which a session here could get, what cq remote clean has removed, and which accepted copy the queue follows"
+            "Without one, move names.json and remotes.json out of bridge/, which counts as a first use. Then everything that they had is lost: the names of old remote sessions, which a session here could get, what cq remote clean has removed, which has access again if the accepted copy and bridge.toml still have it, and which accepted copy the queue follows"
         };
         Err(CqError::refused(format!(
             "{} cannot be used: {}. It has the names and registrations that must not be used again, so nothing in this queue was changed. Bring back an undamaged copy of it, for example from a backup. {way_out}",

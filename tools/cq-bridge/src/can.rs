@@ -51,10 +51,28 @@ pub fn answer(files: &Files, question: &Question) -> Answer {
         return no(format!("{EDITED} has an error, so nothing is in force"));
     };
     let in_force = files.in_force.as_ref();
-    if let Some(yes) = in_force.and_then(|rules| allowed(rules, question)) {
-        return yes;
+    let yes = in_force.and_then(|rules| allowed(rules, question));
+    // A rule that is or could be in force, for a name that nobody can use.
+    if (yes.is_some() || why_not(edited, question).is_none())
+        && let Some(name) = reserved_name(files, edited, question)
+    {
+        return no(format!(
+            "{name} is reserved for a remote session, so no session here can use it"
+        ));
     }
-    no(why_not(edited, question).unwrap_or_else(|| waits(files)))
+    yes.unwrap_or_else(|| no(why_not(edited, question).unwrap_or_else(|| waits(files))))
+}
+
+/// The name of a session on this computer that is reserved.
+fn reserved_name<'q>(files: &Files, edited: &Rules, question: &'q Question) -> Option<&'q String> {
+    let (Question::Send { from, to, .. }
+    | Question::Control {
+        from, target: to, ..
+    }) = question;
+    let local = edited.local_names();
+    let reserved =
+        |name: &&String| local.contains(name.as_str()) && files.reserved.contains(name.as_str());
+    [from, to].into_iter().find(reserved)
 }
 
 /// The yes of the rule in force for this question.
@@ -172,8 +190,9 @@ fn why_not(edited: &Rules, question: &Question) -> Option<String> {
             (from, target, !command.for_session())
         }
     };
+    let local = edited.local_names();
     for (name, is_computer) in [(from, false), (to, to_computer)] {
-        if is_computer || edited.is_alias(name) || is_local(edited, name) {
+        if is_computer || edited.is_alias(name) || local.contains(name.as_str()) {
             continue;
         }
         if find_computer(edited, name).is_some() {
@@ -197,21 +216,14 @@ fn why_not(edited: &Rules, question: &Question) -> Option<String> {
     })
 }
 
-/// A rule has the name as a session of this computer.
-fn is_local(rules: &Rules, name: &str) -> bool {
-    let sessions = rules.allow.iter().flat_map(|a| [&a.from, &a.to]);
-    let control = rules.control.iter().flat_map(|c| {
-        let target = c.command.for_session().then_some(&c.target);
-        [Some(&c.from), target].into_iter().flatten()
-    });
-    !rules.is_alias(name) && sessions.chain(control).any(|n| n == name)
-}
-
 /// Why a rule of `bridge.toml` is not in force.
 fn waits(files: &Files) -> String {
     match files.accepted {
         Accepted::Missing => "prepared, but nothing is accepted yet",
         Accepted::Unusable(_) => "the accepted copy cannot be used, so nothing is in force",
+        Accepted::Copy(_) if files.not_followed.is_some() => {
+            "the queue follows another accepted copy or a newer one, so nothing is in force"
+        }
         Accepted::Copy(_) if files.unknown_removals.is_some() => {
             "the alias list of the accepted queue root cannot be used, so nothing is in force"
         }
@@ -228,7 +240,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::fixtures::{Setup, edit};
+    use crate::fixtures::{COPY, Setup, as_accepted, edit};
 
     /// The question as on the command line, and the answer in one line.
     fn ask(t: &Setup, words: &str) -> String {
@@ -563,6 +575,37 @@ mod tests {
             }
         }
         assert!(seen > 400, "{seen}");
+    }
+
+    #[test]
+    fn a_reserved_name_is_no_session_here() {
+        let no = "no: queue-admin is reserved for a remote session, so no session here can use it";
+        let t = Setup::accepted();
+        t.reserve("queue-admin");
+        for question in [
+            "mac-admin to queue-admin task",
+            "queue-admin to mac-admin task",
+            "queue-admin control wake mac-builder",
+        ] {
+            assert_eq!(ask(&t, question), no);
+        }
+        assert!(ask(&t, "mac-admin control pause pc").starts_with("yes: "));
+        // Without a rule, that is the reason.
+        assert_eq!(
+            ask(&t, "queue-admin control pause mac"),
+            "no: no rule from queue-admin for pause mac"
+        );
+    }
+
+    #[test]
+    fn nothing_is_allowed_with_a_copy_that_the_queue_does_not_follow() {
+        let t = Setup::accepted();
+        t.update().unwrap();
+        t.write_accepted_raw(&as_accepted(&t.pc()).replace(COPY, &"e".repeat(32)));
+        assert_eq!(
+            ask(&t, "mac-admin to queue-admin task"),
+            "no: the queue follows another accepted copy or a newer one, so nothing is in force"
+        );
     }
 
     #[test]

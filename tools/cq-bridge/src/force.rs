@@ -17,6 +17,7 @@ use crate::values::Subnet;
 /// the registrations those of the accepted copy.
 pub fn in_force(edited: &Rules, accepted: &Rules) -> Rules {
     let Rules {
+        stamp,
         name,
         queue_root,
         listen,
@@ -84,6 +85,7 @@ pub fn in_force(edited: &Rules, accepted: &Rules) -> Rules {
         .collect();
 
     Rules {
+        stamp: stamp.clone(),
         name: name.clone(),
         queue_root: queue_root.clone(),
         listen: Listen {
@@ -177,6 +179,8 @@ pub fn same_control(a: &Control, b: &Control) -> bool {
 /// force.
 pub fn prepared_settings(edited: &Rules, in_force: Option<&Rules>) -> Vec<String> {
     let Rules {
+        // `bridge.toml` has none.
+        stamp: _,
         name,
         queue_root: QueueRoot { path, line: _ },
         listen: Listen { addresses, port },
@@ -319,6 +323,7 @@ pub(crate) mod tests {
 
     /// Without what does not count for access: lines and registrations.
     pub(crate) fn plain(mut rules: Rules) -> Rules {
+        rules.stamp = None;
         rules.queue_root.line = 0;
         rules
             .computers

@@ -13,6 +13,7 @@ use std::path::Path;
 use cq::bridge::aliases::{
     Alias, AliasList, Computer as Listed, ControlRule, FORMATS, MessageRule, State,
 };
+use cq::bridge::history::Stamp;
 use cq::bridge::values::Registration;
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
@@ -29,6 +30,14 @@ use crate::rules::Rules;
 pub const NOT_SAVED: &str =
     "A removal is not saved yet. Do not restart the bridge or put the old text back until it is.";
 
+pub struct Updated {
+    /// As they are afterwards.
+    pub files: Files,
+    /// What was lost or damaged in `bridge/` and is there again, for the log
+    /// and for whoever ran the command.
+    pub repairs: Vec<String>,
+}
+
 /// Do the three steps. `_lock` has the rules lock.
 ///
 /// Returns the files as they are afterwards. When `bridge.toml` or the
@@ -39,32 +48,41 @@ pub const NOT_SAVED: &str =
 ///
 /// After an error nothing is in force either, and the caller changes nothing
 /// else. Exit 70: a write failed or may not last, and the same call does it
-/// again. Exit 5: the alias list and its history cannot be used or repaired.
-pub fn update(settings: &Path, _lock: &Folders) -> Result<Files> {
+/// again. Exit 5: the alias list and its history cannot be used or repaired,
+/// or the accepted copy is not the one that the queue follows. That copy
+/// stays as it is.
+pub fn update(settings: &Path, _lock: &Folders) -> Result<Updated> {
     loop {
         let mut files = Files::read(settings);
+        if let Some(e) = files.not_followed {
+            return Err(e);
+        }
+        let mut repairs = Vec::new();
         let (Ok(edited), Some(overlap)) = (&files.edited, &files.overlap) else {
-            return Ok(files);
+            return Ok(Updated { files, repairs });
         };
-        save(&files, overlap)?;
+        let saved = save(&files, overlap)?;
         step_done("update.accepted");
         if files.accepted_root.is_empty() {
             if let Some(e) = files.unknown_removals {
                 return Err(e);
             }
-            if !publish(edited, overlap)? {
+            let Some(published) = publish(edited, &saved)? else {
                 continue;
-            }
+            };
+            repairs = published;
+            files.in_force = Some(saved.clone());
         }
-        files.accepted = Accepted::Copy(Box::new(overlap.clone()));
-        return Ok(files);
+        files.overlap = Some(saved.clone());
+        files.accepted = Accepted::Copy(Box::new(saved));
+        return Ok(Updated { files, repairs });
     }
 }
 
 /// Step 2: make `overlap` the accepted copy. When it takes nothing out, write
 /// the same content again, because an earlier run may have left it without a
-/// flush.
-fn save(files: &Files, overlap: &Rules) -> Result<()> {
+/// flush. Returns what is saved, with its stamp.
+fn save(files: &Files, overlap: &Rules) -> Result<Rules> {
     let path = &files.accepted_path;
     let Accepted::Copy(accepted) = &files.accepted else {
         unreachable!("the overlap is that of two usable files");
@@ -79,27 +97,34 @@ fn save(files: &Files, overlap: &Rules) -> Result<()> {
         let folder = path.parent().expect("the path has a folder");
         fsutil::rewrite_durable(path, folder)
             .map_err(|e| failed(e, "Nothing shows that the last removal in it is saved."))?;
-        Ok(())
+        Ok(overlap.clone())
     } else {
-        write(path, overlap).map_err(|e| failed(e, NOT_SAVED))
+        let saved = Rules {
+            stamp: overlap.stamp.as_ref().map(Stamp::next),
+            ..overlap.clone()
+        };
+        write(path, &saved).map_err(|e| failed(e, NOT_SAVED))?;
+        Ok(saved)
     }
 }
 
 /// Step 3: write the history and the alias list in the accepted queue root.
-/// False when `overlap` has something that is not right any more, so that
-/// the caller starts again: `cq remote clean` has removed it meanwhile, or a
-/// session on this computer got the name of an alias.
-fn publish(edited: &Rules, overlap: &Rules) -> Result<bool> {
+/// Returns what it repaired. `None` when `overlap` is not right any more, so
+/// that the caller starts again: `cq remote clean` has removed something of
+/// it meanwhile, a session on this computer got the name of an alias, or the
+/// queue follows another accepted copy.
+fn publish(edited: &Rules, overlap: &Rules) -> Result<Option<Vec<String>>> {
     let root = Root::at(overlap.queue_root.path.clone());
     let bridge = Bridge::of(&root);
     bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
     bridge.make_durable(&[])?;
     let _lock = locks::aliases(&bridge)?;
     let mut known = Known::read(&bridge)?;
-    if !same_access(&known.without_removed(overlap), overlap)
+    if known.check_followed(overlap).is_err()
+        || !same_access(&known.without_removed(overlap), overlap)
         || !local_aliases(&root, overlap.sessions.keys())?.is_empty()
     {
-        return Ok(false);
+        return Ok(None);
     }
     // When bridge.toml names another queue root, nothing has compared its
     // new aliases with the sessions here. Reserving the name of one would
@@ -114,6 +139,7 @@ fn publish(edited: &Rules, overlap: &Rules) -> Result<bool> {
         known.history.remove(old, |_, r| !now.contains(r));
     }
     known.history.add(&list);
+    known.history.accepted = overlap.stamp.clone();
     let list = AliasList {
         reserved: known.history.reserved.iter().cloned().collect(),
         ..list
@@ -132,7 +158,7 @@ fn publish(edited: &Rules, overlap: &Rules) -> Result<bool> {
     let path = bridge.remotes();
     bridge.write(&path, &list).map_err(|e| failed(&path, e))?;
     step_done("update.list");
-    Ok(true)
+    Ok(Some(known.repairs))
 }
 
 fn registrations(list: &AliasList) -> BTreeSet<&Registration> {

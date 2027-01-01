@@ -72,6 +72,8 @@ types = [{types}]
                 &format!("\nregistration = \"{computer}-{session}\""),
             ],
         );
+        let stamp = format!("format = 1\nid = \"{}\"\nrevision = 1", "c".repeat(32));
+        let text = text.replacen("format = 1", &stamp, 1);
         std::fs::write(self.path("settings/state/bridge/accepted.toml"), text).unwrap();
     }
 
