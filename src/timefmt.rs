@@ -8,7 +8,7 @@
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use jiff::Timestamp;
+pub use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::config;

@@ -12,8 +12,8 @@ use std::time::Duration;
 use crate::error::{CqError, Result};
 
 pub use imp::{
-    InboxConn, can_add_files, file_id, local_addresses, open_inbox, open_without_waiting,
-    process_alive, rename_no_replace, stdin_has_input, terminate,
+    InboxConn, can_add_files, file_id, free_space, local_addresses, open_inbox,
+    open_without_waiting, process_alive, rename_no_replace, stdin_has_input, terminate,
 };
 
 /// How long `stdin_has_input` waits for the first byte on an open, empty
@@ -128,6 +128,21 @@ mod imp {
         }
         let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
         Some((u64::from(info.dwVolumeSerialNumber), index))
+    }
+
+    /// The bytes that this user can still write on the volume of the folder
+    /// `dir`.
+    pub fn free_space(dir: &Path) -> std::io::Result<u64> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut free = 0;
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives for the
+        // call, `free` receives the number, and the others may be null.
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, null_mut(), null_mut()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(free)
     }
 
     /// The addresses of the network interfaces that are up, each with its
@@ -676,6 +691,24 @@ mod imp {
         use std::os::unix::fs::MetadataExt;
         let m = f.metadata().ok()?;
         Some((m.dev(), m.ino()))
+    }
+
+    /// The bytes that this user can still write on the volume of the folder
+    /// `dir`.
+    pub fn free_space(dir: &Path) -> io::Result<u64> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: an all-zero statvfs is valid, `path` is a NUL-terminated
+        // string that lives for the call, and `info` receives the result.
+        let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(path.as_ptr(), &mut info) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // The size of these numbers is not the same on every system.
+        #[allow(clippy::unnecessary_cast)]
+        let free = (info.f_bavail as u64).saturating_mul(info.f_frsize as u64);
+        Ok(free)
     }
 
     /// The addresses of the network interfaces that are up, each with its
@@ -1275,7 +1308,9 @@ fn install_console_handler() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_cq_name, is_other_start, local_addresses, process_alive, start_token};
+    use super::{
+        free_space, is_cq_name, is_other_start, local_addresses, process_alive, start_token,
+    };
     use std::ffi::OsStr;
 
     /// Every system has a loopback interface.
@@ -1284,6 +1319,15 @@ mod tests {
         let all = local_addresses().unwrap();
         let loopback = all.iter().find(|(ip, _)| ip.is_loopback());
         assert!(!loopback.expect("a loopback address").1.is_empty());
+    }
+
+    #[test]
+    fn the_free_space_is_that_of_a_folder_that_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing was written there yet, and no disk is this large.
+        let free = free_space(dir.path()).unwrap();
+        assert!(free > 0 && free < 1 << 60, "{free}");
+        assert!(free_space(&dir.path().join("missing")).is_err());
     }
 
     /// This process has a start token, and it does not change.
