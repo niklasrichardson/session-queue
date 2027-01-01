@@ -287,8 +287,8 @@ fn another_group_shows_only_after_the_handshake() {
     assert!(!agreed(&pair.server) && !agreed(&pair.client));
 }
 
-/// A dialler that keeps tickets and offers one. Only another listener gives
-/// it one.
+/// A dialler that keeps tickets and offers one. Another listener, which gives
+/// and takes them, shows that it does.
 #[test]
 fn a_dialler_that_offers_resumption_gets_a_full_handshake() {
     let (pc, mac) = (Side::new(), Side::new());
@@ -311,10 +311,10 @@ fn a_dialler_that_offers_resumption_gets_a_full_handshake() {
     assert_eq!(kind(&giving), HandshakeKind::Full);
     // So it has a ticket, and offers it.
     assert_eq!(kind(&giving), HandshakeKind::Resumed);
-    assert_eq!(
-        kind(&Arc::new(listener(&mac, pc.pinned()))),
-        HandshakeKind::Full
-    );
+    let ours = Arc::new(listener(&mac, pc.pinned()));
+    assert_eq!(kind(&ours), HandshakeKind::Full);
+    // It has not given one either.
+    assert_eq!(kind(&ours), HandshakeKind::Full);
 }
 
 #[test]
