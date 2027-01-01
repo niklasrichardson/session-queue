@@ -942,8 +942,7 @@ fn an_answer_that_is_not_queued_can_be_sent_by_hand() {
                 }
                 Ok(())
             } else {
-                fs::remove_dir(&mac)?;
-                fs::write(mac, "")
+                fs::remove_dir(mac)
             }
         });
         let e = fx.reply().unwrap_err();
@@ -963,9 +962,6 @@ fn an_answer_that_is_not_queued_can_be_sent_by_hand() {
         assert!(!e.message.contains(SECRET), "{e}");
         assert_eq!(fx.task(), ["done"]);
         assert_eq!(fx.temporary(), 0);
-        if !unknown {
-            fs::remove_file(&folder).unwrap();
-        }
         assert!(fx.queued().is_empty());
 
         fx.send(out(MsgType::Result)).unwrap();
