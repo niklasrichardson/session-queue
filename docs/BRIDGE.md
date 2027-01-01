@@ -260,7 +260,7 @@ The two files need not use the same names for the computers. The certificate say
 AI sessions may run all commands and edit the file. So the bridge does not work from `bridge.toml` alone (R19). There are two files:
 
 - **`bridge.toml`**, the edited file: what someone wants.
-- **`state/bridge/accepted.toml`** in the settings folder, the accepted copy: what the owner has accepted. Only programs write it. It has the same fields, without comments, plus a `registration` for each computer and session. Its lists may be empty: an empty list grants nothing. The limit of 8 for `allow_from` does not apply to it, because the overlap of two lists can have more parts than each list.
+- **`state/bridge/accepted.toml`** in the settings folder, the accepted copy: what the owner has accepted. Only programs write it. It has the same fields, without comments, plus a `registration` for each computer and session, and an `id` and a `revision` of its own (see "Which copy the queue follows" below). Its lists may be empty: an empty list grants nothing. The limit of 8 for `allow_from` does not apply to it, because the overlap of two lists can have more parts than each list.
 
 **What is in force is the overlap of both.** Something is in force only if the accepted copy has it **and** `bridge.toml` still has it. So:
 
@@ -293,9 +293,9 @@ More rules:
 
 **Writing a removal into the accepted copy.** A removal must stay a removal when someone puts the line back later. So the accepted copy is reduced too. `run`, `accept` and every command that changes a rules file start with the same steps, under the rules lock:
 
-1. Read both files and the alias list. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is.
-2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
-3. Bring the history and then the alias list up to date, each durably. If the list is damaged or lost, repair it as in [3.3](#33-alias-list-remotesjson), never from the rules alone. If `cq remote clean` has removed something in the meantime, start again at step 1. If a write fails or is not durable, exit 70, and nothing is in force. If the history cannot be used, or the accepted queue root has another format, exit 5 in the same way. The removal of step 2 is saved even then.
+1. Read both files, the alias list and its history. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is. If the queue does not follow this accepted copy (see below), exit 5: nothing is in force, and no file is changed.
+2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy with the next `revision`, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is, with the same `revision`: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
+3. Bring the history and then the alias list up to date, each durably. The history gets the `id` and the `revision` of the accepted copy. If the list is damaged or lost, repair it as in [3.3](#33-alias-list-remotesjson), never from the rules alone, and report the repair. If `cq remote clean` has removed something in the meantime, if an alias in force has become the name of a local session, or if the queue follows another copy now, start again at step 1. If a write fails or is not durable, exit 70, and nothing is in force. If the list or the history cannot be used or repaired, or has another format, or `bridge/` or `bridge/tmp/` is a link, exit 5 in the same way. The removal of step 2 is saved even then.
 
 Commands that only read, such as `check`, `can`, `status` and `doctor`, work out the overlap and never save a removal.
 
@@ -303,6 +303,30 @@ Only after these steps does a command make its own change. So no command can bri
 
 - `deny`, `remove` and the other narrowing commands reduce the accepted copy first and then change `bridge.toml`. They touch only what the command names, so other prepared changes stay prepared. After a crash or an error between the two writes, the removed item shows as a prepared change and is not in force.
 - The running bridge does these steps as soon as it reads a changed file. A half-saved file that happens to be valid can therefore take away more than the editor meant. `accept` brings it back.
+
+**Which copy the queue follows.** The overlap protects only against an old `bridge.toml`. Two marks in the accepted copy protect against the wrong copy:
+
+- **`id`**: a random 128-bit number, written as 32 hex digits. The first `accept` makes it, and it stays for the life of the copy.
+- **`revision`**: a whole number from 1. Each change of the content makes it one higher. Writing the same content again does not.
+
+`names.json` in the queue root has the `id` and the `revision` of the copy that wrote it last ([3.3](#33-alias-list-remotesjson)). Every program compares the two:
+
+| `names.json` has | Meaning | Result |
+| --- | --- | --- |
+| No `id` and `revision`, or there is no `names.json` | First use; or `cq remote clean` made the history; or it was moved away | Good. The next update writes them |
+| The same `id`, and the same or a lower `revision` | The normal case. Lower is normal after a crash between steps 2 and 3, or after a removal that was saved while the queue root could not be used | Good. The next update writes the higher one |
+| The same `id`, and a higher `revision` | The accepted copy is out of date, for example from a backup. It can have what was removed since, such as a stolen fingerprint | Nothing in force, exit 5, no file changed |
+| Another `id` | Another settings folder manages this queue, or the copy was lost and made again. Two settings folders would take out of each other's copies what the other one does not have | Nothing in force, exit 5, no file changed |
+
+`check` shows the last two as FAIL `rules.accepted`, and `can` says no. Only `accept` ends them ([2.6](#26-accepting)). A crash cannot make the good copy look old, because the copy is written before `names.json`.
+
+**What this does not notice:**
+
+- Both folders restored from the same backup. Then `names.json` is as old as the copy.
+- Only the queue root restored, or only `names.json`. The accepted copy is then the newer one and counts. That is right: it has every removal.
+- `names.json` moved away at the same time as an old copy comes back.
+- A copied settings folder. It has the same `id`, so only a lower `revision` shows it.
+- An old copy that takes a new removal while the accepted queue root, the list or the history cannot be read. The removal is saved without a comparison, and the `revision` goes up. So do not restore an old copy while the queue root is away.
 
 **A removal counts once it is saved.** If step 2 fails, for example on a full disk, or if the new copy is in its place but not durable:
 
@@ -323,6 +347,7 @@ To be sure, for example with a stolen key, use the command (`computer remove`, `
 | --- | --- | --- |
 | `bridge.toml` has an error, cannot be read or is missing | **Nothing.** The traffic stands still until the file is repaired. The accepted copy is not changed. | FAIL in `check` and `doctor`, an error in `status` and the log |
 | The accepted copy is missing (first start) | Nothing: no computers, no listening, no dialling. | `nothing is accepted yet` |
+| The queue follows another accepted copy, or a newer one | Nothing. Neither file is changed. For an out-of-date copy, `accept` starts from an empty copy, as in the row below. For another copy, `accept` can take the queue over ([2.6](#26-accepting)). | FAIL. Fix: use the right settings folder, or `cq-bridge accept` |
 | The accepted copy has an error or cannot be read | Nothing. `accept` starts from an empty copy: it shows everything as new and gives new registrations, so old waiting messages are not sent. | FAIL. Fix: `cq-bridge accept` |
 
 **Why nothing is in force while `bridge.toml` cannot be used.** The broken text may hold a removal, and the bridge cannot know. Going on with the accepted copy could allow more than the edited file still holds. Standing still costs little: messages wait in the outbox until they expire, and the traffic goes on when the file is repaired, without a new `accept`.
@@ -377,6 +402,10 @@ If nothing in the accepted copy matches, the command writes the copy again as it
 7. It writes the shown content as the new accepted copy with `write_durable`: a temporary file, then a rename. A crash leaves the old copy or the new one, never a part. After an error it reads the file again and says which of the two is there. If the new copy is there but not durable, it exits 70 and asks the owner to run `accept` again, which then only saves it. The running bridge does not use a copy before it has done step 2 of [2.5](#25-the-accepted-copy-and-what-is-in-force) with it.
 8. It prints when the change takes effect.
 
+**`id` and `revision`.** A change of a usable copy keeps the `id` and makes the `revision` one higher. When `accept` starts from no copy or from an empty one, the new copy gets a new `id` and `revision` 1. That is so for a first use, and for a damaged, an out-of-date and a lost copy.
+
+**Taking a queue over.** When `names.json` has another `id` than the copy that `accept` would write, `accept` shows this first: another settings folder may manage this queue; after this, nothing is in force there. Only when the owner has confirmed it does `accept` write its own `id` and `revision` into `names.json`, after the accepted copy. After a crash between the two, the copies still differ, nothing is in force, and the owner runs `accept` again. What `removed` in `names.json` has stays removed.
+
 All prepared changes are accepted together. To leave one out, take it back first with `deny` or `remove`. There is no `--yes` flag and no environment variable that skips the terminal.
 
 **This is a guard against mistakes and misled sessions, not a security boundary.** AI sessions run under the owner's account. A session that sets out to do it can write `accepted.toml` directly or open a pseudo-terminal. What the guard prevents is a session that widens access in passing, because a message or a plan told it to.
@@ -410,7 +439,7 @@ Everything is in `bridge/` in the queue root. The folder does not exist until so
 ```text
 CQ_ROOT/bridge/
   remotes.json                   the alias list (section 3.3)
-  names.json                     the history of reserved names (section 3.3)
+  names.json                     the history: reserved names, removed registrations, and which accepted copy the queue follows (section 3.3)
   remotes.lock                   locked while the alias list or the history changes
   bridge.lock                    locked by the running cq-bridge
   state.json                     the running bridge's state (section 15.2)
@@ -434,7 +463,7 @@ CQ_ROOT/bridge/
 | Path | Created by | Changed or moved by | Removed by |
 | --- | --- | --- | --- |
 | `remotes.json` | `cq-bridge` | `cq-bridge`, `cq remote clean` | nobody |
-| `names.json` | `cq-bridge`, `cq remote clean` | the same; they only add to it | nobody |
+| `names.json` | `cq-bridge`, `cq remote clean` | the same; names and registrations are only added | nobody |
 | `outbox/` | `cq` | bridge; `cq remote settle`; `cq send` and `cq done`, which write an overdue `waiting` entry as `expired` | bridge, `cq remote settle`, `cq send` and `cq done`, by moving it to `sent/` |
 | `sent/` | bridge, `cq remote settle`, `cq send` and `cq done`, by a move | bridge (result received); `cq send` and `cq done`, which write a `refused` or `expired` entry again with the same content to make it durable | bridge, 14 days after the entry finished |
 | `staging/` | bridge | bridge | bridge |
@@ -484,7 +513,7 @@ The running bridge updates it after each change. The commands that change rules,
 - Both programs read and replace the file under `remotes.lock`. `cq-bridge` never turns `removed` back into `active` for the same registration; if it finds one, it starts again at step 1 of 2.5.
 - A `prepared` computer or alias that `cq remote clean` marked as removed has no registration. While `bridge.toml` still has it, the next update shows it as `prepared` again. That gives no access: it needs `accept` in any case.
 - An alias with the name of a local session is an error in `bridge.toml`, so nothing is in force and the list stays as it is ([2.1](#21-fields)). When `bridge.toml` names another queue root, a new alias with the name of a session in the accepted root is left out of the list and not reserved there. An alias that was reserved first and then got an inbox by hand stays reserved.
-- A rule whose local `from` is a reserved name is left out of `outgoing` and `outgoing_control`. No session here can use that name.
+- A rule whose local `from` is a reserved name is left out of `outgoing` and `outgoing_control`. No session here can use that name. `check` warns of each local name in a rule, `from`, `to` or `target`, that is reserved (`rule.reserved`), and `can` says no.
 - `cq-bridge` is always in `reserved`. The bridge uses it as the sender of its own notices ([15.3](#153-notices-to-a-session)).
 - Names, `cq-bridge` included, are reserved from the moment when this file or its history exists. A `bridge/` folder without both counts as no bridge for names. Its holds and stop flags still count ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)).
 - **History: `names.json`.** The list alone cannot be made again from the rules: they no longer have the removed names. So the history keeps what must outlive the list:
@@ -493,28 +522,44 @@ The running bridge updates it after each change. The commands that change rules,
   {
     "format": 1,
     "reserved": ["cq-bridge", "mac-admin", "mac-builder", "mac-old"],
-    "removed": ["9f3a61c27d0e4b58a1c6f2093be47d15-00000000000000000000000000000001"]
+    "removed": {
+      "9f3a61c27d0e4b58a1c6f2093be47d15-00000000000000000000000000000001": { "computer": "mac", "alias": "mac-old" }
+    },
+    "accepted": { "id": "4d6e1b0f95c2483ba7f01e9d3c5a8b72", "revision": 4 }
   }
   ```
 
   - `reserved` has every name that was ever in `reserved` of the list. `removed` has the registrations of computers and sessions that were removed. The registration of a computer there also covers its sessions.
-  - Nothing ever leaves it. Both lists are sorted and have nothing twice. Reading is as strict as for the other files in `bridge/`. A `format` that is not supported counts as damage here.
+  - Each registration in `removed` keeps the computer that it belonged to, and for a session also its alias. `cq remote settle`, `lift` and `clean` use this when the list does not have the registration any more, for example after a repair.
+  - `accepted` has the `id` and the `revision` of the accepted copy that the queue follows ([2.5](#25-the-accepted-copy-and-what-is-in-force)). It is left out until `cq-bridge` has written the file. `cq` never changes it.
+  - No name and no registration ever leaves it. `reserved` is sorted and has nothing twice. Reading is as strict as for the other files in `bridge/`. Another `format` is no damage: `cq-bridge` and `cq remote clean` exit 5 and say to update the older program.
   - Both programs read and replace it under `remotes.lock`. They write it durably **before** the list that needs it. So a crash between the two leaves a name reserved too early, never too late.
   - `cq-bridge` adds the names of the new list, and each registration of the old list that is not in force any more. `cq remote clean` adds the registrations that it is about to mark as removed.
   - A queue that has a list and no history works. The first write makes the history from the list.
-- **Repair.** `cq-bridge` repairs a damaged or lost list only from the history and the accepted copy, never from `bridge.toml` alone. What is in `removed` is not in force, so `cq remote clean` still counts when the list is lost. Entries with the state `removed` are not made again; their names stay in `reserved`.
+  - In a first use there is a short time with a history and no list. `cq` cannot tell this from a lost list, so it refuses new names until the list is written. After a crash there, the next start of `cq-bridge` writes the list. The error of `cq` names both causes and this step.
+- **Repair.** `cq-bridge` repairs a damaged or lost list only from the history and the accepted copy, never from `bridge.toml` alone. What is in `removed` is not in force, so `cq remote clean` still counts when the list is lost. Entries with the state `removed` are not made again; their names stay in `reserved`, and their registrations in `removed` with the computer. Each repair of the list or the history is reported once, in the log and by the command that did it.
 
   | List | History | `cq-bridge` | `cq` |
   | --- | --- | --- | --- |
-  | usable | usable or missing | updates both | uses the list |
+  | usable | usable | updates both | uses the list; the names of the history stay reserved too, so an older list from a backup frees none |
+  | usable | missing | updates the list and makes the history from it | uses the list |
   | damaged | usable | repairs the list | damaged list ([3.4](#34-format-version)); the names of both files that can be read stay reserved |
   | missing | usable | repairs the list | the same as a damaged list |
   | damaged | missing | refuses (exit 5), changes neither | damaged list |
-  | usable | damaged | refuses (exit 5), changes neither | uses the list; `cq remote clean` is refused |
+  | usable | damaged | refuses (exit 5), changes neither | uses the list, and the names of the history that can be read; `cq remote clean` is refused |
   | damaged or missing | damaged | refuses (exit 5), changes neither | damaged list |
   | missing | missing | first use: writes both | no bridge |
 
-  When `cq-bridge` refuses, it frees no name, nothing is in force, and the error says to bring back an undamaged copy. A file that cannot be read at the moment is no damage: exit 70, and nothing is repaired.
+  When `cq-bridge` refuses, it frees no name, nothing is in force, and the error says to bring back an undamaged copy. A file that cannot be read at the moment is no damage: exit 70, and nothing is repaired. The same is true for one that is no regular file, or is larger than 4 MiB.
+- **Without a backup.** The owner can move a damaged file out of `bridge/`. The error names the file. What only that file had is lost:
+
+  | Damaged | Move away | What the next update does | What is lost |
+  | --- | --- | --- | --- |
+  | The history; the list is usable | `names.json` | Makes the history again from the list | Names and registrations that only the history had, for example from before an earlier repair; and which accepted copy the queue follows, so an old copy or another settings folder is not noticed at that start |
+  | The list; there is no history | `remotes.json` | As for a first use | The names of old remote sessions: a session here could get one. And what `cq remote clean` removed: if the accepted copy and `bridge.toml` still have it, it is in force again |
+  | The history; the list is damaged or missing | both | As for a first use | The same, and which accepted copy the queue follows |
+
+  Before the last two, check that `bridge.toml` has no computer that was removed with `cq remote clean`.
 - **Fixed part.** `format`, `written_by` and `reserved` must keep their place and meaning in every later format. So any version of `cq` can say which names are reserved, even when it cannot use the rest.
 
 ### 3.4 Format version
@@ -1240,7 +1285,7 @@ Existing exit codes, the `CQ-NEW` line and the output for a queue without `bridg
 
 ### 10.1 Reserved names
 
-Names are reserved once the alias list or its history exists ([3.3](#33-alias-list-remotesjson)). When the list is missing but the history exists, `cq` treats this like a damaged list: the names in the history stay reserved, and no new name gets a folder. When the history is damaged too, the names that can still be read stay reserved.
+Names are reserved once the alias list or its history exists ([3.3](#33-alias-list-remotesjson)). When the list is missing but the history exists, `cq` treats this like a damaged list: the names in the history stay reserved, and no new name gets a folder. The names of the history also count next to a usable list. When the history is damaged, those of its names that can still be read stay reserved.
 
 - `--as` and `--from` with a reserved name are refused (exit 5) in every command: `cq send --from`, `claim`, `done`, `watch`, `dispatch`, `lock`, `sleep` and the others. So a local session cannot act as an alias by mistake.
 - Session registration refuses a reserved name.
@@ -1344,7 +1389,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 "Terminal needed": the plan leaves these three to the owner (R7, R10, D2b). Without a terminal they exit 5 at once, change nothing and do not wait for input. In a terminal they show the effect and ask the owner to type the computer's name. After the answer they take the locks and look again. If anything that they showed has changed, or anything new is there, they exit 5 and change nothing. So nobody removes something that the owner did not see. As in [2.6](#26-accepting), this is a guard and not a boundary.
 
-**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is, unless its file name or its contents name another computer. A hold that names two computers, or a `holds/` that is a link or a junction, is refused (exit 5). Such a file can be of another computer, whose bridge writes under another lock. So `cq` compares each file again directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. Else it exits 70, also when another file changed, and names both. When the computer has no hold, it says so and exits 0. Without an alias list that holds for every valid computer name, so that the same command can run again after exit 70. With a damaged list, or another format, it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
+**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is, unless its file name or its contents name another computer. A hold that names two computers, or a `holds/` that is a link or a junction, is refused (exit 5). Whose an earlier registration is, `cq` reads from the list, and else from `removed` in the history. Such a file can be of another computer, whose bridge writes under another lock. So `cq` compares each file again directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. Else it exits 70, also when another file changed, and names both. When the computer has no hold, it says so and exits 0. Without an alias list that holds for every valid computer name, so that the same command can run again after exit 70. With a damaged list, or another format, it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
 
 **Limit of `lift`.** One gap stays: another computer's bridge can replace an unreadable hold between that last look and the deletion. Then the new hold is lost. No program writes holds yet. Before the first one does (slice 13), one lock must cover both replacing and removing a hold file, and both sides must take it.
 
@@ -1364,7 +1409,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 - The record has all fields that the receipt needs. `stored_at` is the time of settling. For `held`, `code` becomes the `held_code` of the record. An outgoing entry gets no `code`, because no receipt gave one.
 - `settle` makes its decision in one durable write: the receipt record, or for an outgoing case the entry. For an outgoing case it then moves the entry to `sent/`. It exits 0 as soon as that write is durable, with a note when the move failed. If a crash or an error prevents the move, the bridge does it at its next start.
 - An outgoing entry that `settle` makes `held` or `expired` gets a new notice ([15.3](#153-notices-to-a-session)). `stored` and `applied` get none.
-- It needs proof of whose transfer it is, because the lock of one computer guards only the files of that computer. It exits 5 when a file names another computer than its place, when no computer is known for a record, and when a folder is a link or a junction.
+- It needs proof of whose transfer it is, because the lock of one computer guards only the files of that computer. It exits 5 when a file names another computer than its place, when neither the list nor the history has a computer for a record, and when a folder is a link or a junction.
 - It never changes the note in a task entry. For an incoming result with an inbox as target, [9.2](#92-accepting-a-result) reads the outcome from the record. Settling a result for `held/` has no effect on the task.
 - A settled case keeps its outcome. The same command again only makes it durable and exits 0. Another outcome is refused with exit 5. So after a crash or exit 70, the owner runs the same command again, whatever happened in between.
 - `drop` with neither a held file nor a record flushes the folder and exits 0. It says only that nothing is held under this ID. So it can run again after the record was pruned.
@@ -1377,7 +1422,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 - It is refused (exit 5) without `remotes.json`, because the computer could not be marked, without a usable history when there is one, and when a folder that it uses is a link or a junction. It is also refused when a file is in the place of this computer but names another one. The remote session in a file counts too: the receiver in `outbox/` and `sent/`, the sender in `staging/` and `held/`. Only the part before the first hyphen counts, so an alias that is no longer in the list still belongs to its computer. The local session in a file says nothing. A folder that cannot be listed is exit 70; only a missing one is empty.
 - Before it asks, it prints: the aliases; waiting, unclear and held entries with sender, subject and age; the hold and stop flags; and **every claimed or unclaimed message from that computer in a local inbox**, with the session that has it. For those it says: `These messages stay where they are. They can no longer be answered. Finish a claimed one with cq done --as NAME ID.`
 - After the confirmation it takes `bridge.lock`, if the computer is `active`, so that no bridge can start in between. Then it takes the computer lock and looks again, as above.
-- First it adds the registrations of the computer and its aliases to `removed` in the history ([3.3](#33-alias-list-remotesjson)), durably. So they stay out also when the list is lost later.
+- First it adds the registrations of the computer and its aliases, each with its name, to `removed` in the history ([3.3](#33-alias-list-remotesjson)), durably. So they stay out also when the list is lost later.
 - Then it sets the computer and its aliases to `removed` in the list, durably, also when they are marked already, and drops the rules for them. If one of these two writes is not durable, it deletes nothing and exits 70. From here no new entry can be made, and a bridge that starts later does not bring the computer back without `accept` ([3.3](#33-alias-list-remotesjson)).
 - Then it removes that computer's files from `outbox/`, `staging/`, `held/`, `holds/`, `stops/` and `limits/`, and its finished entries from `sent/`. A crash leaves the rest for the next run.
 - It never touches `inbox/`, `done/`, `rejected/` or `dlq/`, and never `prepared/`, `receipts/` or `replay.json`. The next recovery closes a prepared record as `stored` if it finds the message, else as `unclear`. So a message cannot be published twice if the computer is added again.
@@ -1569,9 +1614,9 @@ Other reasons: `prepared, but not accepted yet`, `bridge.toml has an error, so n
 - When the answer is yes but the other computer has no fingerprint or no address in force, a note says so: `Note: mac has no address in force, so it cannot connect yet.` The exit code stays 0.
 - `--json` prints `{"schema":1,"allowed":true,"reason":"...","line":21,"note":null}`. `line` is `null` for a no.
 
-**`check`** and **`can`** read the two rules files. They also look at the queue root of each file: whether it holds a queue, and the names in `inbox/` and `members/` ([2.1](#21-fields)). When `bridge.toml` has computers, they also read `keys/`, for this computer's own fingerprint. In the accepted queue root they also read `remotes.json` and `names.json`, to leave out what was removed there. They read nothing else, and write nothing. When these two cannot show what was removed, nothing is in force, and `check` shows the FAIL `rules.removed`.
+**`check`** and **`can`** read the two rules files. They also look at the queue root of each file: whether it holds a queue, and the names in `inbox/` and `members/` ([2.1](#21-fields)). When `bridge.toml` has computers, they also read `keys/`, for this computer's own fingerprint. In the accepted queue root they also read `remotes.json` and `names.json`, to leave out what was removed there. They read nothing else, and write nothing. When these two cannot show what was removed, or `bridge/` or `bridge/tmp/` is a link, nothing is in force, and `check` shows the FAIL `rules.removed`. When the queue follows another accepted copy or a newer one, it shows the FAIL `rules.accepted` ([2.5](#25-the-accepted-copy-and-what-is-in-force)).
 
-**`check`** prints errors, or all rules in plain words with `in force` or `waits for accept` at each, and then warnings: prepared changes that wait, a `task` rule without its `result` rule or the other way round, a session or computer without rules, a local session with incoming rules but no `[scopes]` note, `stop` without `wake`, a loopback address, two fingerprints for one computer. A pair of rules also gives a warning when one is in force and the other only waits for `accept`. Exit 0 with or without warnings, 3 with errors.
+**`check`** prints errors, or all rules in plain words with `in force` or `waits for accept` at each, and then warnings: prepared changes that wait, a `task` rule without its `result` rule or the other way round, a session or computer without rules, a local session with incoming rules but no `[scopes]` note, `stop` without `wake`, a loopback address, two fingerprints for one computer, a local name in a rule that is reserved for a remote session. A pair of rules also gives a warning when one is in force and the other only waits for `accept`. Exit 0 with or without warnings, 3 with errors.
 
 With `--json` it prints the check results of `cq doctor`, with `schema` first:
 
@@ -1591,8 +1636,8 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | Code | Use in `cq-bridge` |
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
-| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
-| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch, key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
+| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. `check` uses this code for every FAIL, so also for an alias list or a history that cannot be used, and for an accepted copy that the queue does not follow. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
+| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch; an alias list or a history that cannot be used or repaired, an accepted copy that the queue does not follow, and a link in the place of `bridge/` or `bridge/tmp/`, in every command that starts with the steps of 2.5; key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
 | 6 | The computer, session or fingerprint in the command is not registered |
 | 10 | `status`: no bridge runs |
 | 12 | `doctor`: at least one FAIL |
@@ -1639,6 +1684,8 @@ Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3
 | --- | --- |
 | `settings.folder`, `key.access` | Someone else has access. Fix: `cq-bridge key protect` |
 | `rules.valid` | `cq-bridge check` has an error, or the accepted copy cannot be read; the warnings of `check` become WARN |
+| `rules.accepted` | The accepted copy has an error, its queue root cannot be used, or the queue follows another copy or a newer one (FAIL) |
+| `rule.reserved` | A rule has a local name that is reserved for a remote session (WARN) |
 | `rules.removed` | The alias list and its history cannot be used, so nobody can tell what was removed and nothing is in force (FAIL) |
 | `rules.waiting` | Prepared changes wait (WARN, with their number), or nothing was ever accepted (FAIL) |
 | `rules.saved` | The running bridge has a removal that it could not save (FAIL). The bridge is stopped, and `bridge.toml` holds less than the accepted copy (WARN; fix: start the bridge, or use the command for the removal) |
@@ -1853,6 +1900,7 @@ More tests that this page needs:
 | Every row of the table of fields: narrows, widens, both in one edit | 2.5 | U |
 | Broken, missing and half-saved `bridge.toml`; a removal while it is broken; an old line put back at once, and by a command with the bridge stopped; empty lists in the accepted copy; a subnet inside a larger one | 2.5 | U, P |
 | First start without an accepted copy | 2.5, 12.3 | P |
+| An older accepted copy, another settings folder, also at the same time; a crash between the accepted copy and `names.json` | 2.5 | U |
 | Comments kept by each command | 12.2 | U |
 | Every row of the state and recovery tables, with the `code` after each change of state; an entry at `expires_at` itself, and just after it | 7.1, 7.2, 8.3 | U |
 | No `later`, `refused` or `unknown` for a message that was stored or can still be, also with broken rules and failed writes | 6.5, 8.1 | U |
@@ -1905,8 +1953,8 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
 | 6 | Keys: `init`, `fingerprint`, `key new`, `use`, `protect`. `check` also refuses this computer's own fingerprint in `bridge.toml` (2.1). This must work before anything can be accepted (slice 7b) | Fingerprints can be compared | 5 |
-| 7a | Steps 1 to 3 of 2.5 as one function: a removal is saved in the accepted copy, and the alias list follows; the writer of `accepted.toml`; the overlap leaves out registrations that were marked as removed; the history `names.json` and the repair of the list (3.3); `cq` reserves the names in the history, and `cq remote clean` writes to it first. No new command | `cq remote clean` counts in `check` and `can`; the rest is proven by tests | 3, 5, 6 |
-| 7b | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; new registrations | No hand edits needed; `cq` refuses and allows by the real rules | 7a |
+| 7a | Steps 1 to 3 of 2.5 as one function: a removal is saved in the accepted copy, and the alias list follows; the writer of `accepted.toml`; the overlap leaves out registrations that were marked as removed; the history `names.json` and the repair of the list (3.3); the `id` and the `revision` of the accepted copy, and their comparison with `names.json` (2.5); `cq` reserves the names in the history, and `cq remote clean` writes to it first. No new command | `cq remote clean` counts in `check` and `can`; the rest is proven by tests | 3, 5, 6 |
+| 7b | `computer`, `session`, `allow`, `deny`, `listen`, `set`, `accept`; new registrations. See the notes below the table | No hand edits needed; `cq` refuses and allows by the real rules | 7a |
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
 | 9 | Network part (5.8): listen, dial, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`; `run`, `status`, log, `state.json`. The handshake test of slice 5 then uses the product's own functions for its TLS settings | Two computers connect and show it. No message is passed | 6, 7b, 8 |
 | 10 | Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9 |
@@ -1916,6 +1964,15 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9 |
 | 15 | Setup page with firewall rules, travelling computers and start at login, `docs/TESTING.md`, a job that checks for security advisories, release packaging | Others can install it | 12, 13, 14 |
 | 16 | Live test on two computers, Windows with macOS | Allows use with real queues and the first release | 15 |
+
+**Notes for later slices, from the reviews of 7a:**
+
+- **7b, new queue root.** When `accept` takes a new `queue_root`, it first marks the aliases in the list of the old root as removed. Else `cq` goes on to accept messages for them there.
+- **7b, broken `bridge.toml`.** `deny` and `remove` must then work without the overlap (2.5). They need their own path to the history and the list: the function of 7a stops in this case.
+- **7b, take-over.** `accept` shows that another accepted copy manages the queue, and writes its own `id` and `revision` into `names.json` only after the owner has confirmed it (2.6). Only then may an `id` in `names.json` change.
+- **7b and 9, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
+- **9.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
+- **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list (3.4), and `cq-bridge` can refuse to repair it.
 
 **At the same time:**
 
