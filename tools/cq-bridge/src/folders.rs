@@ -1,9 +1,9 @@
 //! The folders in the settings folder that `cq-bridge` writes in, and the
 //! rules lock (`docs/BRIDGE.md`, sections 3.1 and 3.5).
 
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use cq::bridge::locks::{self, Lock};
 use cq::error::{CqError, Result, exit};
 use cq::{fsutil, private, settings_dir};
 
@@ -13,7 +13,7 @@ use crate::keys;
 /// The folders are there and durable, and this program holds the rules lock.
 pub struct Folders {
     pub keys: PathBuf,
-    _lock: File,
+    _lock: Lock,
 }
 
 impl Folders {
@@ -42,10 +42,7 @@ impl Folders {
             fsutil::durable_dir(dir).map_err(|e| failed(dir, e))?;
         }
         private::durable_dir(&keys).map_err(|e| keys::refused(&keys, e))?;
-        let path = bridge.join("rules.lock");
-        let lock = fsutil::open_lock_file(&path)
-            .and_then(|f| f.lock().map(|()| f))
-            .map_err(|e| CqError::io(format!("lock {}", path.display()), e))?;
+        let lock = locks::rules(&bridge.join("rules.lock"))?;
         Ok(Self { keys, _lock: lock })
     }
 }

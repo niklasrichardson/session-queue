@@ -3,11 +3,17 @@
 
 use std::path::{Path, PathBuf};
 
+use cq::bridge::Bridge;
+use cq::bridge::aliases::{AliasList, State};
+use cq::bridge::history::History;
+use cq::error::Result;
 use cq::root::Root;
 
 use crate::files::Files;
+use crate::folders::{Folders, roots};
 use crate::init;
 use crate::rules::{File, Rules, parse};
+use crate::update::{Updated, update};
 
 const SPEC: &str = include_str!("../../../docs/BRIDGE.md");
 /// A path that is absolute on this system. There is no queue at it.
@@ -16,6 +22,9 @@ pub const ROOT: &str = if cfg!(windows) {
 } else {
     "/cq-data"
 };
+
+/// The ID of every accepted copy here.
+pub const COPY: &str = "4d6e1b0f95c2483ba7f01e9d3c5a8b72";
 
 /// The example for the computer `name`, with another queue root.
 pub fn example(name: &str, root: &str) -> String {
@@ -37,14 +46,17 @@ pub fn edit(text: &str, old: &str, new: &str) -> String {
     text.replace(old, new)
 }
 
-/// The same content as an accepted copy, with a registration for each
-/// computer and session.
+/// The same content as an accepted copy, with a stamp, and a registration for
+/// each computer and session.
 pub fn as_accepted(text: &str) -> String {
     let mut computers: Vec<(String, String)> = Vec::new();
     let mut out = String::new();
     for line in text.lines() {
         out.push_str(line);
         out.push('\n');
+        if line == "format = 1" {
+            out.push_str(&format!("id = \"{COPY}\"\nrevision = 1\n"));
+        }
         let header = |start: &str| {
             let name = line.strip_prefix(start)?.strip_suffix(']')?;
             (!name.contains('.')).then(|| name.to_owned())
@@ -186,5 +198,68 @@ impl Setup {
 
     pub fn read(&self) -> Files {
         Files::read(&self.settings())
+    }
+
+    pub fn accepted_path(&self) -> PathBuf {
+        self.settings().join("state/bridge/accepted.toml")
+    }
+
+    /// Make the accepted copy look as new as the queue expects it.
+    pub fn raise_revision(&self) {
+        let stamp = self.history().accepted.expect("there was an update");
+        let text = std::fs::read_to_string(self.accepted_path()).unwrap();
+        let old = text.lines().find(|l| l.starts_with("revision")).unwrap();
+        self.write_accepted_raw(&edit(&text, old, &format!("revision = {}", stamp.revision)));
+    }
+
+    /// The accepted copy as it is on the disk.
+    pub fn read_accepted(&self) -> Rules {
+        let bytes = std::fs::read(self.accepted_path()).unwrap();
+        parse(&bytes, File::Accepted).unwrap_or_else(|p| panic!("{p:?}"))
+    }
+
+    pub fn bridge(&self) -> Bridge {
+        Bridge::of(&Root::at(self.root()))
+    }
+
+    /// The alias list, which must be valid.
+    pub fn list(&self) -> AliasList {
+        AliasList::read(&self.bridge()).expect("a valid alias list")
+    }
+
+    pub fn history(&self) -> History {
+        let history = History::usable(&self.bridge()).unwrap();
+        history.expect("there is a history")
+    }
+
+    /// Make a history in which `name` is the name of an old remote session.
+    pub fn reserve(&self, name: &str) {
+        let mut history = History::default();
+        history.reserved.insert(name.to_owned());
+        let bridge = self.bridge();
+        bridge.make_durable(&[]).unwrap();
+        bridge.write(&bridge.names(), &history).unwrap();
+    }
+
+    /// Mark the session `alias` as removed in the list.
+    pub fn mark_removed(&self, alias: &str) {
+        let mut list = self.list();
+        list.aliases.get_mut(alias).unwrap().state = State::Removed;
+        list.outgoing.retain(|r| r.to != alias);
+        list.outgoing_control.retain(|r| r.target != alias);
+        let bridge = self.bridge();
+        bridge.write(&bridge.remotes(), &list).unwrap();
+    }
+
+    /// Take the rules lock and do the steps of section 2.5.
+    pub fn update(&self) -> Result<Files> {
+        self.update_noting().map(|updated| updated.files)
+    }
+
+    /// The same, with what it repaired.
+    pub fn update_noting(&self) -> Result<Updated> {
+        let settings = self.settings();
+        let lock = Folders::open(&settings, &roots(&self.read(), Some(&self.root())))?;
+        update(&settings, &lock)
     }
 }

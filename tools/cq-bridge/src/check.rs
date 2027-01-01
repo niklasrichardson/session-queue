@@ -39,6 +39,16 @@ pub fn report(files: &Files) -> Report {
             let fix = format!("nothing is in force; {ACCEPT}");
             fail_each(&mut r, "rules.accepted", "accepted copy", problems, &fix);
         }
+        Accepted::Copy(_) if files.not_followed.is_some() => {
+            let e = files.not_followed.as_ref().expect("just looked");
+            let fix = format!("nothing is in force; {ACCEPT}");
+            r.fail(
+                "rules.accepted",
+                Some("accepted copy"),
+                e.message.as_str(),
+                fix,
+            );
+        }
         Accepted::Copy(_) if !files.accepted_root.is_empty() => {
             let fix = "bring the accepted queue root back, or accept the new one; until then nothing is in force";
             // The line is one of bridge.toml, which names another root.
@@ -56,6 +66,10 @@ pub fn report(files: &Files) -> Report {
             files.accepted_path.display().to_string(),
         ),
     }
+    if let Some(e) = &files.unknown_removals {
+        let fix = "nothing is in force until the files in bridge/ of the queue root can be used";
+        r.fail("rules.removed", None, e.message.as_str(), fix);
+    }
     if let Ok(rules) = &files.edited {
         let waiting = list(&mut r, rules, files.in_force.as_ref());
         r.group("Warnings");
@@ -67,6 +81,7 @@ pub fn report(files: &Files) -> Report {
             let detail = format!("{what} prepared and not in force");
             r.warn("rules.waiting", None, detail, ACCEPT);
         }
+        reserved_names(&mut r, rules, files);
         warn(&mut r, rules, files.in_force.as_ref());
     }
     r
@@ -127,6 +142,19 @@ fn list(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) -> usize {
         add(active, rule.line, control_in_words(rule));
     }
     count
+}
+
+fn reserved_names(r: &mut Report, rules: &Rules, files: &Files) {
+    for name in rules.local_names() {
+        if files.reserved.contains(name) {
+            r.warn(
+                "rule.reserved",
+                Some(name),
+                "is reserved for a remote session, so no session here can use it and its rules have no use",
+                "give the session on this computer another name, and change its rules",
+            );
+        }
+    }
 }
 
 fn warn(r: &mut Report, rules: &Rules, in_force: Option<&Rules>) {
@@ -306,7 +334,7 @@ mod tests {
     use cq::check::Status;
 
     use super::*;
-    use crate::fixtures::{Setup, edit};
+    use crate::fixtures::{COPY, Setup, as_accepted, edit};
 
     /// The lines of the report with this status, as `id subject: detail`.
     fn lines(t: &Setup, status: Status) -> Vec<String> {
@@ -559,5 +587,82 @@ mod tests {
                     .to_owned(),
             ]
         );
+    }
+
+    /// `update` has not seen it yet.
+    #[test]
+    fn a_removed_session_waits_and_nothing_is_written() {
+        let t = Setup::accepted();
+        t.update().unwrap();
+        t.mark_removed("mac-builder");
+        let before = t.content();
+        let warnings = lines(&t, Status::Warn);
+        assert!(
+            warnings.contains(&"rules.waiting -: 3 changes are prepared and not in force".into()),
+            "{warnings:?}"
+        );
+        let ok = lines(&t, Status::Ok).join("\n");
+        assert!(
+            ok.contains("waits for accept: new session mac-builder"),
+            "{ok}"
+        );
+        assert_eq!(lines(&t, Status::Fail), Vec::<String>::new());
+        assert!(t.content() == before);
+    }
+
+    #[test]
+    fn a_rule_for_a_local_name_that_is_reserved_is_a_warning() {
+        let t = Setup::accepted();
+        t.reserve("queue-admin");
+        let reserved = |t: &Setup| {
+            let mut warnings = lines(t, Status::Warn);
+            warnings.retain(|l| l.starts_with("rule.reserved"));
+            warnings
+        };
+        let warning = |name| {
+            format!(
+                "rule.reserved {name}: is reserved for a remote session, so no session here can use it and its rules have no use"
+            )
+        };
+        assert_eq!(reserved(&t), [warning("queue-admin")]);
+
+        // Only as the target of a remote session.
+        let t = Setup::accepted();
+        t.reserve("worker");
+        assert_eq!(reserved(&t), Vec::<String>::new());
+        t.write_edited(&edit(
+            &t.pc(),
+            "[scopes]",
+            "[[allow]]\nfrom = \"mac-builder\"\nto = \"worker\"\ntypes = [\"info\"]\n[scopes]",
+        ));
+        assert_eq!(reserved(&t), [warning("worker")]);
+    }
+
+    #[test]
+    fn an_accepted_copy_that_the_queue_does_not_follow_fails() {
+        let t = Setup::accepted();
+        t.update().unwrap();
+        let other = as_accepted(&t.pc()).replace(COPY, &"e".repeat(32));
+        t.write_accepted_raw(&other);
+        let before = t.content();
+        let failed = lines(&t, Status::Fail);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        let start = "rules.accepted accepted copy: another settings folder manages this queue";
+        assert!(failed[0].starts_with(start), "{failed:?}");
+        assert!(!lines(&t, Status::Ok).join("\n").contains("in force: "));
+        assert!(t.content() == before);
+    }
+
+    #[test]
+    fn an_alias_list_that_cannot_be_used_fails() {
+        let t = Setup::accepted();
+        std::fs::create_dir_all(t.root().join("bridge")).unwrap();
+        std::fs::write(t.bridge().remotes(), "{").unwrap();
+        let before = t.content();
+        let failed = lines(&t, Status::Fail);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].starts_with("rules.removed -: "), "{failed:?}");
+        assert!(!lines(&t, Status::Ok).join("\n").contains("in force: "));
+        assert!(t.content() == before);
     }
 }

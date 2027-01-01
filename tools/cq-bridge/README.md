@@ -13,7 +13,7 @@
 | `cq-bridge key new [--json]` | Makes the next key. The key in use stays | 0, 3 without `bridge.toml`, 5 when there is a next key already |
 | `cq-bridge key use [--json]` | Puts the next key in the place of the key in use, in one step | 0, 3 without a valid next key, 5 when others have access to it or when it is the key in use |
 | `cq-bridge key protect [--json]` | Takes the access of other users to `keys/` away | 0, also when there was nothing to do; 3 without a `keys/` folder; 5 for a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are. The error also says what it did protect |
-| `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error |
+| `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error or the alias list cannot be used |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
 
@@ -22,6 +22,10 @@ All of them also exit 64 for a wrong word in the command, and 70 when the settin
 `can` adds a note when the answer is yes but the other computer has no fingerprint or no address in force, so it cannot connect yet. The exit code stays 0.
 
 The rules are in `bridge.toml` in the settings folder: `~/.cq`, or the folder in `CQ_CONFIG_DIR`. The format is in [section 2](../../docs/BRIDGE.md#2-rules-file-bridgetoml) of the specification. A rule that widens access is in force only when the accepted copy, `state/bridge/accepted.toml`, has it too. No command makes that copy yet, so on a real computer nothing is in force.
+
+What `cq remote clean` has removed is not in force, also when both files still have it. `check` and `can` read that from `bridge/remotes.json` and `bridge/names.json` in the accepted queue root. When these cannot be used, nothing is in force, and `check` says why ([section 3.3](../../docs/BRIDGE.md#33-alias-list-remotesjson)). `check` also warns of a rule with a local name that is reserved for a remote session, and `can` says no to it.
+
+A queue follows one accepted copy. Nothing is in force when `names.json` has the `id` of another copy (another settings folder manages the queue) or a higher `revision` (the accepted copy is an old one, for example from a backup). `check` shows both as an error ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)).
 
 Nothing is in force either when a rules file is really inside a queue root (also through a link), when the queue root is a network path, or when a session record in `members/` cannot be read. A network volume that is mounted under a local path is not noticed: keep the queue root on a local volume ([limits](../../docs/BRIDGE.md#21-fields)).
 
@@ -51,6 +55,7 @@ CQ_BRIDGE_FUZZ_SEED=7 CQ_BRIDGE_FUZZ_CASES=1000000 cargo test -p cq-bridge fuzz
 A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 
 - `src/wire/` reads and writes the frames of [section 6](../../docs/BRIDGE.md#6-wire-format), and works out the digest. No command uses it yet. `src/wire/fuzz.rs` tries many valid and broken frames, the same ones each time.
+- `src/update.rs` saves a removal in the accepted copy and then writes the history and the alias list ([section 2.5](../../docs/BRIDGE.md#25-the-accepted-copy-and-what-is-in-force)). `src/accepted.rs` writes the accepted copy. No command uses them yet. The tests end the function after each durable step, and cut the power on a pretend disk.
 - `tests/cli.rs` runs the program with temporary folders. It also ends the program after each durable step.
 - `tests/handshake.rs` does TLS handshakes in memory, with the settings of the specification and keys that it makes itself.
 - `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. `cq-bridge` itself has a list too. It also checks that there are only the agreed features in `rustls` and `rcgen`.

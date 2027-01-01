@@ -3,23 +3,26 @@
 
 use std::fmt::Display;
 
-use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart};
+use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart, THIS_CQ};
+use super::history::readable_names;
 use super::{Bridge, ReadError, read_bytes};
 use crate::error::{CqError, Result};
 use crate::message::line_text;
-use crate::names::check_name;
+use crate::names::{check_name, is_valid_name};
 use crate::root::Root;
 
 /// The alias list, as far as it can be used.
 #[derive(Debug)]
 pub enum Aliases {
-    /// There is none.
+    /// There is none, and there never was one.
     Missing,
+    /// The names of the history are reserved in it too: the list can be an
+    /// older one, for example from a backup.
     List(AliasList),
     /// In a format that this `cq` does not support. The reserved names are
     /// known all the same.
     Format(FixedPart),
-    /// It is there, but damaged, or it cannot be read now.
+    /// It is damaged or lost, or it cannot be read now.
     Unreadable {
         problem: String,
         /// As far as they can still be read.
@@ -30,17 +33,30 @@ pub enum Aliases {
 impl Aliases {
     pub fn of(root: &Root) -> Self {
         let bridge = Bridge::of(root);
-        let problem = match AliasList::read(&bridge) {
-            Ok(list) => return Aliases::List(list),
+        let mut list = AliasList::read(&bridge);
+        if matches!(list, Err(AliasError::File(ReadError::Missing))) {
+            if matches!(read_bytes(&bridge.names()), Err(ReadError::Missing)) {
+                return Aliases::Missing;
+            }
+            // The first list may have come between the two looks.
+            list = AliasList::read(&bridge);
+        }
+        let problem = match list {
+            Ok(mut list) => {
+                let old = readable_names(&bridge.names());
+                list.reserve(old.into_iter().filter(|name| is_valid_name(name)));
+                return Aliases::List(list);
+            }
             Err(AliasError::Format(fixed)) => return Aliases::Format(fixed),
-            Err(AliasError::File(ReadError::Missing)) => return Aliases::Missing,
+            Err(AliasError::File(ReadError::Missing)) => {
+                "it is missing, and names.json is there. So it was lost, or the first start of cq-bridge was stopped before the end. The next start of cq-bridge writes it".to_owned()
+            }
             Err(AliasError::File(ReadError::Failed(e))) => e.to_string(),
             Err(AliasError::File(ReadError::Damaged(e))) => e,
         };
-        let reserved = read_bytes(&bridge.remotes())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<FixedPart>(&b).ok())
-            .map_or_else(Vec::new, |fixed| fixed.reserved);
+        let mut reserved = readable_names(&bridge.remotes());
+        reserved.extend(readable_names(&bridge.names()));
+        let reserved = reserved.into_iter().collect();
         Aliases::Unreadable { problem, reserved }
     }
 
@@ -78,7 +94,7 @@ impl Aliases {
         match self {
             Aliases::Missing => Ok(None),
             Aliases::List(list) => Ok(Some(list)),
-            Aliases::Format(fixed) => Err(CqError::refused(format_problem(fixed))),
+            Aliases::Format(fixed) => Err(CqError::refused(format_problem(fixed, THIS_CQ))),
             Aliases::Unreadable { problem, .. } => Err(CqError::refused(format!(
                 "{} cannot be read, so nobody can tell which names are remote sessions: {}",
                 Bridge::of(root).remotes().display(),
@@ -88,15 +104,15 @@ impl Aliases {
     }
 }
 
-/// Why the files in `bridge/` cannot be used, in two lines.
-pub fn format_problem(fixed: &FixedPart) -> String {
+/// Why `program`, a name and a version, cannot use the files in `bridge/`, in
+/// two lines.
+pub fn format_problem(fixed: &FixedPart, program: &str) -> String {
     let supported: Vec<String> = FORMATS.iter().map(u64::to_string).collect();
     format!(
-        "the bridge files in this queue have format {}, written by {}. This cq {} supports format {}.\n\
+        "the bridge files in this queue have format {}, written by {}. This {program} supports format {}.\n\
          Update cq or cq-bridge so that both support the same format.",
         fixed.format,
         line_text(&fixed.written_by, 80),
-        env!("CARGO_PKG_VERSION"),
         supported.join(", ")
     )
 }
@@ -160,6 +176,7 @@ mod tests {
 
     use super::super::Folder;
     use super::super::fixtures::alias_list;
+    use super::super::history::History;
     use super::*;
     use crate::error::exit;
 
@@ -263,5 +280,71 @@ mod tests {
                 text.contains("mac-admin")
             );
         }
+    }
+
+    /// A list from a backup frees no name, and keeps no rule for one.
+    #[test]
+    fn an_older_list_does_not_free_the_names_of_the_history() {
+        let (_dir, root) = with_list();
+        let bridge = Bridge::of(&root);
+        let old = alias_list();
+        assert!(old.outgoing.iter().all(|r| r.from == "queue-admin"));
+        for text in [
+            r#"{"format": 1, "reserved": ["cq-bridge", "queue-admin"], "removed": {}}"#,
+            r#"{"reserved": ["queue-admin", "Not A Name"]}"#,
+        ] {
+            fs::write(bridge.names(), text).unwrap();
+            let e = check_local(&root, "--as", "queue-admin").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            let aliases = Aliases::of(&root);
+            let list = aliases.usable(&root).unwrap().unwrap();
+            assert!(!list.reserved.contains(&"Not A Name".to_owned()));
+            assert_eq!(list.reserved.len(), old.reserved.len() + 1);
+            assert!(list.outgoing.is_empty() && list.outgoing_control.is_empty());
+            bridge.write(&bridge.remotes(), list).unwrap();
+            bridge.write(&bridge.remotes(), &old).unwrap();
+        }
+    }
+
+    /// As with a damaged list. The names of both files count, as far as they
+    /// can be read.
+    #[test]
+    fn a_lost_list_keeps_the_names_of_the_history() {
+        let (_dir, root) = with_list();
+        root.ensure_session_dirs("a").unwrap();
+        let bridge = Bridge::of(&root);
+        let mut history = History::default();
+        history.reserved.insert("mac-gone".to_owned());
+        bridge.write(&bridge.names(), &history).unwrap();
+        assert!(matches!(Aliases::of(&root), Aliases::List(_)));
+        assert!(Aliases::of(&root).is_reserved("mac-gone"));
+
+        fs::remove_file(bridge.remotes()).unwrap();
+        let refused = |names: &[&str]| {
+            let aliases = Aliases::of(&root);
+            assert!(matches!(aliases, Aliases::Unreadable { .. }));
+            assert_eq!(aliases.reserved(), names);
+            check_owned(&root, "--as", "a").unwrap();
+            let e = check_owned(&root, "--as", "new").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            e.message
+        };
+        let e = refused(&[BRIDGE_NAME, "mac-gone"]);
+        assert!(e.contains("remotes.json cannot be read"), "{e}");
+        assert!(e.contains("it is missing"), "{e}");
+        // Damaged too: it still shows that there was a list.
+        fs::write(bridge.names(), r#"{"reserved": ["mac-gone"]}"#).unwrap();
+        refused(&["mac-gone", BRIDGE_NAME]);
+        fs::write(bridge.names(), "").unwrap();
+        refused(&[BRIDGE_NAME]);
+
+        // Both damaged.
+        fs::write(bridge.names(), r#"{"reserved": ["mac-gone"]}"#).unwrap();
+        put(&root, r#"{"reserved": ["mac-admin"]}"#);
+        refused(&["mac-admin", "mac-gone", BRIDGE_NAME]);
+
+        fs::remove_file(bridge.names()).unwrap();
+        fs::remove_file(bridge.remotes()).unwrap();
+        assert!(matches!(Aliases::of(&root), Aliases::Missing));
     }
 }

@@ -1,8 +1,9 @@
 //! `cq remote clean`: remove what is left of one computer in `bridge/`, after
-//! the owner has seen it. The mark `removed` in the alias list comes first
-//! and is durable before the first deletion, so nothing new can come after
-//! it. The messages in the local folders, and what tells that a transfer was
-//! received, stay.
+//! the owner has seen it. Its registrations go into the history first, so a
+//! repair of a lost alias list cannot bring them back. Then comes the mark
+//! `removed` in the list. Both are durable before the first deletion, so
+//! nothing new can come after it. The messages in the local folders, and what
+//! tells that a transfer was received, stay.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -213,6 +214,7 @@ fn look(root: &Root, name: &str) -> Result<(ComputerName, Left, View)> {
             "there is no alias list, so {computer} cannot be marked as removed, and cq-bridge could bring it back. Nothing was changed. Start cq-bridge, which makes the list again, then run cq remote clean {computer}."
         )));
     };
+    History::usable(&before.bridge)?;
     let left = Left {
         computer: list.computers.get(&computer).cloned(),
         aliases: before.computer(&computer).aliases,
@@ -338,7 +340,8 @@ fn effect(view: &View, computer: &ComputerName, left: &Left) -> String {
 
 /// Mark the computer and its aliases as removed, durably, also when they are
 /// marked already: an earlier run may not have made that durable. The rules
-/// for them go, because the list has only those in force.
+/// for them go, because the list has only those in force. Without a history,
+/// the list is the first thing to go into it.
 fn mark(root: &Root, bridge: &Bridge, computer: &ComputerName, left: &Left) -> Result<()> {
     let _lock = locks::aliases(bridge)?;
     let view = Aliases::of(root);
@@ -367,7 +370,17 @@ fn mark(root: &Root, bridge: &Bridge, computer: &ComputerName, left: &Left) -> R
     let is_own = |target: &str| target == computer.as_str() || computer.has_alias(target);
     list.outgoing.retain(|rule| !is_own(&rule.to));
     list.outgoing_control.retain(|rule| !is_own(&rule.target));
-    list.written_by = concat!("cq ", env!("CARGO_PKG_VERSION")).to_owned();
+    list.written_by = THIS_CQ.to_owned();
+    let mut history = History::usable(bridge)?.unwrap_or_default();
+    history.add(&list);
+    let path = bridge.names();
+    bridge.write(&path, &history).map_err(|e| {
+        CqError::error(format!(
+            "write {}: {e}. {computer} is not marked as removed in remotes.json, but it may already have no access, and no file was removed; run cq remote clean {computer} again",
+            path.display()
+        ))
+    })?;
+    fsutil::step_done("clean.history");
     let path = bridge.remotes();
     bridge.write(&path, &list).map_err(|e| {
         CqError::error(format!(

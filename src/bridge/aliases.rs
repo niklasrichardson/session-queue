@@ -18,6 +18,8 @@ use crate::names::is_valid_name;
 
 /// The formats of the files in `bridge/` that this version can use.
 pub const FORMATS: [u64; 1] = [1];
+/// This program in `written_by`.
+pub const THIS_CQ: &str = concat!("cq ", env!("CARGO_PKG_VERSION"));
 /// Reserved always: the sender of the bridge's own notices.
 pub const BRIDGE_NAME: &str = "cq-bridge";
 
@@ -107,7 +109,7 @@ pub struct AliasList {
 }
 
 /// A map in which no key is twice. The usual one keeps the last value.
-fn no_repeats<'de, D, K, V>(from: D) -> Result<BTreeMap<K, V>, D::Error>
+pub(super) fn no_repeats<'de, D, K, V>(from: D) -> Result<BTreeMap<K, V>, D::Error>
 where
     D: Deserializer<'de>,
     K: Deserialize<'de> + Ord + fmt::Debug,
@@ -181,6 +183,17 @@ impl AliasList {
             return Err(AliasError::Format(fixed));
         }
         parse(&bytes, &path).map_err(damaged)
+    }
+
+    /// Reserve `names` too. The rules for a local session with such a name go:
+    /// no session here can use it.
+    pub(super) fn reserve(&mut self, names: impl IntoIterator<Item = String>) {
+        let mut reserved: BTreeSet<String> = self.reserved.drain(..).collect();
+        reserved.extend(names);
+        self.outgoing.retain(|r| !reserved.contains(&r.from));
+        self.outgoing_control
+            .retain(|r| !reserved.contains(&r.from));
+        self.reserved.extend(reserved);
     }
 
     fn check_computer(&self, c: &Computer) -> Result<(), String> {

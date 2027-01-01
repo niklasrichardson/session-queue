@@ -92,7 +92,7 @@ impl Case {
                 Some(_) => return Err(no_transfer(computer, id.as_str())),
                 None => {
                     return Err(CqError::refused(format!(
-                        "nobody can tell which computer the record {} belongs to, because its registration is not in the alias list any more. So it cannot be settled. Nothing was changed.",
+                        "nobody can tell which computer the record {} belongs to, because its registration is not in remotes.json or names.json any more. So it cannot be settled. Nothing was changed.",
                         receipt.display()
                     )));
                 }

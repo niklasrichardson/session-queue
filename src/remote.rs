@@ -14,8 +14,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ask::{self, Terminal};
-use crate::bridge::aliases::{Alias, AliasList, State as InForce};
+use crate::bridge::aliases::{Alias, AliasList, State as InForce, THIS_CQ};
 use crate::bridge::flags::{Hold, Stop};
+use crate::bridge::history::History;
 use crate::bridge::incoming::{self, Finished, Received};
 use crate::bridge::names::{Aliases, check_local, format_problem};
 use crate::bridge::outgoing::{Content, Entry, State};
@@ -58,7 +59,8 @@ struct Broken {
 /// Everything about one computer.
 struct Computer {
     name: ComputerName,
-    /// `None` when the alias list does not have it, or cannot be read.
+    /// `None` when the alias list cannot be read, or nothing but a file names
+    /// the computer.
     state: Option<InForce>,
     aliases: Vec<(String, Alias)>,
     holds: Vec<Held>,
@@ -75,6 +77,8 @@ struct Computer {
 struct View {
     bridge: Bridge,
     aliases: Aliases,
+    /// Of what was removed, as far as it can be read.
+    history: History,
     holds: Vec<Held>,
     /// The unclear records in `receipts/`, of all computers.
     unclear: Vec<Unclear>,
@@ -146,8 +150,12 @@ impl View {
     fn of(root: &Root) -> Self {
         let bridge = Bridge::of(root);
         let (records, broken_receipts) = read_all::<Finished>(&bridge.folder(Folder::Receipts));
+        // In this order: what leaves the list is in the history before.
+        let aliases = Aliases::of(root);
+        let history = History::usable(&bridge).ok().flatten();
         Self {
-            aliases: Aliases::of(root),
+            aliases,
+            history: history.unwrap_or_default(),
             holds: pause::holds(root),
             unclear: records
                 .into_iter()
@@ -167,7 +175,8 @@ impl View {
         }
     }
 
-    /// Every computer that the alias list, a hold or a folder names.
+    /// Every computer that the alias list, its history, a hold or a folder
+    /// names.
     fn computers(&self) -> BTreeSet<ComputerName> {
         let listed = self.list().into_iter().flat_map(|l| l.computers.keys());
         let holding = self.holds.iter().filter_map(|h| h.hold.as_ref());
@@ -175,7 +184,9 @@ impl View {
             .into_iter()
             .flat_map(|f| fsutil::folders(&self.bridge.folder(f)))
             .filter_map(|name| ComputerName::try_from(name).ok());
+        let removed = self.history.removed.values().map(|r| &r.computer);
         listed
+            .chain(removed)
             .cloned()
             .chain(holding.map(|h| h.computer.clone()))
             .chain(self.unclear.iter().filter_map(|r| self.computer_of(r)))
@@ -199,7 +210,9 @@ impl View {
             .flat_map(|l| l.aliases.values())
             .find(|a| is(a.registration.as_ref()))
             .map(|a| &a.computer);
-        by_computer.or(by_alias).cloned()
+        // A list that was made again does not have what was removed.
+        let removed = || self.history.computer_of(&registration);
+        by_computer.or(by_alias).or_else(removed).cloned()
     }
 
     /// The computer that a record is about. A message has it in the ID that
@@ -302,7 +315,11 @@ impl View {
         outgoing.sort_by_key(|e| e.queued_at.get());
         Computer {
             name: name.clone(),
-            state: list.and_then(|l| l.computers.get(name)).map(|c| c.state),
+            state: list.and_then(|l| {
+                let removed = || self.history.removed.values().any(|r| r.computer == *name);
+                let listed = l.computers.get(name).map(|c| c.state);
+                listed.or_else(|| removed().then_some(InForce::Removed))
+            }),
             aliases: list
                 .into_iter()
                 .flat_map(|l| &l.aliases)
@@ -740,7 +757,7 @@ pub fn show_transfer(root: &Root, name: &str, id: &str, as_json: bool) -> Result
 fn view_to_show(root: &Root) -> Result<View> {
     let view = View::of(root);
     if let Aliases::Format(fixed) = &view.aliases {
-        return Err(CqError::refused(format_problem(fixed)));
+        return Err(CqError::refused(format_problem(fixed, THIS_CQ)));
     }
     if let Some(problem) = view.problem(root) {
         eprintln!("cq: warning: {problem}");

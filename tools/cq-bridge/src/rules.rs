@@ -2,13 +2,14 @@
 //! reading (`docs/BRIDGE.md`, sections 2.1 to 2.3). Any problem makes the
 //! whole file unusable, so a reader never works with a part of the rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use cq::bridge::aliases::{BRIDGE_NAME, Command};
-use cq::bridge::values::{ComputerName, Registration};
+use cq::bridge::history::Stamp;
+use cq::bridge::values::{ComputerName, CopyId, Registration};
 use cq::message::MsgType;
 use cq::names::is_valid_name;
 use toml::Spanned;
@@ -70,6 +71,8 @@ impl fmt::Display for Problem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rules {
+    /// Only in the accepted copy.
+    pub stamp: Option<Stamp>,
     pub name: ComputerName,
     pub queue_root: QueueRoot,
     pub listen: Listen,
@@ -151,6 +154,17 @@ pub struct Control {
 impl Rules {
     pub fn is_alias(&self, name: &str) -> bool {
         self.sessions.contains_key(name)
+    }
+
+    /// The sessions of this computer that a rule names.
+    pub fn local_names(&self) -> BTreeSet<&str> {
+        let sessions = self.allow.iter().flat_map(|a| [&a.from, &a.to]);
+        let control = self.control.iter().flat_map(|c| {
+            let target = c.command.for_session().then_some(&c.target);
+            [Some(&c.from), target].into_iter().flatten()
+        });
+        let names = sessions.chain(control).map(String::as_str);
+        names.filter(|name| !self.is_alias(name)).collect()
     }
 }
 
@@ -456,20 +470,22 @@ impl<'t> Reader<'t> {
         }
         self.stop()?;
 
-        self.only(
-            root,
-            &[
-                "format",
-                "name",
-                "queue_root",
-                "listen",
-                "computers",
-                "sessions",
-                "allow",
-                "control",
-                "scopes",
-            ],
-        );
+        let mut known = vec![
+            "format",
+            "name",
+            "queue_root",
+            "listen",
+            "computers",
+            "sessions",
+            "allow",
+            "control",
+            "scopes",
+        ];
+        if self.file == File::Accepted {
+            known.extend(["id", "revision"]);
+        }
+        self.only(root, &known);
+        let stamp = self.stamp(root);
         let name = self.parsed(root, "name", computer_name);
         let queue_root = self.parsed(root, "queue_root", |s| {
             let path = PathBuf::from(s);
@@ -492,6 +508,7 @@ impl<'t> Reader<'t> {
         self.stop()?;
 
         let mut rules = Rules {
+            stamp,
             name,
             queue_root: QueueRoot { path, line },
             listen,
@@ -506,6 +523,30 @@ impl<'t> Reader<'t> {
         rules.scopes = self.scopes(root, &rules);
         self.stop()?;
         Ok(rules)
+    }
+
+    /// `None` in the edited file, where the fields are not known.
+    fn stamp(&mut self, root: &Table<'t>) -> Option<Stamp> {
+        if self.file == File::Edited {
+            return None;
+        }
+        let id = self.parsed(root, "id", |s| {
+            CopyId::try_from(s.to_owned()).map_err(|_| "must be 32 hex digits".to_owned())
+        });
+        let value = self.required(root, "revision")?;
+        let integer = value.get_ref().as_integer();
+        let revision = integer
+            .and_then(|i| i64::from_str_radix(i.as_str(), i.radix()).ok())
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n > 0);
+        if revision.is_none() {
+            let line = self.line(value);
+            self.problem(line, "revision", "must be a whole number from 1");
+        }
+        Some(Stamp {
+            id: id?.0,
+            revision: revision?,
+        })
     }
 
     fn listen(&mut self, root: &Table<'t>) -> Option<Listen> {
@@ -875,7 +916,7 @@ fn known_name(rules: &Rules, s: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures::{ROOT, as_accepted, edit, edited, example, pc};
+    use crate::fixtures::{COPY, ROOT, as_accepted, edit, edited, example, pc};
 
     fn problems(text: &str, file: File) -> Vec<String> {
         let problems = parse(text.as_bytes(), file).expect_err(text);
@@ -1353,6 +1394,49 @@ mod tests {
             let bad = edit(&text, &format!("{old}\n"), &format!("{new}\n"));
             let all = problems(&bad, File::Accepted);
             assert!(all.iter().all(|p| p.contains("registration ")), "{all:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_accepted_copy_has_an_id_and_a_revision() {
+        let text = as_accepted(&pc());
+        let stamp = |text: &str| {
+            let rules = parse(text.as_bytes(), File::Accepted).unwrap();
+            rules.stamp.unwrap()
+        };
+        let first = stamp(&text);
+        assert_eq!((first.id.as_str(), first.revision), (COPY, 1));
+        assert!(edited(&pc()).stamp.is_none());
+        let max = edit(
+            &text,
+            "revision = 1\n",
+            &format!("revision = {}\n", i64::MAX),
+        );
+        assert_eq!(stamp(&max).revision, i64::MAX as u64);
+
+        let id = format!("id = \"{COPY}\"\n");
+        for (old, new, field) in [
+            (&*id, "", "id"),
+            (&*id, "id = 4\n", "id"),
+            (&*id, "id = \"4d6e\"\n", "id"),
+            ("revision = 1\n", "", "revision"),
+            ("revision = 1\n", "revision = 0\n", "revision"),
+            ("revision = 1\n", "revision = -1\n", "revision"),
+            ("revision = 1\n", "revision = 1.0\n", "revision"),
+            ("revision = 1\n", "revision = \"1\"\n", "revision"),
+            (
+                "revision = 1\n",
+                "revision = 9223372036854775808\n",
+                "revision",
+            ),
+        ] {
+            let all = problems(&edit(&text, old, new), File::Accepted);
+            assert_eq!(all.len(), 1, "{all:?}");
+            assert!(all[0].contains(&format!("{field} ")), "{new}: {all:?}");
+        }
+        for more in [&*id, "revision = 1\n"] {
+            let bad = edit(&pc(), "format = 1\n", &format!("format = 1\n{more}"));
+            assert_eq!(problems(&bad, File::Edited).len(), 1);
         }
     }
 

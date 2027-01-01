@@ -3,6 +3,11 @@
 //! this computer, and reads the rules files: `check` and `can`. It has no
 //! network code.
 
+// Nothing accepts or runs yet: those commands are the first to use it, as for
+// `update`.
+#[allow(dead_code)]
+mod accepted;
+mod aliases;
 mod can;
 mod check;
 mod files;
@@ -15,6 +20,8 @@ mod keys;
 mod output;
 mod pem;
 mod rules;
+#[allow(dead_code)]
+mod update;
 mod values;
 // Nothing connects yet: the network part is the first to use it.
 #[allow(dead_code)]
