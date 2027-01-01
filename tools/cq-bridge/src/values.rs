@@ -3,7 +3,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use sha2::{Digest, Sha256};
 
@@ -85,15 +85,16 @@ impl Address {
     }
 
     /// For a socket with this `port`. An error when the system does not know
-    /// the interface now.
+    /// the interface now. The resolver of the system is not asked, so nothing
+    /// is looked up on the network.
     pub fn socket(&self, port: u16) -> io::Result<SocketAddr> {
-        if self.interface.is_none() {
-            return Ok(SocketAddr::new(self.ip, port));
+        match (self.ip, &self.interface) {
+            (IpAddr::V6(ip), Some(interface)) => {
+                let number = interface_number(interface).ok_or(io::ErrorKind::AddrNotAvailable)?;
+                Ok(SocketAddrV6::new(ip, port, 0, number).into())
+            }
+            (ip, _) => Ok(SocketAddr::new(ip, port)),
         }
-        // The system turns the interface into its number. Nothing is looked
-        // up in the network, because the address is no name.
-        let mut found = (self.to_string().as_str(), port).to_socket_addrs()?;
-        found.next().ok_or(io::ErrorKind::AddrNotAvailable.into())
     }
 
     /// `other`, the end of a connection, has this address. Its port does not
@@ -101,6 +102,22 @@ impl Address {
     pub fn is_of(&self, other: SocketAddr) -> bool {
         other.ip() == self.ip && self.socket(other.port()).is_ok_and(|own| own == other)
     }
+}
+
+/// Windows writes the number itself. Whether there is such an interface shows
+/// when the address is used.
+#[cfg(windows)]
+fn interface_number(interface: &str) -> Option<u32> {
+    interface.parse().ok()
+}
+
+/// The system has a list of its interfaces.
+#[cfg(unix)]
+fn interface_number(interface: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(interface).ok()?;
+    // SAFETY: `name` ends with a zero byte and lives until after the call.
+    let number = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    (number != 0).then_some(number)
 }
 
 fn is_interface(s: &str, windows: bool) -> bool {
@@ -397,15 +414,28 @@ mod tests {
         assert_eq!(a.socket(7).unwrap(), "192.168.1.20:7".parse().unwrap());
         assert!(a.is_of("192.168.1.20:1".parse().unwrap()));
         assert!(!a.is_of("192.168.1.21:1".parse().unwrap()));
-        // Interface 1 is the one for loopback on Windows.
-        #[cfg(windows)]
-        {
-            let a = Address::parse("fe80::1%1", true).unwrap();
-            let on = |scope| std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope);
-            assert_eq!(a.socket(7).unwrap(), on(1).into());
-            assert!(a.is_of(on(1).into()));
-            assert!(!a.is_of(on(2).into()));
-        }
+        // Interface 1 is the one for loopback on each system.
+        let loopback = match std::env::consts::OS {
+            "windows" => "1",
+            "macos" => "lo0",
+            _ => "lo",
+        };
+        let on_loopback = format!("fe80::1%{loopback}");
+        let a = Address::parse(&on_loopback, cfg!(windows)).unwrap();
+        let on = |scope| SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope);
+        assert_eq!(a.socket(7).unwrap(), on(1).into());
+        assert!(a.is_of(on(1).into()));
+        assert!(!a.is_of(on(2).into()));
+    }
+
+    /// A number on a system with names is the same: no such interface, and no
+    /// other source is asked.
+    #[test]
+    fn an_interface_that_the_system_does_not_know_gives_no_address() {
+        let a = Address::parse("fe80::1%no-such-one", false).unwrap();
+        let error = a.socket(7).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
+        assert!(!a.is_of("[fe80::1]:7".parse().unwrap()));
     }
 
     #[test]
