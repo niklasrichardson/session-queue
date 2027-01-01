@@ -1030,9 +1030,7 @@ mod tests {
         }
         std::fs::rename(&plain, keys.join(&name)).unwrap();
         let only = |path: &Path| format!("Only the owner has access to {} now", path.display());
-        let e = protect(&t.settings())
-            .err()
-            .expect("one file is still open");
+        let e = protect(&t.settings()).expect_err("one file is still open");
         assert_eq!(e.code, exit::REFUSED);
         assert!(e.message.contains("is not valid Unicode"), "{e}");
         assert!(e.message.contains(&only(&keys.join(CURRENT))), "{e}");
