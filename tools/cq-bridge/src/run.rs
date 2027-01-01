@@ -3,7 +3,7 @@
 //! what is in force, and writes `state.json` when something is new. It passes
 //! no message yet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use cq::bridge::incoming::Replay;
+use cq::bridge::names::is_unused;
 use cq::bridge::values::Time;
 use cq::bridge::{self, Bridge, Folder, locks};
 use cq::error::{CqError, Result, exit};
@@ -111,8 +112,10 @@ struct Seen {
     /// `None` for a key that is not there or cannot be used, also because
     /// others have access to it.
     keys: [Option<Fingerprint>; 2],
-    /// The sessions on this computer.
-    sessions: Option<BTreeSet<String>>,
+    /// The inboxes on this computer, each with whether it is unused, and the
+    /// names in `members/`. Both decide which names are local sessions.
+    inboxes: Option<BTreeMap<String, Option<bool>>>,
+    members: Option<BTreeSet<String>>,
     is_ready: bool,
 }
 
@@ -133,13 +136,16 @@ impl Seen {
             Some(key.fingerprint)
         };
         let inboxes = fsutil::try_folders(&root.path().join("inbox")).ok();
-        let sessions = inboxes
-            .zip(members::all_names(root).ok())
-            .map(|(inboxes, members)| inboxes.into_iter().chain(members).collect());
+        let with_use = |name: String| {
+            let is_unused = is_unused(root, &name).ok();
+            (name, is_unused)
+        };
+        let members = members::all_names(root).ok();
         Self {
             files: files.map(|path| fsutil::read_regular(&path, Self::MAX_BYTES).ok()),
             keys: [keys::CURRENT, keys::NEXT].map(key),
-            sessions,
+            inboxes: inboxes.map(|names| names.into_iter().map(with_use).collect()),
+            members: members.map(|names| names.into_iter().collect()),
             is_ready: root.ready(),
         }
     }

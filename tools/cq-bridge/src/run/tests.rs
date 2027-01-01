@@ -549,6 +549,30 @@ fn another_key_with_the_same_time_is_noticed() {
     assert!(used == new.fingerprint && running.in_force.is_some());
 }
 
+/// The name of an alias in force has an empty inbox at one look, which goes.
+/// At the next one it is that of a session.
+#[test]
+fn a_session_in_the_place_of_an_empty_inbox_is_noticed() {
+    for is_member in [false, true] {
+        let (setup, _, mut running) = at_rest();
+        let root = Root::at(setup.root());
+        let inbox = root.inbox("mac-admin");
+        fs::create_dir(&inbox).unwrap();
+        running.look();
+        assert!(running.in_force.is_some() && !inbox.exists());
+        fs::create_dir(&inbox).unwrap();
+        if is_member {
+            // As an older `cq` does, which knows no reserved names.
+            fs::create_dir_all(root.members()).unwrap();
+            fs::write(root.members().join("key"), "mac-admin\n").unwrap();
+        } else {
+            fs::write(inbox.join("a.json"), "{}").unwrap();
+        }
+        running.look();
+        assert_stands_still(&setup, &running, "bridge.toml");
+    }
+}
+
 fn fail_every_try(disk: &Disk, path: &Path) {
     for _ in 0..=fsutil::RETRIES {
         disk.at(Step::Rename, path, || {
