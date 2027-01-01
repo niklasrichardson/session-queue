@@ -499,6 +499,33 @@ fn a_test_connection_has_a_short_life_and_holds_a_place() {
     until(|| pc.network.0.gate.pending() == 0);
 }
 
+/// It asks without an end and never reads, so an answer waits for room.
+#[test]
+fn an_answer_does_not_extend_the_life_of_a_test_connection() {
+    let life = ms(1000);
+    let (pc, mac) = for_mac(Times {
+        test: life,
+        ..times()
+    });
+    let start = Instant::now();
+    let mut test = pc.hostile(&mac).logged_in(Purpose::Test);
+    test.flood();
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Limit));
+    assert!(start.elapsed() >= life && start.elapsed() < LONG / 2);
+    until(|| pc.network.0.gate.pending() == 0);
+}
+
+/// Section 2.7, when it waits in the same way.
+#[test]
+fn an_answer_that_waits_for_room_does_not_keep_a_removed_computer() {
+    let (pc, mac) = for_mac(times());
+    let mut peer = pc.hostile(&mac).logged_in(Purpose::Queue);
+    peer.flood();
+    pc.apply(access(&[]));
+    assert_eq!(pc.notes.end(), End::Ours(CloseReason::Removed));
+    until(|| pc.network.0.state().threads == 1);
+}
+
 #[test]
 fn a_computer_has_sixteen_test_connections_a_minute() {
     let (pc, mac) = for_mac(times());

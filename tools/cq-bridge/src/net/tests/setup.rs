@@ -287,6 +287,22 @@ impl Hostile {
         assert_eq!(self.next(), Some(Frame::Pong));
     }
 
+    /// Ask for answers and read none, until the other side does not read any
+    /// more either.
+    pub fn flood(&mut self) {
+        let pings = [0, 0, 0, 2, 6, b'{', b'}'].repeat(1000);
+        let (tls, tcp) = (&mut self.tls.conn, &mut self.tls.sock);
+        tcp.set_write_timeout(Some(ms(300))).unwrap();
+        loop {
+            tls.writer().write_all(&pings).unwrap();
+            while tls.wants_write() {
+                if tls.write_tls(tcp).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
     /// The raw bytes of `frame` under TLS, which are not sent.
     pub fn sealed(&mut self, frame: &Frame) -> Vec<u8> {
         struct Plain(Vec<u8>);

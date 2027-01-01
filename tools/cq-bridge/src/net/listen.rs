@@ -428,16 +428,27 @@ fn answer(
     accepted: Instant,
 ) -> Result<(), End> {
     let times = &shared.times;
-    let frame = match about.purpose {
-        Purpose::Test => session.next(&[Kind::Ping], accepted + times.test, CloseReason::Limit),
-        Purpose::Queue => {
+    let end_of_test = (about.purpose == Purpose::Test).then_some(accepted + times.test);
+    let frame = match end_of_test {
+        Some(until) => session.next(&[Kind::Ping], until, CloseReason::Limit),
+        None => {
             let requests = [Kind::Ping, Kind::Message, Kind::Query, Kind::Control];
             session.next(&requests, Instant::now() + times.idle, CloseReason::Idle)
         }
     }?;
     shared.check_live(me.number, true)?;
     match frame {
-        Frame::Ping => session.send(&Frame::Pong, Instant::now() + times.frame),
+        Frame::Ping => {
+            let until = Instant::now() + times.frame;
+            let until = end_of_test.map_or(until, |end| end.min(until));
+            let sent = session.send(&Frame::Pong, until);
+            // The life of a test connection is over, also during an answer.
+            let is_over = end_of_test.is_some_and(|end| end <= Instant::now());
+            sent.map_err(|end| match end {
+                End::Lost(io::ErrorKind::TimedOut) if is_over => End::Ours(CloseReason::Limit),
+                end => end,
+            })
+        }
         // There is no receipt that would be true: this version has not looked
         // for an earlier attempt (section 6.5).
         _ => Err(End::NoAnswer),

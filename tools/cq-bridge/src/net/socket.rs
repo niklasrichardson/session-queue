@@ -1,8 +1,8 @@
 //! The TCP stream under TLS. It keeps the time limits of `docs/BRIDGE.md`,
 //! section 14, whatever the other side does: each read and each write waits
 //! only for the time that is left, so a slow peer cannot win time with one
-//! byte after the other, also inside a TLS record. And it ends a read when
-//! another thread wants the connection to end.
+//! byte after the other, also inside a TLS record. And it ends a read or a
+//! write that waits when another thread wants the connection to end.
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::Times;
-use super::poll::{For, is_ready};
+use super::poll::{For, Found, poll};
 use crate::wire::CloseReason;
 
 /// Tells the thread of a connection to end it. The first reason stays.
@@ -32,6 +32,8 @@ pub struct Socket {
     ending: Ending,
     /// When the current step must be finished.
     until: Instant,
+    /// The reason is said now, so `ending` stops nothing any more.
+    is_last: bool,
     /// The most time for one frame.
     frame_time: Duration,
     /// Between two looks at `ending`.
@@ -60,6 +62,7 @@ impl Socket {
             tcp,
             ending,
             until,
+            is_last: false,
             frame_time: times.frame,
             look: times.look,
             frame_until: None,
@@ -73,6 +76,12 @@ impl Socket {
 
     pub fn set_until(&mut self, until: Instant) {
         self.until = until;
+    }
+
+    /// What is written from now on says why the connection ends.
+    pub fn last_words(&mut self, until: Instant) {
+        self.until = until;
+        self.is_last = true;
     }
 
     /// The other side is known.
@@ -99,7 +108,8 @@ impl Socket {
     /// Something has arrived that was not read yet, or the connection has
     /// ended. It does not wait.
     pub fn has_news(&self) -> bool {
-        is_ready(&self.tcp, For::Reading, Duration::ZERO).unwrap_or(true)
+        let found = poll(&self.tcp, For::Reading, Duration::ZERO);
+        found.map_or(true, |found| found != Found::Nothing)
     }
 
     /// Nothing more is sent. Take what the other side has sent, for a short
@@ -113,8 +123,8 @@ impl Socket {
         let mut buf = [0; 4096];
         let mut taken = 0;
         while taken < MAX_BYTES {
-            let ready = left(until).and_then(|l| is_ready(&self.tcp, For::Reading, l));
-            match ready.and_then(|_| self.tcp.read(&mut buf)) {
+            let found = left(until).and_then(|l| poll(&self.tcp, For::Reading, l));
+            match found.and_then(|_| self.tcp.read(&mut buf)) {
                 Ok(0) => return,
                 Ok(n) => taken += n,
                 Err(e) if is_early(&e) => {}
@@ -152,7 +162,7 @@ impl Read for Socket {
             }
             let until = self.frame_until.map_or(self.until, |f| f.min(self.until));
             let wait = left(until)?.min(self.look);
-            if !is_ready(&self.tcp, For::Reading, wait)? {
+            if poll(&self.tcp, For::Reading, wait)? == Found::Nothing {
                 continue;
             }
             match self.tcp.read(&mut buf[..allowed]) {
@@ -170,14 +180,22 @@ impl Read for Socket {
     }
 }
 
-/// Without a look at `Ending`: the last thing that is written is the reason.
 impl Write for Socket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
-            if !is_ready(&self.tcp, For::Writing, left(self.until)?)? {
+            let wait = left(self.until)?.min(self.look);
+            let found = poll(&self.tcp, For::Writing, wait)?;
+            if found == Found::Nothing {
+                if !self.is_last && self.ending.reason().is_some() {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
                 continue;
             }
             match self.tcp.write(buf) {
+                // There will be no room: whoever has left does not read.
+                Err(e) if found == Found::Ended && e.kind() == io::ErrorKind::WouldBlock => {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
                 Err(e) if is_early(&e) => {}
                 done => return done,
             }
@@ -194,6 +212,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
+    use super::super::poll::ASKED;
     use super::*;
 
     const LONG: Duration = Duration::from_secs(60);
@@ -271,6 +290,50 @@ mod tests {
         };
         assert_eq!(error, io::ErrorKind::TimedOut);
         assert!(start.elapsed() < LONG / 2);
+    }
+
+    /// Write until the other side must read first.
+    fn fill(socket: &mut Socket) {
+        socket.set_until(Instant::now() + ms(300));
+        while socket.write(&[0; 65536]).is_ok() {}
+        socket.set_until(Instant::now() + ms(500));
+    }
+
+    /// It sends nothing more and does not read, and Windows then says at once
+    /// that something has happened, again and again.
+    #[test]
+    fn a_wait_for_room_is_no_busy_loop_when_the_other_side_has_finished() {
+        let (mut socket, other, _) = pair(LONG, LONG, 100);
+        fill(&mut socket);
+        other.shutdown(Shutdown::Write).unwrap();
+        if cfg!(windows) {
+            socket.set_until(Instant::now() + LONG);
+        }
+        let before = ASKED.get();
+        let error = kind(socket.write(&[0; 9]));
+        let asked = ASKED.get() - before;
+        assert!(asked < 100, "{asked}");
+        if cfg!(windows) {
+            assert_eq!(error, io::ErrorKind::ConnectionReset);
+        } else {
+            let kinds = [io::ErrorKind::ConnectionReset, io::ErrorKind::TimedOut];
+            assert!(kinds.contains(&error), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn another_thread_ends_a_write_that_waits_but_not_the_last_one() {
+        let (mut socket, _other, ending) = pair(LONG, LONG, 100);
+        fill(&mut socket);
+        ending.end(CloseReason::Removed);
+        socket.set_until(Instant::now() + LONG);
+        let start = Instant::now();
+        let error = kind(socket.write(&[0; 9]));
+        assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        assert!(start.elapsed() < LONG / 2);
+        // The other side could still read in time.
+        socket.last_words(Instant::now() + ms(100));
+        assert_eq!(kind(socket.write(&[0; 9])), io::ErrorKind::TimedOut);
     }
 
     #[test]

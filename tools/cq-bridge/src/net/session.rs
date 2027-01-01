@@ -141,12 +141,16 @@ impl Session {
         self.socket.set_until(until);
         let deadline = Deadline::after(until.saturating_duration_since(Instant::now()));
         let mut stream = Plain(&mut self.tls, &mut self.socket);
-        encoded
-            .write_to(&mut stream, &deadline)
-            .map_err(|e| match e {
-                WriteError::TimedOut => End::Lost(io::ErrorKind::TimedOut),
-                WriteError::Io(e) => End::Lost(e.kind()),
-            })
+        encoded.write_to(&mut stream, &deadline).map_err(|e| {
+            let kind = match e {
+                WriteError::TimedOut => io::ErrorKind::TimedOut,
+                WriteError::Io(e) => e.kind(),
+            };
+            // Another thread has ended it while it waited for room.
+            let ended = self.socket.ending();
+            let ended = ended.filter(|_| kind == io::ErrorKind::ConnectionAborted);
+            ended.map_or(End::Lost(kind), End::Ours)
+        })
     }
 
     /// Something has arrived, or the connection has ended. It does not wait.
@@ -175,7 +179,7 @@ impl Session {
     /// Gives `end` back.
     pub fn close(mut self, end: End) -> End {
         let until = Instant::now() + self.close_time;
-        self.socket.set_until(until);
+        self.socket.last_words(until);
         if matches!(end, End::Lost(_)) {
             return end;
         }
