@@ -14,9 +14,8 @@ use cq::timefmt;
 use serde::Serialize;
 
 use crate::check;
-use crate::files::{Accepted, Files, trouble};
+use crate::files::{Accepted, Files, NOTHING_ACCEPTED, trouble};
 use crate::folders::roots;
-use crate::run::NOTHING_ACCEPTED;
 use crate::state::{Computer, State};
 use crate::update::NOT_SAVED;
 

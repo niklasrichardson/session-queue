@@ -21,7 +21,7 @@ use cq::{fsutil, members, platform, timefmt};
 
 use crate::accepted::same_access;
 use crate::check;
-use crate::files::{Accepted, Files, root_problems, trouble};
+use crate::files::{Accepted, Files, NOTHING_ACCEPTED, root_problems, trouble, unusable};
 use crate::folders::{Folders, roots};
 use crate::force::in_force;
 use crate::keys::{self, KeyFile};
@@ -43,11 +43,6 @@ const STATE: Duration = Duration::from_secs(10);
 const SWEEP: Duration = Duration::from_secs(60 * 60);
 /// Between two looks at Ctrl+C.
 const STOP: Duration = Duration::from_millis(50);
-
-/// `status` says it too.
-pub const NOTHING_ACCEPTED: &str = "nothing is accepted yet";
-const MOVED: &str =
-    "the accepted queue root is another one now. It counts after a restart of cq-bridge run";
 
 /// Run the bridge until Ctrl+C or a stop signal. `own` is the queue root of
 /// `cq`, only to keep the settings folder out of it.
@@ -288,7 +283,7 @@ impl Running {
         // Until the end, so no command changes the rules before they are in
         // force.
         let mut _lock = None;
-        let mut result = self.usable(&files);
+        let mut result = files.usable(&self.root);
         // Without an overlap there is nothing to save but an old removal.
         // Without `is_new` a key that cannot be used is no reason to write.
         let has_overlap =
@@ -307,7 +302,7 @@ impl Running {
                                 self.log.problem("rules repaired", repair);
                             }
                             files = updated.files;
-                            result = self.usable(&files);
+                            result = files.usable(&self.root);
                             if result.is_ok() {
                                 self.next = Next::Nothing;
                             }
@@ -352,30 +347,6 @@ impl Running {
             removal_not_saved: self.unsaved.is_some(),
         };
         self.put_in_force(now, shown);
-    }
-
-    /// What is in force by `files`, or why nothing is.
-    fn usable(&self, files: &Files) -> std::result::Result<Rules, String> {
-        match &files.accepted {
-            Accepted::Missing => return Err(NOTHING_ACCEPTED.to_owned()),
-            Accepted::Unusable(problems) => return Err(unusable(problems)),
-            Accepted::Copy(_) if files.is_elsewhere(&self.root) => return Err(MOVED.to_owned()),
-            Accepted::Copy(_) => {}
-        }
-        if let Err(problems) = &files.edited {
-            return Err(trouble(problems).0);
-        }
-        if let Some(e) = files
-            .not_followed
-            .as_ref()
-            .or(files.unknown_removals.as_ref())
-        {
-            return Err(e.message.clone());
-        }
-        if let Some(p) = files.accepted_root.first() {
-            return Err(format!("the accepted queue root {}", p.rule));
-        }
-        Ok(files.in_force.clone().expect("nothing is against it"))
     }
 
     /// Make the identity when the key in use is another one.
@@ -471,14 +442,6 @@ impl Running {
     fn stop(self, why: &str) {
         self.network.stop();
         self.log.line(&format!("bridge stopped by={why}"));
-    }
-}
-
-/// Without the content, because it goes into the log.
-fn unusable(problems: &[crate::rules::Problem]) -> String {
-    match problems[0].line {
-        Some(n) => format!("the accepted copy has an error in line {n}"),
-        None => format!("the accepted copy cannot be used ({})", problems[0]),
     }
 }
 
