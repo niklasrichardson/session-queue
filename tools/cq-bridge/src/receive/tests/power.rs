@@ -1,7 +1,7 @@
 //! The bridge ends, or the disk fails, at each step. Whatever happens, the
 //! message is in the queue once after the next attempt.
 
-use cq::bridge::fixtures::{RecoveryRow, recovery_rows};
+use cq::bridge::fixtures::{RecoveryRow, finished, recovery_rows, task_in_prepared};
 use cq::claim;
 use cq::faults::{Disk, Step as At};
 
@@ -103,6 +103,21 @@ fn what_an_answer_says_is_on_the_disk() {
     disk.power_cut();
     pc.restart();
     pc.has_it_once();
+}
+
+/// Somebody else wrote it, and nothing else is left that the recovery sees.
+#[test]
+fn a_record_that_an_answer_relies_on_is_on_the_disk() {
+    let mut pc = Pc::new();
+    let disk = Disk::watch();
+    let path = pc.bridge.receipt(&value(TASK_IN));
+    fail(&disk, At::Renamed, &path);
+    let record = finished(task_in_prepared(), Outcome::Stored, None);
+    assert!(pc.bridge.write(&path, &record).is_err());
+    assert_eq!(pc.ask(&task()).outcome, Outcome::Stored);
+    disk.power_cut();
+    pc.restart();
+    assert_eq!(pc.record(TASK_IN), Some(record));
 }
 
 /// A rename that fails is tried again, so every try fails.
