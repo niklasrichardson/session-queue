@@ -196,6 +196,9 @@ impl Keeper {
                             | io::ErrorKind::ConnectionReset
                             | io::ErrorKind::Interrupted
                     ) => {}
+                // The next ones have their turn after a short wait, because the
+                // system could give the same error again and again.
+                Err(e) if is_of_connection(&e) => return false,
                 // For example, this computer has no memory or no handle for
                 // one more. The ones that wait keep their place for one pause,
                 // and then a new socket may help.
@@ -311,6 +314,28 @@ fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
     socket.listen(BACKLOG)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
+}
+
+/// An error that Linux gives for the connection that it takes out of the
+/// queue, and not for the listener (`man 2 accept`).
+#[cfg(target_os = "linux")]
+fn is_of_connection(e: &io::Error) -> bool {
+    const ERRORS: [i32; 8] = [
+        libc::ENETDOWN,
+        libc::EPROTO,
+        libc::ENOPROTOOPT,
+        libc::EHOSTDOWN,
+        libc::ENONET,
+        libc::EHOSTUNREACH,
+        libc::EOPNOTSUPP,
+        libc::ENETUNREACH,
+    ];
+    e.raw_os_error().is_some_and(|code| ERRORS.contains(&code))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_of_connection(_: &io::Error) -> bool {
+    false
 }
 
 /// An IPv4 address in IPv6 form is compared as IPv4. No listener of ours
@@ -589,6 +614,14 @@ mod tests {
             let ended = Refusal::Login(None, End::Ours(reason));
             assert_eq!(pc.notes.refusals(), [ended]);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_error_of_one_connection_is_not_one_of_the_listener() {
+        let is_of = |code| is_of_connection(&io::Error::from_raw_os_error(code));
+        assert!(is_of(libc::ENETDOWN) && is_of(libc::EPROTO) && is_of(libc::EHOSTUNREACH));
+        assert!(!is_of(libc::EMFILE) && !is_of(libc::ENOMEM) && !is_of(libc::EINVAL));
     }
 
     #[test]
