@@ -187,4 +187,14 @@ impl Setup {
     pub fn read(&self) -> Files {
         Files::read(&self.settings())
     }
+
+    pub fn accepted_path(&self) -> PathBuf {
+        self.settings().join("state/bridge/accepted.toml")
+    }
+
+    /// The accepted copy as it is on the disk.
+    pub fn read_accepted(&self) -> Rules {
+        let bytes = std::fs::read(self.accepted_path()).unwrap();
+        parse(&bytes, File::Accepted).unwrap_or_else(|p| panic!("{p:?}"))
+    }
 }

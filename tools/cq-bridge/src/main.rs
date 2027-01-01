@@ -3,6 +3,9 @@
 //! this computer, and reads the rules files: `check` and `can`. It has no
 //! network code.
 
+// Nothing accepts or runs yet: those commands are the first to use it.
+#[allow(dead_code)]
+mod accepted;
 mod can;
 mod check;
 mod files;

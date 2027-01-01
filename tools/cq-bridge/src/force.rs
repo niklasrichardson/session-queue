@@ -313,12 +313,12 @@ pub fn control_in_words(rule: &Control) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fixtures::{ROOT, accepted, edit, edited, pc};
 
     /// Without what does not count for access: lines and registrations.
-    fn plain(mut rules: Rules) -> Rules {
+    pub(crate) fn plain(mut rules: Rules) -> Rules {
         rules.queue_root.line = 0;
         rules
             .computers
@@ -368,7 +368,7 @@ mod tests {
     /// The rows of the table in section 2.5 in which a change can narrow or
     /// widen: a file, the same file with more access, and the change that
     /// waits when the second one is not accepted.
-    fn rows() -> Vec<(String, String, String)> {
+    pub(crate) fn rows() -> Vec<(String, String, String)> {
         let row = |a: String, b: String, waits: &str| (a, b, waits.to_owned());
         let listen = |list: &str| edit(&pc(), "[\"192.168.1.10\"]", list);
         let addresses = |list: &str| edit(&pc(), "[\"192.168.1.20\"]", list);
