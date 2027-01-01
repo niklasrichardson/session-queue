@@ -4,11 +4,11 @@
 use std::fmt::Display;
 
 use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart, THIS_CQ};
-use super::history::readable_names;
+use super::history::{history_names, readable_names};
 use super::{Bridge, ReadError, read_bytes};
 use crate::error::{CqError, Result};
 use crate::message::line_text;
-use crate::names::{check_name, is_valid_name};
+use crate::names::check_name;
 use crate::root::Root;
 
 /// The alias list, as far as it can be used.
@@ -20,7 +20,7 @@ pub enum Aliases {
     /// older one, for example from a backup.
     List(AliasList),
     /// In a format that this `cq` does not support. The reserved names are
-    /// known all the same.
+    /// known all the same, with those of the history.
     Format(FixedPart),
     /// It is damaged or lost, or it cannot be read now.
     Unreadable {
@@ -43,11 +43,15 @@ impl Aliases {
         }
         let problem = match list {
             Ok(mut list) => {
-                let old = readable_names(&bridge.names());
-                list.reserve(old.into_iter().filter(|name| is_valid_name(name)));
+                list.reserve(history_names(&bridge.names()));
                 return Aliases::List(list);
             }
-            Err(AliasError::Format(fixed)) => return Aliases::Format(fixed),
+            Err(AliasError::Format(mut fixed)) => {
+                let mut old = history_names(&bridge.names());
+                old.retain(|name| !fixed.reserved.contains(name));
+                fixed.reserved.extend(old);
+                return Aliases::Format(fixed);
+            }
             Err(AliasError::File(ReadError::Missing)) => {
                 "it is missing, and names.json is there. So it was lost, or the first start of cq-bridge was stopped before the end. The next start of cq-bridge writes it".to_owned()
             }
@@ -55,7 +59,7 @@ impl Aliases {
             Err(AliasError::File(ReadError::Damaged(e))) => e,
         };
         let mut reserved = readable_names(&bridge.remotes());
-        reserved.extend(readable_names(&bridge.names()));
+        reserved.extend(history_names(&bridge.names()));
         let reserved = reserved.into_iter().collect();
         Aliases::Unreadable { problem, reserved }
     }
@@ -175,7 +179,7 @@ mod tests {
     use std::fs;
 
     use super::super::Folder;
-    use super::super::fixtures::alias_list;
+    use super::super::fixtures::{MAC_ADMIN, alias_list};
     use super::super::history::History;
     use super::*;
     use crate::error::exit;
@@ -253,6 +257,34 @@ mod tests {
         );
     }
 
+    /// The list of a newer program can be an older one from a backup too.
+    #[test]
+    fn a_list_of_another_format_does_not_free_the_names_of_the_history() {
+        let (_dir, root) = root();
+        put(
+            &root,
+            r#"{"format": 2, "written_by": "cq-bridge 0.9.0", "reserved": ["mac-admin"], "new": 1}"#,
+        );
+        for text in [
+            r#"{"format": 1, "reserved": ["cq-bridge", "mac-old"], "removed": {}}"#,
+            r#"{"format": 2, "reserved": ["mac-old", "mac-admin", "Not A Name"], "new": 1}"#,
+        ] {
+            fs::write(Bridge::of(&root).names(), text).unwrap();
+            for name in ["mac-old", "mac-admin"] {
+                for check in [check_local, check_owned] {
+                    let e = check(&root, "--as", name).unwrap_err();
+                    assert_eq!(e.code, exit::REFUSED);
+                    assert!(e.message.contains("reserved for"), "{e}");
+                }
+            }
+            check_owned(&root, "--as", "new-name").unwrap();
+            let aliases = Aliases::of(&root);
+            assert!(!aliases.is_reserved("Not A Name"));
+            let e = aliases.usable(&root).unwrap_err();
+            assert!(e.message.contains("have format 2"), "{e}");
+        }
+    }
+
     /// A damaged list: what can still be read of it counts, and a name
     /// without an inbox may be an alias.
     #[test]
@@ -303,6 +335,24 @@ mod tests {
             assert!(list.outgoing.is_empty() && list.outgoing_control.is_empty());
             bridge.write(&bridge.remotes(), list).unwrap();
             bridge.write(&bridge.remotes(), &old).unwrap();
+        }
+    }
+
+    /// The list is an older one, and the history lost the name in `reserved`.
+    #[test]
+    fn a_damaged_history_frees_no_name_that_it_still_has() {
+        let (_dir, root) = with_list();
+        let bridge = Bridge::of(&root);
+        let text = format!(
+            r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC_ADMIN}": {{"computer": "mac", "alias": "mac-gone"}}}}}}"#
+        );
+        for text in [text.as_str(), &text[..text.len() - 1]] {
+            fs::write(bridge.names(), text).unwrap();
+            let e = check_owned(&root, "--as", "mac-gone").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("reserved for"), "{e}");
+            check_owned(&root, "--as", "mac").unwrap();
+            assert!(History::usable(&bridge).is_err());
         }
     }
 

@@ -143,6 +143,7 @@ impl History {
         });
         for (state, registration, removed) in computers.chain(aliases) {
             if let Some(r) = registration.as_ref().filter(|r| gone(state, r)) {
+                self.reserved.extend(removed.alias.clone());
                 self.removed.entry(r.clone()).or_insert(removed);
             }
         }
@@ -187,6 +188,10 @@ impl Record for History {
                 fits,
                 &format!("removed has a name that does not fit the registration {registration}"),
             )?;
+            ensure(
+                alias.as_ref().is_none_or(|a| self.reserved.contains(a)),
+                &format!("the name of the removed {registration} is not in reserved"),
+            )?;
         }
         Ok(())
     }
@@ -201,23 +206,69 @@ fn other_format(bytes: &[u8]) -> Option<u64> {
 }
 
 /// The names in `reserved` of the file at `path`, as far as they can be read.
-/// The file may be damaged, so a name can hold anything.
 pub(super) fn readable_names(path: &Path) -> BTreeSet<String> {
-    let found = read_bytes(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let names = found.as_ref().and_then(|v| v.get("reserved")?.as_array());
+    quoted(&readable_text(path), |q| q.value_of == "reserved")
+}
+
+/// Every reserved name that the history at `path` still has, also when it is
+/// damaged: also the names of removed sessions, and what has the form of an
+/// alias in any other place. Only the name of a computer is none.
+pub(super) fn history_names(path: &Path) -> BTreeSet<String> {
+    let text = readable_text(path);
+    // The fields of another format can have local names.
+    let known = other_format(text.as_bytes()).is_none();
+    quoted(&text, |q| {
+        let named = ["reserved", "alias"].contains(&q.value_of);
+        let computer = q.value_of == "computer" && q.first;
+        named || (known && q.text.contains('-') && !computer)
+    })
+}
+
+fn readable_text(path: &Path) -> String {
+    let bytes = read_bytes(path).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// A string with the form of a name in a JSON text.
+struct Quoted<'a> {
+    text: &'a str,
+    /// The last key before it, or nothing when it is a key.
+    value_of: &'a str,
+    /// It comes directly after that key.
+    first: bool,
+}
+
+/// What stands between two quotes in `text`, has the form of a name and is
+/// `wanted`. The text may be damaged, so the rest of it does not have to be
+/// JSON: after a lost quote only the strings next to it are missing. No
+/// program writes a name with an escape.
+fn quoted(text: &str, wanted: impl Fn(&Quoted) -> bool) -> BTreeSet<String> {
+    let parts: Vec<&str> = text.split('"').collect();
+    let mut names = BTreeSet::new();
+    let mut key = "";
+    for (i, text) in parts.iter().enumerate() {
+        let next = parts.get(i + 1);
+        let is_key = next.is_some_and(|next| next.trim_start().starts_with(':'));
+        let found = Quoted {
+            text,
+            value_of: if is_key { "" } else { key },
+            first: i > 0 && parts[i - 1].trim() == ":",
+        };
+        if is_valid_name(text) && wanted(&found) {
+            names.insert((*text).to_owned());
+        }
+        if is_key {
+            key = text;
+        }
+    }
     names
-        .into_iter()
-        .flatten()
-        .filter_map(|name| name.as_str().map(str::to_owned))
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use super::super::file_bytes;
     use super::super::fixtures::{MAC, MAC_ADMIN, MAC_BUILDER, alias_list, value};
     use super::*;
     use crate::error::exit;
@@ -316,6 +367,10 @@ mod tests {
             &format!(
                 r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC_ADMIN}": {{"computer": "mac", "alias": "lab-a"}}}}}}"#
             ),
+            // The name of a removed session is always reserved too.
+            &format!(
+                r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC_ADMIN}": {{"computer": "mac", "alias": "mac-a"}}}}}}"#
+            ),
             &format!(
                 r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC}": {{"computer": "mac"}}, "{MAC}": {{"computer": "mac"}}}}}}"#
             ),
@@ -380,15 +435,48 @@ mod tests {
         let (_dir, bridge) = bridge();
         for (text, names) in [
             ("{", &[][..]),
-            (r#"{"reserved": "mac-admin"}"#, &[]),
+            (r#"{"reserved": "mac-admin"}"#, &["mac-admin"]),
             (
                 r#"{"reserved": [1, "mac-admin"], "new": 1}"#,
                 &["mac-admin"],
             ),
+            (r#"{"reserved": ["mac-a", "mac-b"#, &["mac-a", "mac-b"]),
+            (
+                r#"{"reserved": ["mac-a", "mac-b, "mac-c"], "x": "mac-d"}"#,
+                &["mac-a", "mac-c"],
+            ),
         ] {
-            fs::write(bridge.names(), text).unwrap();
-            let found = readable_names(&bridge.names());
+            fs::write(bridge.remotes(), text).unwrap();
+            let found = readable_names(&bridge.remotes());
             assert!(found.iter().eq(names), "{text}: {found:?}");
+        }
+    }
+
+    /// One byte of it is lost, or everything after one: every other name is
+    /// still there. Undamaged, the name of a computer is none of them.
+    #[test]
+    fn a_damaged_history_keeps_each_name_that_is_still_in_it() {
+        let (_dir, bridge) = bridge();
+        let mut history = History::default();
+        history.add(&alias_list());
+        history.accepted = Some(Stamp::first().unwrap());
+        history.reserved.remove("mac-old");
+        let bytes = file_bytes(&history);
+        history.reserved.insert("mac-old".to_owned());
+        fs::write(bridge.names(), &bytes).unwrap();
+        assert_eq!(history_names(&bridge.names()), history.reserved);
+        for at in 0..bytes.len() {
+            let mut lost = bytes.clone();
+            lost[at] = b'?';
+            for text in [&lost, &bytes[..at]] {
+                fs::write(bridge.names(), text).unwrap();
+                let found = history_names(&bridge.names());
+                let text = String::from_utf8_lossy(text);
+                for name in &history.reserved {
+                    let there = text.contains(&format!("\"{name}\""));
+                    assert!(!there || found.contains(name), "{name}, {at}: {text}");
+                }
+            }
         }
     }
 }

@@ -530,7 +530,7 @@ The running bridge updates it after each change. The commands that change rules,
   ```
 
   - `reserved` has every name that was ever in `reserved` of the list. `removed` has the registrations of computers and sessions that were removed. The registration of a computer there also covers its sessions.
-  - Each registration in `removed` keeps the computer that it belonged to, and for a session also its alias. `cq remote settle`, `lift` and `clean` use this when the list does not have the registration any more, for example after a repair.
+  - Each registration in `removed` keeps the computer that it belonged to, and for a session also its alias, which is always in `reserved` too. `cq remote settle`, `lift` and `clean` use this when the list does not have the registration any more, for example after a repair.
   - `accepted` has the `id` and the `revision` of the accepted copy that the queue follows ([2.5](#25-the-accepted-copy-and-what-is-in-force)). It is left out until `cq-bridge` has written the file. `cq` never changes it.
   - No name and no registration ever leaves it. `reserved` is sorted and has nothing twice. Reading is as strict as for the other files in `bridge/`. Another `format` is no damage: `cq-bridge` and `cq remote clean` exit 5 and say to update the older program.
   - Both programs read and replace it under `remotes.lock`. They write it durably **before** the list that needs it. So a crash between the two leaves a name reserved too early, never too late.
@@ -546,9 +546,13 @@ The running bridge updates it after each change. The commands that change rules,
   | damaged | usable | repairs the list | damaged list ([3.4](#34-format-version)); the names of both files that can be read stay reserved |
   | missing | usable | repairs the list | the same as a damaged list |
   | damaged | missing | refuses (exit 5), changes neither | damaged list |
-  | usable | damaged | refuses (exit 5), changes neither | uses the list, and the names of the history that can be read; `cq remote clean` is refused |
+  | usable | damaged | refuses (exit 5), changes neither | uses the list, and every name that the history still has (see below); `cq remote clean` is refused |
   | damaged or missing | damaged | refuses (exit 5), changes neither | damaged list |
   | missing | missing | first use: writes both | no bridge |
+
+  A list in another format is never repaired. `cq` adds the names of the history to those in its fixed part, in every state of the history.
+
+  A damaged history frees no name that it still has. `cq` looks at every text between two quotes, also when the file is no JSON any more. The names in `reserved` and in `alias` count, and so does any other text with the form of an alias, which always has a `-`. Only the name of a `computer` does not. So a part of a name, or the name of another computer, can be reserved until the history is usable again.
 
   When `cq-bridge` refuses, it frees no name, nothing is in force, and the error says to bring back an undamaged copy. A file that cannot be read at the moment is no damage: exit 70, and nothing is repaired. The same is true for one that is no regular file, or is larger than 4 MiB.
 - **Without a backup.** The owner can move a damaged file out of `bridge/`. The error names the file. What only that file had is lost:
@@ -572,7 +576,7 @@ The running bridge updates it after each change. The commands that change rules,
 - That covers the message inside an outbox entry too, and the message files in `staging/` and `held/`. If a later `cq` adds a field to its own messages, both programs leave it out of these files, or the format gets a new number. Such a field would not cross anyway, because the frame has its own list of fields ([6.3](#63-fields)).
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
 - When the file exists but cannot be read, `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
-- `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, all reserved names are known, so only those are refused.
+- `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, the fixed part and the history have all reserved names, so only those are refused.
 - In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` repairs it, or says why it cannot ([3.3](#33-alias-list-remotesjson)). For another format, the owner updates the older program. The error that a hold causes names this step.
 
 ### 3.5 Writing safely
@@ -1285,7 +1289,7 @@ Existing exit codes, the `CQ-NEW` line and the output for a queue without `bridg
 
 ### 10.1 Reserved names
 
-Names are reserved once the alias list or its history exists ([3.3](#33-alias-list-remotesjson)). When the list is missing but the history exists, `cq` treats this like a damaged list: the names in the history stay reserved, and no new name gets a folder. The names of the history also count next to a usable list. When the history is damaged, those of its names that can still be read stay reserved.
+Names are reserved once the alias list or its history exists ([3.3](#33-alias-list-remotesjson)). When the list is missing but the history exists, `cq` treats this like a damaged list: the names in the history stay reserved, and no new name gets a folder. The names of the history also count next to a usable list. They count next to a list of another format too. When the history is damaged, every name that it still has stays reserved.
 
 - `--as` and `--from` with a reserved name are refused (exit 5) in every command: `cq send --from`, `claim`, `done`, `watch`, `dispatch`, `lock`, `sleep` and the others. So a local session cannot act as an alias by mistake.
 - Session registration refuses a reserved name.
