@@ -293,7 +293,7 @@ More rules:
 
 **Writing a removal into the accepted copy.** A removal must stay a removal when someone puts the line back later. So the accepted copy is reduced too. `run` and every command that changes a rules file start with the same steps, under the rules lock. `accept` makes the comparison of step 1 itself and does not stop there, and its one write takes the place of step 2 ([2.6](#26-accepting)):
 
-1. Read both files, the alias list and its history. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is. If the queue does not follow this accepted copy (see below), exit 5: nothing is in force, and no file is changed.
+1. Read both files, the alias list and its history. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is. The one exception is the running bridge with a removal that it could not save (see "A removal counts once it is saved" below): it saves that one. If the queue does not follow this accepted copy (see below), exit 5: nothing is in force, and no file is changed.
 2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy, durably. It gets the next `revision` when step 1 could compare the copy with the queue, and else the mark `uncompared = true` (see below). A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, and no mark to take away, write the accepted copy again as it is, with the same `revision`: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
 3. Bring the history and then the alias list up to date, each durably. The history gets the `id` and the `revision` of the accepted copy. If the list is damaged or lost, repair it as in [3.3](#33-alias-list-remotesjson), never from the rules alone, and report the repair. If `cq remote clean` has removed something in the meantime, if an alias in force has become the name of a local session, or if the queue follows another copy now, start again at step 1. If a write fails or is not durable, exit 70, and nothing is in force. If the list or the history cannot be used or repaired, or has another format, or `bridge/` or `bridge/tmp/` is a link, exit 5 in the same way. The removal of step 2 is saved even then.
 
@@ -332,14 +332,15 @@ Only after these steps does a command make its own change. So no command can bri
 
 **A removal counts once it is saved.** If step 2 fails, for example on a full disk, or if the new copy is in its place but not durable:
 
-- The running bridge has nothing in force and stands still. It keeps the removal in memory and tries every second to save it, also while `bridge.toml` cannot be used. A line that comes back in the meantime does not cancel it. Only `accept` does: when the accepted copy has something that it did not have then, or another registration, the owner has confirmed what is there now.
+- The running bridge has nothing in force and stands still. It keeps the removal in memory and tries every second to save it, also while `bridge.toml` cannot be used. A line that comes back in the meantime does not cancel it. Only `accept` does. When the accepted copy has something that it did not have then, or another registration, the whole removal is forgotten, and the accepted copy counts as it is now.
 - A command changes nothing else and exits 70. It says which content the accepted copy has now. With the old content nothing was taken out, and what was in force still is. With the new content, nothing shows that it is saved. When the file cannot be read then, or has neither of the two, the command says that what should be taken out may still have access. In each case, run the same command again.
 - The log, `status` and `doctor` (FAIL `rules.saved`) say: `A removal is not saved yet. Do not restart the bridge or put the old text back until it is.`
 
-**Limits.** Two kinds of removal by hand are not kept if the old text then comes back:
+**Limits.** Three kinds of removal by hand are not kept if the old text then comes back:
 
 - One that none of these programs read before it was put back.
 - One that could not be saved before the bridge ended. On a full disk, no marker could be saved either.
+- One that could not be saved before `accept` added something else. The accepted copy still had the line, so `accept` did not show it as a change, and it is in force again.
 
 To be sure, for example with a stolen key, use the command (`computer remove`, `computer key --remove`). It exits 0 only when the removal is saved. After exit 70, run it again: step 2 saves the copy again, also when the removal already shows in it.
 
@@ -347,7 +348,7 @@ To be sure, for example with a stolen key, use the command (`computer remove`, `
 
 | Case | In force | How it is shown |
 | --- | --- | --- |
-| `bridge.toml` has an error, cannot be read or is missing | **Nothing.** The traffic stands still until the file is repaired. The accepted copy is not changed. | FAIL in `check` and `doctor`, an error in `status` and the log |
+| `bridge.toml` has an error, cannot be read or is missing | **Nothing.** The traffic stands still until the file is repaired. The accepted copy is not changed, except that the running bridge still saves a removal that it read before and could not save. | FAIL in `check` and `doctor`, an error in `status` and the log |
 | The accepted copy is missing (first start) | Nothing: no computers, no listening, no dialling. | `nothing is accepted yet` |
 | The queue follows another accepted copy, or a newer one | Nothing. Neither file is changed. For an out-of-date copy, `accept` starts from an empty copy, as in the row below. For another copy, `accept` can take the queue over ([2.6](#26-accepting)). | FAIL. Fix: use the right settings folder, or `cq-bridge accept` |
 | The accepted copy has an error or cannot be read | Nothing. `accept` starts from an empty copy: it shows everything as new and gives new registrations, so old waiting messages are not sent. | FAIL. Fix: `cq-bridge accept` |
@@ -643,7 +644,7 @@ The present functions in `src/fsutil.rs` cover most steps:
 
 **A new folder** can be lost in a power cut on Unix, with everything in it, until its parent folder is flushed. So one new function, `durable_dir`, creates the folder if it is missing and then **always** flushes the parent. It does that also when the folder exists, because a plain `cq send`, or a program that ended too early, may have made it without a flush. Windows documents no such call. There the function only creates the folder, and we assume that NTFS logs the new folder before the move into it.
 
-- **Fixed folders** (`bridge/` and those directly in it, `state/bridge/` and `keys/` in the settings folder): each program calls `durable_dir` once at its start for every one that it will write in, parents first, also when they exist. The bridge does it again when it gets another `queue_root`. `cq` does this only in a command that writes in `bridge/`, so a queue without the bridge never gets that folder.
+- **Fixed folders** (`bridge/` and those directly in it, `state/bridge/` and `keys/` in the settings folder): each program calls `durable_dir` once at its start for every one that it will write in, parents first, also when they exist. Another `queue_root` needs a restart of the bridge, which does it there. `cq` does this only in a command that writes in `bridge/`, so a queue without the bridge never gets that folder.
 - **Folders made on demand** (`inbox/<name>/`, or `<computer>/` and `<registration>/` in `bridge/`): both programs call it each time before they put a file that must be durable into one.
 
 If it fails, the program does not use that folder, and a step that needs it counts as a failed write. When a fixed folder fails, `cq-bridge run` does not start, with exit 70. In a bridge that runs already, it counts as a save that failed ([2.5](#25-the-accepted-copy-and-what-is-in-force)): nothing is in force, and the bridge tries again every second. An end would lose a removal that it has only in memory.
@@ -1726,6 +1727,9 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 - `--json` prints `{"schema":1,"running":true,"root":"...","problem":null,"rules_problem":null,"waiting":2,"state":{...},"queue":{"mac":{"waiting":0,"unclear":0,"hold":false}}}`. `problem` says why the state cannot be trusted. `rules_problem` says why nothing is in force. `state` is the content of `state.json`, and `null` without a bridge or a state.
 
 **`run`** runs in the foreground until Ctrl+C or a stop signal, and then sends `close` with `stopping`. With no accepted copy it says `nothing is accepted yet`, opens no port, writes nothing in the queue root, and waits for the first `accept`. It does not start with an accepted copy or an accepted queue root that cannot be used (3), without a valid key (3), or with a key file that others can read (5). With a broken `bridge.toml` it starts, and nothing is in force until the file is repaired. When the console window closes, or at a logoff or shutdown, Windows ends the program at once: the other side then notices it by its `ping`. Starting it at login is described in the setup page, not built in.
+
+- **While another program hangs with the rules lock or the lock of the alias list**, the bridge waits for it, also after Ctrl+C or a stop signal. End that program, or kill the bridge. After a kill, only a removal that is not saved yet is lost.
+- **`nohup` does not keep it running.** On macOS and Linux the bridge handles SIGHUP as a stop signal, also when it was ignored at the start. So it stops when its terminal closes. Start it in a terminal that stays, for example in `tmux`.
 
 ### 12.4 Exit codes
 

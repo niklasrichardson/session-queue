@@ -66,6 +66,7 @@ mac       connected, X25519MLKEM768, last contact 12 seconds ago, clock +1 s, wa
 - **Something is wrong with the rules, a key or the queue root.** Then nothing is in force and every connection ends, but the bridge goes on. `status` says why. It continues by itself after the repair.
 - **`A removal is not saved yet`.** Something was taken out of `bridge.toml`, and the disk refused the write. Do not restart the bridge until `status` does not say that any more.
 - **Another queue root** counts only after a restart of `run`.
+- **Its terminal** must stay open. On macOS and Linux, `nohup` does not change that, because the bridge handles SIGHUP as a stop signal. Use `tmux`, for example.
 
 ## Keys
 
