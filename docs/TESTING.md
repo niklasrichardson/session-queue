@@ -19,18 +19,20 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 10 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a message from another computer is stored once and gets a receipt, with queries, recovery and the removal of old records. `cq-bridge` sends nothing yet, so the tests are the other side.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (@TOTAL@ tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. @REPEAT@
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1439 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The 77 tests of the receiver, the pruning, the requests and `status` ran 15 times in a row, and the 6 tests with real programs 15 times, without a failure.
 
 - `receive/tests/steps.rs` (28 tests) calls the steps of [BRIDGE.md 8.1](BRIDGE.md#81-steps-for-a-message) without a network: the message file, the record and the receipt; the same message again, twice at once and after a restart; a changed digest, an ID of another computer, and a computer with a new name; rules that go before the loop has seen it, also with a removal that is not saved; a connection that is not the live one; a pause, a hold, a full disk, the limits of the computer and those of `cq`; damaged records, and folders that lead elsewhere. No subject, body or unchecked name is in the log.
 - `receive/tests/power.rs` (9 tests): an end after each durable step, with a power cut on the pretend disk, then a retry or a query; a write that fails at each place; a move that fails or may not last; a message that a session has taken; a rule that goes between two attempts; an ID that is taken.
-- `receive/tests/recovering.rs` (7 tests): each row of the recovery table but those for results, also with an end after each step of the recovery itself.
+- `receive/tests/recovering.rs` (8 tests): each row of the recovery table but those for results, also with an end after each step of the recovery itself.
 - `receive/limits.rs` (5 tests): the blocks of 5 minutes, also when the clock goes back.
-- `prune/tests.rs` (10 tests): 30 days, `unclear` records, clocks that jump, a time that cannot be read or written, and an end after each step.
+- `prune/tests.rs` (11 tests): 30 days, `unclear` records, clocks that jump, a time that cannot be read or written, and an end after each step.
 - `net/tests/requests.rs` (3 tests): the answer on a real connection, the computer lock while a connection becomes the live one, and a request on a connection that was replaced.
 - `run/tests.rs` has 3 new tests: a start finishes what was left and removes old records, a removal that only a request saw is saved, and a state that cannot be removed has one line in the log. `status/tests.rs` has 1 new test, for the line `pruned`.
 - `tests/run.rs` has 2 new tests. They start the real program, and a dialler that is written from the specification, without the code of `cq-bridge`, sends a task over 127.0.0.1. The function behind `cq claim` takes it from the inbox. The second test ends the program after the prepared record, and the next start puts the message in the queue once.
 
-@MUTATIONS@
+Each of 56 checks and steps was taken out or changed once, and for 53 of them at least one test failed (for six of these only after a new or better test). Among them: the recovery before the lookup; the digest, the kind and the registration of a record; the saved time of pruning; the live check; the rules lock, the computer lock and a removal that is not saved; the rule, the time, the pause and each limit; no session IDs of this program in the message; the order of the staging file, the prepared record, the move and the final record; each file that is made durable before something relies on it; the look in the queue before `staging/`; the 13 days; and the order of `replay.json` and the deletes.
+
+For three, no test failed. The record is read before `replay.json`, which cannot matter while pruning holds the rules lock too. The staging file goes before the prepared record, and the recovery finishes also the other order. And the recovery makes the folders of a computer durable, which does nothing on Windows.
 
 Not verified:
 
