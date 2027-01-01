@@ -12,7 +12,7 @@
 | `cq-bridge fingerprint [--next] [--json]` | Prints the fingerprint of the key in use, or of the next key | 0, 3 without a valid key, 5 when others have access to it |
 | `cq-bridge key new [--json]` | Makes the next key. The key in use stays | 0, 3 without `bridge.toml`, 5 when there is a next key already |
 | `cq-bridge key use [--json]` | Puts the next key in the place of the key in use, in one step | 0, 3 without a valid next key, 5 when others have access to it or when it is the key in use |
-| `cq-bridge key protect [--json]` | Takes the access of other users to `keys/` away | 0, also when there was nothing to do; 3 without a `keys/` folder; 5 for a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are. The error also says what it did protect |
+| `cq-bridge key protect [--json]` | Takes the access of other users to `keys/` away | 0, also when there was nothing to do; 3 without a `keys/` folder; 5 for a link, a file with another name (a hard link), a file of another user, a file whose name is not valid Unicode or a folder in `keys/`, which stay as they are. The error also says what it did protect |
 | `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error or the alias list cannot be used |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
