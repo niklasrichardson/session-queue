@@ -205,7 +205,7 @@ fn inbox_names(root: &Root) -> Vec<String> {
 /// `inbox_names`, with a failed listing as an error. A missing `inbox/`
 /// gives none. An entry that cannot be read fails the whole listing, so a
 /// partial list never looks complete (#141).
-fn try_inbox_names(root: &Root) -> io::Result<Vec<String>> {
+pub(crate) fn try_inbox_names(root: &Root) -> io::Result<Vec<String>> {
     names(root, true)
 }
 

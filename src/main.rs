@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
 
 use cq::agy::AgyTurn;
+use cq::bridge::aliases::Command;
 use cq::bridge::names::check_local;
 use cq::codex::{CHECK_AFTER, CodexQueue};
 use cq::config::{self, Config};
@@ -22,6 +23,7 @@ use cq::message::{
     DoneInput, EVENT_SUBJECT_MAX, MAX_BODY_BYTES, MAX_HOPS, MsgType, RATE_LIMIT, RATE_WINDOW,
     RECIPIENT_LIMIT, SENDER_LIMIT, SendInput, Status, event_text,
 };
+use cq::remote::Settled;
 use cq::send::{self, Hops, Outgoing};
 use cq::watch::{
     self, DEFAULT_MAX_SECONDS, DEFAULT_RESCAN_SECONDS, Ended, Lines, Sink, WatchOptions,
@@ -43,11 +45,14 @@ Exit codes:
       computer, missing parent, a reply to a result or info, watcher running,
       sleeping another name without being a coordinator, an agy broker job
       record that needs review or is torn, a name reserved for the bridge, a
-      format of the bridge files that this cq does not support). remote lift:
-      also with no terminal, a wrong answer, or a hold that changed
+      format of the bridge files that this cq does not support). For a remote
+      session or computer: not registered, no rule, or a full outbox.
+      remote lift, settle and clean: also with no terminal, a wrong answer,
+      or something that changed; clean: also an active computer while a
+      bridge runs
   6   done: the message is not claimed by this session; requeue: the
-      message is not in this session's rejected/. remote: no such computer
-      or transfer
+      message is not in this session's rejected/. remote: no such computer,
+      session or transfer
   7   watch: the name is asleep; do not re-arm. status: the name is asleep
   8   watch --to-inbox: the session's inbox cannot be reached (session gone).
       watch --to-agy-session: the session has gone, agentapi failed, or no
@@ -152,7 +157,13 @@ fn send_help() -> String {
   PAUSE            while CQ_ROOT/PAUSE exists, every send is refused
   hold             while a remote computer pauses the queue, every send is refused
 The per-hour counts cover the recipient's inbox, .processing/, done/,
-rejected/ and dlq/, by the time stamp and sender in each file name.
+rejected/ and dlq/, by the time stamp and sender in each file name. For a
+session on another computer they cover its messages in the outbox and sent/.
+
+A message to such a session needs a rule that cq-bridge accepted, no --parent,
+a subject of at most 1024 bytes, and room in the outbox (8 MiB, and the most
+messages that the owner allows). It is queued for cq-bridge and not delivered
+yet: cq list --as NAME --outgoing shows what became of it.
 
 {}",
         exit_help()
@@ -371,6 +382,9 @@ enum Cmd {
     /// --reply ({"reply": "..."}, sent to a task's sender) or --reject
     /// ({"reason": "..."}). With neither, it reads no input, sends nothing,
     /// and refuses (exit 64, nothing moved) if input is waiting on stdin.
+    ///
+    /// The answer to a session on another computer is queued for cq-bridge.
+    /// If it cannot be sent, done exits 5 and the message stays claimed.
     #[command(after_help = exit_help())]
     Done {
         /// Your session name.
@@ -412,6 +426,14 @@ enum Cmd {
         /// too long. Read only; works while PAUSE exists.
         #[arg(long, conflicts_with = "name")]
         overdue: bool,
+        /// List what you sent to sessions on other computers instead: one
+        /// OUTGOING line per message or control command, oldest first, then
+        /// the counts. With those that finished in the last 24 hours.
+        #[arg(long, conflicts_with_all = ["stale_minutes", "rejected", "overdue"])]
+        outgoing: bool,
+        /// With --outgoing: everything that finished and is still stored.
+        #[arg(long, requires = "outgoing")]
+        all: bool,
         /// With --overdue: an unclaimed task is overdue after this many
         /// minutes. Default: CQ_OVERDUE_UNCLAIMED_MINUTES, else 30.
         #[arg(long, value_name = "N",
@@ -514,8 +536,10 @@ enum Cmd {
     },
 
     /// Show what the queue holds of remote computers, which cq-bridge
-    /// connects, and end a pause that one of them set. Works without
-    /// cq-bridge.
+    /// connects, and ask one of them to pause or to stop a session. For the
+    /// owner: end a pause that one of them set, close a transfer whose
+    /// outcome nobody knows, and remove what is left of a computer. Works
+    /// without cq-bridge.
     #[command(after_help = exit_help())]
     Remote {
         #[command(subcommand)]
@@ -592,12 +616,63 @@ enum RemoteCmd {
         json: bool,
     },
 
+    /// Ask a remote computer to do COMMAND: pause or resume its queue
+    /// (TARGET is the computer), or stop or wake one of its sessions (TARGET
+    /// is the session). Prints the transfer ID; cq list --outgoing shows what
+    /// became of it. It waits at most 10 minutes for the bridge, also works
+    /// during a PAUSE, and needs a rule of the owner on both computers.
+    #[command(after_help = exit_help())]
+    Ask {
+        #[arg(value_enum)]
+        command: Command,
+        /// A remote computer or session, as cq remote list and show name it.
+        target: String,
+        /// Your session name.
+        #[arg(long = "as", value_name = "NAME")]
+        name: String,
+        /// Print the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// For the owner: end the pause of the queue by COMPUTER. It shows the
     /// holds and asks you to type the computer's name. It needs a terminal;
     /// without one it exits 5 and changes nothing. It does not wake the
     /// sessions that COMPUTER stopped: use cq wake.
     #[command(after_help = exit_help())]
     Lift {
+        /// The name of the remote computer.
+        computer: String,
+    },
+
+    /// For the owner: say what became of a transfer that is unclear, or drop
+    /// a held result. Look for the message first. It shows the case and asks
+    /// you to type the computer's name. It changes only the record, and sends
+    /// nothing. It needs a terminal; without one it exits 5 and changes
+    /// nothing. After exit 70, run the same command again.
+    #[command(after_help = exit_help())]
+    Settle {
+        /// The name of the remote computer.
+        computer: String,
+        /// The ID after "transfer=".
+        #[arg(value_name = "TRANSFER_ID")]
+        transfer: String,
+        /// What became of it. Another one than fits is refused (exit 64).
+        #[arg(long, value_enum)]
+        outcome: Settled,
+    },
+    /// Mark a remote computer as removed, and remove what is left of it in
+    /// the bridge files of this queue: waiting and finished messages to it,
+    /// held results, holds and stop flags. The messages from it in the local
+    /// inboxes stay, and the names of its sessions stay reserved. While the
+    /// computer is active and a bridge runs, it is refused (exit 5).
+    ///
+    /// It shows what it is about to do, and you type the computer's name. If
+    /// something changes while you read, it exits 5 and changes nothing. It
+    /// needs a terminal; without one it exits 5 and changes nothing. After a
+    /// crash or exit 70, run the same command again: it does the rest.
+    #[command(after_help = exit_help())]
+    Clean {
         /// The name of the remote computer.
         computer: String,
     },
@@ -1070,12 +1145,16 @@ fn run(cmd: Cmd) -> Result<i32> {
                 parent,
                 status,
             };
-            let id = send::send(&root, out, Hops::Lookup)?;
+            let sent = send::send(&root, out, Hops::Lookup)?;
             // The message is sent. Ignore a failed write, as stdout may
             // already be closed: a panic (exit 101) would invite a retry
             // and a duplicate.
-            let _ = writeln!(io::stdout(), "{id}");
-            if sleep::is_asleep(&root, &recipient) {
+            let _ = writeln!(io::stdout(), "{}", sent.id);
+            for note in &sent.notes {
+                let _ = writeln!(io::stderr(), "cq: {note}");
+            }
+            // A remote session has no sleep flag here.
+            if sent.notes.is_empty() && sleep::is_asleep(&root, &recipient) {
                 let _ = writeln!(
                     io::stderr(),
                     "cq: {recipient} is asleep; wake it with /cq-start {recipient}"
@@ -1289,6 +1368,7 @@ fn run(cmd: Cmd) -> Result<i32> {
                 status,
                 reply,
                 reject,
+                no_answer: false,
                 input,
             };
             let report = done::done(&root, req)?;
@@ -1309,6 +1389,8 @@ fn run(cmd: Cmd) -> Result<i32> {
             stale_minutes,
             rejected,
             overdue: show_overdue,
+            outgoing,
+            all,
             unclaimed_minutes,
             claimed_minutes,
         } => {
@@ -1325,6 +1407,8 @@ fn run(cmd: Cmd) -> Result<i32> {
                 let name = name.ok_or_else(|| CqError::usage("--as is required"))?;
                 if rejected {
                     list::rejected(&Root::open()?, &name)?
+                } else if outgoing {
+                    remote::outgoing(&Root::open()?, &name, all)?
                 } else {
                     list::list(&Root::open()?, &name, stale_minutes)?
                 }
@@ -1512,9 +1596,36 @@ fn remote_cmd(cmd: RemoteCmd) -> Result<()> {
             transfer: Some(id),
             json,
         } => remote::show_transfer(&root, &computer, &id, json)?,
+        RemoteCmd::Ask {
+            command,
+            target,
+            name,
+            json,
+        } => {
+            let (text, notes) = remote::ask(&root, command, &target, &name, json)?;
+            for note in notes {
+                let _ = writeln!(io::stderr(), "cq: {note}");
+            }
+            text
+        }
+        RemoteCmd::Settle {
+            computer,
+            transfer,
+            outcome,
+        } => {
+            let (text, note) =
+                remote::settle(&root, &mut ask::Console, &computer, &transfer, outcome)?;
+            if let Some(note) = note {
+                let _ = writeln!(io::stderr(), "cq: {note}");
+            }
+            text
+        }
+        RemoteCmd::Clean { computer } => remote::clean(&root, &mut ask::Console, &computer)?,
         RemoteCmd::Lift { computer } => remote::lift(&root, &mut ask::Console, &computer)?,
     };
-    print!("{text}");
+    // The change is made. Ignore a failed write, as `send` does: a panic
+    // would invite a second command.
+    let _ = write!(io::stdout(), "{text}");
     Ok(())
 }
 

@@ -330,6 +330,92 @@ fn unlisted_flood_past_the_rate_limit_keeps_the_dispatcher_running() {
     assert_eq!(calls(), 2);
 }
 
+/// Put a task from `mac-admin` on another computer into the inbox of `b`,
+/// which may send it messages of the `types`. Returns its ID.
+fn remote_task(env: &Env, types: &[&str]) -> String {
+    const MAC: &str = "9f3a61c27d0e4b58a1c6f2093be47d15";
+    let session = format!("{MAC}-04be77d1c85a4f3e92b06ad7135ce8f4");
+    let list = serde_json::json!({
+        "format": 1,
+        "written_by": "cq-bridge 0.1.0",
+        "reserved": ["cq-bridge", "mac-admin"],
+        "computers": {
+            "mac": {"registration": MAC, "state": "active", "expire_hours": 24, "max_waiting": 200}
+        },
+        "aliases": {
+            "mac-admin": {"computer": "mac", "registration": session, "remote_name": "admin", "state": "active"}
+        },
+        "outgoing": [{"from": "b", "to": "mac-admin", "types": types}],
+        "outgoing_control": []
+    });
+    fs::create_dir_all(env.path("bridge")).unwrap();
+    fs::write(env.path("bridge/remotes.json"), list.to_string()).unwrap();
+    let id = fake_id("mac-admin", "3f9a");
+    let mut task = v1(&id, "mac-admin", "b", "task", 0);
+    task["remote"] = serde_json::json!({
+        "computer": "mac",
+        "registration": session,
+        "transfer_id": "5b0c1a52e4c94f0d8a6be3b1f9d2c847",
+        "from": "admin",
+        "original_id": fake_id("admin", "c04d"),
+        "created": "2026-10-24T00:06:15Z"
+    });
+    env.plant("b", &id, task.to_string().as_bytes());
+    id
+}
+
+/// A remote sender outside `--allow-from`. Its rejection waits in the outbox.
+/// When it cannot be stored there, the task is rejected without one, and the
+/// dispatcher goes on (docs/BRIDGE.md, 10.3).
+#[test]
+fn a_remote_sender_outside_the_allowlist_is_rejected_through_the_outbox() {
+    for rule in [true, false] {
+        let env = Env::new();
+        let id = remote_task(&env, if rule { &["result"] } else { &["task"] });
+        let other = env.send("a", "b", "task", "review", "data");
+        let out = dispatch(&env, "ok");
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let state = env.read_json(&format!("dispatch/b/{id}/state.json"));
+        let queued = env.ids("bridge/outbox/mac");
+        assert_eq!(state["phase"], "completed");
+        assert!(env.path(&format!("rejected/b/{id}.json")).exists());
+        assert!(env.ids("inbox/b/.processing").is_empty());
+        let not_sent = format!("CQ-DISPATCH id={id} status=rejected reply=not-sent");
+        assert_eq!(stdout(&out).contains(&not_sent), !rule, "{}", stdout(&out));
+        // The only run of Codex is for the task of `a`.
+        assert_eq!(result(&env, &other)["status"], "ok");
+        let calls = fs::read_to_string(env.path("calls.txt")).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        if rule {
+            assert_eq!(queued.len(), 1);
+            let entry = env.read_json(&format!("bridge/outbox/mac/{}.json", queued[0]));
+            assert_eq!(entry["message"]["status"], "rejected");
+        } else {
+            assert!(queued.is_empty());
+            let detail = state["detail"].as_str().unwrap();
+            assert!(detail.contains("reply not sent"), "{detail}");
+            let reason = env.read_json(&format!("rejected/b/{id}.reason.json"));
+            assert_eq!(reason["reason"], "Sender is outside the dispatch allowlist");
+        }
+    }
+}
+
+/// Codex ran for the remote task, and its answer cannot be stored: the task
+/// stays claimed, and the job is kept for review.
+#[test]
+fn an_answer_of_codex_that_cannot_be_queued_is_kept_for_review() {
+    let env = Env::new();
+    let id = remote_task(&env, &["task"]);
+    let mut c = command(&env, "ok");
+    c.args(["--allow-from", "mac-admin"]);
+    let out = c.output().unwrap();
+    assert_eq!(code(&out), 5, "{}", stderr(&out));
+    let state = env.read_json(&format!("dispatch/b/{id}/state.json"));
+    assert_eq!(state["phase"], "needs-review");
+    assert_eq!(env.ids("inbox/b/.processing"), [id]);
+    assert!(env.path("calls.txt").exists());
+}
+
 #[test]
 fn watcher_lock_pause_and_missing_scope_prevent_agent_start() {
     let env = Env::new();

@@ -32,6 +32,7 @@ pub mod lock;
 pub mod members;
 pub mod message;
 pub mod names;
+pub mod outbox;
 pub mod overdue;
 pub mod pause;
 pub mod platform;

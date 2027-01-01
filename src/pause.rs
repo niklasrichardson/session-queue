@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use crate::bridge::flags::Hold;
 use crate::bridge::names::Aliases;
 use crate::bridge::{self, Bridge, Folder, ReadError};
-use crate::error::{CqError, Result};
+use crate::error::{CqError, Result, exit};
 use crate::fsutil;
 use crate::root::{Root, message_file};
 
@@ -134,7 +134,7 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
         ),
         None => (
             format!("a hold that cannot be read ({})", held.path.display()),
-            "run cq remote lift COMPUTER, which also removes such a hold".to_owned(),
+            "run cq remote lift COMPUTER, which also removes such a hold unless its file name or its contents name another computer".to_owned(),
         ),
     };
     match (Aliases::of(root), &held.hold) {
@@ -150,6 +150,12 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
         }
         (_, None) => format!("queue paused by {by}: the owner can {lift}"),
     }
+}
+
+/// Whether `e` is the refusal of `check`, also as a part of another text.
+/// Unlike most refusals, it can be over at once.
+pub fn is_refusal(e: &CqError) -> bool {
+    e.code == exit::REFUSED && e.message.contains("queue paused")
 }
 
 /// Refuse (exit 5) while the queue is paused. `what` is the refused action,

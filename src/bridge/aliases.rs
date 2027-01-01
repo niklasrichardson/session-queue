@@ -62,12 +62,16 @@ pub struct MessageRule {
     pub types: Vec<MsgType>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Command {
+    /// Pause the queue of a computer.
     Pause,
+    /// End the pause that this computer set there.
     Resume,
+    /// Put a session to sleep.
     Stop,
+    /// End the sleep that this computer set.
     Wake,
 }
 

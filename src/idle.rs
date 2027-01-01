@@ -161,7 +161,7 @@ pub fn alert(root: &Root, name: &str, every: Duration, hold: Duration) -> Outcom
         status: None,
     };
     let id = match send::send(root, out, Hops::Lookup) {
-        Ok(id) => id,
+        Ok(sent) => sent.id,
         Err(e) => return Outcome::NotSent(e),
     };
     match record(root, name, now) {

@@ -141,6 +141,11 @@ fn a_queue_without_the_bridge_gets_no_bridge_folder() {
         &["remote", "list"],
         &["remote", "show", "mac"],
         &["remote", "lift", "mac"],
+        &["list", "--as", "a", "--outgoing"],
+        &["list", "--as", "a", "--outgoing", "--all"],
+        &["remote", "ask", "pause", "mac", "--as", "a"],
+        &["remote", "settle", "mac", TRANSFER, "--outcome", "stored"],
+        &["remote", "clean", "mac"],
     ] {
         env.run(args, None);
     }
@@ -175,7 +180,7 @@ fn a_reserved_name_cannot_act_as_a_local_session() {
     }
     let out = env.run(&["sleep", "--as", "b", "mac-admin"], None);
     assert!(
-        stderr(&out).contains("run cq sleep for it on that computer"),
+        stderr(&out).contains("use cq remote ask stop mac-admin --as"),
         "{}",
         stderr(&out)
     );
@@ -186,7 +191,6 @@ fn a_reserved_name_cannot_act_as_a_local_session() {
 fn a_send_to_a_reserved_name_is_refused_and_creates_nothing() {
     let env = with(&alias_list());
     for (to, text) in [
-        ("mac-admin", "cannot send there yet, nothing was sent"),
         ("mac-writer", "waits for the owner to run cq-bridge accept"),
         ("mac-old", "is not registered any more, nothing was sent"),
         ("cq-bridge", "nothing was sent"),
@@ -247,16 +251,61 @@ fn another_format_stops_answers_and_sends_but_nothing_local() {
     no_alias_folder(&env);
 }
 
+/// The entries in the outbox for `mac`.
+fn outbox(env: &Env) -> Vec<Value> {
+    env.ids("bridge/outbox/mac")
+        .iter()
+        .map(|id| env.read_json(&format!("bridge/outbox/mac/{id}.json")))
+        .collect()
+}
+
 #[test]
-fn an_answer_to_a_remote_task_is_refused_before_the_move() {
+fn a_send_to_a_remote_session_goes_to_the_outbox() {
+    let env = with(&alias_list());
+    let input = env.path("input.json");
+    fs::write(&input, r#"{"subject":"s","body":"b"}"#).unwrap();
+    let out = env
+        .cmd(&["send", "--from", "b", "--to", "mac-admin", "--type", "task"])
+        .arg("--input")
+        .arg(&input)
+        .env("CLAUDE_CODE_SESSION_ID", "session-1")
+        .env("CLAUDE_CODE_HOST_SESSION_ID", "host-1")
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out).replace("\r\n", "\n"),
+        "cq: queued for mac, not delivered yet. To follow it: cq list --as b --outgoing\n"
+    );
+    let entries = outbox(&env);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["message"]["id"], stdout(&out).trim());
+    assert_eq!(entries[0]["state"], "waiting");
+    let text = entries[0].to_string();
+    assert!(
+        !text.contains("session-1") && !text.contains("host-1"),
+        "{text}"
+    );
+    no_alias_folder(&env);
+
+    // No rule for an info, and none for another session.
+    for (from, kind) in [("b", "info"), ("a", "task")] {
+        let out = env.send_raw(
+            &["--from", from, "--to", "mac-admin", "--type", kind],
+            "s",
+            "b",
+        );
+        assert_eq!(code(&out), 5);
+        let command = format!("cq-bridge allow {from} to mac-admin --types {kind}");
+        assert!(stderr(&out).contains(&command), "{}", stderr(&out));
+    }
+    assert_eq!(outbox(&env).len(), 1);
+}
+
+#[test]
+fn an_answer_to_a_remote_task_goes_to_the_outbox() {
     let env = with(&alias_list());
     let id = claimed(&env, "task", &mac_admin());
-    let plain = format!("To finish the message without an answer: cq done --as b {id}\n");
-    for out in [reply(&env, &id), reject(&env, &id)] {
-        assert_kept(&env, &out, &id, "this cq cannot send there yet");
-        assert!(stderr(&out).contains(&plain), "{}", stderr(&out));
-    }
-
     hold(&env);
     let out = reply(&env, &id);
     assert_kept(&env, &out, &id, "queue paused by mac");
@@ -265,9 +314,59 @@ fn an_answer_to_a_remote_task_is_refused_before_the_move() {
         "{}",
         stderr(&out)
     );
+    assert!(!env.path("bridge/outbox").exists());
+    fs::remove_file(env.path(&format!("bridge/holds/{MAC}.json"))).unwrap();
+
+    let out = reply(&env, &id);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(stderr(&out).contains("queued for mac"), "{}", stderr(&out));
+    let entries = outbox(&env);
+    assert_eq!(entries.len(), 1);
+    let answer = entries[0]["message"]["id"].as_str().unwrap();
+    assert!(
+        stdout(&out).trim().ends_with(&format!("reply={answer}")),
+        "{}",
+        stdout(&out)
+    );
+    assert_eq!(entries[0]["reply_to_transfer"], TRANSFER);
+    assert_eq!(env.ids("done/b"), [id.as_str()]);
+
+    // A second answer, as the error of exit 4 advises it.
+    let out = env.send_raw(
+        &[
+            "--from",
+            "b",
+            "--to",
+            "mac-admin",
+            "--type",
+            "result",
+            "--status",
+            "ok",
+            "--reply-to",
+            &id,
+        ],
+        "s",
+        "b",
+    );
+    assert_eq!(code(&out), 5);
+    assert!(stderr(&out).contains(answer), "{}", stderr(&out));
+    assert_eq!(outbox(&env).len(), 1);
+    no_alias_folder(&env);
+}
+
+#[test]
+fn an_answer_without_a_rule_is_refused_before_the_move() {
+    let mut list = alias_list();
+    list["outgoing"] = json!([]);
+    let env = with(&list);
+    let id = claimed(&env, "task", &mac_admin());
+    for out in [reply(&env, &id), reject(&env, &id)] {
+        let command = "cq-bridge allow b to mac-admin --types result";
+        assert_kept(&env, &out, &id, command);
+    }
+    assert!(!env.path("bridge/outbox").exists());
     assert_eq!(code(&env.run(&["done", "--as", "b", &id], None)), 0);
     assert_eq!(env.ids("done/b"), [id]);
-    no_alias_folder(&env);
 }
 
 #[test]
@@ -525,17 +624,81 @@ fn remote_list_and_show_read_only() {
     assert_eq!(left, ["holds", "remotes.json", "stops"]);
 }
 
+#[test]
+fn remote_ask_queues_a_command_that_list_shows() {
+    let mut list = alias_list();
+    list["outgoing_control"] = json!([{"from": "b", "command": "pause", "target": "mac"}]);
+    let env = with(&list);
+    fs::write(env.path("PAUSE"), "").unwrap();
+    let out = env.run(&["remote", "ask", "pause", "mac", "--as", "b"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let id = stdout(&out).trim().to_owned();
+    assert_eq!(env.ids("bridge/outbox/mac"), [id.as_str()]);
+    assert!(stderr(&out).contains("queued for mac"), "{}", stderr(&out));
+    let out = env.run(&["list", "--as", "b", "--outgoing"], None);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.starts_with(
+            "OUTGOING id=- to=mac type=control state=waiting tries=0 last_try=- next_try=- expires="
+        ),
+        "{text}"
+    );
+    assert!(text.contains(&format!(" transfer={id} subject=\"pause\"\n")));
+    assert!(text.ends_with("TOTAL outgoing=1 waiting=1 tried=0 unclear=0 finished=0\n"));
+
+    for (args, exit) in [
+        (&["remote", "ask", "resume", "mac", "--as", "b"][..], 5),
+        (&["remote", "ask", "pause", "pc", "--as", "b"], 6),
+        (&["remote", "ask", "pause", "mac-admin", "--as", "b"], 64),
+        (&["remote", "ask", "restart", "mac", "--as", "b"], 64),
+        (&["list", "--as", "b", "--all"], 64),
+        (&["list", "--as", "b", "--outgoing", "--rejected"], 64),
+    ] {
+        let out = env.run(args, None);
+        assert_eq!(code(&out), exit, "{args:?}: {}", stderr(&out));
+    }
+}
+
+/// The command is queued before anything is printed. An error then would
+/// invite a second one.
+#[test]
+fn remote_ask_is_successful_when_nobody_reads_its_output() {
+    let mut list = alias_list();
+    list["outgoing_control"] = json!([{"from": "b", "command": "pause", "target": "mac"}]);
+    let env = with(&list);
+    let (_, out) = std::io::pipe().unwrap();
+    let (_, err) = std::io::pipe().unwrap();
+    let status = env
+        .cmd(&["remote", "ask", "pause", "mac", "--as", "b"])
+        .stdout(out)
+        .stderr(err)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(env.ids("bridge/outbox/mac").len(), 1);
+}
+
 /// The input is a pipe here, with the right answer in it.
 #[test]
-fn remote_lift_without_a_terminal_is_refused() {
+fn what_the_owner_must_confirm_is_refused_without_a_terminal() {
     let env = with(&alias_list());
     hold(&env);
-    let out = env.run(&["remote", "lift", "mac"], Some("mac\n"));
-    assert_eq!(code(&out), 5);
-    assert!(
-        stderr(&out).contains("needs a terminal"),
-        "{}",
-        stderr(&out)
-    );
+    let settle = ["remote", "settle", "mac", TRANSFER, "--outcome", "stored"];
+    let clean = ["remote", "clean", "mac"];
+    for args in [&["remote", "lift", "mac"][..], &settle, &clean] {
+        let out = env.run(args, Some("mac\n"));
+        assert_eq!(code(&out), 5, "{args:?}");
+        assert!(
+            stderr(&out).contains("needs a terminal"),
+            "{}",
+            stderr(&out)
+        );
+    }
     assert!(env.path(&format!("bridge/holds/{MAC}.json")).exists());
+    let out = env.run(
+        &["remote", "settle", "mac", TRANSFER, "--outcome", "lost"],
+        None,
+    );
+    assert_eq!(code(&out), 64);
 }

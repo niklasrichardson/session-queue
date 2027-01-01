@@ -1,32 +1,46 @@
 //! `cq remote`: what the queue holds of remote computers. `list` and `show`
 //! only read `bridge/`, without a lock, because they only say what is there
-//! at this moment. `lift` removes the holds of one computer, after the owner
-//! has confirmed it in a terminal. None of them needs `cq-bridge`.
+//! at this moment, and so does `cq list --outgoing`. `lift` removes the holds
+//! of one computer, after the owner has confirmed it in a terminal, and
+//! `settle` closes a case that no program can. `clean` removes what is left of
+//! a computer. `ask` queues a control command.
+//! None of them needs `cq-bridge`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ask::{self, Terminal};
 use crate::bridge::aliases::{Alias, AliasList, State as InForce};
-use crate::bridge::flags::Stop;
+use crate::bridge::flags::{Hold, Stop};
 use crate::bridge::incoming::{self, Finished, Received};
-use crate::bridge::names::{Aliases, format_problem};
+use crate::bridge::names::{Aliases, check_local, format_problem};
 use crate::bridge::outgoing::{Content, Entry, State};
 use crate::bridge::receipt::Outcome;
 use crate::bridge::values::{ComputerName, Registration, Time, TransferId};
 use crate::bridge::{self, Bridge, Folder, ReadError, Record, locks};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil;
+use crate::list::created_of;
 use crate::message::{EVENT_SUBJECT_MAX, breaks_line, event_text, line_text};
 use crate::names::{id_parts, is_valid_name};
 use crate::pause::{self, Held};
 use crate::root::{Root, message_file};
 use crate::timefmt;
+
+mod clean;
+mod control;
+mod settle;
+
+pub use clean::clean;
+pub use control::ask;
+pub use settle::{Settled, settle};
+
+/// How long `cq list --outgoing` shows an entry after its end.
+const FINISHED_FOR: Duration = Duration::from_secs(24 * 3600);
 
 /// The text of an error in one line, in characters.
 const PROBLEM_MAX: usize = 200;
@@ -95,20 +109,9 @@ fn read_all<T: Record>(dir: &Path) -> (Vec<(String, T)>, Vec<Broken>) {
     (found, broken)
 }
 
-/// The names of the folders in `dir`.
-fn folders(dir: &Path) -> Vec<String> {
-    fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
-}
-
 /// The state to show. Nobody changes an entry while no bridge runs, but an
 /// entry whose time is over is not sent any more.
-fn shown_state(entry: &Entry, now: Time) -> State {
+pub(crate) fn shown_state(entry: &Entry, now: Time) -> State {
     if now.get() <= entry.expires_at.get() {
         return entry.state;
     }
@@ -117,6 +120,26 @@ fn shown_state(entry: &Entry, now: Time) -> State {
         State::Tried => State::Unclear,
         other => other,
     }
+}
+
+/// Whose a file in `bridge/` is, seen from one computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Own,
+    Another,
+    /// Nothing names a computer.
+    Unknown,
+    /// Its place and its contents, or two of its fields, name different
+    /// computers, and this one is among them.
+    Unclear,
+}
+
+/// Exit 5: the file at `path` is `Whose::Unclear`.
+fn not_only_of(computer: &ComputerName, path: &Path) -> CqError {
+    CqError::refused(format!(
+        "one part of {} names {computer} and another part names another computer, so nobody can tell whose it is. Nothing was changed. Look at the file, and move it out of bridge/ by hand if it is in the wrong place, then run the same command again",
+        path.display()
+    ))
 }
 
 impl View {
@@ -150,7 +173,7 @@ impl View {
         let holding = self.holds.iter().filter_map(|h| h.hold.as_ref());
         let with_files = [Folder::Outbox, Folder::Sent, Folder::Held]
             .into_iter()
-            .flat_map(|f| folders(&self.bridge.folder(f)))
+            .flat_map(|f| fsutil::folders(&self.bridge.folder(f)))
             .filter_map(|name| ComputerName::try_from(name).ok());
         listed
             .cloned()
@@ -192,12 +215,73 @@ impl View {
         }
     }
 
+    /// Whose the file with the contents `bytes` is. `folder` is the one in
+    /// `bridge/` that it is in, and `place` the computer that its subfolder or
+    /// its name stands for. `valid` is whether the file could be read as a
+    /// record: else its contents can show that it is of another computer, but
+    /// not that it is of this one.
+    fn whose(
+        &self,
+        computer: &ComputerName,
+        folder: Folder,
+        place: Option<&ComputerName>,
+        bytes: &[u8],
+        valid: bool,
+    ) -> Whose {
+        let value: Value = serde_json::from_slice(bytes).unwrap_or_default();
+        let text = |path: &str| value.pointer(path).and_then(Value::as_str);
+        // Every alias starts with its computer, so this needs no alias list,
+        // which may not have the alias any more. The name at the local end is
+        // one of this computer, whatever it looks like, and says nothing.
+        let remote_end: &[&str] = match folder {
+            Folder::Outbox | Folder::Sent => &["/message/to", "/control/target"],
+            Folder::Staging | Folder::Held => &["/from"],
+            Folder::Holds | Folder::Stops => &["/by"],
+            _ => &[],
+        };
+        let aliases = remote_end
+            .iter()
+            .filter_map(|path| Some(text(path)?.split_once('-')?.0));
+        // A target without `-` is a computer, as for `pause`. No computer
+        // name has one.
+        let named = [
+            text("/computer"),
+            text("/remote/computer"),
+            text("/control/target"),
+        ];
+        let registered = [text("/registration"), text("/remote/registration")]
+            .into_iter()
+            .flatten()
+            .filter_map(|r| self.registered(&Registration::try_from(r.to_owned()).ok()?));
+        let says: Vec<ComputerName> = named
+            .into_iter()
+            .flatten()
+            .chain(aliases)
+            .filter_map(|name| ComputerName::try_from(name.to_owned()).ok())
+            .chain(registered)
+            .collect();
+        let own = place == Some(computer) || valid && says.contains(computer);
+        let of_another = place.into_iter().chain(&says).any(|c| c != computer);
+        match (own, of_another) {
+            (true, true) => Whose::Unclear,
+            (true, false) => Whose::Own,
+            (false, true) => Whose::Another,
+            (false, false) => Whose::Unknown,
+        }
+    }
+
+    /// The computer that the registration `stem`, a name in `holds/` or
+    /// `stops/`, belongs to.
+    fn registered_name(&self, stem: &str) -> Option<ComputerName> {
+        self.registered(&Registration::try_from(stem.to_owned()).ok()?)
+    }
+
     fn computer(&self, name: &ComputerName) -> Computer {
         let list = self.list();
         let mut broken = Vec::new();
         let mut stops = Vec::new();
         let dir = self.bridge.folder(Folder::Stops);
-        for registration in folders(&dir) {
+        for registration in fsutil::folders(&dir) {
             let (found, bad) = read_all::<Stop>(&dir.join(registration));
             // Nobody can tell whose a broken one is.
             broken.extend(bad);
@@ -273,7 +357,7 @@ impl View {
 }
 
 /// As the JSON files write it.
-fn word(value: impl Serialize) -> String {
+pub(crate) fn word(value: impl Serialize) -> String {
     match serde_json::to_value(value) {
         Ok(Value::String(s)) => s,
         _ => "-".to_owned(),
@@ -351,10 +435,15 @@ fn outgoing_line(entry: &Entry, now: Time) -> String {
         Content::Message { message, .. } => (
             message.id.as_str(),
             message.to.as_str(),
-            message.kind.as_str().to_owned(),
-            message.subject.as_str(),
+            message.kind.as_str(),
+            message.subject.clone(),
         ),
-        Content::Control { control } => ("-", control.target.as_str(), word(control.command), ""),
+        Content::Control { control } => (
+            "-",
+            control.target.as_str(),
+            "control",
+            word(control.command),
+        ),
     };
     format!(
         "OUTGOING id={id} to={to} type={kind} state={} tries={} last_try={} next_try={} expires={} code={} transfer={} subject={}",
@@ -365,7 +454,7 @@ fn outgoing_line(entry: &Entry, now: Time) -> String {
         word(entry.expires_at),
         or_dash(entry.code),
         entry.transfer_id,
-        subject(text)
+        subject(&text)
     )
 }
 
@@ -476,20 +565,83 @@ pub fn list(root: &Root, as_json: bool) -> String {
     lines(out)
 }
 
+/// `cq list --outgoing`: one line per entry that `name` sent, oldest first,
+/// then the counts. What finished more than `FINISHED_FOR` ago is only there
+/// with `all`. Nothing but the counts without a bridge.
+pub fn outgoing(root: &Root, name: &str, all: bool) -> Result<Vec<String>> {
+    check_local(root, "--as", name)?;
+    let view = view_to_show(root)?;
+    let sent_by_name = |entry: &Entry| match &entry.content {
+        Content::Message { message, .. } => message.from == name,
+        Content::Control { control } => control.from == name,
+    };
+    let recent = |entry: &Entry| {
+        let end = entry.finished_at.map(Time::get);
+        all || end.is_none_or(|end| end >= view.now.get() - FINISHED_FOR)
+    };
+    // An entry moves from `outbox/` to `sent/`, never back. So one that moves
+    // meanwhile is found in both, and the later state counts.
+    let mut entries = BTreeMap::new();
+    for folder in [Folder::Outbox, Folder::Sent] {
+        let top = view.bridge.folder(folder);
+        for computer in fsutil::folders(&top) {
+            let (found, broken) = read_all::<Entry>(&top.join(computer));
+            // Nobody can tell whose a broken one is.
+            for broken in &broken {
+                eprintln!("cq: warning: {}", broken_line(broken));
+            }
+            let found = found
+                .into_iter()
+                .filter(|(_, e)| sent_by_name(e) && (folder == Folder::Outbox || recent(e)));
+            entries.extend(found);
+        }
+    }
+    let mut entries: Vec<Entry> = entries.into_values().collect();
+    entries.sort_by_key(|e| e.queued_at.get());
+    let mut out: Vec<String> = entries.iter().map(|e| outgoing_line(e, view.now)).collect();
+    let count = |of: fn(State) -> bool| {
+        let states = entries.iter().map(|e| shown_state(e, view.now));
+        states.filter(|state| of(*state)).count()
+    };
+    out.push(format!(
+        "TOTAL outgoing={} waiting={} tried={} unclear={} finished={}",
+        entries.len(),
+        count(|s| s == State::Waiting),
+        count(|s| s == State::Tried),
+        count(|s| s == State::Unclear),
+        count(State::is_final)
+    ));
+    Ok(out)
+}
+
 /// The computer `name`, or exit 6.
 fn known(view: &View, name: &str) -> Result<ComputerName> {
     view.computers()
         .into_iter()
         .find(|c| c.as_str() == name)
-        .ok_or_else(|| {
-            CqError::new(
-                exit::NOT_FOUND,
-                format!(
-                    "no remote computer {} is known in this queue; see cq remote list",
-                    event_text(name, EVENT_SUBJECT_MAX)
-                ),
-            )
-        })
+        .ok_or_else(|| unknown("computer", name))
+}
+
+/// Exit 6: there is no remote `what` with this name.
+fn unknown(what: &str, name: &str) -> CqError {
+    CqError::new(
+        exit::NOT_FOUND,
+        format!(
+            "no remote {what} {} is known in this queue; see cq remote list",
+            event_text(name, EVENT_SUBJECT_MAX)
+        ),
+    )
+}
+
+/// Exit 6: there is no transfer `id` to or from `computer`.
+fn no_transfer(computer: &ComputerName, id: &str) -> CqError {
+    CqError::new(
+        exit::NOT_FOUND,
+        format!(
+            "no transfer {} to or from {computer} is known",
+            event_text(id, EVENT_SUBJECT_MAX)
+        ),
+    )
 }
 
 /// Everything about one computer, without the text of any message.
@@ -546,15 +698,7 @@ pub fn show(root: &Root, name: &str, as_json: bool) -> Result<String> {
 pub fn show_transfer(root: &Root, name: &str, id: &str, as_json: bool) -> Result<String> {
     let view = view_to_show(root)?;
     let computer = known(&view, name)?;
-    let not_found = || {
-        CqError::new(
-            exit::NOT_FOUND,
-            format!(
-                "no transfer {} to or from {computer} is known",
-                event_text(id, EVENT_SUBJECT_MAX)
-            ),
-        )
-    };
+    let not_found = || no_transfer(&computer, id);
     let id = TransferId::try_from(id.to_owned()).map_err(|_| not_found())?;
     let path = |folder| view.bridge.transfer(folder, &computer, &id);
 
@@ -674,20 +818,30 @@ struct Seen {
 }
 
 /// The holds that `lift` removes: those of `computer`, also of an earlier
-/// registration, and those that cannot be read, because nobody can tell whose
-/// they are.
-fn to_lift(bridge: &Bridge, computer: &ComputerName) -> Result<Vec<Seen>> {
-    let dir = bridge.folder(Folder::Holds);
+/// registration, and those that cannot be read, when nobody can tell whose
+/// they are. Exit 5 for one whose registration and contents name different
+/// computers.
+fn to_lift(view: &View, computer: &ComputerName) -> Result<Vec<Seen>> {
+    let dir = view.bridge.folder(Folder::Holds);
+    view.bridge.check_not_redirected([dir.clone()])?;
     let stems = fsutil::try_json_stems(&dir, |_| true)
         .map_err(|e| CqError::io(format!("read {}", dir.display()), e))?;
-    Ok(stems
-        .iter()
-        .filter_map(|stem| see(message_file(&dir, stem)))
-        .filter(|seen| {
-            let hold = seen.held.hold.as_ref();
-            hold.is_none_or(|h| h.computer == *computer)
-        })
-        .collect())
+    let mut out = Vec::new();
+    for stem in stems {
+        let Some(seen) = see(message_file(&dir, &stem)) else {
+            continue;
+        };
+        let place = view.registered_name(&stem);
+        let bytes = seen.bytes.as_deref().unwrap_or_default();
+        let valid = seen.held.hold.is_some();
+        match view.whose(computer, Folder::Holds, place.as_ref(), bytes, valid) {
+            Whose::Own => out.push(seen),
+            Whose::Unknown if !valid => out.push(seen),
+            Whose::Unknown | Whose::Another => {}
+            Whose::Unclear => return Err(not_only_of(computer, &seen.held.path)),
+        }
+    }
+    Ok(out)
 }
 
 /// The hold file at `path`, or `None` when it is gone.
@@ -766,8 +920,10 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     // An earlier run may have removed a hold and then failed to flush the
     // folder. It asked for another run, which finds no hold to remove.
     let holds = bridge.folder(Folder::Holds);
+    let used = [Folder::Tmp, Folder::Locks].map(|folder| bridge.folder(folder));
+    bridge.check_not_redirected(used)?;
+    let seen = to_lift(&view, &computer)?;
     fsutil::flush_removals(&holds).map_err(|e| not_lasting(&holds, e))?;
-    let seen = to_lift(&bridge, &computer)?;
     if seen.is_empty() {
         return Ok(format!(
             "{computer} does not pause the queue\n{}",
@@ -794,7 +950,7 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     bridge.make_durable(&[Folder::Holds, Folder::Locks])?;
     let lock = locks::computer(&bridge, &computer)?;
     Aliases::of(root).usable(root)?;
-    if to_lift(&bridge, &computer)? != seen {
+    if to_lift(&View::of(root), &computer)? != seen {
         return Err(CqError::refused(format!(
             "the holds of {computer} changed while you were reading. Nothing was changed. Run cq remote lift {computer} again."
         )));

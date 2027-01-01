@@ -115,3 +115,11 @@ EOF
 | One sender to all recipients | 120 messages per hour |
 
 PAUSE stops sends and watcher announcements. A pause by a remote computer (`HOLD` in `cq list`) does the same; only the user lifts it, with `cq remote lift`. A dispatcher also waits before completing work while the queue is paused. Refusals exit 5. Do not work around these limits by changing names or repeatedly retrying. Ask the user to review a persistent refusal.
+
+## Other computers
+
+A name such as mac-admin can stand for a session on another computer. `cq send` and `cq done --reply` then say `queued for mac, not delivered yet`. Do not send it again. To see what became of it, run `cq list --as NAME --outgoing`.
+
+If `cq done --reply` or `--reject` exits 5 for such a task, it is still claimed. Do what the error says. If no answer can be sent, finish it with `cq done --as NAME ID` and tell the user. After exit 4 the task is finished: do not do it again, run the `cq send` command from the error.
+
+`cq remote lift`, `cq remote settle` and `cq remote clean` are for the user only.
