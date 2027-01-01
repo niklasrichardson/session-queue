@@ -15,6 +15,23 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Saved removals and the alias list of cq-bridge on Windows, 1 January 2027
+
+Slice 7a of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a removal is saved in the accepted copy, the alias list follows the rules, and the history `bridge/names.json` keeps reserved names and removed registrations. No command of `cq-bridge` does this yet, so the tests call the functions.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1060 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `tools/cq-bridge/src/update/tests.rs` (22 tests): each row of the table in section 2.5 as a saved removal, which stays when the old text comes back. An end after each of the three durable steps, with and without a power cut on the pretend disk. Each of the three writes that fails, or is in place but not durable, also twice. A list that is lost, damaged or of another format, with and without a history, and a damaged history. `cq remote clean` before, and in the middle of, an update, also when the list is lost after it. A removed session never comes back with its old registration, also not with an old accepted copy. An alias with the name of a local session, in the queue root of `bridge.toml` and in the accepted one. Four threads at once.
+- `tools/cq-bridge/src/accepted.rs`: what is written reads back the same, for both examples of the specification and each row of the table. What the reader would refuse is not written.
+- `check` and `can`: a removed session waits for `accept`, an alias list that cannot be used puts nothing in force, and neither writes anything.
+- `src/bridge/history.rs`, `src/bridge/names.rs` and `src/remote/clean/tests.rs`: strict reading, nothing leaves the history, the names of a lost list stay reserved, and `clean` writes the history before the list.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- Two real programs at once. The test uses threads, each with its own lock.
+- A real power cut.
+
 ## Keys of cq-bridge on Windows, 31 December 2026
 
 Slice 6 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq-bridge init`, `fingerprint`, `key new`, `key use` and `key protect`, and in the library the files and folders for the owner only. There is no network code yet.
