@@ -39,9 +39,21 @@ struct Records {
     missing: usize,
     /// When the first byte of a record came that is not complete.
     since: Option<Instant>,
+    /// The same for the last one that is complete.
+    last: Option<Instant>,
 }
 
 impl Records {
+    /// How many bytes the record that has begun still needs, as far as is
+    /// known.
+    fn needs(&self) -> Option<usize> {
+        self.since?;
+        Some(match self.missing {
+            0 => self.header.len() - self.filled,
+            missing => missing,
+        })
+    }
+
     fn add(&mut self, mut bytes: &[u8], now: Instant) {
         while !bytes.is_empty() {
             self.since.get_or_insert(now);
@@ -63,7 +75,7 @@ impl Records {
             };
             bytes = &bytes[n..];
             if self.filled == 0 && self.missing == 0 {
-                self.since = None;
+                self.last = self.since.take();
             }
         }
     }
@@ -155,11 +167,16 @@ impl Socket {
 
     /// The next byte is the first one of a new frame. A part of that frame can
     /// be there already, and its time has begun with that: as text that TLS
-    /// has (`has_text`), which came with the last bytes, or in a record that
-    /// is not complete.
+    /// has (`has_text`), which is from the last complete record, or in a
+    /// record that is not complete.
     pub fn frame_done(&mut self, has_text: bool) {
+        // Then the last read has stopped at the end of a record, and more can
+        // have come with it.
+        let has_stopped = self.records.last < self.arrived;
         let began = if has_text {
-            self.arrived
+            self.records.last
+        } else if self.records.since.is_none() && has_stopped && self.has_news() {
+            Some(Instant::now())
         } else {
             self.records.since
         };
@@ -234,6 +251,9 @@ impl Read for Socket {
             } else if let Some(at) = self.frame_until {
                 wait = wait.min(at.saturating_duration_since(Instant::now()));
             }
+            // Not further than the end of a record that began earlier. So all
+            // records of one read began at the same time.
+            most = most.min(self.records.needs().unwrap_or(most));
             if is_late && most == 0 {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -410,6 +430,40 @@ mod tests {
         socket.late = 9;
         assert_eq!(socket.read(&mut [0; 4]).unwrap(), 2);
         assert_eq!(kind(socket.read(&mut [0; 4])), io::ErrorKind::TimedOut);
+    }
+
+    /// It begins in the same record as the one before it, or in the next one.
+    #[test]
+    fn the_next_frame_begins_with_the_record_that_has_its_start() {
+        let (mut socket, mut other, _) = pair(LONG, LONG, 1_000_000);
+        let mut read = |socket: &mut Socket, bytes: &[u8]| {
+            other.write_all(bytes).unwrap();
+            let before = Instant::now();
+            while !socket.has_news() {}
+            let n = socket.read(&mut [0; 99]).unwrap();
+            thread::sleep(ms(20));
+            (n, before, Instant::now())
+        };
+        let (_, before, after) = read(&mut socket, &[23, 3, 3, 0, 9, 7]);
+        assert_eq!(read(&mut socket, &[7; 5]).0, 5);
+        assert_eq!(read(&mut socket, &[7; 3]).0, 3);
+        socket.frame_done(true);
+        let until = socket.frame_until.unwrap();
+        assert!(before + LONG <= until && until < after + LONG);
+
+        // The next record is there, and it has not begun with this one.
+        read(&mut socket, &[23, 3, 3, 0, 9, 7]);
+        let (n, before, _) = read(&mut socket, &[&[7; 8][..], &[23, 3, 3, 0, 9]].concat());
+        assert_eq!(n, 8);
+        while !socket.has_news() {}
+        socket.frame_done(false);
+        assert!(socket.frame_until.unwrap() >= before + LONG);
+
+        // Nothing is there after the last one.
+        socket.read_exact(&mut [0; 5]).unwrap();
+        read(&mut socket, &[7; 9]);
+        socket.frame_done(false);
+        assert_eq!(socket.frame_until, None);
     }
 
     #[test]
