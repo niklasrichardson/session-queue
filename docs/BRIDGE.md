@@ -444,7 +444,9 @@ All prepared changes are accepted together. To leave one out, take it back first
 - The running bridge reads both files every second, and again before it sends, publishes or carries out anything (R15). It holds the rules lock from that read until the step is done. So a removal is either before the step, or after it. It compares the content, not only the file time.
 - A change in what is in force takes effect at once. The bridge then updates the alias list ([3.3](#33-alias-list-remotesjson)).
 - When a remote computer, a fingerprint or an address drops out, the bridge closes the connections that used it. Its waiting messages stay in the outbox and are not sent. Its hold and stop flags stay until the owner ends them.
-- A new listen address or port opens and closes only the listeners that changed.
+- A new listen address or port opens and closes only the listeners that changed. A connection that came in on the old port stays open while the own address, the computer, its fingerprint and its address are still in force. The port is no proof of anything.
+- What the bridge has dialled is different: it closes when the port of that computer changes, because the bridge would not dial that place any more.
+- An attempt to dial ends too when something changes that it began with: that computer's entry, the own addresses or the own key. Nothing more is dialled with the old rules. While no rules are in force, every connection, login and attempt ends, with `rules`.
 - An accepted new `queue_root` needs a restart. Until then nothing is in force, and the state says why.
 
 ## 3. Files and folders
@@ -737,7 +739,7 @@ The new fingerprint is approved before the old one is removed, so there is no ga
 
 1. On the PC: `cq-bridge key new`. It makes `keys/bridge-next.pem` and prints the new fingerprint. The old key stays in use.
 2. On each other computer: `cq-bridge computer key pc --add SHA256:NEW`, then the owner runs `cq-bridge accept` there. Both keys are accepted now.
-3. On the PC: `cq-bridge key use`. The next key replaces the old one, durably; without that it exits 70. The running bridge sees this within a second and opens its connections again with the new key.
+3. On the PC: `cq-bridge key use`. The next key replaces the old one, durably; without that it exits 70. The running bridge sees this within a second. It closes its connections with `stopping`, and opens the ones that it had dialled again with the new key. The others are opened by the computers that dialled them, when they have something to send.
 4. On each other computer: `cq-bridge computer key pc --remove SHA256:OLD`.
 
 **After a stolen or lost key** there is no new fingerprint to add first. `computer key pc --remove` refuses to take the only fingerprint away and exits 5. Run `cq-bridge computer remove pc` on each other computer: that takes all access of `pc` away at once. Then make a new key on the PC, and add the PC again with its new fingerprint.
@@ -765,6 +767,7 @@ Addresses that `bridge.toml` accepts, for listening and for remote computers:
 
 - A host name is not accepted. No dynamic DNS.
 - A link-local IPv6 address needs its interface: `fe80::1%en0` on macOS, the number (`fe80::1%12`) on Windows. Without it the entry is an error. The interface is part of the comparison.
+- Nothing about an address is ever looked up on the network. The bridge does not ask the resolver of the system. On macOS and Linux it turns the name of an interface into its number with `if_nametoindex`, which knows only this computer. An address whose interface does not exist now cannot be used, and is tried again like any other.
 - A subnet in `allow_from` needs its `/` and length, and starts at its first address: `192.168.1.0/28`, not `192.168.1.5/28`. One address is `/32` or `/128`. It must be in one of the accepted ranges above. A link-local subnet is refused, because it cannot name its interface.
 - The same address or subnet twice in one list is an error, also when it is written in another way.
 - A global IPv6 address is refused in this version, because a wrong firewall rule would then expose the port to the internet. From outside, use a VPN (R3).
@@ -775,6 +778,7 @@ Addresses that `bridge.toml` accepts, for listening and for remote computers:
 - IPv6 sockets are IPv6 only. The bridge still turns an IPv4 address in IPv6 form into IPv4 before it compares.
 - On Windows, the socket has `SO_EXCLUSIVEADDRUSE`, so no other process can share the port.
 - If an address is missing or the port is taken, the bridge logs it, shows it in its state, and tries again every 10 seconds. It keeps serving the other addresses. It never binds more widely.
+- If a listener cannot take a connection, for example because the system has no handle left, it pauses for 10 seconds and keeps its socket. So the connections that wait are not reset. If it fails again right after the pause, the bridge closes the socket, and opens a new one 10 seconds later.
 - The bridge never changes the firewall. The setup page will give the rules for Windows and macOS.
 
 **A laptop on another network.** On another network the laptop normally gets another address. Then the bridge has nothing to bind, and neither listens nor dials. By chance the other network can use the same range and give the same address. Then the port is open there to machines at the listed addresses, and the bridge dials such a machine. Pinning still stops them: no message goes to a machine without the right key, and none is taken from it. What remains is that such a machine sees that a bridge exists, gets our certificate (which is not secret), and can reach the code before login. No bridge rule closes this, because an address does not tell which network it is on. The setup page must say:
@@ -790,7 +794,7 @@ In this order, for each new connection:
 2. Close it if a limit is reached: connections that are not open yet, in total and per address, or connection rate per address ([section 14](#14-limits)). A connection counts as not open until its `hello` is answered. A test connection counts here until it ends.
 3. Do the TLS handshake. **From accepting the connection to the answered `hello`, the other side has 10 seconds in total**, however slowly it sends or reads.
 4. Map the certificate's fingerprint to one remote computer. No other data decides who it is (R2).
-5. Check that the source address belongs to **that** computer. If not, send `close` with reason `address` and close.
+5. Check that the source address belongs to **that** computer. If not, send `close` with reason `address` and close, without waiting for its first frame.
 6. Only now allocate a frame buffer and read the first frame.
 
 There is no ban list. A computer that failed can try again as soon as the rate allows.
@@ -809,14 +813,16 @@ More about these limits:
 - It binds the outgoing socket to one of its own `listen.addresses`: the one the system would choose for that target, or else the first one of the same family. Otherwise a computer with a VPN or changing IPv6 addresses could connect from an address that the other side does not list.
 - After a failure it waits 5 seconds, then 15, 60 and 300, and then 300 each time, plus up to 20% at random. A new entry starts an attempt at once if the last one is more than 5 seconds old. An attempt is one try of every address, and its age counts from its end.
 - After `removed`, `address` or `protocol` it waits 300 seconds ([6.6](#66-close-reasons)). A new entry does not make this wait shorter.
-- All waits end when the addresses, the port or the fingerprints of that computer change in the rules in force here, or this computer's own addresses or key. What failed before can work then.
-- It keeps the connection open for more entries, sends a `ping` every 30 seconds, and closes it after 5 minutes without other traffic. The listener closes a connection with `idle` when no frame at all came for 5 minutes.
+- All waits end when the addresses, the port or the fingerprints of that computer change in the rules in force here, or this computer's own addresses or key. What failed before can work then. The same rules applied again end no wait.
+- It keeps the connection open for more entries, sends a `ping` every 30 seconds, and closes it after 5 minutes without other traffic. A `ping` without an answer in 10 seconds closes it with `slow`. The listener closes a connection with `idle` when no frame at all came for 5 minutes.
 - Each direction has its own connection. A connection carries messages, control commands and queries from the dialler, and the answers to them. The listener never sends a message on it.
 - One live connection per remote computer and direction. The listener makes a new connection the live one under the computer lock. Then it releases the lock, answers the `hello`, and closes the old one with `replaced`. A test connection never does this ([6.4](#64-hello-and-test-connections)).
 
 **The live check.** Before each lookup, recovery, publication or control command, the listener checks under the computer lock that its connection is still the live one, and that the computer's fingerprint and address of this connection are still in force. If not, it does nothing, answers nothing and closes. So a request that was still waiting on an old connection can never act after a new connection was answered.
 
-**When this computer changes.** When the own address or the own key of a connection drops out, it closes with `stopping`, and not with `address` or `removed`. The other side has nothing to change, so it may try again after the short wait.
+**When this computer changes.** When the own address or the own key of a connection drops out, it closes with `stopping`, and not with `address` or `removed`. The other side has nothing to change, so it may try again after the short wait. This computer opens the connections again that it had dialled. After a `stopping` from the other side it does not: it dials when an entry needs it.
+
+**What ends at once.** A connection that must end does not wait for the other side. When a write waits because the other side does not read, it is given up. The `close` still has its 1 second.
 
 The dialler uses one thread per remote computer. It has one connection and one request at a time. When it gives up on an answer, it closes the connection.
 
@@ -860,7 +866,7 @@ The dialler uses one thread per remote computer. It has one connection and one r
 
 ### 5.7 Library
 
-`rustls` 0.23, at least 0.23.46, with the `aws-lc-rs` provider and `default-features = false, features = ["std", "aws_lc_rs"]`. `rcgen` makes the certificate, with its `aws_lc_rs` feature. Blocking sockets and threads, no async runtime: there are at most 16 computers.
+`rustls` 0.23, at least 0.23.46, with the `aws-lc-rs` provider and `default-features = false, features = ["std", "aws_lc_rs"]`. `rcgen` makes the certificate, with its `aws_lc_rs` feature. Each connection has a thread, which waits until its socket is ready and then reads or writes without blocking. No async runtime: there are at most 16 computers.
 
 `socket2` opens the sockets, because the standard library cannot set `SO_EXCLUSIVEADDRUSE` before the bind ([5.2](#52-listening)), or connect from a chosen address with a time limit ([5.4](#54-dialling)). A thread waits for its socket with `WSAPoll` on Windows and `poll` elsewhere, and not with the time-out of the socket. On Windows, a read whose time-out ends at the moment that bytes arrive can fail with error 997. The tests showed that in 8 of 240 runs on a busy computer.
 
@@ -1004,7 +1010,7 @@ A field that the table does not name for an outcome is an error with that outcom
 - Only `ping`, `pong` and `close` may follow. Another frame closes it with `bad-order`.
 - It does not replace the live connection, and does not count as "last contact".
 - It does not count against the message limits, and the log line says `test`, not a refusal. It has its own limit of 16 a minute per computer. One more is closed with `limit`, in place of the `hello`.
-- Its life of 10 seconds counts from accepting the connection. Then it is closed with `limit`.
+- Its life of 10 seconds counts from accepting the connection. Then it is closed with `limit`, also in the middle of an answer that the other side does not read.
 
 A test that fails **before** login cannot be marked, because the listener does not know who is calling. It looks like any failed connection. It leads to no ban, only to the rate limit of 5.3.
 
@@ -1044,7 +1050,7 @@ A receipt with another transfer ID, or with an outcome or code that does not fit
 
 ### 6.6 Close reasons
 
-`idle`, `stopping`, `replaced`, `removed` (the computer or its key is no longer in force), `address`, `limit`, `rules` (`bridge.toml` cannot be used now), `protocol`, `bad-frame`, `bad-order`, `too-large`, `slow`.
+`idle`, `stopping`, `replaced`, `removed` (the computer or its key is no longer in force), `address`, `limit`, `rules` (`bridge.toml` cannot be used now), `protocol`, `bad-frame`, `bad-order`, `too-large`, `slow` (a login, a frame or the answer to a `ping` took too long).
 
 After `removed`, `address` or `protocol` the dialler waits 300 seconds before it tries again.
 
@@ -1805,7 +1811,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | From accepting a connection to the answered `hello` | 10 seconds in total | A local network needs far less. One clock for TLS and `hello`, so neither can be left hanging. |
 | Life of a test connection | 10 seconds | `doctor` needs only one `hello` |
 | Bytes before the `hello` is accepted | 64 KiB from the other side | [5.3](#53-before-login) |
-| Time to read a frame | 10 seconds in total, from its first byte, also when that is only a part of a TLS record | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
+| Time to read a frame | 10 seconds in total, from the first byte of its first TLS record, also when that byte came together with the record before it | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
 | Time to write a frame | 10 seconds in total, from **before** the first write | The other side may stop reading, so that not even one byte can be written. No lock is held while writing. |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
@@ -1830,7 +1836,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 ```
 
 - Each accepted or refused message and control command has one line, on both computers.
-- Refusals before login are grouped: at most one line per address and minute, with a count. So a flood cannot push everything else out of the log. The first refusal of an address has its line at once, and the others of that minute share the next one. When one of them showed an unknown certificate, the line has its fingerprint, because the owner needs it to accept a new key.
+- Refusals before login are grouped: at most one line per address and minute, with a count. So a flood cannot push everything else out of the log. The first refusal of an address has its line at once, and the others of that minute share the next one. When one of them showed an unknown certificate, the line has its fingerprint, because the owner needs it to accept a new key. **That fingerprint is not proven.** The other side has shown a certificate, and nothing says yet that it has the key. So compare it with the computer itself, as in [4.3](#43-pairing-two-computers), and never copy it from the log alone. More than one certificate has the code `more-than-one-certificate` and no fingerprint, because the first one can be that of an accepted computer.
 - 32 addresses in the rules and 16 others have lines of their own at the same time. The rest share one line, `address=others`. So strangers cannot take the lines of the listed ones.
 - An address that could not be dialled has a line when the problem is a new one for that address, not one for each attempt.
 - The version of the other side is shown only with printable ASCII. Every other character, `"` and `\` become `?`.
@@ -2015,7 +2021,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
 | 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. No command starts one | 6, 7b, 8 |
 | 9b | `run` and `status`, the log file, `state.json`, the rules read again in a running bridge (2.7), clean-up of temporary files (3.5) | Two computers connect and show it. No message is passed | 9a |
-| 10 | Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
+| 10 | The hand-over of 5.8 from the network part to the queue part: number, direction, fingerprint, both addresses, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
@@ -2027,7 +2033,13 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 
 - **7b** is built. The notes for it are now in 2.5 and 2.6.
 - **9a.** It knows no receipts yet, so it cannot say what happened to a transfer (6.5). A `message`, `query` or `control` on an open connection ends it without an answer and without a `close`, because no close reason fits. Slice 10 takes this out.
-- **9a, for 9b and later.** `Network` in `tools/cq-bridge/src/net.rs` is the whole interface: `apply` with what is in force, `wake`, `status`, `stop`, and `Log` for the lines. `net::dial::call` with the purpose `test` is for `doctor` (14). Slice 10 adds the computer lock around the step that makes a connection the live one, and around the live check.
+- **9a, for 9b and later.** `Network` in `tools/cq-bridge/src/net.rs` is the whole interface: `apply` with what is in force, `wake`, `status`, `stop`, and `Log` for the lines.
+- **9b, rules.** Call `apply` with the rules and the key after each change, and with no rules when nothing is in force, for example when `bridge.toml` cannot be used. The same rules again do no harm: they end no connection and no wait. Make the `Identity` once for each key, and again only when its fingerprint is another one.
+- **9b, log.** The text of an `Event` is the log line after its time. `Log::log` is called by the threads of the connections, without a lock. It must not call `Network` and wait for it, and it must not panic: that would end the connection that logs. `Network::stop` waits 3 seconds at most. A dialler that is still connecting can outlive it, and then it can call `Log` after `stop` has returned. In that case the last counts of refused connections are not logged.
+- **9b, in the code.** Remove `allow(dead_code)` on `mod net`, and the texts that say that `cq-bridge` cannot connect yet.
+- **9b and 11, `wake`.** Whoever finds an entry that is ready calls `wake` for its computer: at the start, when the entry is new, and again when a connection has ended and entries still wait. The network part dials again by itself after a failed attempt, and after a change of the own addresses or key. It does not after a `stopping` from the other side or an idle close. In 9b there are no entries to send, so `run` calls `wake` once for each computer that comes into force. Otherwise no connection would show.
+- **10, in the code.** The frames are read in `net/listen.rs` (`answer`) and sent in `net/dial.rs` (`keep_open`). Add the computer lock around `Shared::open`, which makes a connection the live one, and around `Shared::check_live`. The 5 minutes of `keep_open` must then count from the last entry, not from the start. `End::NoAnswer` goes.
+- **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print.
 - **9b, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
 - **9b.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list (3.4), and `cq-bridge` can refuse to repair it.
