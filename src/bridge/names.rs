@@ -191,7 +191,7 @@ pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
 fn is_in_use(root: &Root, name: &str) -> bool {
     let is_member = || members::all_names(root).is_ok_and(|all| all.iter().any(|n| n == name));
     let inbox = fs::read_dir(root.inbox(name));
-    inbox.is_ok_and(|mut entries| entries.next().is_some() || is_member())
+    inbox.is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))) || is_member())
 }
 
 /// The inbox of `name` is an empty folder, and nothing else shows that a
