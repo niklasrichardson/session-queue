@@ -1,13 +1,15 @@
 //! Which names stand for remote sessions, so that no local session acts as
 //! one, and no message for one goes to a local inbox.
 
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::fs;
+use std::path::PathBuf;
 
 use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart, THIS_CQ};
-use super::history::{history_names, readable_names};
+use super::history::{History, history_names, readable_names};
 use super::{Bridge, ReadError, locks, read_bytes};
-use crate::error::{CqError, Result};
+use crate::error::{CqError, Result, exit};
 use crate::fsutil;
 use crate::message::line_text;
 use crate::names::check_name;
@@ -24,8 +26,11 @@ pub enum Aliases {
     /// In a format that this `cq` does not support. The reserved names are
     /// known all the same, with those of the history.
     Format(FixedPart),
-    /// It is damaged or lost, or it cannot be read now.
+    /// It is damaged or lost, or it cannot be read now. Or that is so for the
+    /// history, and nobody knows which names only the history reserves.
     Unreadable {
+        /// Which of the two files it is.
+        path: PathBuf,
         problem: String,
         /// As far as they can still be read.
         reserved: Vec<String>,
@@ -43,16 +48,32 @@ impl Aliases {
             // The first list may have come between the two looks.
             list = AliasList::read(&bridge);
         }
+        let old = history_names(&bridge.names());
+        let unknown = |problem, reserved| Aliases::Unreadable {
+            path: bridge.names(),
+            problem,
+            reserved,
+        };
         let problem = match list {
             Ok(mut list) => {
-                list.reserve(history_names(&bridge.names()));
-                return Aliases::List(list);
+                return match old {
+                    Ok(old) => {
+                        list.reserve(old);
+                        Aliases::List(list)
+                    }
+                    Err(problem) => unknown(problem, list.reserved),
+                };
             }
             Err(AliasError::Format(mut fixed)) => {
-                let mut old = history_names(&bridge.names());
-                old.retain(|name| !fixed.reserved.contains(name));
-                fixed.reserved.extend(old);
-                return Aliases::Format(fixed);
+                return match old {
+                    Ok(mut old) => {
+                        let listed: BTreeSet<&String> = fixed.reserved.iter().collect();
+                        old.retain(|name| !listed.contains(name));
+                        fixed.reserved.extend(old);
+                        Aliases::Format(fixed)
+                    }
+                    Err(problem) => unknown(problem, fixed.reserved),
+                };
             }
             Err(AliasError::File(ReadError::Missing)) => {
                 "it is missing, and names.json is there. So it was lost, or the first start of cq-bridge was stopped before the end. The next start of cq-bridge writes it".to_owned()
@@ -61,9 +82,12 @@ impl Aliases {
             Err(AliasError::File(ReadError::Damaged(e))) => e,
         };
         let mut reserved = readable_names(&bridge.remotes());
-        reserved.extend(history_names(&bridge.names()));
-        let reserved = reserved.into_iter().collect();
-        Aliases::Unreadable { problem, reserved }
+        reserved.extend(old.unwrap_or_default());
+        Aliases::Unreadable {
+            path: bridge.remotes(),
+            problem,
+            reserved: reserved.into_iter().collect(),
+        }
     }
 
     /// The names that no local session may have. `cq-bridge` is one as soon
@@ -88,7 +112,8 @@ impl Aliases {
     }
 
     /// `name` stands for a remote session, or nobody can tell: the list
-    /// cannot be read, and `name` has no inbox. An alias never has one.
+    /// or its history cannot be read, and `name` has no inbox. An alias never
+    /// has one.
     pub fn may_be_remote(&self, root: &Root, name: &str) -> bool {
         let unknown = matches!(self, Aliases::Unreadable { .. });
         self.is_reserved(name) || (unknown && !root.inbox(name).is_dir())
@@ -101,11 +126,21 @@ impl Aliases {
             Aliases::Missing => Ok(None),
             Aliases::List(list) => Ok(Some(list)),
             Aliases::Format(fixed) => Err(CqError::refused(format_problem(fixed, THIS_CQ))),
-            Aliases::Unreadable { problem, .. } => Err(CqError::refused(format!(
-                "{} cannot be read, so nobody can tell which names are remote sessions: {}",
-                Bridge::of(root).remotes().display(),
-                line_text(problem, 200)
-            ))),
+            Aliases::Unreadable { path, problem, .. } => {
+                let bridge = Bridge::of(root);
+                // Its error has the ways out.
+                if *path == bridge.names()
+                    && let Err(e) = History::usable(&bridge)
+                    && e.code == exit::REFUSED
+                {
+                    return Err(e);
+                }
+                Err(CqError::refused(format!(
+                    "{} cannot be read, so nobody can tell which names are remote sessions: {}",
+                    path.display(),
+                    line_text(problem, 200)
+                )))
+            }
         }
     }
 }
@@ -135,8 +170,8 @@ pub fn check_local(root: &Root, what: &str, name: &str) -> Result<()> {
 }
 
 /// `check_local` for a command that creates the folders of the session. A new
-/// name is refused too while the alias list cannot be read, because an alias
-/// must never get an inbox.
+/// name is refused too while the alias list or its history cannot be read,
+/// because an alias must never get an inbox.
 pub fn check_owned(root: &Root, what: &str, name: &str) -> Result<()> {
     check_name(what, name)?;
     check_new(root, what, name, !root.inbox(name).is_dir())
@@ -235,9 +270,7 @@ fn reserved_for(what: impl Display, name: &str) -> CqError {
 mod tests {
     use super::super::Folder;
     use super::super::fixtures::{MAC_ADMIN, alias_list};
-    use super::super::history::History;
     use super::*;
-    use crate::error::exit;
     use crate::faults::Disk;
 
     fn root() -> (tempfile::TempDir, Root) {
@@ -453,6 +486,89 @@ mod tests {
             assert!(e.message.contains("reserved for"), "{e}");
             check_owned(&root, "--as", "mac").unwrap();
             assert!(History::usable(&bridge).is_err());
+        }
+    }
+
+    /// The list is an older one without `mac-gone`, and nothing can tell that
+    /// `mac-gone` is reserved: a new name could be that of a remote session.
+    #[test]
+    fn a_history_that_cannot_be_read_keeps_names_without_an_inbox_out() {
+        let text = r#"{"format": 1, "reserved": ["cq-bridge", "mac-gone"], "removed": {}}"#;
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let other = r#"{"format": 2, "written_by": "x", "reserved": ["mac-admin"], "new": 1}"#;
+        for list in [None, Some(other)] {
+            let (_dir, root) = with_list();
+            let bridge = Bridge::of(&root);
+            if let Some(list) = list {
+                put(&root, list);
+            }
+            root.ensure_session_dirs("a").unwrap();
+            drop(locks::aliases(&bridge).unwrap());
+            let refused = || {
+                let aliases = Aliases::of(&root);
+                assert!(aliases.may_be_remote(&root, "mac-gone"));
+                assert!(!aliases.may_be_remote(&root, "a"));
+                for name in ["mac-admin", BRIDGE_NAME] {
+                    let e = check_local(&root, "--as", name).unwrap_err();
+                    assert!(e.message.contains("reserved for"), "{e}");
+                }
+                make_session(&root, "--as", "a").unwrap();
+                let new = [
+                    check_owned(&root, "--as", "mac-gone").unwrap_err(),
+                    make_session(&root, "--as", "mac-gone").unwrap_err(),
+                ];
+                for e in new {
+                    assert_eq!(e.code, exit::REFUSED);
+                    assert!(e.message.contains("names.json"), "{e}");
+                }
+                assert!(!root.inbox("mac-gone").exists());
+            };
+            let too_large = vec![b' '; super::super::MAX_FILE_BYTES + 1];
+            for bytes in [&b""[..], b"{", &[0xff; 9], &utf16, &too_large] {
+                fs::write(bridge.names(), bytes).unwrap();
+                refused();
+            }
+            fs::remove_file(bridge.names()).unwrap();
+            fs::create_dir(bridge.names()).unwrap();
+            refused();
+            fs::remove_dir(bridge.names()).unwrap();
+            // Without one, the list is all there is to know.
+            make_session(&root, "--as", "mac-gone").unwrap();
+        }
+    }
+
+    /// Another program has the file open, and nobody else may read it.
+    #[cfg(windows)]
+    #[test]
+    fn a_history_that_is_in_use_keeps_names_without_an_inbox_out() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_dir, root) = with_list();
+        let bridge = Bridge::of(&root);
+        bridge.write(&bridge.names(), &History::default()).unwrap();
+        let mut alone = fs::OpenOptions::new();
+        let open = alone.read(true).share_mode(0).open(bridge.names()).unwrap();
+        let e = check_owned(&root, "--as", "new").unwrap_err();
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.contains("names.json cannot be read"), "{e}");
+        drop(open);
+        check_owned(&root, "--as", "new").unwrap();
+    }
+
+    /// As another program can write them.
+    #[test]
+    fn a_name_with_an_escape_is_reserved_too() {
+        let (_dir, root) = with_list();
+        let bridge = Bridge::of(&root);
+        for text in [
+            r#"{"format": 1, "reserved": ["cq-bridge", "mac\u002dgone"], "removed": {}}"#,
+            r#"{"format": 2, "reser\u0076ed": ["cq-bridge", "\u006d\u0061c-gone"]}"#,
+            r#"{"format": 1, "reserved": ["cq-bridge", "mac\u002dgone""#,
+        ] {
+            fs::write(bridge.names(), text).unwrap();
+            let e = check_owned(&root, "--as", "mac-gone").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("reserved for"), "{e}");
+            check_owned(&root, "--as", "new").unwrap();
         }
     }
 

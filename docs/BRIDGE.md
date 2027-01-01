@@ -577,11 +577,12 @@ The running bridge updates it after each change. The commands that change rules,
   | damaged | missing | refuses (exit 5), changes neither | damaged list |
   | usable | damaged | refuses (exit 5), changes neither | uses the list, and every name that the history still has (see below); `cq remote clean` is refused |
   | damaged or missing | damaged | refuses (exit 5), changes neither | damaged list |
+  | usable, or in another format | cannot be read now, or not one name can be read from it | exit 70 when it cannot be read now, else refuses (exit 5); changes neither | as with a damaged list: new names are refused, and so are messages to a name without an inbox. Names with an inbox go on |
   | missing | missing | first use: writes both | no bridge |
 
-  A list in another format is never repaired. `cq` adds the names of the history to those in its fixed part, in every state of the history.
+  A list in another format is never repaired. `cq` adds the names of the history to those in its fixed part.
 
-  A damaged history frees no name that it still has. `cq` looks at every text between two quotes, also when the file is no JSON any more. The names in `reserved` and in `alias` count, and so does any other text with the form of an alias, which always has a `-`. The name of a computer has none. So a part of a name can be reserved too, until the history is usable again.
+  A damaged history frees no name that it still has. `cq` looks at every text between two quotes, also when the file is no JSON any more, or has names with escapes such as `mac\u002dold`. A file in another encoding, such as UTF-16, shows no name at all. Every history has at least `cq-bridge`, so then nobody knows which names are missing, as when the file cannot be read. The names in `reserved` and in `alias` count, and so does any other text with the form of an alias, which always has a `-`. The name of a computer has none. So a part of a name can be reserved too, until the history is usable again.
 
   When `cq-bridge` refuses, it frees no name, nothing is in force, and the error says to bring back an undamaged copy. A file that cannot be read at the moment is no damage: exit 70, and nothing is repaired. The same is true for one that is no regular file, or is larger than 4 MiB.
 - **Full.** No file in `bridge/` is read when it is larger than 4 MiB, so none is written that large. The write fails before it changes anything, and the command exits 70. The old file goes on to protect. In an update, the removals of step 2 are saved and nothing is in force ([2.5](#25-the-accepted-copy-and-what-is-in-force)). The history has room for about 16,000 removed sessions. The ways out free no name and no registration:
@@ -608,7 +609,7 @@ The running bridge updates it after each change. The commands that change rules,
 - Within one format, no field is added. An unknown field makes a file in `bridge/` damaged, because a program would lose it when it writes the file again. Only `state.json` is free of this: it is for display, and a reader ignores what it does not know.
 - That covers the message inside an outbox entry too, and the message files in `staging/` and `held/`. If a later `cq` adds a field to its own messages, both programs leave it out of these files, or the format gets a new number. Such a field would not cross anyway, because the frame has its own list of fields ([6.3](#63-fields)).
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
-- When the file exists but cannot be read, `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
+- When the file exists but cannot be read, or its history cannot ([3.3](#33-alias-list-remotesjson)), `cq` refuses to send to any name that has no folder in `inbox/`. An alias never has one, so no message for a remote session can go to a local inbox by mistake. Local sessions with an inbox keep working.
 - `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, the fixed part and the history have all reserved names, so only those are refused.
 - In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` repairs it, or says why it cannot ([3.3](#33-alias-list-remotesjson)). For another format, the owner updates the older program. The error that a hold causes names this step.
 

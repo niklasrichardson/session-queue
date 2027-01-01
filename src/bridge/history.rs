@@ -5,6 +5,7 @@
 //! Both programs write it before the list that needs it, under the lock of
 //! the list, and no name and no registration ever leaves it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -209,47 +210,66 @@ fn other_format(bytes: &[u8]) -> Option<u64> {
 
 /// The names in `reserved` of the file at `path`, as far as they can be read.
 pub(super) fn readable_names(path: &Path) -> BTreeSet<String> {
-    quoted_names(&readable_text(path), |key, _| key == "reserved")
+    let bytes = read_bytes(path).unwrap_or_default();
+    quoted_names(&String::from_utf8_lossy(&bytes), |key, _| key == "reserved")
 }
 
 /// Every reserved name that the history at `path` still has, also when it is
 /// damaged: also the names of removed sessions, and what has the form of an
-/// alias in any other place. The name of a computer has no hyphen.
-pub(super) fn history_names(path: &Path) -> BTreeSet<String> {
-    let text = readable_text(path);
+/// alias in any other place. The name of a computer has no hyphen. None when
+/// there is no history, and an error when nobody can tell which names it has:
+/// it cannot be read, or not one name can be read from it. Each history has
+/// at least `cq-bridge`.
+pub(super) fn history_names(path: &Path) -> std::result::Result<BTreeSet<String>, String> {
+    let bytes = match read_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Missing) => return Ok(BTreeSet::new()),
+        Err(ReadError::Failed(e)) => return Err(e.to_string()),
+        Err(ReadError::Damaged(problem)) => return Err(problem),
+    };
+    let text = String::from_utf8_lossy(&bytes);
     // The fields of another format can have local names.
-    let known = other_format(text.as_bytes()).is_none();
-    quoted_names(&text, |key, name| {
+    let known = other_format(&bytes).is_none();
+    let names = quoted_names(&text, |key, name| {
         ["reserved", "alias"].contains(&key) || (known && name.contains('-'))
-    })
-}
-
-fn readable_text(path: &Path) -> String {
-    let bytes = read_bytes(path).unwrap_or_default();
-    String::from_utf8_lossy(&bytes).into_owned()
+    });
+    ensure(!names.is_empty(), "no name can be read from it")?;
+    Ok(names)
 }
 
 /// What stands between two quotes in `text`, has the form of a name and is
 /// `wanted`, which gets the last key before it and the name. The key is empty
 /// when the name is a key itself. The text may be damaged, so the rest of it
 /// does not have to be JSON: after a lost quote only the strings next to it
-/// are missing. No program writes a name with an escape.
+/// are missing. Another program may have written a name with escapes.
 fn quoted_names(text: &str, wanted: impl Fn(&str, &str) -> bool) -> BTreeSet<String> {
     let mut parts = text.split('"').peekable();
     let mut names = BTreeSet::new();
-    let mut last_key = "";
+    let mut last_key = Cow::Borrowed("");
     while let Some(part) = parts.next() {
+        let text = without_escapes(part);
         let next = parts.peek();
         let is_key = next.is_some_and(|next| next.trim_start().starts_with(':'));
-        let key = if is_key { "" } else { last_key };
-        if is_valid_name(part) && wanted(key, part) {
-            names.insert(part.to_owned());
+        let key = if is_key { "" } else { &*last_key };
+        if is_valid_name(&text) && wanted(key, &text) {
+            names.insert(text.clone().into_owned());
         }
         if is_key {
-            last_key = part;
+            last_key = text;
         }
     }
     names
+}
+
+/// What `text`, which stood between two quotes, means. Unchanged when it is
+/// no text of JSON.
+fn without_escapes(text: &str) -> Cow<'_, str> {
+    if text.contains('\\')
+        && let Ok(meant) = serde_json::from_str(&format!("\"{text}\""))
+    {
+        return Cow::Owned(meant);
+    }
+    Cow::Borrowed(text)
 }
 
 #[cfg(test)]
@@ -452,13 +472,13 @@ mod tests {
         let bytes = file_bytes(&history);
         history.reserved.insert("mac-old".to_owned());
         fs::write(bridge.names(), &bytes).unwrap();
-        assert_eq!(history_names(&bridge.names()), history.reserved);
+        assert_eq!(history_names(&bridge.names()).unwrap(), history.reserved);
         for at in 0..bytes.len() {
             let mut lost = bytes.clone();
             lost[at] = b'?';
             for text in [&lost, &bytes[..at]] {
                 fs::write(bridge.names(), text).unwrap();
-                let found = history_names(&bridge.names());
+                let found = history_names(&bridge.names()).unwrap_or_default();
                 let text = String::from_utf8_lossy(text);
                 for name in &history.reserved {
                     let there = text.contains(&format!("\"{name}\""));

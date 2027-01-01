@@ -230,7 +230,7 @@ fn remote_recipient(root: &Root, to: &str) -> Result<Option<(AliasList, Route)>>
     }
     aliases.usable(root).map_err(|e| match &aliases {
         Aliases::Unreadable { .. } => CqError::refused(format!(
-            "{e}. {to} can be one of them, because it has no inbox here, so nothing was sent"
+            "{e}. {to} can be a remote session, because it has no inbox here, so nothing was sent"
         )),
         _ => e,
     })?;
