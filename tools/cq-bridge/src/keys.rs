@@ -397,7 +397,6 @@ pub fn protect(settings: &Path) -> Result<Done> {
     let folder = settings.join(FOLDER);
     let mut done = Done::new(Outcome::Unchanged);
     let mut errors: Vec<CqError> = Vec::new();
-    let mut others = Vec::new();
     let failed = |path: &Path, e| match e {
         PrivateError::Open(why) | PrivateError::Unfit(why) => CqError::refused(why),
         PrivateError::Io(e) => CqError::io(path.display(), e),
@@ -418,7 +417,12 @@ pub fn protect(settings: &Path) -> Result<Done> {
     for entry in all {
         let path = folder.join(&entry.name);
         if entry.dir && !entry.link {
-            others.push(path);
+            // It can stay open to others, with a key in it.
+            errors.push(CqError::refused(format!(
+                "{} is a folder, so it was left as it is. Move it out of {}",
+                path.display(),
+                folder.display()
+            )));
             continue;
         }
         // A temporary file can hold a key too.
@@ -448,12 +452,6 @@ pub fn protect(settings: &Path) -> Result<Done> {
     } else {
         done.notes
             .push("only the owner has access already".to_owned());
-    }
-    for path in others {
-        done.notes.push(format!(
-            "{} is a folder, so it was left as it is",
-            path.display()
-        ));
     }
     done.waiting = check::waiting(&Files::read(settings));
     Ok(done)
@@ -809,7 +807,6 @@ mod tests {
 
         // Also a temporary file, which can hold a key.
         std::fs::write(keys.join(".bridge.pem.1.2.tmp"), "a key").unwrap();
-        std::fs::create_dir(keys.join("folder")).unwrap();
         for path in [
             &keys,
             &keys.join(CURRENT),
@@ -828,7 +825,6 @@ mod tests {
         assert_eq!(done.result, Outcome::Applied);
         assert_eq!(done.changes.len(), 3, "{done:?}");
         assert!(done.notes[0].contains("cq-bridge key new"));
-        assert!(done.notes[1].contains("is a folder"));
         assert_eq!(fingerprint(&t.settings(), false).unwrap(), old);
         assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
     }
@@ -846,6 +842,22 @@ mod tests {
         assert_eq!(e.code, exit::REFUSED);
         assert!(e.message.contains("has another name too"), "{e}");
         assert_eq!(current(&t), Some(old));
+
+        // A folder in it can stay open to others, so this is no success.
+        std::fs::remove_file(keys.join("a file")).unwrap();
+        let folder = keys.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        for path in [&folder, &keys, &keys.join(CURRENT)] {
+            t.open_up(path);
+        }
+        for _ in 0..2 {
+            let e = protect(&t.settings()).unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            assert!(e.message.contains("Move it out of"), "{e}");
+            assert_eq!(current(&t), Some(old));
+        }
+        std::fs::rename(&folder, t.settings().join("folder")).unwrap();
+        assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
 
         // A file in the place of the folder: no advice that cannot help.
         std::fs::rename(&keys, t.settings().join("old keys")).unwrap();
