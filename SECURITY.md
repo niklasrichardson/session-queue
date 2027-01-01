@@ -26,7 +26,7 @@ On macOS, Antigravity's Seatbelt sandbox runs as the same OS user (same UID), so
 
 ## cq-bridge threat model
 
-> **Design, not finished.** `cq-bridge` is in development. So far it makes the keys of its computer and reads its rules files. It has no network code. This section is part of its [specification](docs/BRIDGE.md). Labels such as R2 are from the plan, [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
+> **Design, not finished.** `cq-bridge` is in development. So far it makes the keys of its computer, changes its rules files and takes what the owner accepts. It has no network code. This section is part of its [specification](docs/BRIDGE.md). Labels such as R2 are from the plan, [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
 `cq-bridge` passes queue messages between computers of one owner, over mutual TLS 1.3. It is the only part of this project that uses the network. It is optional: `cq` alone opens no port.
 

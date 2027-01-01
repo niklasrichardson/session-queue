@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1 to 6 and 8 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge` cannot connect two computers yet. Built so far: slices 1 to 8 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -401,22 +401,31 @@ On this path the command works with the accepted copy alone, in the same order a
       Anyone who controls mac can use this rule, because the session name is only what mac claims.
 
    Notes:
-   - queue-admin may not send results to mac-admin, so it cannot answer these tasks.
-   - No note is saved about the queue scope of queue-admin.
+   - queue-admin: may not send results to mac-admin, so it cannot answer its tasks.
+   - queue-admin: remote sessions have a rule for it, and [scopes] has no note about its queue scope.
 
    Did you compare the fingerprint of mac? Type mac to go on:
    Type accept to accept all 3 changes:
    ```
 
-4. For each new fingerprint, the owner types the name of its computer. For an existing computer with a new fingerprint or address, the text also lists every right that the computer has, because they all apply to the new key or address. At the end the owner types `accept`. Any other input changes nothing and exits 5.
-5. It takes the rules lock and reads both files again. If the content of either differs from what was shown (SHA-256), it exits 5: `the files changed while you were reading. Nothing was accepted. Run accept again.`
+   - The text goes to stderr, where the questions are. Stdout gets only the result.
+   - It starts with the reason when the accepted copy counts as empty: it cannot be used, it is out of date, or its queue root cannot be used.
+   - A changed setting of this computer shows as `NEW SETTING`. A new computer also shows `allow_from` when the file has it, and limits that are not the default.
+   - **Text from the files cannot change what the owner sees.** ASCII letters, digits and signs, single spaces and Latin letters with accents are printed as they are. Everything else is printed as its code, such as `\u{202e}`: control characters, characters that change the order of text or have no width, letters of another script that look like Latin ones, and a second space after a space.
+
+4. For each new fingerprint, the owner types the name of its computer. A computer with two new fingerprints gives two questions, and each says how its fingerprint starts. For an existing computer with a new fingerprint or address, the text also lists every right that the computer has, because they all apply to the new key or address. At the end the owner types `accept`. Any other input changes nothing and exits 5.
+5. It takes the rules lock and reads both files again. It compares every byte of both, and the whole text that it would show now. If anything differs, it exits 5: `the files changed while you were reading. Nothing was accepted. Run accept again.`
 6. Each computer and session that is new in the accepted copy gets its registration. A computer gets a random 128-bit number, written like a transfer ID as 32 hex digits. A session gets the registration of its computer, a hyphen and 32 random digits of its own. With numbers of this size, no list of used ones is needed, also when the accepted copy was lost. A new key or address of an existing computer keeps the registration: the owner accepts it as the same computer. For another machine, remove the computer and add it again.
 7. It writes the shown content as the new accepted copy with `write_durable`: a temporary file, then a rename. A crash leaves the old copy or the new one, never a part. After an error it reads the file again and says which of the two is there. If the new copy is there but not durable, it exits 70 and asks the owner to run `accept` again, which then only saves it. The running bridge does not use a copy before it has done step 2 of [2.5](#25-the-accepted-copy-and-what-is-in-force) with it.
-8. It prints when the change takes effect.
+8. It does the steps of 2.5 with the new copy and prints when the change takes effect. If one of them fails, it says that the new rules are saved, that nothing is in force until that works, and to run `accept` again.
+
+No lock is held while the owner reads.
+
+**A new queue root.** Before step 7, `accept` marks the aliases in the list of the old root as removed, in its history and its list. Otherwise `cq` would still accept messages for them there. It does so only when the history of the old root has the `id` of this accepted copy; a root that another settings folder manages stays as it is. After a crash between this and step 7, the old sessions are not in force, and the next `accept` shows every computer and session as new. When the old root cannot be used, the accepted copy counts as empty, and `accept` says that `cq` may still accept messages there.
 
 **`id` and `revision`.** A change of a usable copy keeps the `id` and makes the `revision` one higher. When `accept` starts from no copy or from an empty one, the new copy gets a new `id` and `revision` 1. That is so for a first use, and for a damaged, an out-of-date and a lost copy.
 
-**Taking a queue over.** When `names.json` has another `id` than the copy that `accept` would write, `accept` shows this first: another settings folder may manage this queue; after this, nothing is in force there. Only when the owner has confirmed it does `accept` write its own `id` and `revision` into `names.json`, after the accepted copy. After a crash between the two, the copies still differ, nothing is in force, and the owner runs `accept` again. What `removed` in `names.json` has stays removed.
+**Taking a queue over.** When `names.json` has another `id` than the copy that `accept` would write, `accept` shows this first: another settings folder may manage this queue; after this, nothing is in force there. Only when the owner has confirmed it, with the word `accept` at the end, does `accept` write its own `id` and `revision` into `names.json`, after the accepted copy. After a crash between the two, the copies still differ, nothing is in force, and the owner runs `accept` again. What `removed` in `names.json` has stays removed.
 
 All prepared changes are accepted together. To leave one out, take it back first with `deny` or `remove`. There is no `--yes` flag and no environment variable that skips the terminal.
 
@@ -1565,47 +1574,53 @@ The owner and AI sessions may run every command (R19). One style, which `cq` wil
 | `run` | `bridge/` in the queue root; the accepted copy, only to reduce it | none |
 
 - "Both rules files" means the accepted copy first, then `bridge.toml`. Every command that changes rules also updates the alias list.
-- `set` takes `name`, `queue_root`, `listen.port`, `computers.NAME.port`, `computers.NAME.allow_from` and `computers.NAME.limits.KEY`. `--unset` puts the default back.
+- `set` takes `name`, `queue_root`, `listen.port`, `computers.NAME.port`, `computers.NAME.allow_from` and `computers.NAME.limits.KEY`. `--unset` puts the default back. `name` and `queue_root` have no default, so `--unset` is refused (64). `allow_from` takes a list with commas between the networks. A relative `queue_root` is made absolute.
+- `--add` and `--remove` cannot go together, and one of them is needed.
 - No command sends anything to another computer, except `run` and `doctor`.
 - **No remote message can start any of these commands.** The wire format has no frame for them, and `run` starts no program.
 
 **JSON output** of a command that changes something:
 
 ```json
-{ "schema": 1, "result": "prepared", "changes": ["mac-admin may send tasks to queue-admin"], "waiting": 3, "file_changed": true, "notes": ["queue-admin may not send results to mac-admin"] }
+{ "schema": 1, "result": "prepared", "changes": ["mac-admin may send tasks to queue-admin"], "waiting": 3, "file_changed": true, "notes": ["queue-admin may not send results to mac-admin, so it cannot answer. To allow that: cq-bridge allow queue-admin to mac-admin --types result"], "fingerprint": null, "next": [] }
 ```
 
-`result` is `applied`, `prepared` or `unchanged`. `waiting` counts all prepared changes. `file_changed` is `false` when a removal could not change a broken `bridge.toml`. `fingerprint` is that of the new key after `init`, `key new` and `key use`, and `null` after any other command. `next` is a list of the next steps in order, and can be empty. `cq-bridge fingerprint` prints `{"schema":1,"fingerprint":"SHA256:...","next":false}`, where `next` is `true` for the next key. An error prints `{"schema":1,"error":"...","code":5}` and uses the exit code. When `key protect` cannot protect everything, `error` also says what it did protect, and that the key was open.
+`result` is `applied`, `prepared` or `unchanged`. `waiting` counts all prepared changes. `file_changed` is `false` when `bridge.toml` stays as it was, for example when a removal could not change a broken one. `fingerprint` is that of the new key after `init`, `key new` and `key use`, and `null` after any other command. `next` is a list of the next steps in order, and can be empty. `cq-bridge fingerprint` prints `{"schema":1,"fingerprint":"SHA256:...","next":false}`, where `next` is `true` for the next key. `computer list` prints `{"schema":1,"computers":[...]}` and `session list` `{"schema":1,"sessions":[...]}`. Each entry has `in_force`, and a computer also has `waiting`, the list of its changes that wait. An error prints `{"schema":1,"error":"...","code":5}` and uses the exit code. When `key protect` cannot protect everything, `error` also says what it did protect, and that the key was open.
 
 ### 12.2 Changing the file
 
-- Commands keep comments, blank lines and the order of `bridge.toml`, with the `toml_edit` crate. New tables go after the last table of the same kind.
+- Commands keep comments, blank lines and the order of `bridge.toml`, with the `toml_edit` crate. New tables go after the last table of the same kind. When `bridge.toml` is a link to a file, the new file takes the place of the link.
 - A command takes the rules lock, reads both files, checks the whole result, reads `bridge.toml` again to see that no editor changed it in the meantime (exit 5 if so), and writes with `write_durable`.
 - A command that adds something refuses (exit 3) when `bridge.toml` is invalid before the change. A command that removes something works on the accepted copy then ([2.5](#25-the-accepted-copy-and-what-is-in-force)).
-- After the change it says what comes next: `Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal.`, or `In force now.`
+- After the change it says what comes next: `Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal. 3 changes wait.`, or `In force now.` One `set` can do both, for example when a change of `allow_from` adds one network and leaves another out. Then it says both.
 - A command with no effect, such as a rule that exists, says so and exits 0. It has done step 2 of 2.5 by then, so for a removal, 0 still means saved.
+- **A second run.** A removal that exited 70, or that a crash stopped, is finished by a second run. When `bridge.toml` does not have the computer or session any more, that run finishes the rest and then exits 6, because nothing with that name is registered. Its text says that what was removed is saved.
+- A command never leaves a `bridge.toml` with an error. So the last address or fingerprint of a computer and the last listen address cannot be removed alone (exit 5): add the new one first, or remove the computer.
 
 ### 12.3 The commands in detail
 
 **`init`** refuses (exit 5) if `bridge.toml` or a key exists. It never replaces a key. `--root` defaults to the root that `cq` would use; the chosen path is printed and written to the file. Without `--listen` it exits 64 and lists this computer's private addresses to choose from. Output: the paths, the fingerprint and the next step.
 
-**`computer add`** registers a computer, with no rights. **`session add`** checks that the alias starts with the computer's name and is free. A new session has no rights. Both print an example of the next command.
+**`computer add`** registers a computer, with no rights. **`session add`** checks that the alias starts with the computer's name and is free. A new session has no rights. Both print an example of the next command. When the same computer or session is there already, nothing changes (exit 0). When it is there with other values, the command refuses (exit 5) and names the command that changes them. An alias that is the name of a session here is refused too (exit 5).
 
-**`computer remove NAME`** also removes the sessions of that computer and every rule that names them, because they would be errors in the file. It lists each table that it removed, and ends with: `Messages, holds and stop flags of mac may be left in the queue. To see them: cq remote show mac. To remove them, the owner runs: cq remote clean mac.` **`session remove`** also removes its rules, and lists them.
+**`computer remove NAME`** also removes the sessions of that computer and every rule that names them, because they would be errors in the file. It lists each thing that it removed, and ends with: `Note: messages, holds and stop flags of mac may be left in the queue. To see them: cq remote show mac. To remove them, the owner runs: cq remote clean mac.` **`session remove`** also removes its rules, and lists them.
+
+**`computer list`** and **`session list`** show what `bridge.toml` has, and for each whether it is in force or waits for `accept`. They exit 3 when `bridge.toml` is invalid or missing.
 
 **`allow FROM to TO --types LIST`** adds the types to the rule for this pair, or makes a new rule. The reading direction is the message direction: the sender comes first.
 
 ```text
 $ cq-bridge allow mac-admin to queue-admin --types task
-Prepared: mac-admin (the session "admin" on mac) may send tasks to queue-admin.
-Note: queue-admin may not send results to mac-admin, so it cannot answer.
-      To allow that: cq-bridge allow queue-admin to mac-admin --types result
+mac-admin may send tasks to queue-admin.
+Note: queue-admin may not send results to mac-admin, so it cannot answer. To allow that: cq-bridge allow queue-admin to mac-admin --types result.
 Note: no note is saved about the queue scope of queue-admin (--scope).
-Nothing changes until the owner runs cq-bridge accept in a terminal. 1 change waits.
+Prepared. Nothing changes until the owner runs cq-bridge accept in a terminal. 1 change waits.
 ```
 
 - `--both-ways` writes the same types for both directions: `cq-bridge allow mac-admin to queue-admin --types task,result --both-ways`.
 - `--scope TEXT` saves the note in `[scopes]` for the local session.
+- One name must be a registered session of another computer. With none the command exits 6, and with two it exits 64.
+- A `control` rule takes no `--types`, `--both-ways` or `--scope`.
 
 **`deny`** removes types or a whole rule, from the accepted copy and from `bridge.toml`. It also takes back a prepared rule. It writes no deny rule: without a rule, nothing is allowed. If no such rule exists, it says so and exits 0.
 
@@ -1648,13 +1663,13 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | Code | Use in `cq-bridge` |
 | --- | --- |
 | 0 | OK, also "prepared"; `can`: yes |
-| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. `check` uses this code for every FAIL, so also for an alias list or a history that cannot be used, and for an accepted copy that the queue does not follow. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL |
-| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown, exists already, a bridge runs already, format mismatch; an alias list or a history that cannot be used or repaired, an accepted copy that the queue does not follow, and a link in the place of `bridge/` or `bridge/tmp/`, in every command that starts with the steps of 2.5; key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
-| 6 | The computer, session or fingerprint in the command is not registered |
+| 3 | `bridge.toml` is invalid or missing, or the key file is. Also when the accepted copy is there and cannot be used. `check` uses this code for every FAIL, so also for an alias list or a history that cannot be used, and for an accepted copy that the queue does not follow. A missing accepted copy is no error: `check` gives a WARN and exits 0, `doctor` gives a FAIL. A removal with a broken `bridge.toml` exits 0 when the accepted copy had what it removes, and that is saved |
+| 5 | Refused: `accept` without a terminal, not confirmed, files changed since they were shown; an editor changed `bridge.toml` during a command; `init` and `key new`: it exists already; `computer add` and `session add`: it exists with other values; the last address, fingerprint or listen address; a bridge runs already, format mismatch; an alias list or a history that cannot be used or repaired, an accepted copy that the queue does not follow, and a link in the place of `bridge/` or `bridge/tmp/`, in every command that starts with the steps of 2.5; key file open to others; `key use`: the next key is the key in use; `key protect`: a link, a file with another name (a hard link), a file of another user or a folder in `keys/`, which stay as they are while the other files are protected; `can`: no |
+| 6 | The computer, session or fingerprint in the command is not registered. An address or a rule that is not there gives 0, because nothing was left to do |
 | 10 | `status`: no bridge runs |
 | 12 | `doctor`: at least one FAIL |
-| 64 | Bad arguments |
-| 70 | Any other error |
+| 64 | Bad arguments, also a value that would make `bridge.toml` invalid |
+| 70 | Any other error, also a write that failed. The text says what is saved, and a second run finishes it |
 
 ### 12.5 Shared with cq
 
@@ -1979,10 +1994,8 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 
 **Notes for later slices, from the reviews of 7a:**
 
-- **7b, new queue root.** When `accept` takes a new `queue_root`, it first marks the aliases in the list of the old root as removed. Else `cq` goes on to accept messages for them there.
-- **7b, broken `bridge.toml`.** `deny` and `remove` must then work without the overlap (2.5). They need their own path to the history and the list: the function of 7a stops in this case.
-- **7b, take-over.** `accept` shows that another accepted copy manages the queue, and writes its own `id` and `revision` into `names.json` only after the owner has confirmed it (2.6). Only then may an `id` in `names.json` change.
-- **7b and 9, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
+- **7b** is built. The notes for it are now in 2.5 and 2.6.
+- **9, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
 - **9.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list (3.4), and `cq-bridge` can refuse to repair it.
 
