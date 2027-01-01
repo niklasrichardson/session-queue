@@ -5,6 +5,7 @@
 //!
 //! ```text
 //! bridge/remotes.json                   the alias list (`aliases`)
+//! bridge/names.json                     every name that was ever in it (`history`)
 //! bridge/remotes.lock                   see `locks`, as for the other two
 //! bridge/bridge.lock
 //! bridge/locks/<computer>.lock
@@ -30,6 +31,7 @@ pub mod aliases;
 #[cfg(any(test, feature = "faults"))]
 pub mod fixtures;
 pub mod flags;
+pub mod history;
 pub mod incoming;
 pub mod locks;
 pub mod names;
@@ -166,6 +168,11 @@ impl Bridge {
 
     pub fn remotes(&self) -> PathBuf {
         self.dir.join("remotes.json")
+    }
+
+    /// The history of reserved names, under the lock of the alias list.
+    pub fn names(&self) -> PathBuf {
+        self.dir.join("names.json")
     }
 
     pub fn remotes_lock(&self) -> PathBuf {

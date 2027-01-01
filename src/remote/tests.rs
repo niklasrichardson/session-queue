@@ -3,6 +3,7 @@ use std::fs;
 use super::*;
 use crate::ask::Pretend;
 use crate::bridge::fixtures::*;
+use crate::bridge::history::History;
 use crate::bridge::incoming::Target;
 use crate::bridge::receipt::Code;
 use crate::faults::Disk;
@@ -465,7 +466,15 @@ fn lift_without_a_usable_alias_list() {
         assert_eq!(t.shown, "");
         assert!(hold.exists());
     }
-    // Lost: the hold itself names the computer.
+    // Lost, and the history shows that there was one.
+    fs::remove_file(fx.bridge.remotes()).unwrap();
+    let names = fx.bridge.names();
+    fx.bridge.write(&names, &History::default()).unwrap();
+    let e = fx.lift(&mut Pretend::typing("mac")).unwrap_err();
+    assert_eq!(e.code, exit::REFUSED);
+    fs::remove_file(names).unwrap();
+    fs::write(fx.bridge.remotes(), "{").unwrap();
+    // Without one: the hold itself names the computer.
     fs::remove_file(fx.bridge.remotes()).unwrap();
     fx.lift(&mut Pretend::typing("mac")).unwrap();
     assert!(!hold.exists());
