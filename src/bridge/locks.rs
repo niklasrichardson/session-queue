@@ -5,7 +5,8 @@
 //!    result` needs it.
 //! 3. The computer lock, for every lookup and change in the files of one
 //!    remote computer, by both programs, with the exceptions below.
-//! 4. The lock of the alias list.
+//! 4. The lock of the alias list. It also covers the first folder of a new
+//!    local name (`names::make_local`).
 //!
 //! These need no computer lock:
 //!

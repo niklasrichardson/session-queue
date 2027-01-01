@@ -55,7 +55,8 @@ use crate::root::{Root, message_file};
 use crate::send;
 use values::{ComputerName, Registration, TransferId};
 
-/// The most bytes that are read of one file in `bridge/`. A message has at
+/// The most bytes that are read of one file in `bridge/`, so nothing writes
+/// more: nobody could use the file after that. A message has at
 /// most 20 KiB of text, and the history has about 150 bytes for each removed
 /// session.
 const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -226,20 +227,25 @@ impl Bridge {
     /// survives a power cut once this returns without an error. Its folder is
     /// made durable first. The temporary file goes in `tmp/`, which the
     /// bridge sweeps. The caller holds the lock for the file. A record that
-    /// `read` would refuse is not written.
+    /// `read` would refuse, or that is too large for it, is not written.
     pub fn write<T: Record>(&self, path: &Path, record: &T) -> io::Result<()> {
         record
             .check(path)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let bytes = bytes_to_write(record)?;
         if let Some(folder) = path.parent() {
             fsutil::durable_dir(folder)?;
         }
-        fsutil::write_durable_via(&self.folder(Folder::Tmp), path, &file_bytes(record))
+        fsutil::write_durable_via(&self.folder(Folder::Tmp), path, &bytes)
     }
 }
 
 /// The contents of one kind of file in `bridge/`.
 pub trait Record: Serialize + DeserializeOwned {
+    /// What to do when the file is full, as a sentence, for a file that only
+    /// grows.
+    const WHEN_FULL: &str = "";
+
     /// What the types do not check, and that the file at `path` is the right
     /// place for it. The error says what is wrong.
     fn check(&self, path: &Path) -> std::result::Result<(), String>;
@@ -293,6 +299,20 @@ pub fn file_bytes(record: &impl Record) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(record).expect("a record always serialises");
     bytes.push(b'\n');
     bytes
+}
+
+/// `file_bytes`, or `FileTooLarge` when nobody could read the file again.
+pub(crate) fn bytes_to_write<T: Record>(record: &T) -> io::Result<Vec<u8>> {
+    let bytes = file_bytes(record);
+    if bytes.len() > MAX_FILE_BYTES {
+        let e = format!(
+            "it is full: it would have {} bytes, and at most {MAX_FILE_BYTES} are read. The file was not changed{}",
+            bytes.len(),
+            T::WHEN_FULL
+        );
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, e));
+    }
+    Ok(bytes)
 }
 
 /// `Err(problem)` unless `ok`.

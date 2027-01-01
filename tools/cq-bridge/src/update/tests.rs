@@ -15,10 +15,10 @@ use crate::force::tests::{plain, rows};
 const NEW_SESSION: &str =
     "[sessions.mac-new]\ncomputer = \"mac\"\nremote_name = \"new\"\n\n[scopes]";
 /// Every durable step, in order.
-const STEPS: [&str; 3] = ["update.accepted", "update.history", "update.list"];
+pub(crate) const STEPS: [&str; 3] = ["update.accepted", "update.history", "update.list"];
 
 /// The owner, who types the name of the computer.
-struct Owner;
+pub(crate) struct Owner;
 
 impl Terminal for Owner {
     fn is_there(&self) -> bool {
@@ -631,9 +631,9 @@ fn an_inbox_with_the_name_of_an_alias_in_the_middle_of_an_update_is_seen() {
     let (setup, _) = removal();
     let before = setup.list();
     let disk = Disk::watch();
-    let inbox = setup.root().join("inbox/mac-admin");
+    let claimed = setup.root().join("inbox/mac-admin/.processing");
     disk.at(Step::Renamed, &setup.accepted_path(), move || {
-        std::fs::create_dir(inbox)
+        std::fs::create_dir_all(claimed)
     });
     let files = setup.update().unwrap();
     assert!(files.edited.is_err() && files.in_force.is_none());
@@ -763,7 +763,7 @@ fn an_alias_that_got_an_inbox_by_hand_stops_everything_and_stays_reserved() {
     let setup = Setup::accepted();
     setup.update().unwrap();
     let before = setup.list();
-    std::fs::create_dir(setup.root().join("inbox/mac-builder")).unwrap();
+    std::fs::create_dir_all(setup.root().join("inbox/mac-builder/.processing")).unwrap();
     let files = setup.update().unwrap();
     assert!(files.edited.is_err() && files.in_force.is_none());
     assert_eq!(setup.list(), before);
@@ -789,7 +789,7 @@ fn a_new_alias_with_the_name_of_a_session_in_the_accepted_root_is_not_reserved()
 
     // An alias in force with such a name: nothing is, but removals are saved.
     let before = setup.list();
-    std::fs::create_dir(setup.root().join("inbox/mac-admin")).unwrap();
+    std::fs::create_dir_all(setup.root().join("inbox/mac-admin/.processing")).unwrap();
     setup.write_edited(&without_builder(&text));
     let files = setup.update().unwrap();
     assert!(files.in_force.is_none() && !files.accepted_root.is_empty());
@@ -868,4 +868,18 @@ fn the_types_of_a_rule_are_kept() {
         let accepted: &Vec<MsgType> = &rules.allow.iter().find(same).unwrap().types;
         assert_eq!(&rule.types, accepted);
     }
+}
+
+/// The same name can stand for another session or computer.
+#[test]
+fn a_new_registration_is_named_as_new() {
+    let setup = Setup::accepted();
+    setup.update().unwrap();
+    let old = setup.list();
+    let new_in = |list: &AliasList| new_names(Some(&old), list);
+    assert_eq!(new_in(&old), "New here are: ");
+    let mut list = old.clone();
+    let other = list.aliases["mac-admin"].registration.clone();
+    list.aliases.get_mut("mac-builder").unwrap().registration = other;
+    assert_eq!(new_in(&list), "New here are: mac-builder");
 }

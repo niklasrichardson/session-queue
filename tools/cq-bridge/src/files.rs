@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use cq::bridge::Bridge;
+use cq::bridge::names::{Aliases, is_unused};
 use cq::error::{CqError, Result as CqResult};
 use cq::root::Root;
 use cq::{fsutil, members, settings_dir};
@@ -308,6 +309,9 @@ fn alias_problems(rules: &Rules, root: &Root) -> Vec<Problem> {
     for (alias, session) in &rules.sessions {
         let rule = match is_local(root, &names, alias) {
             Ok(false) => continue,
+            Ok(true) if is_unused(root, alias).unwrap_or(false) => format!(
+                "is the name of a session on this computer. It has only the empty folder inbox/{alias} in the queue root, which a command that ended early can leave. If no session has this name, delete that folder"
+            ),
             Ok(true) => "is the name of a session on this computer".to_owned(),
             Err(e) => format!("may be a session on this computer: {e}"),
         };
@@ -321,13 +325,15 @@ fn alias_problems(rules: &Rules, root: &Root) -> Vec<Problem> {
 }
 
 /// `alias` is the name of a session on this computer: it has an inbox, or is
-/// one of `members`, all names in `members/`.
+/// one of `members`, all names in `members/`. An unused inbox does not count
+/// when the name is reserved: no session here can get that name any more.
 fn is_local(root: &Root, members: &[String], alias: &str) -> io::Result<bool> {
     if members.iter().any(|name| name == alias) {
         return Ok(true);
     }
-    match std::fs::symlink_metadata(root.inbox(alias)) {
-        Ok(_) => Ok(true),
+    let inbox = std::fs::symlink_metadata(root.inbox(alias));
+    match inbox.and_then(|_| is_unused(root, alias)) {
+        Ok(unused) => Ok(!(unused && Aliases::of(root).is_reserved(alias))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
@@ -465,8 +471,17 @@ mod tests {
     #[test]
     fn an_alias_must_not_be_a_session_on_this_computer() {
         let t = Setup::accepted();
-        std::fs::create_dir(t.root().join("inbox/mac-admin")).unwrap();
+        let inbox = t.root().join("inbox").join("mac-admin");
+        std::fs::create_dir(&inbox).unwrap();
         let expected = "sessions.mac-admin is the name of a session on this computer";
+        // The name is not reserved, so a command can be about to use it.
+        let problems = edited_problems(&t.read());
+        assert!(problems[0].starts_with(&format!("line 12: {expected}. ")));
+        for part in ["the empty folder inbox/mac-admin", "delete that folder"] {
+            assert!(problems[0].contains(part), "{problems:?}");
+        }
+        assert!(t.read().in_force.is_none());
+        std::fs::create_dir(inbox.join(".processing")).unwrap();
         assert_eq!(edited_problems(&t.read()), [format!("line 12: {expected}")]);
         assert!(t.read().in_force.is_none());
 

@@ -16,7 +16,7 @@ use crate::bridge::MAX_SUBJECT_BYTES;
 use crate::bridge::aliases::{AliasList, State};
 use crate::bridge::incoming::Origin;
 use crate::bridge::locks;
-use crate::bridge::names::{Aliases, check_owned};
+use crate::bridge::names::{Aliases, check_owned, make_session};
 use crate::bridge::values::ComputerName;
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, DurableMoveError, MoveError};
@@ -200,7 +200,7 @@ pub fn done(root: &Root, req: DoneRequest) -> Result<DoneReport> {
     }
 
     let (name, id) = (req.name.as_str(), req.id.as_str());
-    root.ensure_session_dirs(name)?;
+    make_session(root, "--as", name)?;
     // Before the claim lock, which a coordinator's overdue check waits for.
     prune(root, name);
     // Hold the claim lock, as `cq claim` does, across the check, the move
@@ -483,7 +483,15 @@ fn check_answer(
     let list = match aliases.usable(root) {
         Ok(list) => list,
         Err(e) if matches!(aliases, Aliases::Format(_)) => return Err(still_claimed(e)),
-        Err(e) => return Err(never(name, id, e)),
+        Err(e) => {
+            return Err(still_claimed(CqError::new(
+                e.code,
+                format!(
+                    "no answer can be sent now: {e}.\n\
+                     Run the same command again when the file can be read. To finish the message without an answer: cq done --as {name} {id}"
+                ),
+            )));
+        }
     };
     let Some(original) = original else {
         return refuse(format!("the file of {id} cannot be read"));

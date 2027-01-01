@@ -52,6 +52,7 @@ pub enum Step {
 }
 
 type Hook = Box<dyn FnOnce() -> io::Result<()>>;
+type Act = Box<dyn FnOnce()>;
 /// Paths with their contents; `None` for no file.
 type Files = Vec<(PathBuf, Option<Vec<u8>>)>;
 
@@ -68,6 +69,8 @@ struct Change {
 #[derive(Default)]
 struct State {
     hooks: Vec<(Step, PathBuf, Hook)>,
+    /// What to do at a named step (`Disk::at_step`).
+    acts: Vec<(String, Act)>,
     /// What is not durable, oldest first.
     changes: Vec<Change>,
     /// The change that `changed` is about to add is a write-through move.
@@ -99,6 +102,15 @@ impl Disk {
         STATE.with_borrow_mut(|s| {
             let hooks = &mut s.as_mut().expect("watched").hooks;
             hooks.push((step, path.to_owned(), Box::new(hook)));
+        });
+    }
+
+    /// Run `act` the next time that the named step `name` is reached, once:
+    /// what another program does at that moment.
+    pub fn at_step(&self, name: &str, act: impl FnOnce() + 'static) {
+        STATE.with_borrow_mut(|s| {
+            let acts = &mut s.as_mut().expect("watched").acts;
+            acts.push((name.to_owned(), Box::new(act)));
         });
     }
 
@@ -158,6 +170,18 @@ pub fn step_done(name: &str) {
     #[cfg(feature = "faults")]
     if std::env::var_os(ENV_CRASH_AFTER).is_some_and(|n| n == name) {
         std::process::exit(CRASHED);
+    }
+}
+
+/// The named step `name` is reached: act, if a test wants that.
+pub fn act_at(name: &str) {
+    let act = STATE.with_borrow_mut(|s| {
+        let acts = &mut s.as_mut()?.acts;
+        let at = acts.iter().position(|(n, _)| n == name)?;
+        Some(acts.remove(at).1)
+    });
+    if let Some(act) = act {
+        act();
     }
 }
 

@@ -8,16 +8,21 @@
 //! run does all of them again, because what it finds may not be durable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io;
 use std::path::Path;
 
 use cq::bridge::aliases::{
     Alias, AliasList, Computer as Listed, ControlRule, FORMATS, MessageRule, State,
 };
 use cq::bridge::history::{History, Stamp};
+use cq::bridge::names::is_unused;
 use cq::bridge::values::{CopyId, Registration};
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
 use cq::fsutil::{self, step_done};
+use cq::members;
+use cq::message::line_text;
 use cq::root::Root;
 
 use crate::accept::LEFT;
@@ -218,9 +223,14 @@ pub fn leave(accepted: &Rules, seen: &History) -> Result<bool> {
     };
     let path = bridge.names();
     let may_be = "the remote sessions in the old queue root may be marked as removed already, and then nothing is in force";
-    bridge
-        .write(&path, &known.history)
-        .map_err(|e| failed(&path, e, may_be))?;
+    bridge.write(&path, &known.history).map_err(|e| match e.kind() {
+        // It has room for all that an update ever wrote.
+        io::ErrorKind::FileTooLarge => CqError::error(format!(
+            "write {}: {e}. The accepted copy has something new that did not fit there. Nothing was accepted. Put the old queue root back in bridge.toml, take out what is new, and run accept. After that, change the queue root",
+            path.display()
+        )),
+        _ => failed(&path, e, may_be),
+    })?;
     step_done("leave.history");
     let path = bridge.remotes();
     bridge
@@ -296,6 +306,7 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
     {
         return Ok(None);
     }
+    remove_unused(&root, &known.history.reserved)?;
     // When bridge.toml names another queue root, nothing has compared its
     // new aliases with the sessions here. Reserving the name of one would
     // lock it out.
@@ -327,6 +338,10 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
         ))
     };
     let path = bridge.names();
+    known.history.check_room(&list).map_err(|e| {
+        let new = new_names(known.list.as_ref(), &list);
+        failed(&path, io::Error::new(e.kind(), format!("{e}. {new}")))
+    })?;
     bridge
         .write(&path, &known.history)
         .map_err(|e| failed(&path, e))?;
@@ -337,10 +352,50 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
     Ok(Some(known.repairs))
 }
 
+/// Remove the unused inbox of each name in `reserved`. The caller has the
+/// lock of the alias list, so no command of `cq` is about to use one. One
+/// that stays does no harm.
+fn remove_unused(root: &Root, reserved: &BTreeSet<String>) -> Result<()> {
+    let members = members::all_names(root)?;
+    let mut names = fsutil::folders(&root.path().join("inbox"));
+    names.retain(|name| reserved.contains(name) && !members.contains(name));
+    for name in names {
+        if is_unused(root, &name).unwrap_or(false) {
+            // Only when it is still empty.
+            let _ = fs::remove_dir(root.inbox(&name));
+        }
+    }
+    Ok(())
+}
+
 fn registrations(list: &AliasList) -> BTreeSet<&Registration> {
     let computers = list.computers.values().map(|c| &c.registration);
     let aliases = list.aliases.values().map(|a| &a.registration);
     computers.chain(aliases).flatten().collect()
+}
+
+/// What `list` has that `old` did not have, for the error of a full history.
+/// Without the old one, only what is prepared is known to be new.
+fn new_names(old: Option<&AliasList>, list: &AliasList) -> String {
+    let entries = |list: &AliasList| -> BTreeMap<String, (State, Option<Registration>)> {
+        let computers = list.computers.iter();
+        let computers = computers.map(|(n, c)| (n.to_string(), (c.state, c.registration.clone())));
+        let aliases = list.aliases.iter();
+        let aliases = aliases.map(|(n, a)| (n.clone(), (a.state, a.registration.clone())));
+        computers.chain(aliases).collect()
+    };
+    let before = old.map(entries);
+    let mut new = entries(list);
+    new.retain(|name, now| match &before {
+        _ if now.0 == State::Removed => false,
+        // What was prepared had room already.
+        Some(old) => old
+            .get(name)
+            .is_none_or(|was| was.0 != State::Prepared && was != now),
+        None => now.0 == State::Prepared,
+    });
+    let names: Vec<String> = new.into_keys().collect();
+    format!("New here are: {}", line_text(&names.join(", "), 300))
 }
 
 /// `rules` without the sessions that are `hidden`, and without their rules.
@@ -449,4 +504,4 @@ fn new_list(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

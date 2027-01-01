@@ -141,10 +141,17 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
         (Aliases::Format(_), _) => format!(
             "queue paused by {by}: the owner must first update cq or cq-bridge so that both support the same format of the bridge files, and can then {lift}"
         ),
-        (Aliases::Unreadable { .. }, _) => format!(
-            "queue paused by {by}: {} cannot be read, so the owner must first start cq-bridge, which repairs it, and can then {lift}",
-            bridge.remotes().display()
-        ),
+        (Aliases::Unreadable { path, .. }, _) => {
+            let first = if *path == bridge.names() {
+                "make it readable or bring back an undamaged copy"
+            } else {
+                "start cq-bridge, which repairs it"
+            };
+            format!(
+                "queue paused by {by}: {} cannot be read, so the owner must first {first}, and can then {lift}",
+                path.display()
+            )
+        }
         (_, Some(_)) => {
             format!("queue paused by {by}: the owner can {lift}, or resume it from {by}")
         }
@@ -185,7 +192,7 @@ mod tests {
     use std::fs;
 
     use super::*;
-    use crate::bridge::fixtures::{MAC, TASK_IN, value};
+    use crate::bridge::fixtures::{MAC, TASK_IN, alias_list, value};
     use crate::error::exit;
 
     fn root() -> (tempfile::TempDir, Root) {
@@ -296,6 +303,13 @@ mod tests {
             assert!(e.contains(first), "{e}");
             assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
         }
+        let bridge = Bridge::of(&root);
+        bridge.write(&bridge.remotes(), &alias_list()).unwrap();
+        fs::write(bridge.names(), "").unwrap();
+        let e = hint();
+        assert!(e.contains("names.json cannot be read"), "{e}");
+        assert!(e.contains("first make it readable"), "{e}");
+        assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
         let dir = Bridge::of(&root).folder(Folder::Holds);
         fs::remove_dir_all(&dir).unwrap();
         fs::write(&dir, "").unwrap();

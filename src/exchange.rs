@@ -22,6 +22,7 @@
 //! with no-write-up, object and container inherit. Everything below the
 //! folder gets its access only by inheritance. On Unix the folder is mode
 //! 0700 and has no label.
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -38,6 +39,52 @@ pub struct Entry {
     pub dir: bool,
     /// A reparse point (Windows) or symbolic link (Unix).
     pub link: bool,
+    /// The name is not valid Unicode. Then `name` is only for a message:
+    /// another entry can have exactly this name.
+    pub inexact: bool,
+}
+
+impl Entry {
+    /// `None` for the folder itself and its parent.
+    fn new(name: OsString, dir: bool, link: bool) -> Option<Self> {
+        if name == "." || name == ".." {
+            return None;
+        }
+        let (name, inexact) = match name.into_string() {
+            Ok(name) => (name, false),
+            Err(name) => (name.to_string_lossy().into_owned(), true),
+        };
+        Some(Self {
+            name,
+            dir,
+            link,
+            inexact,
+        })
+    }
+
+    /// The name, to open or delete the entry with it.
+    fn exact(&self) -> io::Result<&str> {
+        if self.inexact {
+            return Err(io::Error::other(format!(
+                "the name {:?} is not valid Unicode; refused",
+                self.name
+            )));
+        }
+        Ok(&self.name)
+    }
+}
+
+/// All that `next` gives until it gives `None`. An error is no end: a list
+/// with a part missing would say that the rest is not there.
+#[cfg(any(unix, test))]
+fn list_all(
+    mut next: impl FnMut() -> io::Result<Option<(OsString, bool, bool)>>,
+) -> io::Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    while let Some((name, dir, link)) = next()? {
+        out.extend(Entry::new(name, dir, link));
+    }
+    Ok(out)
 }
 
 /// What a capped read of a file in a job folder found.
@@ -1397,14 +1444,11 @@ pub(crate) mod imp {
                         OsString::from_wide(name),
                     )
                 };
-                let name = name.to_string_lossy().into_owned();
-                if name != "." && name != ".." {
-                    out.push(Entry {
-                        name,
-                        dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
-                        link: attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
-                    });
-                }
+                out.extend(Entry::new(
+                    name,
+                    attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+                    attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+                ));
                 if next == 0 {
                     break;
                 }
@@ -1493,7 +1537,7 @@ pub(crate) mod imp {
 
     pub fn remove_contents(dir: &OwnedHandle, depth: usize, budget: &mut usize) -> io::Result<()> {
         for entry in list(dir)? {
-            remove_child(dir, &entry.name, depth, budget)?;
+            remove_child(dir, entry.exact()?, depth, budget)?;
         }
         Ok(())
     }
@@ -1529,13 +1573,14 @@ pub(crate) mod imp {
 
 #[cfg(unix)]
 pub(crate) mod imp {
-    use std::ffi::{CStr, CString};
+    use std::ffi::{CStr, CString, OsStr};
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf};
 
-    use super::{CLEANUP_MAX_DEPTH, Entry, FileRead};
+    use super::{CLEANUP_MAX_DEPTH, Entry, FileRead, list_all};
 
     pub type Dir = OwnedFd;
 
@@ -2191,27 +2236,43 @@ pub(crate) mod imp {
         }
         // SAFETY: `d` is open; rewind in case the duplicate shares a position.
         unsafe { libc::rewinddir(d) };
-        let mut out = Vec::new();
-        loop {
+        let out = list_all(|| {
+            // Null is the end or an error, and only errno says which. The
+            // end does not set it.
+            clear_errno();
             // SAFETY: `d` is open.
             let e = unsafe { libc::readdir(d) };
             if e.is_null() {
-                break;
+                let e = io::Error::last_os_error();
+                return match e.raw_os_error() {
+                    Some(0) => Ok(None),
+                    _ => Err(e),
+                };
             }
             // SAFETY: readdir returned a valid entry.
             let (name, kind) = unsafe { (CStr::from_ptr((*e).d_name.as_ptr()), (*e).d_type) };
-            let name = name.to_string_lossy().into_owned();
-            if name != "." && name != ".." {
-                out.push(Entry {
-                    name,
-                    dir: kind == libc::DT_DIR,
-                    link: kind == libc::DT_LNK,
-                });
-            }
-        }
+            let name = OsStr::from_bytes(name.to_bytes()).to_owned();
+            Ok(Some((name, kind == libc::DT_DIR, kind == libc::DT_LNK)))
+        });
         // SAFETY: `d` is open and closed once.
         unsafe { libc::closedir(d) };
-        Ok(out)
+        out
+    }
+
+    fn clear_errno() {
+        #[cfg(target_os = "linux")]
+        // SAFETY: it points to the errno of this thread.
+        unsafe {
+            *libc::__errno_location() = 0
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: as above.
+        unsafe {
+            *libc::__error() = 0
+        };
+        // Without it, the end of a folder can look like an error.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        compile_error!("clear_errno must know where this system keeps errno");
     }
 
     pub fn remove_dir(parent: &OwnedFd, name: &str, _dir: OwnedFd) -> io::Result<()> {
@@ -2260,7 +2321,7 @@ pub(crate) mod imp {
 
     pub fn remove_contents(dir: &OwnedFd, depth: usize, budget: &mut usize) -> io::Result<()> {
         for entry in list(dir)? {
-            remove_child(dir, &entry.name, depth, budget)?;
+            remove_child(dir, entry.exact()?, depth, budget)?;
         }
         Ok(())
     }
@@ -2554,6 +2615,28 @@ pub fn valid_sid(sid: &str) -> bool {
     imp::valid_sid(sid)
 }
 
+#[cfg(test)]
+mod list_tests {
+    use std::io;
+
+    use super::list_all;
+
+    #[test]
+    fn an_error_is_not_the_end_of_a_folder() {
+        let given = |name: &str| Ok(Some((name.into(), false, false)));
+        let folder = || vec![given("."), given(".."), given("a"), given("b"), Ok(None)];
+        let mut next = folder().into_iter();
+        let all = list_all(|| next.next().unwrap()).unwrap();
+        let names: Vec<_> = all.iter().map(|e| (e.name.as_str(), e.inexact)).collect();
+        assert_eq!(names, [("a", false), ("b", false)]);
+        let mut next = folder();
+        next[3] = Err(io::Error::other("no answer from the disk"));
+        let mut next = next.into_iter();
+        let e = list_all(|| next.next().unwrap()).unwrap_err();
+        assert_eq!(e.to_string(), "no answer from the disk");
+    }
+}
+
 #[cfg(all(test, unix))]
 pub(crate) mod unix_tests {
     use std::fs;
@@ -2564,6 +2647,38 @@ pub(crate) mod unix_tests {
 
     fn chmod(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// An errno of an earlier call is no error of the listing.
+    #[test]
+    fn an_old_errno_does_not_stop_a_listing() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a"), "").unwrap();
+        let dir = fs::File::open(tmp.path()).unwrap().into();
+        assert!(fs::metadata(tmp.path().join("missing")).is_err());
+        let all = imp::list(&dir).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "a");
+    }
+
+    /// macOS allows no such name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_unicode_stands_for_no_other_entry() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(tmp.path()).unwrap().join("ex");
+        let ex = Exchange::open_or_create(&path, None).unwrap();
+        let job = ex.create_job("j1").unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"\xFF");
+        fs::write(job.path().join(name), "").unwrap();
+        let all = imp::list(&job.dir).unwrap();
+        assert_eq!((all.len(), &all[0].name[..]), (1, "\u{FFFD}"));
+        assert!(all[0].inexact);
+        let e = ex.remove_job(job).unwrap_err();
+        assert!(e.to_string().contains("is not valid Unicode"), "{e}");
+        assert!(path.join("j1").join(name).exists());
     }
 
     #[test]
@@ -3040,6 +3155,24 @@ mod tests {
         ex.remove_job(job).unwrap();
         assert!(!path.join("j1").exists());
         assert!(ex.entries().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_name_that_is_not_unicode_stands_for_no_other_entry() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ex");
+        let ex = Exchange::open_or_create(&path, Some(SID)).unwrap();
+        let job = ex.create_job("j1").unwrap();
+        let name = std::ffi::OsString::from_wide(&[0xD800]);
+        fs::write(job.path().join(&name), "").unwrap();
+        let all = imp::list(&job.dir).unwrap();
+        assert_eq!((all.len(), &all[0].name[..]), (1, "\u{FFFD}"));
+        assert!(all[0].inexact);
+        let e = ex.remove_job(job).unwrap_err();
+        assert!(e.to_string().contains("is not valid Unicode"), "{e}");
+        assert!(path.join("j1").join(&name).exists());
     }
 
     #[test]

@@ -209,16 +209,15 @@ fn a_send_to_a_reserved_name_is_refused_and_creates_nothing() {
 fn a_list_that_cannot_be_read_refuses_only_names_without_an_inbox() {
     let env = Env::new();
     env.send("a", "b", "task", "s", "b");
+    env.send("b", "a", "task", "s", "b");
     fs::create_dir_all(env.path("bridge")).unwrap();
     fs::write(env.path("bridge/remotes.json"), "{ damaged").unwrap();
     env.send("a", "b", "task", "s", "b");
-    let out = env.send_raw(
-        &["--from", "b", "--to", "mac-admin", "--type", "task"],
-        "s",
-        "b",
-    );
-    assert_eq!(code(&out), 5, "{}", stderr(&out));
-    assert!(stderr(&out).contains("remotes.json"), "{}", stderr(&out));
+    for (from, to) in [("b", "mac-admin"), ("mac-admin", "b")] {
+        let out = env.send_raw(&["--from", from, "--to", to, "--type", "task"], "s", "b");
+        assert_eq!(code(&out), 5, "{}", stderr(&out));
+        assert!(stderr(&out).contains("remotes.json"), "{}", stderr(&out));
+    }
     let out = env.claim("mac-admin", &fake_id("a", "00aa"));
     assert_eq!(code(&out), 5, "{}", stderr(&out));
     no_alias_folder(&env);
@@ -409,6 +408,18 @@ fn a_claimed_remote_message_that_cannot_be_read_gets_no_answer() {
     fs::write(env.path(&file), "not JSON").unwrap();
     assert_kept(&env, &reject(&env, &id), &id, "cannot be read");
     assert_eq!(code(&env.run(&["done", "--as", "b", &id], None)), 0);
+}
+
+/// The file can be read again later, so this is no reason to give up.
+#[test]
+fn an_answer_waits_until_the_list_and_the_history_can_be_read() {
+    let env = with(&alias_list());
+    let id = claimed(&env, "task", &mac_admin());
+    fs::write(env.path("bridge/names.json"), "").unwrap();
+    for out in [reply(&env, &id), reject(&env, &id)] {
+        assert_kept(&env, &out, &id, "Run the same command again when");
+        assert!(stderr(&out).contains("names.json"), "{}", stderr(&out));
+    }
 }
 
 #[test]

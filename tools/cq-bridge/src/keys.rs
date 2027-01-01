@@ -347,7 +347,8 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
     let old = KeyFile::read(settings, CURRENT);
     let Some(key) = KeyFile::read(settings, NEXT)? else {
         // An earlier call can have done the replace and then failed to save
-        // it (exit 70).
+        // it (exit 70). This call cannot know that: a save of the old key
+        // fails in the same way.
         let Some(key) = old? else {
             return Err(missing(&next, "cq-bridge key new makes it"));
         };
@@ -358,7 +359,7 @@ pub fn use_next(settings: &Path, own: Option<&Path>) -> Result<Done> {
         return Err(CqError::new(
             exit::INVALID,
             format!(
-                "the key in use is {}, and it is saved now. If cq-bridge key use exited 70 before this, that key is the new one and the change is complete. There is no next key: {} does not exist. To start another change: cq-bridge key new",
+                "the key in use is {}, and it is saved now. There is no next key: {} does not exist. Compare this fingerprint with the one that cq-bridge key new printed. If it is the same, the change is complete. If not, or if key new was not run, this is still the old key: remove its fingerprint nowhere. To start a change: cq-bridge key new",
                 key.fingerprint,
                 next.display()
             ),
@@ -472,13 +473,20 @@ pub fn protect(settings: &Path) -> Result<Done> {
             )));
             continue;
         }
+        if entry.inexact {
+            errors.push(CqError::refused(format!(
+                "the name of {} is not valid Unicode, so it was left as it is. Rename it or move it out of {}",
+                path.display(),
+                folder.display()
+            )));
+            continue;
+        }
         // A temporary file can hold a key too.
         match keys.protect(&entry.name) {
             Ok(true) => done.changes.push(only_owner(&path)),
             Ok(false) => {}
-            // Moved by another command since the folder was read. A name
-            // that is not valid Unicode is not found either.
-            Err(e) if e.is_missing() && !entry.name.contains('\u{FFFD}') => {}
+            // Moved by another command since the folder was read.
+            Err(e) if e.is_missing() => {}
             Err(e) => errors.push(failed(&path, e)),
         }
     }
@@ -807,6 +815,24 @@ mod tests {
         assert_eq!((current(&t), next(&t)), (new, None));
     }
 
+    /// Exit 70 comes here too when there was never a next key, so it does not
+    /// say that the key was changed.
+    #[test]
+    fn a_failed_save_of_the_old_key_does_not_make_it_the_new_one() {
+        let (t, old) = setup();
+        let disk = Disk::watch();
+        disk.fail_flush(&t.settings().join(FOLDER));
+        assert_eq!(use_key(&t).unwrap_err().code, exit::ERROR);
+        let e = use_key(&t).unwrap_err();
+        assert_eq!(e.code, exit::INVALID);
+        let start = format!("the key in use is {old}, and it is saved now. There is no next key");
+        assert!(e.message.starts_with(&start), "{e}");
+        assert!(!e.message.contains("that key is the new one"), "{e}");
+        let compare = "Compare this fingerprint with the one that cq-bridge key new printed";
+        assert!(e.message.contains(compare), "{e}");
+        assert_eq!((current(&t), next(&t)), (Some(old), None));
+    }
+
     #[test]
     fn an_old_key_that_cannot_be_used_is_replaced_and_a_next_one_is_not_used() {
         let (t, old) = setup();
@@ -975,6 +1001,42 @@ mod tests {
         assert_eq!(done.notes, [WAS_OPEN]);
         assert_eq!(fingerprint(&t.settings(), false).unwrap(), old);
         assert_eq!(protect(&t.settings()).unwrap().result, Outcome::Unchanged);
+    }
+
+    /// A key file whose name is not valid Unicode, next to one that has the
+    /// name which stands for it in a text. macOS allows no such name.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn protect_does_not_take_one_file_for_another() {
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xD800])
+        };
+        #[cfg(unix)]
+        let name = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xFF])
+        };
+        assert_eq!(name.to_string_lossy(), "\u{FFFD}");
+        let (t, _) = setup();
+        let keys = t.settings().join(FOLDER);
+        let (plain, other) = (keys.join("a file"), keys.join("\u{FFFD}"));
+        std::fs::write(&plain, "a key").unwrap();
+        std::fs::write(&other, "a key").unwrap();
+        for path in [&plain, &other, &keys.join(CURRENT)] {
+            t.open_up(path);
+        }
+        std::fs::rename(&plain, keys.join(&name)).unwrap();
+        let only = |path: &Path| format!("Only the owner has access to {} now", path.display());
+        let e = protect(&t.settings()).expect_err("one file is still open");
+        assert_eq!(e.code, exit::REFUSED);
+        assert!(e.message.contains("is not valid Unicode"), "{e}");
+        assert!(e.message.contains(&only(&keys.join(CURRENT))), "{e}");
+        assert_eq!(e.message.matches(&only(&other)).count(), 1, "{e}");
+        // What the text says.
+        std::fs::rename(keys.join(&name), &plain).unwrap();
+        assert_eq!(protect(&t.settings()).unwrap().changes.len(), 1);
     }
 
     #[test]

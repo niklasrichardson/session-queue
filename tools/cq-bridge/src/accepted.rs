@@ -260,7 +260,13 @@ mod tests {
         // TOML has no larger number.
         let mut last = accepted(&pc());
         last.stamp.as_mut().unwrap().revision = i64::MAX as u64 + 1;
-        for rules in [unregistered, relative, unstamped, last] {
+        // More than the reader takes.
+        let mut large = accepted(&pc());
+        let session = large.sessions.values().next().unwrap().clone();
+        for n in 0..3000 {
+            large.sessions.insert(format!("mac-{n}"), session.clone());
+        }
+        for rules in [unregistered, relative, unstamped, last, large] {
             let e = write(&setup.accepted_path(), &rules).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
             assert!(setup.content() == before);

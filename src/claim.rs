@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::bridge::incoming::Origin;
 use crate::bridge::locks;
-use crate::bridge::names::{Aliases, check_owned};
+use crate::bridge::names::{Aliases, check_owned, make_session};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
 use crate::message::{self, Invalid, MsgType, Status};
@@ -21,7 +21,7 @@ use crate::timefmt;
 pub fn claim(root: &Root, name: &str, id: &str) -> Result<Vec<u8>> {
     check_owned(root, "--as", name)?;
     check_id("ID", id)?;
-    root.ensure_session_dirs(name)?;
+    make_session(root, "--as", name)?;
 
     // On Windows, two rename calls can both open the same source before
     // either moves it, then both report success for the same destination.
