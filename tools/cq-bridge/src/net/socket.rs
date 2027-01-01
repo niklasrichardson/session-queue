@@ -243,6 +243,8 @@ impl Read for Socket {
                 }
                 continue;
             }
+            // It can have come during the wait.
+            self.check_ending()?;
             match self.tcp.read(&mut buf[..most]) {
                 Err(e) if is_early(&e) => {}
                 Ok(n) => {
@@ -276,6 +278,7 @@ impl Write for Socket {
             if found == Found::Nothing {
                 continue;
             }
+            self.check_ending()?;
             match self.tcp.write(buf) {
                 // There will be no room: whoever has left does not read.
                 Err(e) if found == Found::Ended && e.kind() == io::ErrorKind::WouldBlock => {
@@ -297,7 +300,7 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use super::super::poll::ASKED;
+    use super::super::poll::{AFTER, ASKED};
     use super::*;
 
     const LONG: Duration = Duration::from_secs(60);
@@ -497,6 +500,31 @@ mod tests {
         ending.end(CloseReason::Removed);
         let error = kind(socket.write(b"more"));
         assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        socket.last_words(Instant::now() + LONG);
+        socket.write_all(b"bye").unwrap();
+        drop(socket);
+        let mut got = Vec::new();
+        other.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"bye");
+    }
+
+    /// The socket is ready at the moment that another thread ends it.
+    #[test]
+    fn an_end_during_the_wait_counts_before_the_read_or_the_write() {
+        let (mut socket, mut other, ending) = pair(LONG, LONG, 100);
+        other.write_all(b"more").unwrap();
+        while !socket.has_news() {}
+        let end = ending.clone();
+        AFTER.set(Some(Box::new(move || end.end(CloseReason::Removed))));
+        let error = kind(socket.read(&mut [0; 9]));
+        assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        assert_eq!(ending.reason(), Some(CloseReason::Removed));
+
+        let (mut socket, mut other, ending) = pair(LONG, LONG, 100);
+        AFTER.set(Some(Box::new(move || ending.end(CloseReason::Removed))));
+        let error = kind(socket.write(b"more"));
+        assert_eq!(error, io::ErrorKind::ConnectionAborted);
+        // The last words do not stop for it.
         socket.last_words(Instant::now() + LONG);
         socket.write_all(b"bye").unwrap();
         drop(socket);
