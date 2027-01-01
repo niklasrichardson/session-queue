@@ -44,6 +44,9 @@ struct Plan {
     old_root: Option<OldRoot>,
     /// The accepted copy names another queue root, maybe the same folder.
     new_root: bool,
+    /// The queue root does not have this version of the accepted copy yet. An
+    /// earlier run may have ended before it could ask for a restart.
+    maybe_moved: bool,
     /// Everything that the owner reads before the questions.
     text: String,
     changes: usize,
@@ -64,7 +67,11 @@ pub fn run(settings: &Path, own: Option<&Path>, terminal: &mut dyn Terminal) -> 
         if files.in_force.is_none() || check::waiting(&files) > 0 {
             return Err(changed());
         }
-        return Ok(format!("Nothing waits for you.\n{}", notes(&repairs)));
+        let restart = if plan.maybe_moved { RESTART } else { "" };
+        return Ok(format!(
+            "Nothing waits for you.\n{restart}{}",
+            notes(&repairs)
+        ));
     }
     plan.ask(terminal)?;
 
@@ -81,6 +88,9 @@ pub fn run(settings: &Path, own: Option<&Path>, terminal: &mut dyn Terminal) -> 
 
 /// Part of every error after `leave`, until the new copy is saved.
 pub const LEFT: &str = "the remote sessions in the old queue root are marked as removed already, so nothing is in force";
+
+/// A running bridge keeps the queue root that it was started with.
+const RESTART: &str = "If a bridge runs that was started with another queue root, restart it: until then nothing is in force.\n";
 
 fn changed() -> CqError {
     CqError::refused(
@@ -113,11 +123,11 @@ fn plain(text: &str) -> String {
 }
 
 /// A Latin letter with an accent or a stroke, or one such as ß and ø. Not one
-/// that looks like ASCII, such as the i without a dot, the long s and the
-/// click letters.
+/// that looks like ASCII, such as the i without a dot, the ij in one letter,
+/// the long s and the click letters.
 fn is_other_latin(c: char) -> bool {
     match c {
-        '\u{131}' | '\u{138}' | '\u{13f}' | '\u{140}' | '\u{149}' | '\u{17f}' => false,
+        '\u{131}'..='\u{133}' | '\u{138}' | '\u{13f}' | '\u{140}' | '\u{149}' | '\u{17f}' => false,
         '\u{c0}'..='\u{17e}' => c.is_alphabetic(),
         // Of the rest, only the ones with an accent.
         '\u{1a0}' | '\u{1a1}' | '\u{1af}' | '\u{1b0}' | '\u{1f4}' | '\u{1f5}' => true,
@@ -291,6 +301,10 @@ impl Plan {
                 Accepted::Copy(a) => a.queue_root.path != edited.queue_root.path,
                 _ => false,
             },
+            maybe_moved: match &files.accepted {
+                Accepted::Copy(a) => a.stamp != known.history.accepted,
+                _ => false,
+            },
             base: start.base,
             kept,
             old_root: start.old_root,
@@ -386,7 +400,7 @@ impl Plan {
                 list(&self.rights(name))
             ));
         }
-        let removed = match (&self.files.accepted, &self.base) {
+        let removed = match (&self.files.accepted, self.known_to_owner()) {
             (Accepted::Copy(accepted), Some(_)) => taken_away(accepted, &self.edited),
             _ => Vec::new(),
         };
@@ -545,6 +559,8 @@ impl Plan {
             out.push_str("But something else was changed at the same time, so not all of it is in force. To see what is: cq-bridge check\n");
         } else if self.new_root {
             out.push_str("The queue root is another one now. If a bridge runs, restart it: until then nothing is in force.\n");
+        } else if self.maybe_moved {
+            out.push_str(&format!("In force now.\n{RESTART}"));
         } else {
             out.push_str("In force now. A running bridge uses it at once.\n");
         }

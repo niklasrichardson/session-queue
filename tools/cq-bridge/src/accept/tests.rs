@@ -426,6 +426,7 @@ fn text_from_a_file_shows_what_it_is() {
             "\u{138}\u{18d}\u{21d}\u{237}",
             "\\u{138}\\u{18d}\\u{21d}\\u{237}",
         ),
+        ("\u{132}\u{133}", "\\u{132}\\u{133}"),
         ("Łódź, ſ", "Łódź, \\u{17f}"),
         ("Großmann Ørsted ơ ǎ ș ȳ", "Großmann Ørsted ơ ǎ ș ȳ"),
     ] {
@@ -631,6 +632,33 @@ fn an_old_queue_root_without_its_list_is_left_with_everything_removed() {
     }
 }
 
+/// The first run ended before it could say so.
+#[test]
+fn a_second_accept_after_a_move_says_that_a_bridge_needs_a_restart() {
+    for takes_over in [false, true] {
+        let setup = published();
+        let root = second_root(&setup);
+        if takes_over {
+            another_manager(&root);
+        }
+        setup.write_edited(&pc_in(&root));
+        let answers: &[&str] = if takes_over {
+            &["mac", "accept"]
+        } else {
+            &["accept"]
+        };
+        let disk = Disk::watch();
+        let ended = disk.crash_after("accept.saved", || run_by(&setup, &mut typing(answers)));
+        assert!(ended.is_none(), "{ended:?}");
+        let (out, _) = accept(&setup, if takes_over { answers } else { &[] });
+        assert!(
+            out.contains("If a bridge runs that was started with another queue root, restart it: until then nothing is in force.\n"),
+            "{out}"
+        );
+        assert_all_in_force(&setup);
+    }
+}
+
 /// Its own list would be marked as removed else.
 #[test]
 fn another_name_of_the_same_queue_root_removes_nothing() {
@@ -814,7 +842,7 @@ fn a_write_that_fails_says_which_copy_is_there() {
     let (out, shown) = accept(&setup, &[]);
     assert_eq!(
         (out.as_str(), shown.as_str()),
-        ("Nothing waits for you.\n", "")
+        (&*format!("Nothing waits for you.\n{RESTART}"), "")
     );
     disk.power_cut();
     assert_all_in_force(&setup);
@@ -1129,6 +1157,22 @@ fn a_take_over_shows_everything_that_comes_into_force() {
     assert_all_in_force(&setup);
     // The same computers as before, for the messages that wait.
     assert_eq!(ids(&setup.read_accepted()), before);
+}
+
+/// Nothing of this copy was in force, so nothing of it stopped.
+#[test]
+fn a_take_over_names_no_removal_that_is_in_force() {
+    let setup = published();
+    as_second_folder(&setup);
+    setup.write_edited(&edit(
+        &setup.pc(),
+        "\"task\", \"result\"]\n\n[[control]]",
+        "\"task\"]\n\n[[control]]",
+    ));
+    let (_, shown) = accept(&setup, &["mac", "accept"]);
+    assert!(shown.contains("TAKE OVER THE QUEUE"), "{shown}");
+    assert!(!shown.contains("in force already"), "{shown}");
+    assert_all_in_force(&setup);
 }
 
 /// An error after the old queue root was left says that nothing is in force.
