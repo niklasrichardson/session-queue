@@ -5,6 +5,7 @@ use super::super::tests::{Fx, LAB, OLD, fx};
 use super::*;
 use crate::ask::Pretend;
 use crate::bridge::fixtures::*;
+use crate::bridge::history::{Removed, Stamp};
 use crate::faults::{Disk, Step};
 
 /// A queue with something of `mac` in every folder. The entry of `lab`, its
@@ -139,9 +140,9 @@ impl Full {
         assert!(history.reserved.iter().eq(&alias_list().reserved));
         for alias in alias_list().aliases.values() {
             let registration = alias.registration.as_ref();
-            assert!(registration.is_none_or(|r| history.removed.contains(r)));
+            assert!(registration.is_none_or(|r| history.removed.contains_key(r)));
         }
-        assert!(history.removed.contains(&value(MAC)));
+        assert!(history.removed.contains_key(&value(MAC)));
     }
 }
 
@@ -658,7 +659,11 @@ fn nothing_is_removed_before_the_mark_lasts() {
         assert!(full.own.iter().chain(&full.others).all(|p| p.exists()));
         if history {
             // The list does not say what the history may not have.
-            assert!(e.message.contains("is not marked as removed"), "{e}");
+            assert!(
+                e.message
+                    .contains("is not marked as removed in remotes.json"),
+                "{e}"
+            );
             full.assert_untouched();
         } else {
             full.assert_in_history();
@@ -723,13 +728,62 @@ fn clean_adds_to_the_history_and_never_replaces_a_damaged_one() {
 
     let mut history = History::default();
     history.reserved.insert("nas-admin".to_owned());
-    history.removed.insert(value(LAB));
+    history.accepted = Some(Stamp::first().unwrap());
+    let lab = Removed {
+        computer: value("lab"),
+        alias: None,
+    };
+    history.removed.insert(value(LAB), lab);
     full.fx.bridge.write(&path, &history).unwrap();
     full.clean().unwrap();
     let after = History::usable(&full.fx.bridge).unwrap().unwrap();
     assert!(after.reserved.is_superset(&history.reserved));
-    assert!(after.removed.is_superset(&history.removed));
+    assert_eq!(after.removed[&value(LAB)], history.removed[&value(LAB)]);
     assert!(after.is_removed(&value(MAC)));
+    assert_eq!(after.accepted, history.accepted);
+}
+
+/// The way out without a backup that the error names.
+#[test]
+fn clean_makes_a_history_again_that_was_moved_away() {
+    let full = Full::new();
+    let path = full.fx.bridge.names();
+    fs::write(&path, "{").unwrap();
+    assert_refused(&full, "move names.json out of bridge/");
+    fs::rename(&path, full.fx.bridge.dir().join("../names.old")).unwrap();
+    full.clean().unwrap();
+    full.assert_cleaned();
+    full.assert_in_history();
+}
+
+/// `cq-bridge` makes a lost list again without the removed entries. Files
+/// that name only a registration are still those of its computer.
+#[test]
+fn clean_after_a_repair_knows_the_registrations_of_the_history() {
+    let full = Full::new();
+    let bridge = &full.fx.bridge;
+    let mut list = alias_list();
+    let mut history = History::default();
+    history.add(&list);
+    history.remove(&list, |_, _| true);
+    bridge.write(&bridge.names(), &history).unwrap();
+    list.computers.clear();
+    list.aliases.clear();
+    list.outgoing.clear();
+    list.outgoing_control.clear();
+    bridge.write(&bridge.remotes(), &list).unwrap();
+    // Only its name says whose it is.
+    let hold = bridge.hold(&value(MAC));
+    fs::write(&hold, "{").unwrap();
+
+    let view = View::of(&full.fx.root);
+    assert_eq!(view.registered(&value(MAC_ADMIN)), Some(value("mac")));
+    let state = view.computer(&value("mac")).state;
+    assert_eq!(state, Some(InForce::Removed));
+    full.clean().unwrap();
+    assert!(full.own.iter().all(|p| !p.exists()));
+    assert!(!hold.exists());
+    assert!(full.others.iter().all(|p| p.exists()));
 }
 
 /// The names stay reserved when the list is lost after `clean`.

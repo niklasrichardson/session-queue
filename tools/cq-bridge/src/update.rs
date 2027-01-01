@@ -111,8 +111,7 @@ fn publish(edited: &Rules, overlap: &Rules) -> Result<bool> {
     });
     if let Some(old) = &known.list {
         let now = registrations(&list);
-        let gone = registrations(old).into_iter().filter(|r| !now.contains(r));
-        known.history.removed.extend(gone.cloned());
+        known.history.remove(old, |_, r| !now.contains(r));
     }
     known.history.add(&list);
     let list = AliasList {

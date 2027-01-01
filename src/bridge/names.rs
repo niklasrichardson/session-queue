@@ -8,7 +8,7 @@ use super::history::readable_names;
 use super::{Bridge, ReadError, read_bytes};
 use crate::error::{CqError, Result};
 use crate::message::line_text;
-use crate::names::check_name;
+use crate::names::{check_name, is_valid_name};
 use crate::root::Root;
 
 /// The alias list, as far as it can be used.
@@ -16,6 +16,8 @@ use crate::root::Root;
 pub enum Aliases {
     /// There is none, and there never was one.
     Missing,
+    /// The names of the history are reserved in it too: the list can be an
+    /// older one, for example from a backup.
     List(AliasList),
     /// In a format that this `cq` does not support. The reserved names are
     /// known all the same.
@@ -40,10 +42,14 @@ impl Aliases {
             list = AliasList::read(&bridge);
         }
         let problem = match list {
-            Ok(list) => return Aliases::List(list),
+            Ok(mut list) => {
+                let old = readable_names(&bridge.names());
+                list.reserve(old.into_iter().filter(|name| is_valid_name(name)));
+                return Aliases::List(list);
+            }
             Err(AliasError::Format(fixed)) => return Aliases::Format(fixed),
             Err(AliasError::File(ReadError::Missing)) => {
-                "it is missing, and names.json shows that there was one".to_owned()
+                "it is missing, and names.json is there. So it was lost, or the first start of cq-bridge was stopped before the end. The next start of cq-bridge writes it".to_owned()
             }
             Err(AliasError::File(ReadError::Failed(e))) => e.to_string(),
             Err(AliasError::File(ReadError::Damaged(e))) => e,
@@ -276,6 +282,30 @@ mod tests {
         }
     }
 
+    /// A list from a backup frees no name, and keeps no rule for one.
+    #[test]
+    fn an_older_list_does_not_free_the_names_of_the_history() {
+        let (_dir, root) = with_list();
+        let bridge = Bridge::of(&root);
+        let old = alias_list();
+        assert!(old.outgoing.iter().all(|r| r.from == "queue-admin"));
+        for text in [
+            r#"{"format": 1, "reserved": ["cq-bridge", "queue-admin"], "removed": {}}"#,
+            r#"{"reserved": ["queue-admin", "Not A Name"]}"#,
+        ] {
+            fs::write(bridge.names(), text).unwrap();
+            let e = check_local(&root, "--as", "queue-admin").unwrap_err();
+            assert_eq!(e.code, exit::REFUSED);
+            let aliases = Aliases::of(&root);
+            let list = aliases.usable(&root).unwrap().unwrap();
+            assert!(!list.reserved.contains(&"Not A Name".to_owned()));
+            assert_eq!(list.reserved.len(), old.reserved.len() + 1);
+            assert!(list.outgoing.is_empty() && list.outgoing_control.is_empty());
+            bridge.write(&bridge.remotes(), list).unwrap();
+            bridge.write(&bridge.remotes(), &old).unwrap();
+        }
+    }
+
     /// As with a damaged list. The names of both files count, as far as they
     /// can be read.
     #[test]
@@ -286,8 +316,8 @@ mod tests {
         let mut history = History::default();
         history.reserved.insert("mac-gone".to_owned());
         bridge.write(&bridge.names(), &history).unwrap();
-        // The list alone counts while it can be used.
-        assert!(!Aliases::of(&root).is_reserved("mac-gone"));
+        assert!(matches!(Aliases::of(&root), Aliases::List(_)));
+        assert!(Aliases::of(&root).is_reserved("mac-gone"));
 
         fs::remove_file(bridge.remotes()).unwrap();
         let refused = |names: &[&str]| {

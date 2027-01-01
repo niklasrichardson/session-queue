@@ -55,6 +55,11 @@ use crate::root::{Root, message_file};
 use crate::send;
 use values::{ComputerName, Registration, TransferId};
 
+/// The most bytes that are read of one file in `bridge/`. A message has at
+/// most 20 KiB of text, and the history has about 150 bytes for each removed
+/// session.
+const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
 /// The longest subject of a message to or from a remote session, in bytes.
 pub const MAX_SUBJECT_BYTES: usize = 1024;
 
@@ -153,7 +158,7 @@ impl Bridge {
                 match fs::symlink_metadata(dir) {
                     Ok(meta) if meta.file_type().is_symlink() => {
                         return Err(CqError::refused(format!(
-                            "{} is a link or a junction to another folder, so nobody can tell whose files are in it. Nothing was changed. Replace it by a real folder first",
+                            "{} is a link or a junction to another folder, so nobody can tell whose files are in it. Nothing in it was changed. Replace it by a real folder first",
                             dir.display()
                         )));
                     }
@@ -257,8 +262,11 @@ pub fn read<T: Record>(path: &Path) -> std::result::Result<T, ReadError> {
     parse(&read_bytes(path)?, path).map_err(ReadError::Damaged)
 }
 
+/// Every session can write in `bridge/`, so this never waits, for example for
+/// a FIFO. What is no regular file, or has too much, is `Failed`: nothing
+/// shows what was there before.
 fn read_bytes(path: &Path) -> std::result::Result<Vec<u8>, ReadError> {
-    fsutil::read_with_retry(path).map_err(|e| match e.kind() {
+    fsutil::read_regular(path, MAX_FILE_BYTES).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => ReadError::Missing,
         _ => ReadError::Failed(e),
     })

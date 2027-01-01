@@ -74,7 +74,7 @@ fn assert_finished(setup: &Setup, builder: &str) {
     assert_eq!(state(setup, "mac-builder"), State::Removed);
     assert_eq!(state(setup, "mac-admin"), State::Active);
     let history = setup.history();
-    assert!(history.removed.iter().any(|r| r.as_str() == builder));
+    assert!(history.removed.keys().any(|r| r.as_str() == builder));
     assert!(history.reserved.contains("mac-builder"));
     assert!(setup.list().reserved.iter().eq(&history.reserved));
 }
@@ -242,7 +242,7 @@ fn a_crash_after_each_step_leaves_less_access_and_the_next_run_finishes() {
             // The removal is saved after every step.
             assert!(!setup.read_accepted().sessions.contains_key("mac-builder"));
             let known = setup.history();
-            let removed = known.removed.iter().any(|r| r.as_str() == builder);
+            let removed = known.removed.keys().any(|r| r.as_str() == builder);
             assert_eq!(removed, i >= 1, "{step}");
             let listed = state(&setup, "mac-builder");
             assert_eq!(listed == State::Removed, i >= 2, "{step}");
@@ -350,7 +350,7 @@ fn a_lost_or_damaged_list_is_repaired_from_the_history() {
         // The names of what was removed stay, its entry does not.
         assert!(!list.aliases.contains_key("mac-builder"));
         assert_eq!(setup.history(), history);
-        assert!(history.removed.iter().any(|r| r.as_str() == builder));
+        assert!(history.removed.keys().any(|r| r.as_str() == builder));
     }
 }
 

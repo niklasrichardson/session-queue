@@ -117,6 +117,41 @@ impl fmt::Display for TransferId {
     }
 }
 
+/// The number of one accepted copy of the rules, which tells it from that of
+/// another settings folder: 128 random bits as 32 lowercase hex digits. It
+/// stays when the content of the copy changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CopyId(String);
+
+impl CopyId {
+    pub fn new() -> CqResult<Self> {
+        Ok(Self(random_hex(getrandom::fill)?))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CopyId {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        if is_hex(&s, 32) {
+            Ok(Self(s))
+        } else {
+            Err(format!("{s:?} is not the ID of an accepted copy"))
+        }
+    }
+}
+
+impl From<CopyId> for String {
+    fn from(id: CopyId) -> String {
+        id.0
+    }
+}
+
 /// The ID of one stay of a remote computer or session in the accepted rules.
 /// It never changes and is never used again. That of a computer is 32 random
 /// hex digits. That of a session is its computer's, a hyphen and 32 random

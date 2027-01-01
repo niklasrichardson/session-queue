@@ -2,8 +2,8 @@
 //! the owner has seen it. Its registrations go into the history first, so a
 //! repair of a lost alias list cannot bring them back. Then comes the mark
 //! `removed` in the list. Both are durable before the first deletion, so
-//! nothing new can come after it. The messages in the local folders, and what tells that a transfer was
-//! received, stay.
+//! nothing new can come after it. The messages in the local folders, and what
+//! tells that a transfer was received, stay.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -14,7 +14,6 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::bridge::aliases::Computer as Listed;
-use crate::bridge::history::History;
 use crate::bridge::incoming::Origin;
 use crate::message::header;
 use crate::names::is_valid_id;
@@ -377,7 +376,7 @@ fn mark(root: &Root, bridge: &Bridge, computer: &ComputerName, left: &Left) -> R
     let path = bridge.names();
     bridge.write(&path, &history).map_err(|e| {
         CqError::error(format!(
-            "write {}: {e}. {computer} is not marked as removed, and no file was removed; run cq remote clean {computer} again",
+            "write {}: {e}. {computer} is not marked as removed in remotes.json, but it may already have no access, and no file was removed; run cq remote clean {computer} again",
             path.display()
         ))
     })?;
