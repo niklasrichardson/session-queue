@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ask::{self, Terminal};
-use crate::bridge::aliases::{Alias, AliasList, State as InForce};
+use crate::bridge::aliases::{Alias, AliasList, State as InForce, THIS_CQ};
 use crate::bridge::flags::{Hold, Stop};
 use crate::bridge::incoming::{self, Finished, Received};
 use crate::bridge::names::{Aliases, check_local, format_problem};
@@ -740,7 +740,7 @@ pub fn show_transfer(root: &Root, name: &str, id: &str, as_json: bool) -> Result
 fn view_to_show(root: &Root) -> Result<View> {
     let view = View::of(root);
     if let Aliases::Format(fixed) = &view.aliases {
-        return Err(CqError::refused(format_problem(fixed)));
+        return Err(CqError::refused(format_problem(fixed, THIS_CQ)));
     }
     if let Some(problem) = view.problem(root) {
         eprintln!("cq: warning: {problem}");

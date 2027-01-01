@@ -3,7 +3,7 @@
 
 use std::fmt::Display;
 
-use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart};
+use super::aliases::{AliasError, AliasList, BRIDGE_NAME, FORMATS, FixedPart, THIS_CQ};
 use super::history::readable_names;
 use super::{Bridge, ReadError, read_bytes};
 use crate::error::{CqError, Result};
@@ -88,7 +88,7 @@ impl Aliases {
         match self {
             Aliases::Missing => Ok(None),
             Aliases::List(list) => Ok(Some(list)),
-            Aliases::Format(fixed) => Err(CqError::refused(format_problem(fixed))),
+            Aliases::Format(fixed) => Err(CqError::refused(format_problem(fixed, THIS_CQ))),
             Aliases::Unreadable { problem, .. } => Err(CqError::refused(format!(
                 "{} cannot be read, so nobody can tell which names are remote sessions: {}",
                 Bridge::of(root).remotes().display(),
@@ -98,15 +98,15 @@ impl Aliases {
     }
 }
 
-/// Why the files in `bridge/` cannot be used, in two lines.
-pub fn format_problem(fixed: &FixedPart) -> String {
+/// Why `program`, a name and a version, cannot use the files in `bridge/`, in
+/// two lines.
+pub fn format_problem(fixed: &FixedPart, program: &str) -> String {
     let supported: Vec<String> = FORMATS.iter().map(u64::to_string).collect();
     format!(
-        "the bridge files in this queue have format {}, written by {}. This cq {} supports format {}.\n\
+        "the bridge files in this queue have format {}, written by {}. This {program} supports format {}.\n\
          Update cq or cq-bridge so that both support the same format.",
         fixed.format,
         line_text(&fixed.written_by, 80),
-        env!("CARGO_PKG_VERSION"),
         supported.join(", ")
     )
 }

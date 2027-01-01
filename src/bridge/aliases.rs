@@ -18,6 +18,8 @@ use crate::names::is_valid_name;
 
 /// The formats of the files in `bridge/` that this version can use.
 pub const FORMATS: [u64; 1] = [1];
+/// This program in `written_by`.
+pub const THIS_CQ: &str = concat!("cq ", env!("CARGO_PKG_VERSION"));
 /// Reserved always: the sender of the bridge's own notices.
 pub const BRIDGE_NAME: &str = "cq-bridge";
 

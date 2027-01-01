@@ -371,7 +371,7 @@ fn mark(root: &Root, bridge: &Bridge, computer: &ComputerName, left: &Left) -> R
     let is_own = |target: &str| target == computer.as_str() || computer.has_alias(target);
     list.outgoing.retain(|rule| !is_own(&rule.to));
     list.outgoing_control.retain(|rule| !is_own(&rule.target));
-    list.written_by = concat!("cq ", env!("CARGO_PKG_VERSION")).to_owned();
+    list.written_by = THIS_CQ.to_owned();
     let mut history = History::usable(bridge)?.unwrap_or_default();
     history.add(&list);
     let path = bridge.names();
