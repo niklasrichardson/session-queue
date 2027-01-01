@@ -11,8 +11,8 @@
 | `cq-bridge init --name NAME --listen ADDRESS... [--port N] [--root PATH] [--json]` | Makes `bridge.toml` and the first key, and prints its fingerprint. It never replaces a file. Without `--listen` it lists the private addresses of this computer | 0, 5 when `bridge.toml` or a key exists, 64 for a wrong value |
 | `cq-bridge fingerprint [--next] [--json]` | Prints the fingerprint of the key in use, or of the next key | 0, 3 without a valid key, 5 when others have access to it |
 | `cq-bridge key new [--json]` | Makes the next key. The key in use stays | 0, 3 without `bridge.toml`, 5 when there is a next key already |
-| `cq-bridge key use [--json]` | Puts the next key in the place of the key in use, in one step | 0, 3 without a valid next key, 5 when others have access to it |
-| `cq-bridge key protect [--json]` | Takes the access of other users to `keys/` away | 0, also when there was nothing to do; 3 without a `keys/` folder |
+| `cq-bridge key use [--json]` | Puts the next key in the place of the key in use, in one step | 0, 3 without a valid next key, 5 when others have access to it or when it is the key in use |
+| `cq-bridge key protect [--json]` | Takes the access of other users to `keys/` away | 0, also when there was nothing to do; 3 without a `keys/` folder; 5 for a link, or for a file with another name (a hard link), which stay as they are |
 | `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
@@ -32,8 +32,8 @@ Nothing is in force either when a rules file is really inside a queue root (also
 - **Access.** Only the owner has access to `keys/` and its files (on Windows also SYSTEM), from the moment that they are made. Each command checks that before it reads a key, and exits 5 when somebody else has access. `cq-bridge key protect` repairs that. If somebody may have read the key, change it too.
 - **Fingerprint.** It is on two lines in a terminal, to compare by eye, and on one line everywhere else.
 - **A key change.** `key new` here, add the new fingerprint on the other computers, `key use` here, then remove the old fingerprint there. The two steps on the other computers have no command yet.
-- **A crash.** The file has the old pair or the new pair, never a mix. When `key use` exits 70, run it again. When `init` ended after it wrote `bridge.toml`, `key new` and `key use` make the key.
-- **The own fingerprint.** `bridge.toml` with the fingerprint of this computer itself, at another computer, is an error, so nothing is in force.
+- **A crash.** The file has the old pair or the new pair, never a mix. When `key use` exits 70, run it again. If the change was done already, it saves it and exits 3, because there is no next key. When `init` ended after it wrote `bridge.toml`, `key new` and `key use` make the key.
+- **The own fingerprint.** `bridge.toml` with the fingerprint of this computer itself, at another computer, is an error, so nothing is in force. The same goes for a key file that is there but cannot be used, when the file names other computers.
 
 ## Build and test
 

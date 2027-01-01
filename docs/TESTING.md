@@ -19,17 +19,18 @@ Tested live in the desktop app on Windows: re-arming after each 30-minute watche
 
 Slice 6 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq-bridge init`, `fingerprint`, `key new`, `key use` and `key protect`, and in the library the files and folders for the owner only. There is no network code yet.
 
-Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (885 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (923 tests with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
 
-- `src/private.rs` (8 tests): the creating call sets the access list, in a parent folder that everybody can read. A file keeps its rights when it is moved or replaces another. A file or folder that others can use is refused until `protect`, a link is never followed, and after a power cut on the pretend disk there is the old file or the new one.
-- `tools/cq-bridge/src/keys.rs` and `src/pem.rs`: the fingerprint and the public key of a certificate that OpenSSL made, compared with what `openssl` and Python say. A certificate of another key, another algorithm and a damaged file are refused. The old key stays in use until `key use`. After an end at each step, together with a power cut, the old or the new key works. A replace that is not saved exits 70 and can be run again. This computer's own fingerprint in `bridge.toml` gives no rules in force.
+- `src/private.rs` (11 tests): the creating call sets the access list, in a parent folder that everybody can read. A file keeps its rights when it is moved or replaces another. A file or folder that others can use is refused until it is protected. A link, a file with a hard link outside the folder and a folder that takes the place of the checked one keep their rights. After a power cut on the pretend disk there is the old file or the new one.
+- `tools/cq-bridge/src/keys.rs` and `src/pem.rs`: the fingerprint and the public key of a certificate that OpenSSL made, compared with what `openssl` and Python say. A certificate of another key, another algorithm and a damaged file are refused, also a certificate with any one of its bytes changed or without its signature. The old key stays in use until `key use`. After an end at each step, together with a power cut, the old or the new key works. A replace that is not saved exits 70 and can be run again. A next key that is a copy of the key in use, or a hard link to it, changes nothing. This computer's own fingerprint in `bridge.toml` gives no rules in force, and neither does a key file that cannot be used.
 - `tools/cq-bridge/src/init.rs`: the file that `init` writes is valid, a second `init` changes nothing, wrong values change nothing, and an end at each step can be repaired.
 - `tests/cli.rs` (5 new) runs the real program with a temporary settings folder: exit codes, text and JSON, no private key in any output, and a program that really ends after each step.
 - By hand, in a temporary folder: `openssl` reads the key file, and its fingerprint is the one that `cq-bridge` prints. The access list of `keys/` and of the key file has only the owner and SYSTEM, and takes nothing over from the parent folder.
 
 Not verified:
 
-- **macOS and Linux: the code was not compiled or run there locally.** That includes the modes 0700 and 0600, the extended access list on macOS and the list of the own addresses. The tests for them exist and run in CI.
+- **macOS and Linux: the code was not compiled or run there locally.** That includes the modes 0700 and 0600, the extended access list on macOS (2 tests of its own) and the list of the own addresses. The tests for them exist and run in CI.
+- A key file of another user. A test sets the owner of its own file only.
 - A second user account that tries to read a key. The tests look at the access list only.
 - The fingerprint on two lines in a real terminal. A test checks the text.
 - A real power cut, and a settings folder on a volume without access rights, such as FAT.
