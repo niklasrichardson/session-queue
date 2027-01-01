@@ -430,9 +430,6 @@ fn over_the_limit_of_the_computer_it_is_put_off() {
         // Until the block from 10:15 to 10:20 is an hour old.
         assert_eq!(receipt.retry_after, Some(59 * 60));
     }
-    // Once in the log, whatever the sender does.
-    assert_eq!(pc.lines.len(), 1, "{:?}", pc.lines);
-    assert!(pc.lines[0].ends_with(" code=limit"));
     // What is stored has its answer all the same, and what no rule allows
     // never gets better.
     assert_eq!(pc.ask(&task()), first);
@@ -444,6 +441,45 @@ fn over_the_limit_of_the_computer_it_is_put_off() {
     let nas = pc.try_ask("nas", &task_with(OTHER), BYTES).unwrap();
     assert_eq!(nas.outcome, Outcome::Stored);
     assert_eq!(pc.messages().len(), 2);
+}
+
+/// Whatever it sends, and whatever the answer is.
+#[test]
+fn a_computer_over_its_limit_has_one_line_an_hour() {
+    let mut pc = Pc::new();
+    let limits = format!("limits = {{ messages_per_hour = 1 }}\n{LIMITED}");
+    pc.accept(LIMITED, &limits);
+    let with = |id, change: fn(&mut cq::message::Message)| Frame::Message(message(id, change));
+    let frames = [
+        (with(OTHER, |m| m.to = "builder".into()), Code::NoRule),
+        (with(OTHER, |m| m.to = "../bad".into()), Code::BadValue),
+        (with(TASK_IN, |m| m.body.push('!')), Code::IdReused),
+        (task_with(OTHER), Code::Limit),
+    ];
+    for hour in 11..14 {
+        // The only one within the limit.
+        assert_eq!(pc.ask(&task()).outcome, Outcome::Stored);
+        pc.lines.retain(|line| !line.contains(" stored "));
+        for _ in 0..3 {
+            for (frame, code) in &frames {
+                assert_eq!(pc.ask(frame).code, Some(*code));
+            }
+        }
+        assert_eq!(pc.lines, ["limit reached computer=mac kind=message"]);
+        pc.lines.clear();
+        pc.restart();
+        pc.now = value::<Time>(&format!("2026-12-31T{hour}:16:00Z")).get();
+    }
+}
+
+#[test]
+fn control_commands_over_their_limit_have_one_line() {
+    let mut pc = Pc::new();
+    for _ in 0..40 {
+        pc.ask(&control("admin"));
+    }
+    assert_eq!(pc.lines.len(), 31);
+    assert_eq!(pc.lines[30], "limit reached computer=mac kind=control");
 }
 
 #[test]
@@ -467,12 +503,16 @@ fn too_many_queries_end_the_connection() {
     // 598 more, without the writes of each.
     let path = pc.bridge.folder(Folder::Limits).join("mac.json");
     let counts = fs::read_to_string(&path).unwrap();
-    let counts = edit(&counts, "\"queries\": 1\n", "\"queries\": 599\n");
+    let counts = edit(&counts, "\"queries\": 1,\n", "\"queries\": 599,\n");
     fs::write(&path, counts).unwrap();
     assert_eq!(pc.ask(&frame).outcome, Outcome::Unknown);
-    let result = pc.try_ask("mac", &frame, BYTES);
-    let limit = End::Ours(CloseReason::Limit);
-    assert!(matches!(result, Err(Stop::End(end)) if end == limit));
+    assert!(pc.lines.is_empty());
+    for _ in 0..3 {
+        let result = pc.try_ask("mac", &frame, BYTES);
+        let limit = End::Ours(CloseReason::Limit);
+        assert!(matches!(result, Err(Stop::End(end)) if end == limit));
+    }
+    assert_eq!(pc.lines, ["limit reached computer=mac kind=query"]);
     // Messages have a limit of their own.
     assert_eq!(pc.ask(&task()).outcome, Outcome::Stored);
 }

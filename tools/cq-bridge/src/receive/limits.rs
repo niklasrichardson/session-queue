@@ -18,7 +18,8 @@ const HOUR: i64 = 60 * 60;
 const BLOCK: i64 = 5 * 60;
 
 /// The frames that came, of one kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Asked {
     Message,
     Control,
@@ -35,19 +36,13 @@ struct Block {
     bytes: u64,
     control: u64,
     queries: u64,
+    /// The log got the line that says that this limit is reached.
+    said: Vec<Asked>,
 }
 
 impl Block {
     fn starts(&self) -> i64 {
         self.start.get().as_second()
-    }
-
-    fn count(&self, asked: Asked) -> u64 {
-        match asked {
-            Asked::Message => self.messages,
-            Asked::Control => self.control,
-            Asked::Query => self.queries,
-        }
     }
 }
 
@@ -70,11 +65,10 @@ impl Record for Counters {
 }
 
 impl Counters {
-    /// Count a frame of `bytes` bytes that came at `now`. True when it is the
-    /// first one over the limit.
+    /// Count a frame of `bytes` bytes that came at `now`. True when it is over
+    /// the limit, and no other one was in the last hour.
     pub fn add(&mut self, asked: Asked, bytes: usize, per_hour: u16, now: Timestamp) -> bool {
         self.move_to(now);
-        let was_over = self.is_over(asked, per_hour);
         let current = self.blocks.last_mut().expect("the block of now");
         match asked {
             Asked::Message => {
@@ -84,7 +78,12 @@ impl Counters {
             Asked::Control => current.control = current.control.saturating_add(1),
             Asked::Query => current.queries = current.queries.saturating_add(1),
         }
-        !was_over && self.is_over(asked, per_hour)
+        if !self.is_over(asked, per_hour) || self.blocks.iter().any(|b| b.said.contains(&asked)) {
+            return false;
+        }
+        let current = self.blocks.last_mut().expect("the block of now");
+        current.said.push(asked);
+        true
     }
 
     /// `per_hour` is for messages. The bytes count for them too.
@@ -97,10 +96,19 @@ impl Counters {
         }
     }
 
-    /// The seconds until the oldest block with such a frame leaves the hour.
-    pub fn wait(&self, asked: Asked, now: Timestamp) -> u32 {
-        let oldest = self.blocks.iter().find(|b| b.count(asked) > 0);
-        let left = oldest.map_or(HOUR, |b| b.starts() + HOUR - now.as_second());
+    /// The seconds until such a frame of `bytes` bytes is within the limit,
+    /// when no other one comes before. What was counted until `now` counts,
+    /// also the one that has to wait.
+    pub fn wait(&self, asked: Asked, bytes: usize, per_hour: u16, now: Timestamp) -> u32 {
+        let fits = |at: &i64| {
+            let mut then = self.clone();
+            let at = Timestamp::from_second(*at).expect("close to now");
+            then.add(asked, bytes, per_hour, at);
+            !then.is_over(asked, per_hour)
+        };
+        // It changes only when a block leaves the hour.
+        let at = self.blocks.iter().map(|b| b.starts() + HOUR).find(fits);
+        let left = at.map_or(HOUR, |at| at - now.as_second());
         u32::try_from(left.clamp(1, HOUR)).expect("at most an hour")
     }
 
@@ -116,12 +124,14 @@ impl Counters {
             bytes: 0,
             control: 0,
             queries: 0,
+            said: Vec::new(),
         };
         for late in self.blocks.extract_if(.., |b| b.starts() >= start) {
             current.messages = current.messages.saturating_add(late.messages);
             current.bytes = current.bytes.saturating_add(late.bytes);
             current.control = current.control.saturating_add(late.control);
             current.queries = current.queries.saturating_add(late.queries);
+            current.said.extend(late.said);
         }
         self.blocks.retain(|b| b.starts() + HOUR > start);
         self.blocks.push(current);
@@ -153,24 +163,72 @@ mod tests {
         assert!(message(&mut counters, 301));
         assert_eq!(counters.blocks.len(), 2);
         // Until the first block is an hour old.
-        assert_eq!(counters.wait(Asked::Message, at(301)), 3299);
+        assert_eq!(counters.wait(Asked::Message, 100, 3, at(301)), 3299);
         assert!(message(&mut counters, 3599));
         // It had 2 of them, and 3 are left with the new one over the limit.
         assert!(message(&mut counters, 3600));
-        assert_eq!(counters.wait(Asked::Message, at(3600)), 300);
+        assert_eq!(counters.wait(Asked::Message, 100, 3, at(3600)), 300);
         // All but the one of 3599 and the one of 3600 are gone.
         assert!(!message(&mut counters, 3900));
         assert!(!message(&mut counters, 9000));
         assert_eq!(counters.blocks.len(), 1);
     }
 
+    /// Also when it was within the limit for a moment.
     #[test]
-    fn only_the_first_frame_over_a_limit_says_so() {
+    fn only_the_first_frame_over_a_limit_in_an_hour_says_so() {
         let mut counters = Counters::default();
-        let over: Vec<bool> = (0..6)
-            .map(|_| counters.add(Asked::Message, 1, 3, at(0)))
-            .collect();
-        assert_eq!(over, [false, false, false, true, false, false]);
+        let mut add = |now| counters.add(Asked::Message, 1, 3, at(now));
+        let over = [0, 0, 600, 600, 600, 3600, 4199, 4200, 4200].map(&mut add);
+        let first = over.iter().enumerate().filter(|(_, is_first)| **is_first);
+        assert_eq!(first.map(|(n, _)| n).collect::<Vec<_>>(), [3, 8]);
+        // Of another kind.
+        let over = (0..=MAX_CONTROL).map(|_| counters.add(Asked::Control, 1, 3, at(4200)));
+        assert_eq!(over.filter(|is_first| *is_first).count(), 1);
+    }
+
+    /// A sender has more to send than the limit, and sends again when the
+    /// receiver says so: each wait ends with a message that is taken.
+    #[test]
+    fn who_waits_as_long_as_it_says_gets_through() {
+        let most = usize::try_from(MAX_BYTES).unwrap();
+        let cases = [1, 2, 10, 120].map(|limit| (limit, 100));
+        for (per_hour, bytes) in cases
+            .into_iter()
+            .chain([most, most / 2, most / 10, 160 * 1024].map(|bytes| (600, bytes)))
+        {
+            // From the start of a block, its end, and in between.
+            for start in [0, 1, 150, 299] {
+                let mut counters = Counters::default();
+                let (mut now, mut taken, mut is_retry) = (start, 0, false);
+                while now < 3 * 24 * HOUR {
+                    counters.add(Asked::Message, bytes, per_hour, at(now));
+                    if counters.is_over(Asked::Message, per_hour) {
+                        assert!(!is_retry, "{per_hour} {bytes} {now}");
+                        is_retry = true;
+                        now += i64::from(counters.wait(Asked::Message, bytes, per_hour, at(now)));
+                    } else {
+                        is_retry = false;
+                        taken += 1;
+                        now += 1;
+                    }
+                }
+                // At least one an hour.
+                assert!(taken >= 3 * 24, "{per_hour} {bytes}: {taken}");
+            }
+        }
+    }
+
+    #[test]
+    fn who_does_not_wait_gets_nothing_through() {
+        for per_hour in [1, 2, 10] {
+            let mut counters = Counters::default();
+            let taken = (0..24 * 60).filter(|minute| {
+                counters.add(Asked::Message, 100, per_hour, at(minute * 60));
+                !counters.is_over(Asked::Message, per_hour)
+            });
+            assert_eq!(taken.count(), usize::from(per_hour));
+        }
     }
 
     #[test]
@@ -205,7 +263,7 @@ mod tests {
             message(&mut counters, 100_000);
         }
         assert!(message(&mut counters, 0));
-        assert_eq!(counters.wait(Asked::Message, at(0)), 3600);
+        assert_eq!(counters.wait(Asked::Message, 100, 3, at(0)), 3600);
         assert_eq!(counters.blocks.len(), 1);
         assert!(!message(&mut counters, 3600));
         // Forward: nothing of the last hour is left.

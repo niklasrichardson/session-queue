@@ -271,6 +271,9 @@ struct Step<'a> {
     rules: &'a Rules,
     now: Timestamp,
     lines: &'a mut Vec<String>,
+    /// The frame is over a limit. Its line would be one of many, and that of
+    /// the limit says enough.
+    is_quiet: bool,
 }
 
 /// What to look up.
@@ -293,8 +296,6 @@ struct No {
     code: Code,
     /// With the outcome `later`.
     retry_after: Option<u32>,
-    /// Another message had the same answer, and its line says enough.
-    is_quiet: bool,
 }
 
 impl From<Code> for No {
@@ -302,7 +303,6 @@ impl From<Code> for No {
         Self {
             code,
             retry_after: None,
-            is_quiet: false,
         }
     }
 }
@@ -346,6 +346,7 @@ impl<'a> Step<'a> {
             rules,
             now,
             lines,
+            is_quiet: false,
         })
     }
 
@@ -381,6 +382,7 @@ impl<'a> Step<'a> {
             _ => return Err(End::Ours(CloseReason::BadOrder).into()),
         };
         let later = self.count(asked, bytes)?;
+        self.is_quiet = later.is_some();
         self.recover()?;
         if let Some(receipt) = self.look_up(&transfer)? {
             // That of a record had its line when the record was written.
@@ -395,7 +397,7 @@ impl<'a> Step<'a> {
             Frame::Control(control) => {
                 // Nothing carries out a command yet, so no rule allows one.
                 let code = control.check_values().err().unwrap_or(Code::NoRule);
-                self.lines.push(format!(
+                self.say(format!(
                     "in control refused computer={} command={} transfer={} code={}",
                     self.computer,
                     word(control.command),
@@ -432,16 +434,21 @@ impl<'a> Step<'a> {
         self.bridge
             .write(&path, &counters)
             .map_err(failed("write", &path))?;
+        if is_first {
+            let computer = self.computer;
+            self.lines.push(format!(
+                "limit reached computer={computer} kind={}",
+                word(asked)
+            ));
+        }
         if !counters.is_over(asked, per_hour) {
             return Ok(None);
         }
         if asked == Asked::Query {
             return Err(End::Ours(CloseReason::Limit).into());
         }
-        Ok(Some(No {
-            is_quiet: !is_first,
-            ..No::later(Code::Limit, counters.wait(asked, self.now))
-        }))
+        let wait = counters.wait(asked, bytes, per_hour, self.now);
+        Ok(Some(No::later(Code::Limit, wait)))
     }
 
     /// Step 3: the answer to an earlier attempt, or why there may have been
@@ -746,20 +753,25 @@ impl<'a> Step<'a> {
     /// The answer `no`, with its line in the log.
     fn refuse(&mut self, id: &TransferId, no: &No, about: &str) -> Receipt {
         let receipt = self::no(id, no);
-        if !no.is_quiet {
-            self.lines.push(format!(
-                "in message {} computer={} {about} code={}",
-                word(receipt.outcome),
-                self.computer,
-                word(no.code)
-            ));
-        }
+        self.say(format!(
+            "in message {} computer={} {about} code={}",
+            word(receipt.outcome),
+            self.computer,
+            word(no.code)
+        ));
         receipt
+    }
+
+    /// The line of an answer.
+    fn say(&mut self, line: String) {
+        if !self.is_quiet {
+            self.lines.push(line);
+        }
     }
 
     /// The names of this attempt are not checked, so the line has none.
     fn say_unclear(&mut self, transfer: &Transfer, receipt: &Receipt) {
-        self.lines.push(format!(
+        self.say(format!(
             "in {} unclear computer={} transfer={} code={}",
             word(transfer.kind),
             self.computer,

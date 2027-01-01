@@ -1063,7 +1063,7 @@ A receipt with another transfer ID, or with an outcome or code that does not fit
 | `not-yours` | `refused` | `wake` for a sleep that this computer did not start. |
 | `paused` | `later` | `PAUSE` or a hold is active. `retry_after` is 60. |
 | `limit` | `later` | A rate limit is reached. `retry_after` is in [section 14](#14-limits). |
-| `storage-full` | `later` | The disk is almost full, or the store for held results is. Checked before the first write. `retry_after` is 300. |
+| `storage-full` | `later` | The disk is almost full, or the store for held results is. Checked after the count ([section 14](#14-limits)) and before anything of the message is written. `retry_after` is 300. |
 | `no-task`, `task-expired`, `second-result`, `result-unclear` | `held` | See [9.2](#92-accepting-a-result). |
 | `crash` | `unclear` | See [8.3](#83-recovery). |
 | `already`, `flag-only`, `still-asleep` | `applied` | See [section 11](#11-control-commands). |
@@ -1258,7 +1258,7 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 
 - Recovery makes each file that it found durable before it goes on ([3.5](#35-writing-safely)). The error that ended the last attempt may have been a failed flush.
 - A session can see a message as soon as step 8 has moved it. After a power cut before the flush, the message can come back as new, as a local message can today.
-- A file that has the local ID but cannot be read is no proof. It counts as not found, and stays where it is.
+- A file that has the local ID but is damaged, or is another message, is no proof. It counts as not found, and stays where it is. When the file cannot be read at all, for example because another program has it open, nobody can tell. Then the recovery fails, and the next frame tries again.
 - A staging file that cannot be read, less than 13 days after the local ID in the prepared record and with no such message in the queue, was never published. The bridge deletes its prepared record, then the file, and the retry starts again. From 13 days on, the row for that age applies.
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
 - Apart from the 13 days, recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
@@ -1863,8 +1863,9 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 - Incoming counters use 12 blocks of 5 minutes. They are kept per computer, not per connection, and are written to `limits/<computer>.json` before each answer. So they survive a reconnect and a restart.
 - When less than 100 MiB is free on the volume, a message gets `later` with `storage-full`. A control command gets it only below 10 MiB, so that a `resume` still works on a disk that messages cannot use. If even that fails, the owner has `cq remote lift`.
 - When the clock goes back, a block that is now in the future counts as part of the present one. So it counts for an hour at most, and nothing is forgotten.
-- A file that is damaged starts anew, and the log says so. A file that cannot be read or written gives no answer ([8.1](#81-steps-for-a-message)).
-- `later` for a rate limit has a `retry_after` that ends when the oldest block with such a frame leaves the hour. For the limits of `cq` it is 300, because `cq` does not say when they end. A message over a limit that no rule allows is `refused`, not `later`.
+- A file that is damaged starts anew, and the log says so. A file that cannot be read or written gives no answer ([8.1](#81-steps-for-a-message)). So a disk without any free space gives no answer, not `storage-full`: without the count, a computer could ask without a limit.
+- Every message counts, also one that is over the limit. So a sender that does not wait gets nothing through.
+- `later` for a rate limit has a `retry_after` that ends when enough blocks have left the hour: what is left of the count, with the message that has to wait, and the same message once more are within both limits, the number and the bytes. So a sender that sends nothing before that time, and then the same message, gets it through, also with a limit of 1. For the limits of `cq` it is 300, because `cq` does not say when they end. A message over a limit that no rule allows is `refused`, not `later`.
 
 ## 15. Log, status and stuck messages
 
@@ -1880,7 +1881,8 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 2026-12-31T10:20:11Z rules changed in-force=reduced waiting=2
 ```
 
-- Each accepted or refused message and control command has one line, on both computers. An answer from a record has none, because the record had its line. Queries have none. When a limit is reached, only the first message over it has a line.
+- Each accepted or refused message and control command has one line, on both computers. An answer from a record has none, because the record had its line. Queries have none.
+- When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
 - A sender that is not registered shows as `from=? name=builder`. A line with `bad-value`, `id-reused` or `pruned` has no names, because nobody has checked them then.
 - What recovery finishes has the same line with ` recovered` at its end.
 - `in message failed` (or `query`, `control`, `connect`) and `recovery failed` say why there was no answer. They can have a path, but not the content of a file. There are also lines for `receipts pruned count=...`, `receipts not pruned` and `limits damaged`.
