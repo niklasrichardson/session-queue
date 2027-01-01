@@ -456,6 +456,7 @@ It works also while this queue is paused. It needs a rule for this command, else
 - A file is removed only when nothing in it names another computer. When its place and its contents name different computers (also in the name of the remote session), or when a folder that `clean` uses is a link or a junction, it exits 5 and changes nothing. The error names the path.
 - When a folder cannot be listed, it exits 70 and changes nothing. Only a missing folder counts as empty.
 - After a crash or exit 70, run it again. It does the rest. When nothing is left, it does not ask.
+- When `names.json` or `remotes.json` would get larger than 4 MiB, it exits 70, leaves the full file as it is, and says what to do ([specification](BRIDGE.md#33-alias-list-remotesjson)).
 - A hold that cannot be read and has an unknown registration stays. `cq remote lift` removes it.
 
 ## Watcher status and exit log

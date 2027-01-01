@@ -120,3 +120,6 @@ impl Known {
         rules
     }
 }
+
+#[cfg(test)]
+mod tests;

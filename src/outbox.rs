@@ -350,8 +350,10 @@ impl Outbox {
         fsutil::durable_dir(&dir)
             .map_err(|e| CqError::io(format!("make {} durable", dir.display()), e))?;
         let tmp_dir = self.bridge.folder(Folder::Tmp);
-        let bytes = bridge::file_bytes(entry);
-        let tmp = fsutil::write_tmp(&tmp_dir, &format!("{}.json", entry.transfer_id), &bytes)
+        let name = format!("{}.json", entry.transfer_id);
+        let bytes = bridge::bytes_to_write(entry);
+        let (tmp, bytes) = bytes
+            .and_then(|bytes| Ok((fsutil::write_tmp(&tmp_dir, &name, &bytes)?, bytes)))
             .map_err(|e| CqError::io(format!("write to {}", tmp_dir.display()), e))?;
         Ok(Staged {
             transfer: entry.transfer_id.clone(),

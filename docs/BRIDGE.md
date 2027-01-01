@@ -552,9 +552,13 @@ The running bridge updates it after each change. The commands that change rules,
 
   A list in another format is never repaired. `cq` adds the names of the history to those in its fixed part, in every state of the history.
 
-  A damaged history frees no name that it still has. `cq` looks at every text between two quotes, also when the file is no JSON any more. The names in `reserved` and in `alias` count, and so does any other text with the form of an alias, which always has a `-`. Only the name of a `computer` does not. So a part of a name, or the name of another computer, can be reserved until the history is usable again.
+  A damaged history frees no name that it still has. `cq` looks at every text between two quotes, also when the file is no JSON any more. The names in `reserved` and in `alias` count, and so does any other text with the form of an alias, which always has a `-`. The name of a computer has none. So a part of a name can be reserved too, until the history is usable again.
 
   When `cq-bridge` refuses, it frees no name, nothing is in force, and the error says to bring back an undamaged copy. A file that cannot be read at the moment is no damage: exit 70, and nothing is repaired. The same is true for one that is no regular file, or is larger than 4 MiB.
+- **Full.** No file in `bridge/` is read when it is larger than 4 MiB, so none is written that large. The write fails before it changes anything, and the command exits 70. The old file goes on to protect. In an update, the removals of step 2 are saved and nothing is in force ([2.5](#25-the-accepted-copy-and-what-is-in-force)). The history has room for about 16,000 removed sessions. The ways out free no name and no registration:
+
+  - The list: move only `remotes.json` out of `bridge/`. The next update makes it again from the history, without the removed sessions, as after a loss.
+  - The history, or a list that is full again after that: use a new queue root, which has no old messages and no old names. Or use a version of both programs that reads more. Do not move `names.json` away and do not shorten it.
 - **Without a backup.** The owner can move a damaged file out of `bridge/`. The error names the file. What only that file had is lost:
 
   | Damaged | Move away | What the next update does | What is lost |
@@ -1743,6 +1747,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Incoming messages per computer | 120 an hour (`messages_per_hour`) and 4 MiB an hour | The hourly limit of one local sender. Refused ones count too. |
 | Incoming control commands per computer | 30 an hour | More is a loop |
 | Queries per computer | 600 an hour | Cheap, but not free |
+| A file in `bridge/` | 4 MiB, for reading and for writing | Each program reads the whole file. What is full, and what to do then, is in [3.3](#33-alias-list-remotesjson). |
 | `cq` limits | Pair 40, recipient 80, sender 120 an hour | They also apply when the bridge publishes, with the alias as sender |
 | Receipt records | Kept for 30 days, no limit on their number | The hourly limits bound them: at most 108,000 per computer in 30 days with the default values, about 60 MB, and 450,000 with the highest `messages_per_hour`. The longest entry lives 7 days, so 30 days leave time for queries. |
 | Held results per computer | 100 | When full, `later` |

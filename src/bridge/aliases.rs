@@ -271,6 +271,8 @@ impl AliasList {
 }
 
 impl Record for AliasList {
+    const WHEN_FULL: &str = ". Move only remotes.json out of bridge/, never names.json: the next change by cq-bridge makes it again from names.json, without the removed sessions. If it is full again then, use a new queue root, or a version of cq and cq-bridge that reads more";
+
     fn check(&self, _path: &Path) -> Result<(), String> {
         ensure(
             FORMATS.contains(&self.format),

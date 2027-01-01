@@ -166,6 +166,8 @@ impl History {
 }
 
 impl Record for History {
+    const WHEN_FULL: &str = ", and it goes on to protect this queue. Do not move it away or shorten it: that would free old names and registrations. Use a new queue root, or a version of cq and cq-bridge that reads more";
+
     fn check(&self, _path: &Path) -> std::result::Result<(), String> {
         ensure(
             FORMATS.contains(&self.format),
@@ -207,20 +209,18 @@ fn other_format(bytes: &[u8]) -> Option<u64> {
 
 /// The names in `reserved` of the file at `path`, as far as they can be read.
 pub(super) fn readable_names(path: &Path) -> BTreeSet<String> {
-    quoted(&readable_text(path), |q| q.value_of == "reserved")
+    quoted_names(&readable_text(path), |key, _| key == "reserved")
 }
 
 /// Every reserved name that the history at `path` still has, also when it is
 /// damaged: also the names of removed sessions, and what has the form of an
-/// alias in any other place. Only the name of a computer is none.
+/// alias in any other place. The name of a computer has no hyphen.
 pub(super) fn history_names(path: &Path) -> BTreeSet<String> {
     let text = readable_text(path);
     // The fields of another format can have local names.
     let known = other_format(text.as_bytes()).is_none();
-    quoted(&text, |q| {
-        let named = ["reserved", "alias"].contains(&q.value_of);
-        let computer = q.value_of == "computer" && q.first;
-        named || (known && q.text.contains('-') && !computer)
+    quoted_names(&text, |key, name| {
+        ["reserved", "alias"].contains(&key) || (known && name.contains('-'))
     })
 }
 
@@ -229,36 +229,24 @@ fn readable_text(path: &Path) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// A string with the form of a name in a JSON text.
-struct Quoted<'a> {
-    text: &'a str,
-    /// The last key before it, or nothing when it is a key.
-    value_of: &'a str,
-    /// It comes directly after that key.
-    first: bool,
-}
-
 /// What stands between two quotes in `text`, has the form of a name and is
-/// `wanted`. The text may be damaged, so the rest of it does not have to be
-/// JSON: after a lost quote only the strings next to it are missing. No
-/// program writes a name with an escape.
-fn quoted(text: &str, wanted: impl Fn(&Quoted) -> bool) -> BTreeSet<String> {
-    let parts: Vec<&str> = text.split('"').collect();
+/// `wanted`, which gets the last key before it and the name. The key is empty
+/// when the name is a key itself. The text may be damaged, so the rest of it
+/// does not have to be JSON: after a lost quote only the strings next to it
+/// are missing. No program writes a name with an escape.
+fn quoted_names(text: &str, wanted: impl Fn(&str, &str) -> bool) -> BTreeSet<String> {
+    let mut parts = text.split('"').peekable();
     let mut names = BTreeSet::new();
-    let mut key = "";
-    for (i, text) in parts.iter().enumerate() {
-        let next = parts.get(i + 1);
+    let mut last_key = "";
+    while let Some(part) = parts.next() {
+        let next = parts.peek();
         let is_key = next.is_some_and(|next| next.trim_start().starts_with(':'));
-        let found = Quoted {
-            text,
-            value_of: if is_key { "" } else { key },
-            first: i > 0 && parts[i - 1].trim() == ":",
-        };
-        if is_valid_name(text) && wanted(&found) {
-            names.insert((*text).to_owned());
+        let key = if is_key { "" } else { last_key };
+        if is_valid_name(part) && wanted(key, part) {
+            names.insert(part.to_owned());
         }
         if is_key {
-            key = text;
+            last_key = part;
         }
     }
     names
