@@ -1075,10 +1075,17 @@ fn a_removal_that_cq_does_not_know_is_never_exit_6() {
         remove_session("mac-builder"),
         remove_computer("mac"),
     ] {
-        for _ in 0..2 {
+        for again in [false, true] {
             let e = run_in(&setup, &removal).unwrap_err();
             assert_eq!(e.code, exit::REFUSED, "{removal:?}: {e:?}");
-            assert!(e.message.contains("is saved in bridge.toml"), "{e:?}");
+            let start = match &removal {
+                _ if !again => "everything that was removed is saved in bridge.toml",
+                Change::Remove(Removal::Fingerprint(..)) => "mac does not have the fingerprint ",
+                Change::Remove(Removal::Session(_)) => "the session mac-builder is not registered",
+                _ => "the computer mac is not registered",
+            };
+            assert!(e.message.starts_with(start), "{e:?}");
+            assert!(e.message.contains("cq may not know of it yet"), "{e:?}");
         }
     }
     std::fs::rename(&moved, setup.root()).unwrap();
@@ -1218,13 +1225,6 @@ fn a_removal_that_was_not_made_says_so() {
     }
 }
 
-/// `cq remote clean` runs in the middle, so the steps are done again. What
-/// this command took out the first time was still taken out by it.
-#[test]
-fn a_clean_in_the_middle_of_a_removal_with_a_broken_file() {
-    let setup = published();
-    setup.write_edited(&broken(&setup));
-    let disk = Disk::watch();
 /// Something was taken out of `bridge.toml` by hand before, so the same run
 /// saves that first. Its own removal is not in the file then.
 #[test]
@@ -1264,6 +1264,13 @@ fn a_failed_write_after_another_removal_says_which_content_is_there() {
     }
 }
 
+/// `cq remote clean` runs in the middle, so the steps are done again. What
+/// this command took out the first time was still taken out by it.
+#[test]
+fn a_clean_in_the_middle_of_a_removal_with_a_broken_file() {
+    let setup = published();
+    setup.write_edited(&broken(&setup));
+    let disk = Disk::watch();
     let (bridge, mut list) = (setup.bridge(), setup.list());
     disk.at(Step::Renamed, &setup.accepted_path(), move || {
         list.aliases.get_mut("mac-admin").unwrap().state = State::Removed;
@@ -1325,6 +1332,21 @@ fn a_linked_rules_file_becomes_a_file() {
 
     let done = run_in(&setup, &remove_session("mac-admin")).unwrap();
     assert!(!done.notes.contains(&note.to_owned()), "{done:?}");
+
+    // An error after the file was written has the note too.
+    std::fs::rename(&path, &target).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, &path).unwrap();
+    let (names, disk) = (setup.bridge().names(), Disk::watch());
+    disk.at(Step::Renamed, &names, || Ok(()));
+    disk.at(Step::Renamed, &names, || {
+        Err(std::io::Error::other("flush failed"))
+    });
+    let e = run_in(&setup, &remove_computer("mac")).unwrap_err();
+    assert!(e.message.contains("bridge.toml has the change"), "{e:?}");
+    assert!(e.message.ends_with(note), "{e:?}");
 }
 
 #[test]

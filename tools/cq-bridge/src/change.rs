@@ -115,13 +115,20 @@ pub fn run(settings: &Path, own: Option<&Path>, change: &Change) -> Result<Done>
         exit::ERROR => and_then(e, "This command changed nothing. Run it again"),
         _ => e,
     })?;
+    let was_a_link = files.edited_path.is_symlink();
     let mut done = match &files.edited {
         Ok(before) => with_both(settings, &lock, change, &files, before),
         Err(problems) => while_broken(settings, &lock, change, problems),
     };
+    let mut notes = repairs;
+    if was_a_link && !files.edited_path.is_symlink() {
+        notes.push(format!(
+            "{EDITED} was a link, and is a file of its own now. The file that it pointed to stays as it was"
+        ));
+    }
     match &mut done {
-        Ok(done) => done.notes = [repairs, std::mem::take(&mut done.notes)].concat(),
-        Err(e) => e.message.push_str(&as_notes(&repairs)),
+        Ok(done) => done.notes = [notes, std::mem::take(&mut done.notes)].concat(),
+        Err(e) => e.message.push_str(&as_notes(&notes)),
     }
     done
 }
@@ -132,9 +139,9 @@ fn and_then(mut e: CqError, more: &str) -> CqError {
     e
 }
 
-/// The repairs, for the end of an error.
-fn as_notes(repairs: &[String]) -> String {
-    repairs.iter().map(|r| format!(". Note: {r}")).collect()
+/// The notes, for the end of an error.
+fn as_notes(notes: &[String]) -> String {
+    notes.iter().map(|r| format!(". Note: {r}")).collect()
 }
 
 /// Both files can be used, or nothing was ever accepted. `before` is what
@@ -153,7 +160,11 @@ fn with_both(
     let same = change.apply(&mut after).or_else(|e| {
         // An earlier run took it out, and cq may not know that.
         if e.code == exit::NOT_FOUND {
-            known_to_cq(files, change, false)?;
+            known_to_cq(files, change, false).map_err(|unknown| {
+                let what = e.message.split(". Nothing was changed").next();
+                let message = format!("{}. Also, {}", what.unwrap_or_default(), unknown.message);
+                CqError::new(unknown.code, message)
+            })?;
         }
         Err(e)
     })?;
@@ -179,7 +190,6 @@ fn with_both(
         save(files, less, files.in_force.is_some()).map_err(|e| and_then(e, AGAIN))?;
         step_done("change.accepted");
     }
-    let was_a_link = files.edited_path.is_symlink();
     if let Err(mut e) = not_edited_meanwhile(files).and_then(|()| write(files, &text)) {
         if less.is_some() {
             update(settings, lock)?;
@@ -223,11 +233,6 @@ fn with_both(
     done.waiting = check::waiting(&now);
     done.file_changed = true;
     done.notes = repairs;
-    if was_a_link {
-        done.notes.push(format!(
-            "{EDITED} was a link, and is a file of its own now. The file that it pointed to stays as it was"
-        ));
-    }
     if waits.is_empty() && less.is_none() {
         let what = match change {
             Change::Remove(_) => "it was not in force, so what is in force stays as it is",
