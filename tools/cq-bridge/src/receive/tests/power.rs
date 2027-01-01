@@ -119,7 +119,8 @@ fn fail(disk: &Disk, at: At, path: &Path) {
 
 #[test]
 fn a_write_that_fails_has_no_answer_and_the_next_attempt_stores_it() {
-    let files: [(&str, fn(&Pc) -> PathBuf); 4] = [
+    type File = fn(&Pc) -> PathBuf;
+    let files: [(&str, File); 4] = [
         ("the limits", |pc| {
             pc.bridge.folder(Folder::Limits).join("mac.json")
         }),
