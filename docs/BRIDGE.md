@@ -1510,6 +1510,8 @@ It applies to `cq send` to a reserved name, to `cq done --reply` and `--reject` 
 
 **Limit:** a `cq` that is older than this feature does not know `bridge/` at all. It would send to an alias as a local name, and its running watchers would not see a hold or a stop flag. A format number cannot stop that. So `cq-bridge doctor` checks the version of the installed `cq` and of each running watcher (`heartbeat/<name>.watcher`), and looks for a folder `inbox/<alias>/`. The bridge logs the same finding at its start.
 
+An older `cq` also takes no `remotes.lock`. So it could make the inbox of a name at the moment in which `cq-bridge` gives that name to a remote session ([10.1](#101-reserved-names)). Update `cq` on this computer, and restart its watchers, **before** the first use of `cq-bridge` with a queue.
+
 ### 10.9 Exit codes
 
 | Code | New use |
@@ -2033,6 +2035,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **7b** is built. The notes for it are now in 2.5 and 2.6.
 - **9, repairs.** The function of 7a returns what it repaired. The commands print it, and `run` writes it to the log.
 - **9.** `run` calls the function only when a file has changed or something was not saved. Each call writes and flushes three files.
+- **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)).
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list (3.4), and `cq-bridge` can refuse to repair it.
 
 **At the same time:**
