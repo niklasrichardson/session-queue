@@ -104,7 +104,7 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 - The check for a network path looks at the path as it is written and as the system resolves it. It does not look at the volume. So it does not notice a network volume that is mounted under a local path, for example SMB or NFS in a folder on macOS or Linux. The owner must make sure that the queue root is on a local volume.
 - The check that the settings folder and the rules files are outside the queue root follows links to their end. It does not notice a path that leads through the queue root and out again.
 
-A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`. When one of them cannot be read, nothing is in force, because it could hold the name.
+A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`. When one of them cannot be read, nothing is in force, because it could hold the name. One empty folder does not count: that of a reserved name that no session has used ([10.1](#101-reserved-names)).
 
 The file is UTF-8, at most 256 KiB.
 
@@ -541,7 +541,7 @@ The running bridge updates it after each change. The commands that change rules,
 - If `remotes.json` says `removed` for a registration that the accepted copy still has, `cq remote clean` ran without the bridge. Then `cq-bridge` takes that computer out of the accepted copy ([2.5](#25-the-accepted-copy-and-what-is-in-force), step 2). It comes back only with `accept`.
 - Both programs read and replace the file under `remotes.lock`. `cq-bridge` never turns `removed` back into `active` for the same registration; if it finds one, it starts again at step 1 of 2.5.
 - A `prepared` computer or alias that `cq remote clean` marked as removed has no registration. While `bridge.toml` still has it, the next update shows it as `prepared` again. That gives no access: it needs `accept` in any case.
-- An alias with the name of a local session is an error in `bridge.toml`, so nothing is in force and the list stays as it is ([2.1](#21-fields)). When `bridge.toml` names another queue root, a new alias with the name of a session in the accepted root is left out of the list and not reserved there. An alias that was reserved first and then got an inbox by hand stays reserved.
+- An alias with the name of a local session is an error in `bridge.toml`, so nothing is in force and the list stays as it is ([2.1](#21-fields)). When `bridge.toml` names another queue root, a new alias with the name of a session in the accepted root is left out of the list and not reserved there. An alias that was reserved first and then got an inbox by hand stays reserved. When that inbox has something in it, nothing is in force until it is gone.
 - A rule whose local `from` is a reserved name is left out of `outgoing` and `outgoing_control`. No session here can use that name. `check` warns of each local name in a rule, `from`, `to` or `target`, that is reserved (`rule.reserved`), and `can` says no.
 - `cq-bridge` is always in `reserved`. The bridge uses it as the sender of its own notices ([15.3](#153-notices-to-a-session)).
 - Names, `cq-bridge` included, are reserved from the moment when this file or its history exists. A `bridge/` folder without both counts as no bridge for names. Its holds and stop flags still count ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)).
@@ -1325,7 +1325,7 @@ Existing exit codes, the `CQ-NEW` line and the output for a queue without `bridg
 
 ### 10.1 Reserved names
 
-Names are reserved once the alias list or its history exists ([3.3](#33-alias-list-remotesjson)). When the list is missing but the history exists, `cq` treats this like a damaged list: the names in the history stay reserved, and no new name gets a folder. The names of the history also count next to a usable list. They count next to a list of another format too. When the history is damaged, every name that it still has stays reserved.
+Names are reserved once the alias list or its history exists ([3.3](#33-alias-list-remotesjson)). When the list is missing but the history exists, `cq` treats this like a damaged list: the names in the history stay reserved, and no new name gets a folder. The names of the history also count next to a usable list. They count next to a list of another format too. When the history is damaged, every name that it still has stays reserved. When it cannot be read, or shows no name at all, no new name gets a folder either.
 
 - `--as` and `--from` with a reserved name are refused (exit 5) in every command: `cq send --from`, `claim`, `done`, `watch`, `dispatch`, `lock`, `sleep` and the others. So a local session cannot act as an alias by mistake.
 - Session registration refuses a reserved name.
@@ -1338,7 +1338,9 @@ Names are reserved once the alias list or its history exists ([3.3](#33-alias-li
 2. The inbox was there before and has something in it: done. So a name that is in use never waits.
 3. Otherwise take `remotes.lock` and check the name again. If it is reserved now, or the list cannot be read, exit 5 and remove the inbox that step 1 made. If not, make the inbox under the lock.
 
-When the lock is busy, `cq` waits, as for the claim lock. Whoever holds it only reads and writes a few small local files.
+When the lock is busy, `cq` waits, as for the claim lock. When it cannot take the lock, it also removes the inbox that step 1 made, and exits 70. Whoever holds the lock only reads and writes a few small local files.
+
+A `cq` that is stopped between step 1 and step 3 can leave an empty inbox for a name that is reserved now. Without more, `bridge.toml` would stay invalid because of it, and every remote session would be cut off. So `cq-bridge` does not count an inbox as that of a local session when all of this is true: the name is reserved, the inbox is an empty folder, and nothing else shows a session with this name (`members/`, `done/`, `rejected/`, `dlq/`, `heartbeat/` and the sleep flag). Every command that updates the alias list removes such an inbox, under `remotes.lock`. `check` and `can` only ignore it. An inbox with anything in it is never touched: a session that has started has `.processing/` in it. An empty inbox of a name that is not reserved still counts as local, because a command can be about to use it. The error then names the folder, and says to delete it if no session has the name.
 
 ### 10.2 cq send to an alias
 

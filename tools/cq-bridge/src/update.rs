@@ -8,6 +8,7 @@
 //! run does all of them again, because what it finds may not be durable.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
 use cq::bridge::aliases::{
@@ -18,12 +19,13 @@ use cq::bridge::values::{CopyId, Registration};
 use cq::bridge::{Bridge, Folder, locks};
 use cq::error::{CqError, Result};
 use cq::fsutil::{self, step_done};
+use cq::members;
 use cq::root::Root;
 
 use crate::accept::LEFT;
 use crate::accepted::{Left, replace, same_access};
 use crate::aliases::{Known, THIS_BRIDGE};
-use crate::files::{Accepted, Files, local_aliases, root_problems};
+use crate::files::{Accepted, Files, is_unused, local_aliases, root_problems};
 use crate::folders::Folders;
 use crate::force::{in_force, taken_away};
 use crate::rules::Rules;
@@ -296,6 +298,7 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
     {
         return Ok(None);
     }
+    remove_unused(&root, &known.history.reserved)?;
     // When bridge.toml names another queue root, nothing has compared its
     // new aliases with the sessions here. Reserving the name of one would
     // lock it out.
@@ -335,6 +338,22 @@ fn publish(edited: Option<&Rules>, overlap: &Rules) -> Result<Option<Vec<String>
     bridge.write(&path, &list).map_err(|e| failed(&path, e))?;
     step_done("update.list");
     Ok(Some(known.repairs))
+}
+
+/// Remove the unused inbox of each name in `reserved`. The caller has the
+/// lock of the alias list, so no command of `cq` is about to use one. One
+/// that stays does no harm.
+fn remove_unused(root: &Root, reserved: &BTreeSet<String>) -> Result<()> {
+    let members = members::all_names(root)?;
+    let mut names = fsutil::folders(&root.path().join("inbox"));
+    names.retain(|name| reserved.contains(name) && !members.contains(name));
+    for name in names {
+        if is_unused(root, &name).unwrap_or(false) {
+            // Only when it is still empty.
+            let _ = fs::remove_dir(root.inbox(&name));
+        }
+    }
+    Ok(())
 }
 
 fn registrations(list: &AliasList) -> BTreeSet<&Registration> {

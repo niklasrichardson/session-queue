@@ -198,7 +198,8 @@ pub fn make_session(root: &Root, what: &str, name: &str) -> Result<()> {
 
 /// Give the local session `name` its inbox, which makes the name one of this
 /// computer for `cq-bridge`. Refused (exit 5), with no folder left, when the
-/// name has become reserved since the caller looked.
+/// name has become reserved since the caller looked. A crash can leave an
+/// empty inbox then, which `cq-bridge` removes.
 ///
 /// `cq-bridge` looks for the inboxes and reserves names under the lock of the
 /// alias list, and it makes the file of that lock before. So a new inbox is
@@ -218,6 +219,7 @@ pub fn make_local(root: &Root, what: &str, name: &str) -> Result<()> {
     if !bridge.remotes_lock().exists() {
         fsutil::step("local.no_bridge");
         create()?;
+        fsutil::step_done("local.made");
         if !bridge.remotes_lock().exists() {
             return Ok(());
         }
@@ -229,8 +231,11 @@ pub fn make_local(root: &Root, what: &str, name: &str) -> Result<()> {
     if !new {
         return Ok(());
     }
-    let _lock = locks::aliases(&bridge)?;
-    check_new(root, what, name, made || !inbox.is_dir()).inspect_err(|_| {
+    let checked = locks::aliases(&bridge).and_then(|lock| {
+        check_new(root, what, name, made || !inbox.is_dir())?;
+        Ok(lock)
+    });
+    let _lock = checked.inspect_err(|_| {
         // Only when it is empty.
         if made {
             let _ = fs::remove_dir(&inbox);

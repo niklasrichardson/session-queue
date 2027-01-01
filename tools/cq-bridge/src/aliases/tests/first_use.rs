@@ -158,6 +158,84 @@ fn a_name_that_the_first_rule_gives_away_gets_no_folder() {
     }
 }
 
+/// The command ends before it looks at the name again. Its empty inbox must
+/// not stop every remote session, and the next update removes it.
+#[test]
+fn an_empty_inbox_of_a_crashed_command_does_not_stop_the_rules() {
+    for (what, command) in commands() {
+        let setup = before_the_rule(false);
+        let root = Root::at(setup.root());
+        let disk = Disk::watch();
+        disk.at_step("local.no_bridge", update(&setup));
+        let ended = disk.crash_after("local.made", || command(&root));
+        assert!(ended.is_none(), "{what}");
+        assert!(root.inbox("mac-admin").is_dir(), "{what}");
+
+        // `check` and `can` only look.
+        let files = setup.read();
+        assert!(files.in_force.unwrap().is_alias("mac-admin"), "{what}");
+        assert!(root.inbox("mac-admin").is_dir(), "{what}");
+
+        let in_force = setup.update().unwrap().in_force.unwrap();
+        assert!(in_force.is_alias("mac-admin"), "{what}");
+        assert!(!root.inbox("mac-admin").exists(), "{what}");
+    }
+}
+
+/// The name is reserved, but it has more than an empty inbox: it can be that
+/// of a session here, so nothing is removed and the rule does not count.
+#[test]
+fn an_inbox_that_may_be_in_use_is_not_removed() {
+    type Use = fn(&Root);
+    let uses: [(&str, Use); 6] = [
+        ("a message", |root| {
+            let message = root.inbox("mac-admin").join("x.json");
+            std::fs::write(message, "{").unwrap();
+        }),
+        ("claimed", |root| {
+            std::fs::create_dir(root.processing("mac-admin")).unwrap();
+        }),
+        ("done", |root| {
+            std::fs::create_dir(root.done("mac-admin")).unwrap();
+        }),
+        ("rejected", |root| {
+            std::fs::create_dir(root.rejected("mac-admin")).unwrap();
+        }),
+        ("a heartbeat", |root| {
+            std::fs::write(root.heartbeat("mac-admin"), "").unwrap();
+        }),
+        ("asleep", |root| {
+            std::fs::create_dir_all(root.sleep_dir()).unwrap();
+            std::fs::write(root.sleep_file("mac-admin"), "").unwrap();
+        }),
+    ];
+    for (what, use_it) in uses {
+        let setup = Setup::accepted();
+        setup.update().unwrap();
+        let root = Root::at(setup.root());
+        std::fs::create_dir(root.inbox("mac-admin")).unwrap();
+        use_it(&root);
+        assert!(setup.update().unwrap().in_force.is_none(), "{what}");
+        assert!(root.inbox("mac-admin").is_dir(), "{what}");
+    }
+}
+
+/// Without the lock nobody knows whether the name is still free, so the
+/// command leaves nothing behind.
+#[test]
+fn a_failed_lock_leaves_no_new_inbox() {
+    let setup = before_the_rule(false);
+    let root = Root::at(setup.root());
+    let lock = setup.bridge().remotes_lock();
+    let disk = Disk::watch();
+    disk.at_step("local.no_bridge", move || {
+        std::fs::create_dir_all(lock).unwrap();
+    });
+    let e = send_to(&root, "mac-admin").unwrap_err();
+    assert_eq!(e.code, exit::ERROR, "{e}");
+    assert!(!root.inbox("mac-admin").exists());
+}
+
 /// The bridge has looked at the local names and not yet written the list.
 /// The command waits for it, and then knows.
 #[test]
