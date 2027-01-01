@@ -1342,7 +1342,7 @@ Names are reserved once the alias list or its history exists ([3.3](#33-alias-li
 
 1. `remotes.lock` is missing: make the inbox, then look for `remotes.lock` again. Still missing: done. The first `cq-bridge` will find the inbox. So a queue without the bridge gets no lock and no new file.
 2. The inbox was there before and has something in it: done. So a name that is in use never waits.
-3. Otherwise take `remotes.lock` and check the name again. If it is reserved now, or the list cannot be read, exit 5 and remove the inbox that step 1 made. If not, make the inbox under the lock.
+3. Otherwise take `remotes.lock` and check the name again. If it is reserved now, or the list cannot be read, exit 5 and remove the inbox that step 1 made. When `cq send` finds that the name belongs to an active alias now, its error says that the same command would send to that remote session. If not, make the inbox under the lock.
 
 When the lock is busy, `cq` waits, as for the claim lock. When it cannot take the lock, it also removes the inbox that step 1 made, and exits 70. Whoever holds the lock only reads and writes a few small local files.
 

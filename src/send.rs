@@ -424,13 +424,26 @@ pub fn file_bytes(msg: &Message) -> Vec<u8> {
 }
 
 /// Put the message into the recipient's inbox. The only check is that the
-/// name of a new one is still free (exit 5). False when the ID is taken
-/// there: nothing was sent, and the message needs a new ID.
+/// name of a new one is still free (exit 5). If it was given to a remote
+/// session since the caller looked, the error warns that a repeat leaves this
+/// computer. False when the ID is taken there: nothing was sent, and the
+/// message needs a new ID.
 pub fn publish(root: &Root, msg: &Message) -> Result<bool> {
     let inbox = root.inbox(&msg.to);
-    make_local(root, "recipient", &msg.to).map_err(|e| match e.code {
-        exit::REFUSED => CqError::refused(format!("{e}. Nothing was sent")),
-        _ => e,
+    make_local(root, "recipient", &msg.to).map_err(|e| {
+        if e.code != exit::REFUSED {
+            return e;
+        }
+        let to = &msg.to;
+        let repeat = match Aliases::of(root) {
+            Aliases::List(list) if Route::to_session(&list, to).is_ok() => {
+                format!(
+                    ". {to} is a remote session now, so the same command would send to that one"
+                )
+            }
+            _ => String::new(),
+        };
+        CqError::refused(format!("{e}. Nothing was sent{repeat}"))
     })?;
     let tmp = fsutil::write_tmp(&root.tmp(), &msg.id, &file_bytes(msg))
         .map_err(|e| CqError::io(format!("write to {}", root.tmp().display()), e))?;

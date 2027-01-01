@@ -259,7 +259,8 @@ fn a_command_waits_for_an_update_that_has_looked_already() {
         assert!(setup.update().unwrap().in_force.is_some());
         let e = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let e = e.unwrap_err();
-        assert!(e.message.ends_with(". Nothing was sent"), "{e}");
+        let now = ". Nothing was sent. mac-admin is a remote session now, so the same command would send to that one";
+        assert!(e.message.ends_with(now), "{e}");
         assert_refused(&setup, &e, "send");
     }
 }
