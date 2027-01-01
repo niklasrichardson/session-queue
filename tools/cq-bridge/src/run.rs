@@ -1,7 +1,7 @@
 //! `cq-bridge run`: the running bridge (`docs/BRIDGE.md`, sections 2.5, 2.7
 //! and 15). Once a second it looks at the rules files, tells the network part
-//! what is in force, and writes `state.json` when something is new. It passes
-//! no message yet.
+//! what is in force, and writes `state.json` when something is new. It takes
+//! messages (see `receive`), and sends none yet.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -29,10 +29,11 @@ use crate::log::LogFile;
 use crate::net::access::Access;
 use crate::net::tls::Identity;
 use crate::net::{Network, Times};
+use crate::receive::Receiver;
 use crate::rules::Rules;
 use crate::state::{self, State};
 use crate::sweep::sweep;
-use crate::update::{Unsaved, not_saved, remember, update_again};
+use crate::update::{not_saved, remember, update_again};
 use crate::values::Fingerprint;
 
 /// Between two looks at the rules files.
@@ -73,7 +74,7 @@ fn until_stopped(settings: &Path, own: Option<&Path>) -> Result<()> {
         }
     };
     say(&format!(
-        "cq-bridge {} runs for the queue in {}. It passes no message yet. Ctrl+C ends it.",
+        "cq-bridge {} runs for the queue in {}. It takes messages, and sends none yet. Ctrl+C ends it.",
         env!("CARGO_PKG_VERSION"),
         running.root.path().display()
     ));
@@ -170,13 +171,14 @@ struct Running {
     root: Root,
     bridge: Bridge,
     log: LogFile,
+    /// It has the removals that are not saved yet.
+    receiver: Arc<Receiver>,
     /// Before the lock, so that it stops first.
     network: Network,
     _lock: File,
     started: Time,
     seen: Option<Seen>,
     next: Next,
-    unsaved: Option<Unsaved>,
     /// Made once for each key.
     identity: Option<Arc<Identity>>,
     in_force: Option<Rules>,
@@ -186,6 +188,8 @@ struct Running {
     written: Option<(State, Instant)>,
     is_state_failing: bool,
     swept: Option<Instant>,
+    /// What the last bridge had left is finished.
+    is_recovered: bool,
 }
 
 impl Running {
@@ -209,8 +213,17 @@ impl Running {
         drop(Folders::open(settings, &roots(&files, own))?);
         let root = Root::at(accepted.queue_root.path.clone());
         let bridge = Bridge::of(&root);
-        bridge.check_not_redirected([bridge.folder(Folder::Tmp)])?;
-        bridge.make_durable(&[])?;
+        // `make_durable` has `tmp/` too.
+        let used = [
+            Folder::Locks,
+            Folder::Staging,
+            Folder::Prepared,
+            Folder::Receipts,
+            Folder::Limits,
+        ];
+        let folders = used.iter().chain(&[Folder::Tmp]);
+        bridge.check_not_redirected(folders.map(|f| bridge.folder(*f)))?;
+        bridge.make_durable(&used)?;
         let lock = locks::bridge_again(&bridge)?.ok_or_else(|| {
             CqError::refused(format!(
                 "a cq-bridge runs already for the queue in {}",
@@ -227,7 +240,8 @@ impl Running {
         if let Some(e) = &failed {
             log.problem("state failed", &e.to_string());
         }
-        let network = Network::start(log.clone(), Times::default())
+        let receiver = Arc::new(Receiver::new(settings, &root, log.clone()));
+        let network = Network::start(log.clone(), receiver.clone(), Times::default())
             .map_err(|e| CqError::io("start the network part", e))?;
         log.line(&format!(
             "bridge started version={} pid={}",
@@ -240,18 +254,19 @@ impl Running {
             root,
             bridge,
             log,
+            receiver,
             network,
             _lock: lock,
             started: timefmt::now().into(),
             seen: None,
             next: Next::Nothing,
-            unsaved: None,
             identity: None,
             in_force: None,
             rules: None,
             written: None,
             is_state_failing: failed.is_some(),
             swept: None,
+            is_recovered: false,
         }))
     }
 
@@ -259,6 +274,10 @@ impl Running {
     fn look(&mut self) {
         let seen = Seen::read(&self.settings, &self.root);
         let is_new = self.seen.as_ref() != Some(&seen);
+        // A request can find a removal before this does.
+        if self.next == Next::Nothing && self.receiver.unsaved().is_some() {
+            self.next = Next::Save;
+        }
         if is_new || self.next != Next::Nothing {
             // What changes from here on, the next look finds.
             self.seen = Some(seen);
@@ -282,20 +301,23 @@ impl Running {
         self.next = Next::Read;
         // Until the end, so no command changes the rules before they are in
         // force.
-        let mut _lock = None;
+        let mut lock = None;
         let mut result = files.usable(&self.root);
         // Without an overlap there is nothing to save but an old removal.
         // Without `is_new` a key that cannot be used is no reason to write.
         let has_overlap =
             files.overlap.is_some() && (is_new || (result.is_ok() && self.load_key().is_ok()));
-        let can_save = has_overlap || self.unsaved.is_some();
+        let can_save = has_overlap || self.receiver.unsaved().is_some();
         if can_save {
             let all_roots = roots(&files, self.own.as_deref());
             match Folders::open(&self.settings, &all_roots) {
                 Ok(held) => {
+                    let mut unsaved = self.receiver.unsaved();
                     let updated =
-                        update_again(&self.settings, &held, Some(&self.root), &mut self.unsaved);
-                    _lock = Some(held);
+                        update_again(&self.settings, &held, Some(&self.root), &mut unsaved);
+                    let is_unsaved = unsaved.is_some();
+                    drop(unsaved);
+                    lock = Some(held);
                     match updated {
                         Ok(updated) => {
                             for repair in &updated.repairs {
@@ -310,7 +332,7 @@ impl Running {
                         // Only a failed write gets better without a change
                         // of a file.
                         Err(e) => {
-                            let is_open = e.code == exit::ERROR || self.unsaved.is_some();
+                            let is_open = e.code == exit::ERROR || is_unsaved;
                             self.next = if is_open { Next::Save } else { Next::Nothing };
                             result = Err(e.message);
                         }
@@ -318,8 +340,9 @@ impl Running {
                 }
                 Err(e) => {
                     self.next = Next::Save;
-                    remember(&mut files, &mut self.unsaved);
-                    let is_unsaved = self.unsaved.is_some();
+                    let mut unsaved = self.receiver.unsaved();
+                    remember(&mut files, &mut unsaved);
+                    let is_unsaved = unsaved.is_some();
                     let e = if is_unsaved { not_saved(&e) } else { e };
                     result = Err(e.message);
                 }
@@ -332,6 +355,13 @@ impl Running {
                 Err(why)
             }
         });
+        // Before the first connection, and under the rules lock.
+        if let (Ok(rules), Some(_)) = (&result, &lock)
+            && !self.is_recovered
+        {
+            self.receiver.recover_all(rules);
+            self.is_recovered = true;
+        }
         let (now, problem) = match result {
             Ok(rules) => (Some(rules), None),
             Err(why) => (None, Some(why)),
@@ -344,7 +374,7 @@ impl Running {
             },
             problem,
             waiting: check::waiting(&files),
-            removal_not_saved: self.unsaved.is_some(),
+            removal_not_saved: self.receiver.unsaved().is_some(),
         };
         self.put_in_force(now, shown);
     }

@@ -18,8 +18,8 @@ use super::session::{End, Session};
 use super::socket::Socket;
 use super::tls::{self, Identity, Pins};
 use super::{
-    About, Direction, Event, Greeting, Link, Listening, Refusal, Registered, Shared, dial, hello,
-    locked,
+    About, Caller, Direction, Event, Greeting, Link, Listening, Refusal, Registered, Request,
+    Shared, dial, hello, locked,
 };
 use crate::values::Address;
 use crate::wire::{CloseReason, Frame, Kind, PROTOCOL, Purpose};
@@ -350,7 +350,7 @@ fn without_mapping(source: SocketAddr) -> SocketAddr {
 
 /// A connection after the login. The place is for a test connection, which
 /// keeps it.
-type Opened = (Session, About, Option<Place>);
+type Opened = (Session, About, Caller, Option<Place>);
 
 /// One connection that has a place, until it is open.
 struct Login {
@@ -367,7 +367,9 @@ impl Login {
         let (source, accepted) = (self.source.ip(), self.accepted);
         let me = shared.register_login(&self.identity);
         match self.login(shared, &me) {
-            Ok((session, about, place)) => serve(shared, &me, session, about, place, accepted),
+            Ok((session, about, caller, place)) => {
+                serve(shared, &me, session, about, &caller, place, accepted);
+            }
             Err((computer, end)) => {
                 shared.refused(source, true, Refusal::Login(computer, end));
             }
@@ -431,10 +433,22 @@ impl Login {
             other: source,
             identity: self.identity,
         };
+        let caller = Caller {
+            computer: computer.clone(),
+            fingerprint,
+            address: source,
+        };
+        let open = || shared.open(me.number, link, greeting).map_err(End::Ours);
+        let opened = if is_test {
+            open()
+        } else {
+            // Only until it is the live one: nothing is sent under the lock.
+            shared.queue.lock(computer).and_then(|_lock| open())
+        };
         // The one before it ends after the answer, or when there is none.
-        let before = match shared.open(me.number, link, greeting) {
+        let before = match opened {
             Ok(before) => before,
-            Err(reason) => return Err(refused(session, End::Ours(reason))),
+            Err(end) => return Err(refused(session, end)),
         };
         if let Err(end) = session.send(&Frame::Hello(hello(theirs.purpose)), until) {
             return Err(refused(session, end));
@@ -444,7 +458,7 @@ impl Login {
             about: about.clone(),
             program,
         });
-        Ok((session, about, is_test.then_some(self.place)))
+        Ok((session, about, caller, is_test.then_some(self.place)))
     }
 }
 
@@ -455,11 +469,12 @@ fn serve(
     me: &Registered,
     mut session: Session,
     about: About,
+    caller: &Caller,
     _place: Option<Place>,
     accepted: Instant,
 ) {
     let end = loop {
-        if let Err(end) = answer(shared, me, &mut session, &about, accepted) {
+        if let Err(end) = answer(shared, me, &mut session, &about, caller, accepted) {
             break end;
         }
     };
@@ -473,6 +488,7 @@ fn answer(
     me: &Registered,
     session: &mut Session,
     about: &About,
+    caller: &Caller,
     accepted: Instant,
 ) -> Result<(), End> {
     let times = &shared.times;
@@ -497,9 +513,15 @@ fn answer(
                 end => end,
             })
         }
-        // There is no receipt that would be true: this version has not looked
-        // for an earlier attempt (section 6.5).
-        _ => Err(End::NoAnswer),
+        frame => {
+            let receipt = shared.queue.answer(&Request {
+                caller,
+                frame: &frame,
+                bytes: session.size(),
+                check_live: &|| shared.check_live(me.number, false),
+            })?;
+            session.send(&Frame::Receipt(receipt), Instant::now() + times.frame)
+        }
     }
 }
 
@@ -526,7 +548,7 @@ fn free_dialler(shared: &Shared, computer: &ComputerName, number: u64) {
 mod tests {
     use super::*;
     use crate::net::fixtures::Side;
-    use crate::net::tests::setup::{Node, Notes, access, address, ms, peer, times};
+    use crate::net::tests::setup::{Node, Notes, Nothing, access, address, ms, peer, times};
     use crate::net::{Network, Times};
     use socket2::SockRef;
     use std::io::Read;
@@ -535,7 +557,7 @@ mod tests {
     /// socket does not listen.
     fn broken() -> (Network, Notes, Keeper) {
         let notes = Notes::default();
-        let network = Network::start(notes.clone(), times()).unwrap();
+        let network = Network::start(notes.clone(), Nothing, times()).unwrap();
         let socket = Plain::new(Domain::IPV4, Type::STREAM, None).unwrap();
         let at: SocketAddr = "127.0.0.1:0".parse().unwrap();
         socket.bind(&at.into()).unwrap();

@@ -612,7 +612,7 @@ fn a_removal_without_the_lock_is_not_forgotten() {
     fs::create_dir(&lock).unwrap();
     setup.write_edited(&without_result(&text));
     running.look();
-    assert!(running.in_force.is_none() && running.unsaved.is_some());
+    assert!(running.in_force.is_none() && running.receiver.unsaved().is_some());
 
     setup.write_edited(&text);
     fs::remove_dir(&lock).unwrap();

@@ -1,0 +1,194 @@
+//! Each row of the recovery table in section 8.3. Those for a result come
+//! with slice 12, which takes results.
+
+use cq::bridge::fixtures::{
+    RESULT_IN, RecoveryRow, recovery_rows, result_in_prepared, task_in_prepared,
+};
+use cq::bridge::{file_bytes, incoming::Target};
+use cq::faults::Disk;
+
+use super::*;
+
+/// Every durable step of a recovery.
+const STEPS: [&str; 5] = [
+    "receive.moved",
+    "receive.finished",
+    "receive.unstaged",
+    "receive.cleared",
+    "receive.unprepared",
+];
+
+fn rows() -> Vec<RecoveryRow> {
+    let rows = recovery_rows().into_iter();
+    let rows: Vec<_> = rows.filter(|r| r.transfer != value(RESULT_IN)).collect();
+    assert!(rows.len() >= 15, "{}", rows.len());
+    rows
+}
+
+/// The PC with the files of `row`, at its time and with its rules.
+fn with(row: &RecoveryRow) -> Pc {
+    let mut pc = Pc::new();
+    row.put(&pc.root);
+    pc.now = row.now.get();
+    if !row.allowed {
+        pc.accept(ALLOWED, &ALLOWED.replace("\"task\", ", ""));
+    }
+    pc
+}
+
+#[track_caller]
+fn check(row: &RecoveryRow, pc: &Pc, when: &str) {
+    let name = format!("{}{when}", row.name);
+    let record = pc.record(row.transfer.as_str());
+    let found = record.as_ref().map(|r| (r.outcome, r.code));
+    assert_eq!(found, row.record, "{name}");
+    assert!(pc.open().is_empty(), "{name}: {:?}", pc.open());
+    let messages: Vec<PathBuf> = pc.messages().into_iter().map(|(path, _)| path).collect();
+    let expected = row.message.iter().map(|p| pc.root.path().join(p));
+    assert_eq!(messages, expected.collect::<Vec<_>>(), "{name}");
+    if let (Some(record), Some(path)) = (record, &row.message) {
+        let Content::Message { local_id, .. } = &record.transfer.content else {
+            panic!("{name}: a command has no message");
+        };
+        assert_eq!(path.file_stem().unwrap(), &**local_id, "{name}");
+    }
+    for path in &row.untouched {
+        let bytes = fs::read(pc.root.path().join(path)).unwrap();
+        assert_eq!(bytes, b"{\"schema_version\": 1, ", "{name}");
+    }
+}
+
+#[test]
+fn every_row_of_the_table_ends_as_it_says() {
+    for row in rows() {
+        let mut pc = with(&row);
+        pc.recover().unwrap();
+        check(&row, &pc, "");
+        // Nothing is left to do.
+        pc.lines.clear();
+        pc.recover().unwrap();
+        check(&row, &pc, ", twice");
+        assert!(pc.lines.is_empty(), "{}", row.name);
+    }
+}
+
+#[test]
+fn a_recovery_that_ends_at_any_step_is_finished_by_the_next_one() {
+    let mut ended = BTreeSet::new();
+    for row in rows() {
+        for step in STEPS {
+            let mut pc = with(&row);
+            let disk = Disk::watch();
+            if disk.crash_after(step, || pc.recover().unwrap()).is_none() {
+                ended.insert(step);
+            }
+            disk.power_cut();
+            pc.restart();
+            pc.recover().unwrap();
+            check(&row, &pc, &format!(", after {step}"));
+        }
+    }
+    assert_eq!(ended, BTreeSet::from(STEPS));
+}
+
+#[test]
+fn what_it_finishes_is_in_the_log() {
+    let row = |name: &str| rows().into_iter().find(|r| r.name == name).unwrap();
+    let mut pc = with(&row("not published yet"));
+    pc.recover().unwrap();
+    let message = format!("from=mac-admin to=queue-admin type=task transfer={TASK_IN}");
+    let stored = format!("in message stored computer=mac {message} local={TASK_IN_ID} recovered");
+    assert_eq!(pc.lines, [stored]);
+    let mut pc = with(&row("no message anywhere"));
+    pc.recover().unwrap();
+    let unclear = format!(
+        "in message unclear computer=mac {message} local={TASK_IN_ID} code=crash recovered"
+    );
+    assert_eq!(pc.lines, [unclear]);
+}
+
+/// The alias is still there, with another registration: another session.
+#[test]
+fn a_sender_that_was_registered_again_is_not_in_force() {
+    let row = rows().into_iter().find(|r| r.name == "not published yet");
+    let mut pc = with(&row.unwrap());
+    let path = pc.setup.settings().join("state/bridge/accepted.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    let new = edit(&text, MAC_ADMIN, &format!("{MAC}-{}", "0".repeat(32)));
+    fs::write(&path, new).unwrap();
+    pc.recover().unwrap();
+    let record = pc.record(TASK_IN).unwrap();
+    let refused = (Outcome::Refused, Some(Code::NoRule));
+    assert_eq!((record.outcome, record.code), refused);
+    assert!(pc.messages().is_empty() && pc.open().is_empty());
+}
+
+/// A session puts it back while the recovery looks in another folder.
+#[test]
+fn a_message_that_moves_during_the_look_is_found() {
+    let mut pc = Pc::new();
+    let record = task_in_prepared();
+    let path = pc.file_of(Folder::Prepared, TASK_IN);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, file_bytes(&record)).unwrap();
+    let disk = Disk::watch();
+    let inbox = pc.root.inbox("queue-admin");
+    disk.at_step("receive.look_again", move || {
+        fs::create_dir_all(&inbox).unwrap();
+        let path = message_file(&inbox, TASK_IN_ID);
+        fs::write(path, file_bytes(&task_in())).unwrap();
+    });
+    pc.recover().unwrap();
+    pc.has_it_once();
+}
+
+/// It waits for the version that can finish it.
+#[test]
+fn a_result_is_left_as_it_is() {
+    let mut pc = Pc::new();
+    let path = pc.file_of(Folder::Prepared, RESULT_IN);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, file_bytes(&result_in_prepared(Target::Inbox))).unwrap();
+    let why = match pc.recover() {
+        Err(Stop::Failed(why)) => why,
+        other => panic!("{other:?}"),
+    };
+    assert!(why.contains("is for a result"), "{why}");
+    assert!(path.exists() && pc.record(RESULT_IN).is_none());
+}
+
+/// Before the first connection, for each computer that has left something.
+/// What cannot be finished does not stop the others.
+#[test]
+fn the_start_finishes_what_every_computer_has_left() {
+    let mut pc = Pc::new();
+    pc.now = timefmt::now();
+    let disk = Disk::watch();
+    for (computer, id) in [("mac", TASK_IN), ("nas", OTHER)] {
+        let frame = task_with(id);
+        let ask = || pc.try_ask(computer, &frame, BYTES);
+        assert!(disk.crash_after("receive.prepared", ask).is_none());
+    }
+    // A name that no rules have, and one that is no name of a computer.
+    let prepared = pc.bridge.folder(Folder::Prepared);
+    for name in ["lab", "Not a name"] {
+        fs::create_dir(prepared.join(name)).unwrap();
+        let damaged = message_file(&prepared.join(name), OTHER);
+        fs::write(damaged, "SECRET").unwrap();
+    }
+    pc.restart();
+    {
+        let (_lock, rules) = pc.receiver.rules().unwrap();
+        pc.receiver.recover_all(&rules);
+    }
+    assert!(pc.open().is_empty());
+    assert_eq!(pc.messages().len(), 2);
+    let log = fs::read_to_string(pc.bridge.log()).unwrap();
+    assert_eq!(log.matches(" recovered\n").count(), 2, "{log}");
+    assert_eq!(log.matches("recovery failed computer=").count(), 1, "{log}");
+    assert!(
+        log.contains("recovery failed computer=lab problem="),
+        "{log}"
+    );
+    assert!(!log.contains("SECRET"), "{log}");
+}

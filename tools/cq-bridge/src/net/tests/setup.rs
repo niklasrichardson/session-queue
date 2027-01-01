@@ -2,12 +2,14 @@
 //! that does what a `cq-bridge` never does. Every port is chosen by the
 //! system.
 
+use std::any::Any;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cq::bridge::receipt::Receipt;
 use cq::bridge::values::ComputerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
@@ -17,7 +19,9 @@ use crate::net::fixtures::Side;
 use crate::net::session::End;
 use crate::net::socket::Ending;
 use crate::net::tls::{self, Identity};
-use crate::net::{About, Contacts, Event, Failure, Log, Network, Refusal, Times, hello, locked};
+use crate::net::{
+    About, Contacts, Event, Failure, Log, Network, Queue, Refusal, Request, Times, hello, locked,
+};
 use crate::values::Address;
 use crate::wire::stream::{Deadline, ReadError, Reader};
 use crate::wire::{CloseReason, Frame, Kind, Purpose};
@@ -143,6 +147,19 @@ impl Notes {
     }
 }
 
+/// A queue that answers nothing.
+pub struct Nothing;
+
+impl Queue for Nothing {
+    fn lock(&self, _computer: &ComputerName) -> Result<Box<dyn Any>, End> {
+        Ok(Box::new(()))
+    }
+
+    fn answer(&self, _request: &Request) -> Result<Receipt, End> {
+        Err(End::Failed)
+    }
+}
+
 /// A peer on 127.0.0.1 with this certificate. Port 1 is never dialled.
 pub fn peer(side: &Side, port: u16) -> Peer {
     Peer {
@@ -172,11 +189,15 @@ pub struct Node {
 
 impl Node {
     pub fn new(times: Times) -> Self {
+        Self::with_queue(times, Nothing)
+    }
+
+    pub fn with_queue(times: Times, queue: impl Queue) -> Self {
         let side = Side::new();
         let notes = Notes::default();
         Self {
             identity: Arc::new(side.identity()),
-            network: Network::start(notes.clone(), times).unwrap(),
+            network: Network::start(notes.clone(), queue, times).unwrap(),
             notes,
             side,
         }

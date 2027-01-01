@@ -1,7 +1,8 @@
 //! The network part: the connections between two computers
 //! (`docs/BRIDGE.md`, sections 5 and 6). It listens, dials and keeps the
 //! connections, and knows only the key, the addresses and the fingerprints
-//! in force. It never sees the queue or a rule for a session (section 5.8).
+//! in force. It never sees the queue or a rule for a session (section 5.8):
+//! `Queue` answers the requests that come.
 //!
 //! `Network` is the whole of it for the rest of the program: `apply` says
 //! what is in force, `wake` asks for a connection, `status` shows what there
@@ -29,10 +30,12 @@ mod tests {
     mod listening;
     mod live;
     mod login;
+    mod requests;
     pub mod setup;
 }
 pub mod tls;
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
@@ -42,11 +45,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use cq::bridge::receipt::Receipt;
 use cq::bridge::values::{ComputerName, Time};
 use cq::timefmt;
 
 use crate::values::{Address, Fingerprint};
-use crate::wire::{CloseReason, Hello, PROTOCOL, Purpose};
+use crate::wire::{CloseReason, Frame, Hello, PROTOCOL, Purpose};
 use access::Access;
 use limits::{Gate, Refusals, Refused};
 use session::{End, Session};
@@ -118,6 +122,49 @@ impl Default for Times {
 /// but it may come from any of its threads.
 pub trait Log: Send + Sync + 'static {
     fn log(&self, event: &Event);
+}
+
+/// The queue part of the program, which answers the requests. Any thread of a
+/// connection may call it, and no lock of the network part is held then. It
+/// may wait for a file lock, but never for the network.
+pub trait Queue: Send + Sync + 'static {
+    /// The lock of this computer, until the value is dropped. Under it a
+    /// connection becomes the live one, so no step for an older one is half
+    /// done then (section 5.4).
+    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End>;
+
+    /// The answer, once it is true also after a power cut. Else the
+    /// connection ends. The caller holds no lock.
+    fn answer(&self, request: &Request) -> Result<Receipt, End>;
+}
+
+impl<T: Queue> Queue for Arc<T> {
+    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
+        (**self).lock(computer)
+    }
+
+    fn answer(&self, request: &Request) -> Result<Receipt, End> {
+        (**self).answer(request)
+    }
+}
+
+/// A frame that asks for a receipt, from a computer that has logged in.
+pub struct Request<'a> {
+    pub caller: &'a Caller,
+    /// Its names and its text are not checked.
+    pub frame: &'a Frame,
+    /// Its size, with the header.
+    pub bytes: usize,
+    /// The live check. An error is the end of the connection.
+    pub check_live: &'a dyn Fn() -> Result<(), End>,
+}
+
+/// Who asks, as the login has proved it.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    pub computer: ComputerName,
+    pub fingerprint: Fingerprint,
+    pub address: SocketAddr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,6 +587,7 @@ impl Computer {
 struct Shared {
     times: Times,
     log: Box<dyn Log>,
+    queue: Box<dyn Queue>,
     gate: Arc<Gate>,
     refusals: Mutex<Refusals>,
     state: Mutex<State>,
@@ -756,10 +804,11 @@ pub struct Network(Arc<Shared>);
 
 impl Network {
     /// It does nothing before the first `apply`.
-    pub fn start(log: impl Log, times: Times) -> io::Result<Self> {
+    pub fn start(log: impl Log, queue: impl Queue, times: Times) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             times,
             log: Box::new(log),
+            queue: Box::new(queue),
             gate: Arc::default(),
             refusals: Mutex::default(),
             state: Mutex::default(),

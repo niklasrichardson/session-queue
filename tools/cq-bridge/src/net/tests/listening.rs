@@ -237,7 +237,7 @@ fn a_panic_holds_no_place_and_no_lock() {
     let (mut pc, mac) = (Node::new(times()), Side::new());
     let is_fragile = Arc::new(AtomicBool::new(true));
     let log = Fragile(pc.notes.clone(), is_fragile.clone());
-    pc.network = Network::start(log, times()).unwrap();
+    pc.network = Network::start(log, Nothing, times()).unwrap();
     pc.apply(access(&[("mac", peer(&mac, 1))]));
     for n in 1..=4 {
         // The answer was sent before the panic.
