@@ -190,6 +190,26 @@ fn a_record_that_is_not_valid_is_not_written() {
     assert_eq!(files_in(&fx.bridge.folder(Folder::Tmp)), 0);
 }
 
+/// A file that nobody could read again would be as good as lost.
+#[test]
+fn a_record_with_more_bytes_than_are_read_is_not_written() {
+    let fx = fx();
+    let path = fx.bridge.remotes();
+    let mut list = alias_list();
+    list.written_by = "x".repeat(MAX_FILE_BYTES - file_bytes(&list).len() + list.written_by.len());
+    fx.bridge.write(&path, &list).unwrap();
+    assert_eq!(fs::read(&path).unwrap().len(), MAX_FILE_BYTES);
+    assert_eq!(AliasList::read(&fx.bridge).unwrap(), list);
+
+    let mut larger = list.clone();
+    larger.written_by.push('x');
+    let e = fx.bridge.write(&path, &larger).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
+    assert!(e.to_string().contains("4194305 bytes"), "{e}");
+    assert_eq!(AliasList::read(&fx.bridge).unwrap(), list);
+    assert_eq!(files_in(&fx.bridge.folder(Folder::Tmp)), 0);
+}
+
 fn files_in(folder: &Path) -> usize {
     fs::read_dir(folder).unwrap().count()
 }

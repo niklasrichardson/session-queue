@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 
 use crate::bridge::locks;
-use crate::bridge::names::check_owned;
+use crate::bridge::names::{check_owned, make_session};
 use crate::error::{CqError, Result, exit};
 use crate::fsutil::{self, MoveError};
 use crate::names::check_id;
@@ -18,7 +18,7 @@ use crate::root::{Root, message_file, reason_file};
 pub fn requeue(root: &Root, name: &str, id: &str) -> Result<Option<String>> {
     check_owned(root, "--as", name)?;
     check_id("ID", id)?;
-    root.ensure_session_dirs(name)?;
+    make_session(root, "--as", name)?;
 
     // Hold the recipient's claim lock, as `cq claim` does, until the reason
     // file is gone. Otherwise a fast claim and reject of the requeued

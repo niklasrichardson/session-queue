@@ -126,3 +126,6 @@ impl Known {
         rules
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

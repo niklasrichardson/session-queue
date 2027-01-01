@@ -832,3 +832,22 @@ fn clean_leaves_a_flag_that_nobody_can_tell() {
     assert!(path.exists());
     assert!(!t.shown.contains(&"d".repeat(32)), "{}", t.shown);
 }
+
+/// The same again gives the same, so the text does not ask for it.
+#[test]
+fn a_full_history_without_the_names_says_what_helps() {
+    let full = Full::new();
+    let bridge = &full.fx.bridge;
+    let mut history = History::default();
+    let left = 4 * 1024 * 1024 - crate::bridge::file_bytes(&history).len();
+    let names = (0..left / 39).map(|n| format!("nas-{n:0>27}"));
+    history.reserved.extend(names);
+    bridge.write(&bridge.names(), &history).unwrap();
+    let e = full.clean().unwrap_err();
+    assert_eq!(e.code, exit::ERROR, "{e}");
+    for part in ["names.json: it is full", "use a new queue root"] {
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+    assert!(!e.message.contains("again"), "{e}");
+    full.assert_untouched();
+}

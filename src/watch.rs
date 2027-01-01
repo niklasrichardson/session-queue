@@ -59,7 +59,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::bridge::names::check_owned;
+use crate::bridge::names::{check_owned, make_session};
 use crate::bridge::{Bridge, Folder};
 use crate::done;
 use crate::error::{CqError, Result, exit};
@@ -246,7 +246,7 @@ pub fn watch(root: &Root, opts: &WatchOptions, out: &mut impl Sink) -> Result<En
         let _ = writeln!(io::stderr(), "cq watch: exiting: asleep");
         return Ok(Ended::Asleep);
     }
-    root.ensure_session_dirs(name)?;
+    make_session(root, "--as", name)?;
     // Read before the lock, so a bad setting exits 64 with nothing to undo.
     let coordinator = sleep::is_coordinator(root, name);
     let overdue_limits = match (coordinator, stays) {

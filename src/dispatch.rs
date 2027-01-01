@@ -10,7 +10,7 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::bridge::names::check_owned;
+use crate::bridge::names::{check_owned, make_session};
 use crate::done;
 use crate::error::{CqError, Result};
 use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
@@ -125,7 +125,7 @@ pub fn dispatch(root: &Root, opts: &Options) -> Result<()> {
         return Err(CqError::usage("dispatch instructions are empty"));
     }
     platform::install_interrupt_handler()?;
-    root.ensure_session_dirs(&opts.name)?;
+    make_session(root, "--as", &opts.name)?;
     let (_lock, _) = watch::take_lock(root, &opts.name, false)?;
     // Its version, for `cq status` and cq-top; nothing depends on it.
     if let Err(e) = crate::record::Record::this_process(None).write_or_remove(root, &opts.name) {

@@ -3,9 +3,12 @@
 //! reserved is here too, and every registration that must not come back, with
 //! its name. It also says which accepted copy of the rules the queue follows.
 //! Both programs write it before the list that needs it, under the lock of
-//! the list, and no name and no registration ever leaves it.
+//! the list, and no name and no registration ever leaves it. It keeps room
+//! for the removal of everything in the list, so it is full before that.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -13,7 +16,7 @@ use serde_json::Value;
 
 use super::aliases::{AliasList, BRIDGE_NAME, FORMATS, State, no_repeats};
 use super::values::{ComputerName, CopyId, Registration};
-use super::{Bridge, ReadError, Record, ensure, parse, read_bytes};
+use super::{Bridge, ReadError, Record, bytes_to_write, ensure, parse, read_bytes};
 use crate::error::{CqError, Result};
 use crate::message::line_text;
 use crate::names::is_valid_name;
@@ -143,9 +146,48 @@ impl History {
         });
         for (state, registration, removed) in computers.chain(aliases) {
             if let Some(r) = registration.as_ref().filter(|r| gone(state, r)) {
+                self.reserved.extend(removed.alias.clone());
                 self.removed.entry(r.clone()).or_insert(removed);
             }
         }
+    }
+
+    /// `FileTooLarge` unless it has room for the removal of everything in
+    /// `list`, and for each later stamp. Checked before something new goes
+    /// into the list, so that the file always takes a removal.
+    pub fn check_room(&self, list: &AliasList) -> io::Result<()> {
+        let computers = list.computers.values().map(|c| &c.registration);
+        let aliases = list.aliases.values().map(|a| &a.registration);
+        let listed = computers.chain(aliases).flatten();
+        let used: BTreeSet<Registration> = listed
+            .chain(self.removed.keys())
+            .map(Registration::computer)
+            .collect();
+        // What is only prepared gets its registration later. Until then, it
+        // counts with one that nothing else has.
+        let registration = |id: String| Registration::try_from(id).expect("it is a registration");
+        let mut free = (0_u64..)
+            .map(|n| registration(format!("{n:032x}")))
+            .filter(|r| !used.contains(r));
+        let mut next = || free.next().expect("there are more than a file can have");
+        let mut list = list.clone();
+        let prepared = |state| state == State::Prepared;
+        let computers = list.computers.values_mut();
+        for c in computers.filter(|c| prepared(c.state)) {
+            c.registration = Some(next());
+        }
+        let aliases = list.aliases.values_mut();
+        for a in aliases.filter(|a| prepared(a.state)) {
+            let id = next();
+            a.registration = Some(registration(format!("{id}-{id}")));
+        }
+        let mut full = self.clone();
+        full.remove(&list, |_, _| true);
+        full.accepted = Some(Stamp {
+            id: CopyId::try_from("0".repeat(32)).expect("it is an ID"),
+            revision: u64::MAX,
+        });
+        bytes_to_write(&full).map(drop)
     }
 
     /// `registration` must not come back. A session goes with its computer.
@@ -165,6 +207,8 @@ impl History {
 }
 
 impl Record for History {
+    const WHEN_FULL: &str = ", and it goes on to protect this queue. Do not move it away or shorten it: that would free old names and registrations. Removals still work, but it takes nothing new: take what is new out of bridge.toml by hand. A computer that cq remote clean removed counts as new. For new ones, use a new queue root, or a version of cq and cq-bridge that reads more";
+
     fn check(&self, _path: &Path) -> std::result::Result<(), String> {
         ensure(
             FORMATS.contains(&self.format),
@@ -187,6 +231,10 @@ impl Record for History {
                 fits,
                 &format!("removed has a name that does not fit the registration {registration}"),
             )?;
+            ensure(
+                alias.as_ref().is_none_or(|a| self.reserved.contains(a)),
+                &format!("the name of the removed {registration} is not in reserved"),
+            )?;
         }
         Ok(())
     }
@@ -201,23 +249,74 @@ fn other_format(bytes: &[u8]) -> Option<u64> {
 }
 
 /// The names in `reserved` of the file at `path`, as far as they can be read.
-/// The file may be damaged, so a name can hold anything.
 pub(super) fn readable_names(path: &Path) -> BTreeSet<String> {
-    let found = read_bytes(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let names = found.as_ref().and_then(|v| v.get("reserved")?.as_array());
+    let bytes = read_bytes(path).unwrap_or_default();
+    quoted_names(&String::from_utf8_lossy(&bytes), |key, _| key == "reserved")
+}
+
+/// Every reserved name that the history at `path` still has, also when it is
+/// damaged: also the names of removed sessions, and what has the form of an
+/// alias in any other place. The name of a computer has no hyphen. None when
+/// there is no history, and an error when nobody can tell which names it has:
+/// it cannot be read, or not one name can be read from it. Each history has
+/// at least `cq-bridge`.
+pub(super) fn history_names(path: &Path) -> std::result::Result<BTreeSet<String>, String> {
+    let bytes = match read_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(ReadError::Missing) => return Ok(BTreeSet::new()),
+        Err(ReadError::Failed(e)) => return Err(e.to_string()),
+        Err(ReadError::Damaged(problem)) => return Err(problem),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    // The fields of another format can have local names.
+    let known = other_format(&bytes).is_none();
+    let names = quoted_names(&text, |key, name| {
+        ["reserved", "alias"].contains(&key) || (known && name.contains('-'))
+    });
+    ensure(!names.is_empty(), "no name can be read from it")?;
+    Ok(names)
+}
+
+/// What stands between two quotes in `text`, has the form of a name and is
+/// `wanted`, which gets the last key before it and the name. The key is empty
+/// when the name is a key itself. The text may be damaged, so the rest of it
+/// does not have to be JSON: after a lost quote only the strings next to it
+/// are missing. Another program may have written a name with escapes.
+fn quoted_names(text: &str, wanted: impl Fn(&str, &str) -> bool) -> BTreeSet<String> {
+    let mut parts = text.split('"').peekable();
+    let mut names = BTreeSet::new();
+    let mut last_key = Cow::Borrowed("");
+    while let Some(part) = parts.next() {
+        let text = without_escapes(part);
+        let next = parts.peek();
+        let is_key = next.is_some_and(|next| next.trim_start().starts_with(':'));
+        let key = if is_key { "" } else { &*last_key };
+        if is_valid_name(&text) && wanted(key, &text) {
+            names.insert(text.clone().into_owned());
+        }
+        if is_key {
+            last_key = text;
+        }
+    }
     names
-        .into_iter()
-        .flatten()
-        .filter_map(|name| name.as_str().map(str::to_owned))
-        .collect()
+}
+
+/// What `text`, which stood between two quotes, means. Unchanged when it is
+/// no text of JSON.
+fn without_escapes(text: &str) -> Cow<'_, str> {
+    if text.contains('\\')
+        && let Ok(meant) = serde_json::from_str(&format!("\"{text}\""))
+    {
+        return Cow::Owned(meant);
+    }
+    Cow::Borrowed(text)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
 
+    use super::super::file_bytes;
     use super::super::fixtures::{MAC, MAC_ADMIN, MAC_BUILDER, alias_list, value};
     use super::*;
     use crate::error::exit;
@@ -260,6 +359,59 @@ mod tests {
         assert_eq!(history.removed, BTreeMap::from([(old, removed)]));
         assert_eq!(history.computer_of(&value(MAC)), Some(&value("mac")));
         assert!(!history.is_removed(&value(MAC_ADMIN)));
+    }
+
+    /// Also for what has no registration yet, whatever was removed before, and
+    /// for a longer stamp.
+    #[test]
+    fn a_history_keeps_room_for_each_removal() {
+        let (_dir, bridge) = bridge();
+        let mut list = alias_list();
+        let writer = list.aliases.get_mut("mac-writer").unwrap();
+        writer.registration = Some(value(&format!("{MAC}-f{:0>31}", 1)));
+        let mut prepared = list.clone();
+        for alias in prepared.aliases.values_mut() {
+            if alias.state != State::Removed {
+                alias.state = State::Prepared;
+                alias.registration = None;
+            }
+        }
+        let mac = prepared.computers.get_mut(&value("mac")).unwrap();
+        (mac.state, mac.registration) = (State::Prepared, None);
+        // Everything in the list is removed, and the names fill the rest.
+        let mut history = History::default();
+        history.add(&prepared);
+        let zero = "0".repeat(32);
+        for (registration, alias) in [
+            (zero.clone(), None),
+            (format!("{zero}-{zero}"), Some("mac-old")),
+        ] {
+            let removed = Removed {
+                computer: value("mac"),
+                alias: alias.map(str::to_owned),
+            };
+            history.removed.insert(value(&registration), removed);
+        }
+        let mut full = history.clone();
+        full.remove(&list, |_, _| true);
+        full.accepted = Some(Stamp {
+            revision: u64::MAX,
+            ..Stamp::first().unwrap()
+        });
+        let left = super::super::MAX_FILE_BYTES - file_bytes(&full).len();
+        let name = |n: usize| format!("nas-{n:0>20}");
+        // With the quotes, the indent, the comma and the end of the line.
+        let names = left / (name(0).len() + 8);
+        for history in [&mut history, &mut full] {
+            history.reserved.extend((0..names).map(name));
+        }
+        history.check_room(&prepared).unwrap();
+        bridge.write(&bridge.names(), &full).unwrap();
+        assert!(History::usable(&bridge).unwrap().unwrap() == full);
+
+        history.reserved.insert(name(names));
+        let e = history.check_room(&prepared).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::FileTooLarge, "{e}");
     }
 
     #[test]
@@ -315,6 +467,10 @@ mod tests {
             ),
             &format!(
                 r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC_ADMIN}": {{"computer": "mac", "alias": "lab-a"}}}}}}"#
+            ),
+            // The name of a removed session is always reserved too.
+            &format!(
+                r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC_ADMIN}": {{"computer": "mac", "alias": "mac-a"}}}}}}"#
             ),
             &format!(
                 r#"{{"format": 1, "reserved": ["cq-bridge"], "removed": {{"{MAC}": {{"computer": "mac"}}, "{MAC}": {{"computer": "mac"}}}}}}"#
@@ -380,15 +536,48 @@ mod tests {
         let (_dir, bridge) = bridge();
         for (text, names) in [
             ("{", &[][..]),
-            (r#"{"reserved": "mac-admin"}"#, &[]),
+            (r#"{"reserved": "mac-admin"}"#, &["mac-admin"]),
             (
                 r#"{"reserved": [1, "mac-admin"], "new": 1}"#,
                 &["mac-admin"],
             ),
+            (r#"{"reserved": ["mac-a", "mac-b"#, &["mac-a", "mac-b"]),
+            (
+                r#"{"reserved": ["mac-a", "mac-b, "mac-c"], "x": "mac-d"}"#,
+                &["mac-a", "mac-c"],
+            ),
         ] {
-            fs::write(bridge.names(), text).unwrap();
-            let found = readable_names(&bridge.names());
+            fs::write(bridge.remotes(), text).unwrap();
+            let found = readable_names(&bridge.remotes());
             assert!(found.iter().eq(names), "{text}: {found:?}");
+        }
+    }
+
+    /// One byte of it is lost, or everything after one: every other name is
+    /// still there. Undamaged, the name of a computer is none of them.
+    #[test]
+    fn a_damaged_history_keeps_each_name_that_is_still_in_it() {
+        let (_dir, bridge) = bridge();
+        let mut history = History::default();
+        history.add(&alias_list());
+        history.accepted = Some(Stamp::first().unwrap());
+        history.reserved.remove("mac-old");
+        let bytes = file_bytes(&history);
+        history.reserved.insert("mac-old".to_owned());
+        fs::write(bridge.names(), &bytes).unwrap();
+        assert_eq!(history_names(&bridge.names()).unwrap(), history.reserved);
+        for at in 0..bytes.len() {
+            let mut lost = bytes.clone();
+            lost[at] = b'?';
+            for text in [&lost, &bytes[..at]] {
+                fs::write(bridge.names(), text).unwrap();
+                let found = history_names(&bridge.names()).unwrap_or_default();
+                let text = String::from_utf8_lossy(text);
+                for name in &history.reserved {
+                    let there = text.contains(&format!("\"{name}\""));
+                    assert!(!there || found.contains(name), "{name}, {at}: {text}");
+                }
+            }
         }
     }
 }

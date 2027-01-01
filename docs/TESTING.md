@@ -45,6 +45,27 @@ Not verified:
 - An own address that goes away while the bridge listens on it, such as that of a VPN, and a computer that sleeps.
 - The real times: no test waits 10 seconds or 5 minutes.
 
+## Fixes in the names and keys of the bridge on Windows, 1 January 2027
+
+Fixes for six findings of a review of slices 6 and 7a of [#157](https://github.com/niklasrichardson/session-queue/issues/157). Each finding was shown by a test that failed before the fix, except the end of a folder listing on macOS and Linux (see below). Then came fixes for the findings of the review of these fixes.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1195 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored, after the merge with slice 7b). Clippy for all targets and the library tests also ran with `--features faults`, as in CI.
+
+- `tools/cq-bridge/src/aliases/tests/first_use.rs` (9 tests): a rule gives a name to a remote session at the moment when `send`, `claim`, `requeue`, `done`, `watch` or `dispatch` makes the first folder of this name. Before the first use of the bridge and after it, in both orders, and with an update that holds the lock. One of the two gets the name, never both. A name in use takes no lock. An answer of `cq done` to a new name takes the locks in order.
+- `src/bridge/names.rs`: a queue without the bridge gets no lock file for a new name. A new name gets no inbox when the list becomes unreadable at that moment. The names of a damaged history stay reserved, also names in a part that is no JSON, and so do those of a history next to a list of another format.
+- `src/bridge/tests.rs`, `tools/cq-bridge/src/aliases/tests.rs` and `tools/cq-bridge/src/accepted.rs`: a list, a history or an accepted copy that would be too large to read again is not written, and nothing changes. A full list is made again from the history.
+- `src/exchange.rs` and `tools/cq-bridge/src/keys.rs`: an error in the middle of a folder listing is an error, tested with a pretend folder. A file whose name is not valid Unicode is never taken for another one, and `key protect` exits 5 for it. A failed `key use` without a next key does not call the old key the new one.
+- An empty inbox that a stopped command leaves (`first_use.rs`): after a crash of each of the six commands, the rules are still valid and the next update removes the inbox. One with anything in it, or of a name that is in use, stays.
+- A history that is empty, cannot be read, or is held open by another program (Windows only): a name that is not in use is refused, as a new local name, as a recipient and as a sender. An empty inbox alone does not count as use. Names in use go on, and an answer to a remote task waits until the file can be read.
+- A full history (`src/bridge/history.rs`, `src/remote/clean/tests.rs`, `tools/cq-bridge/src/aliases/tests.rs`, `tools/cq-bridge/src/accept/tests.rs`): a removal by hand, by a command and with a broken `bridge.toml`, `cq remote clean`, and a move to a new queue root all end. The move also after new sessions were accepted that did not fit, in the way that the error names. No name is freed, and a new name is refused before it uses the room for removals. What was removed stays out when the list is then lost, damaged or an older one. The removal by hand also with an end after each durable step, and a power cut on the pretend disk.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The Rust target for Linux could not be downloaded. That includes the new reading of `errno` after `readdir`. The tests run in CI.
+- A real read error in the middle of a folder.
+- Two real programs at once. The tests use threads, each with its own locks.
+- A `cq` of an older version next to a bridge. It does not take the lock for a new name.
+
 ## Commands that change the rules of cq-bridge, and accept, on Windows, 1 January 2027
 
 Slice 7b of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `computer`, `session`, `allow`, `deny`, `listen`, `set` and `accept`. There is no network code yet.

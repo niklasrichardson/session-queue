@@ -9,6 +9,7 @@ use cq::fsutil;
 use cq::message::MsgType;
 
 use super::*;
+use crate::aliases::tests::{fill_history, with_new_sessions};
 use crate::change::tests::rights;
 use crate::change::{self, Change, Removal};
 use crate::fixtures::{COPY, ROOT, Setup, as_accepted, edit, example};
@@ -592,6 +593,65 @@ fn a_new_queue_root_leaves_nothing_active_in_the_old_one() {
     let (_, shown) = accept(&setup, &["mac", "accept"]);
     assert!(!shown.contains("TAKE OVER"), "{shown}");
     assert_all_in_force(&setup);
+}
+
+/// The way out for more computers that the error of a full history names. What
+/// is removed there stays out when the move ends early and the list is lost.
+#[test]
+fn a_queue_root_with_a_full_history_can_be_left() {
+    for ends_early in [false, true] {
+        let setup = published();
+        let before = ids(&setup.read_accepted());
+        let full = fill_history(&setup);
+        setup.write_edited(&pc_in(&second_root(&setup)));
+        if ends_early {
+            let disk = Disk::watch();
+            let run = || run_by(&setup, &mut typing(&["accept"]));
+            assert!(disk.crash_after("leave.list", run).is_none());
+            std::fs::remove_file(setup.bridge().remotes()).unwrap();
+            setup.write_edited(&setup.pc());
+            let in_force = setup.read().in_force;
+            assert!(in_force.is_none_or(|r| r.computers.is_empty()));
+        } else {
+            accept(&setup, &["accept"]);
+            assert_all_in_force(&setup);
+            let old = setup.list();
+            assert!(old.aliases.values().all(|a| a.state == State::Removed));
+            assert!(old.computers.values().all(|c| c.state == State::Removed));
+        }
+        let history = setup.history();
+        assert!(history.reserved == full.reserved);
+        assert!(before.iter().all(|id| history.removed.contains_key(id)));
+    }
+}
+
+/// The accepted copy has new sessions that did not fit there. The error of
+/// the move has a way out.
+#[test]
+fn a_full_queue_root_can_be_left_after_new_sessions_did_not_fit() {
+    let setup = published();
+    let before = ids(&setup.read_accepted());
+    fill_history(&setup);
+    setup.write_edited(&with_new_sessions(&setup.pc()));
+    let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+    assert!(e.message.contains("New here are: mac-new0"), "{e}");
+    assert!(setup.read_accepted().sessions.contains_key("mac-new0"));
+
+    let moved = with_new_sessions(&pc_in(&second_root(&setup)));
+    setup.write_edited(&moved);
+    let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+    for part in ["names.json: it is full", "Nothing was accepted. Put the"] {
+        assert!(e.message.contains(part), "{part}: {e}");
+    }
+
+    setup.write_edited(&setup.pc());
+    accept(&setup, &[]);
+    setup.write_edited(&moved);
+    accept(&setup, &["accept"]);
+    let in_force = setup.read().in_force.unwrap();
+    assert!(in_force.is_alias("mac-new0"));
+    let history = setup.history();
+    assert!(before.iter().all(|id| history.is_removed(id)));
 }
 
 /// The list there is lost or damaged, and the history is not. What was
@@ -1206,5 +1266,33 @@ fn an_error_after_the_old_queue_root_was_left_says_so() {
         assert!(setup.read().in_force.unwrap().computers.is_empty());
         accept(&setup, &["mac", "accept"]);
         assert_all_in_force(&setup);
+    }
+}
+
+/// Also when nobody can read what the accepted copy has now.
+#[test]
+fn an_unreadable_copy_after_a_move_says_that_the_old_queue_root_was_left() {
+    for moves in [false, true] {
+        let setup = published();
+        let before = setup.read_accepted();
+        setup.write_edited(&if moves {
+            pc_in(&second_root(&setup))
+        } else {
+            edit(&setup.pc(), "[listen]\n", "[listen]\nport = 5000\n")
+        });
+        let (path, disk) = (setup.accepted_path(), Disk::watch());
+        let gone = path.clone();
+        disk.at(Step::Renamed, &path, move || {
+            std::fs::remove_file(gone)?;
+            Err(io::Error::other("the drive is away"))
+        });
+        let e = run_by(&setup, &mut typing(&["accept"])).unwrap_err();
+        assert_eq!(e.code, exit::ERROR, "{e}");
+        let unknown = "Nothing shows which rules the file has now";
+        assert!(e.message.contains(unknown), "{e}");
+        assert!(e.message.ends_with(". Run accept again"), "{e}");
+        assert_eq!(e.message.contains(LEFT), moves, "{e}");
+        let removed = ids(&before).iter().all(|id| setup.history().is_removed(id));
+        assert_eq!(removed, moves);
     }
 }
