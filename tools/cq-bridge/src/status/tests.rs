@@ -74,6 +74,20 @@ fn without_a_bridge_it_shows_what_waits_and_what_is_wrong() {
     );
 }
 
+#[test]
+fn a_root_that_is_no_valid_text_is_shown_all_the_same() {
+    #[cfg(unix)]
+    let bad: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(b"q\xff".to_vec());
+    #[cfg(windows)]
+    let bad: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x71, 0xD800]);
+    let setup = Setup::new();
+    let root = setup.root().join(bad);
+    assert!(root.to_str().is_none());
+    let status = status(&setup.settings(), Some(&root), 1).unwrap();
+    let json = serde_json::to_string(&status).unwrap();
+    assert!(json.contains("q\u{FFFD}"), "{json}");
+}
+
 /// A bridge that has ended leaves its state.
 #[test]
 fn a_state_without_its_bridge_is_not_shown() {
@@ -218,7 +232,7 @@ fn a_bridge_in_the_root_of_cq_is_found_too() {
     setup.write_accepted(&text);
     let status = of(&setup);
     assert!(status.running);
-    assert_eq!(status.root, Some(setup.root()));
+    assert_eq!(status.root, Some(setup.root().display().to_string()));
 }
 
 #[test]

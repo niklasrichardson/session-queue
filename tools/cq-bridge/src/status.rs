@@ -3,7 +3,7 @@
 //! It writes nothing.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use cq::bridge::{Bridge, locks};
 use cq::error::{Result, exit};
@@ -31,7 +31,7 @@ pub struct Status {
     schema: u32,
     running: bool,
     /// The queue root of the running bridge, or where the next one would run.
-    root: Option<PathBuf>,
+    root: Option<String>,
     /// Why the state of a running bridge cannot be trusted.
     problem: Option<String>,
     /// What is wrong with the rules now, when no bridge runs.
@@ -55,7 +55,7 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
     let mut status = Status {
         schema,
         running: false,
-        root: all.first().cloned(),
+        root: None,
         problem: None,
         rules_problem: match (&files.accepted, &files.edited) {
             (Accepted::Missing, _) => Some(NOTHING_ACCEPTED.to_owned()),
@@ -68,11 +68,12 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
         state: None,
         queue: BTreeMap::new(),
     };
-    for root in all {
-        let bridge = Bridge::of(&Root::at(root.clone()));
+    let mut root = all.first().cloned();
+    for at in all {
+        let bridge = Bridge::of(&Root::at(at.clone()));
         if let Some(state) = running(&bridge)? {
             status.running = true;
-            status.root = Some(root);
+            root = Some(at);
             match state {
                 Ok(state) => {
                     status.problem = old(&state);
@@ -85,8 +86,10 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
             break;
         }
     }
-    if let Some(root) = &status.root {
-        let counts = remote::counts(&Root::at(root.clone()));
+    if let Some(root) = root {
+        // A path of `cq` need not be valid Unicode, and JSON must be.
+        status.root = Some(root.display().to_string());
+        let counts = remote::counts(&Root::at(root));
         let counts = counts.into_iter().map(|(name, c)| (name.to_string(), c));
         status.queue = counts.collect();
     }
@@ -160,7 +163,7 @@ impl Status {
             }
             None if self.running => line("running", "nothing else is known"),
             None => match &self.root {
-                Some(root) => line("stopped", &format!("no bridge runs for {}", root.display())),
+                Some(root) => line("stopped", &format!("no bridge runs for {root}")),
                 None => line("stopped", "no bridge runs, and no queue root is known"),
             },
         }
