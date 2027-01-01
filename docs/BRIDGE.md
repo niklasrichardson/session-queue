@@ -291,7 +291,7 @@ More rules:
 - When an alias or computer drops out, the rules that name it drop out of the accepted copy too. They must be accepted again with the new entry. So an old rule can never quietly apply to another remote session.
 - A computer with no fingerprint in force cannot connect. A computer with no address in force is not dialled.
 
-**Writing a removal into the accepted copy.** A removal must stay a removal when someone puts the line back later. So the accepted copy is reduced too. `run`, `accept` and every command that changes a rules file start with the same steps, under the rules lock:
+**Writing a removal into the accepted copy.** A removal must stay a removal when someone puts the line back later. So the accepted copy is reduced too. `run` and every command that changes a rules file start with the same steps, under the rules lock. `accept` makes the comparison of step 1 itself and does not stop there, and its one write takes the place of step 2 ([2.6](#26-accepting)):
 
 1. Read both files, the alias list and its history. If `bridge.toml` cannot be used, stop here: the overlap is not known, and the accepted copy stays as it is. If the queue does not follow this accepted copy (see below), exit 5: nothing is in force, and no file is changed.
 2. If the overlap is less than the accepted copy, write the overlap as the new accepted copy with the next `revision`, durably. A registration that `cq remote clean` has marked as removed ([3.3](#33-alias-list-remotesjson)) is not in the overlap. If there is nothing to take out, write the accepted copy again as it is, with the same `revision`: an earlier run may have left it without a flush ([3.5](#35-writing-safely)). If the write is not durable, nothing is in force (see below).
@@ -365,12 +365,22 @@ Repair the file and take mac out of it. If mac stays in it, it shows as a prepar
 
 If nothing in the accepted copy matches, the command writes the copy again as it is, says `mac is not in the accepted copy, and that is saved`, and exits 3.
 
+On this path the command works with the accepted copy alone, in the same order as above, under the rules lock:
+
+1. It reads the accepted copy, the alias list and its history, and compares the `id` and the `revision`. If the queue follows another copy or a newer one, it exits 5 and changes no file. What the history has as removed is left out too.
+2. It writes the reduced copy with the next `revision`, durably.
+3. It writes the history with that `id` and `revision`, and then the alias list. In the list, what was removed is `removed`. An entry that is `prepared` stays as it is, because nobody knows what `bridge.toml` has.
+
 ### 2.6 Accepting
 
 `cq-bridge accept` is the only command that widens what is in force.
 
 1. It needs a terminal: stdin and stderr. Without one it exits 5 at once, changes nothing and does not wait for input.
-2. It reads both files once. If `bridge.toml` is invalid, it exits 3. If no change waits, it says so and exits 0.
+2. It reads both files, the alias list and its history once. If `bridge.toml` is invalid, it exits 3.
+   - It compares the `id` and the `revision` of the accepted copy itself ([2.5](#25-the-accepted-copy-and-what-is-in-force)). A copy that the queue does not follow does not stop it. An out-of-date copy counts as empty. With another `id`, this is a take-over (see below).
+   - It leaves out of the accepted copy what the history has as removed, and works out the changes only then. A settings folder that takes a queue back finds its own old registrations in `removed`. So those computers and sessions show as new, and get new registrations.
+   - A take-over, and a start from an empty copy, count as a change that waits, also when both files have the same content. So after a crash in the middle the next `accept` still finds something to do.
+   - If no change waits, it does the steps of 2.5, says that nothing waits, and exits 0.
 3. It shows every prepared change in plain words, and below it every removal that is already in force:
 
    ```text
