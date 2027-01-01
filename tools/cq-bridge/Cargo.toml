@@ -7,9 +7,9 @@ license = "MIT"
 publish = false
 
 [dependencies]
-# Only for its feature: a build on Windows without NASM uses prebuilt objects
-# (docs/BRIDGE.md, section 5.7). rcgen uses this crate and does not turn the
-# feature on. rustls does, so this line can go when the program itself uses it.
+# Checks the signature of a certificate. Its feature: a build on Windows
+# without NASM uses prebuilt objects (docs/BRIDGE.md, section 5.7). rcgen uses
+# this crate too and does not turn the feature on.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["prebuilt-nasm"] }
 clap = { version = "4.6.7", features = ["derive"] }
 cq = { path = "../.." }

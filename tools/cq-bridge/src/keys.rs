@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use cq::error::{CqError, Result, exit};
 use cq::fsutil::{self, DurableMoveError, MoveError, step_done};
 use cq::private::{self, PrivateError};
@@ -58,7 +59,7 @@ impl KeyFile {
             .ok()
             .filter(|key| key.algorithm() == &PKCS_ED25519)
             .ok_or("has a private key that is not a valid Ed25519 key")?;
-        let public = public_key(&certificate).ok_or("has a certificate that cannot be read")?;
+        let public = public_key(&certificate).ok_or("has a certificate that is not valid")?;
         if public != key.subject_public_key_info() {
             return Err("has a certificate that belongs to another key".to_owned());
         }
@@ -97,17 +98,26 @@ pub fn refused(path: &Path, e: PrivateError) -> CqError {
     }
 }
 
-/// The public key in a certificate, as its `SubjectPublicKeyInfo` in DER. It
-/// follows only the outer structure (RFC 5280, section 4.1).
+/// The public key in a certificate, as its `SubjectPublicKeyInfo` in DER.
+/// `None` unless the certificate is complete (RFC 5280, section 4.1) and
+/// signed with the Ed25519 key that belongs to it. The signature covers what
+/// this does not look at, such as the dates.
 fn public_key(certificate: &[u8]) -> Option<&[u8]> {
     const SEQUENCE: u8 = 0x30;
     const INTEGER: u8 = 0x02;
+    const BIT_STRING: u8 = 0x03;
     const VERSION: u8 = 0xA0;
-    let (certificate, rest) = element(certificate, SEQUENCE)?;
-    if !rest.is_empty() {
+    /// The `AlgorithmIdentifier` of Ed25519 (RFC 8410, section 3).
+    const ALGORITHM: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70];
+    let (content, rest) = element(certificate, SEQUENCE)?;
+    let (mut fields, after) = element(content, SEQUENCE)?;
+    let signed = &content[..content.len() - after.len()];
+    let (signature, more) = element(after.strip_prefix(&ALGORITHM)?, BIT_STRING)?;
+    // No bits are unused.
+    let signature = signature.strip_prefix(&[0])?;
+    if !rest.is_empty() || !more.is_empty() {
         return None;
     }
-    let (mut fields, _) = element(certificate, SEQUENCE)?;
     if let Some((_, rest)) = element(fields, VERSION) {
         fields = rest;
     }
@@ -115,7 +125,14 @@ fn public_key(certificate: &[u8]) -> Option<&[u8]> {
     for tag in [INTEGER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE] {
         (_, fields) = element(fields, tag)?;
     }
-    let (_, rest) = element(fields, SEQUENCE)?;
+    let (key, rest) = element(fields, SEQUENCE)?;
+    let (bits, more) = element(key.strip_prefix(&ALGORITHM)?, BIT_STRING)?;
+    if !more.is_empty() {
+        return None;
+    }
+    UnparsedPublicKey::new(&ED25519, bits.strip_prefix(&[0])?)
+        .verify(signed, signature)
+        .ok()?;
     Some(&fields[..fields.len() - rest.len()])
 }
 
@@ -132,7 +149,12 @@ fn element(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
         0..=0x7F => (usize::from(*len), rest),
         0x81 | 0x82 => {
             let (len, rest) = rest.split_at_checked(usize::from(len - 0x80))?;
+            let shortest = if len.len() == 1 { 0x80 } else { 0x100 };
             let len = len.iter().fold(0, |n, b| n << 8 | usize::from(*b));
+            // DER has one way to write a length.
+            if len < shortest {
+                return None;
+            }
             (len, rest)
         }
         _ => return None,
@@ -460,6 +482,47 @@ mod tests {
     }
 
     #[test]
+    fn a_certificate_must_have_its_own_signature() {
+        const LAST: usize = 64;
+        let der = pem::from_base64(CERTIFICATE).unwrap();
+        // A change anywhere, also in the dates, the algorithm or the signature.
+        for i in 0..der.len() {
+            let mut changed = der.clone();
+            changed[i] ^= 1;
+            assert_eq!(public_key(&changed), None, "{i}");
+        }
+        // Complete as DER, but without the signature or the algorithm.
+        let (content, _) = element(&der, 0x30).unwrap();
+        let (_, after) = element(content, 0x30).unwrap();
+        let signed = &content[..content.len() - after.len()];
+        let whole = |parts: &[&[u8]]| {
+            let content = parts.concat();
+            let [high, low] = u16::try_from(content.len()).unwrap().to_be_bytes();
+            let len = if high == 0 {
+                vec![0x30, 0x81, low]
+            } else {
+                vec![0x30, 0x82, high, low]
+            };
+            [len, content].concat()
+        };
+        let (algorithm, signature) = after.split_at(after.len() - LAST - 3);
+        assert_eq!(whole(&[signed, algorithm, signature]), der);
+        for parts in [
+            &[signed][..],
+            &[signed, algorithm],
+            &[signed, signature],
+            &[signed, algorithm, signature, &[0x05, 0x00]],
+            &[signed, algorithm, &[0x03, 0x01, 0x00]],
+        ] {
+            assert_eq!(public_key(&whole(parts)), None);
+        }
+        // The same length, written with one byte more than it needs.
+        let (len, bits) = signature.split_at(2);
+        let long = [&[len[0], 0x81, len[1]], bits].concat();
+        assert_eq!(public_key(&whole(&[signed, algorithm, &long])), None);
+    }
+
+    #[test]
     fn a_key_and_a_certificate_must_belong_together() {
         let ((key, certificate), (other, _)) = (pair(), pair());
         assert!(key != other);
@@ -475,7 +538,7 @@ mod tests {
         );
         assert_eq!(
             why(&key, &certificate[1..]),
-            "has a certificate that cannot be read"
+            "has a certificate that is not valid"
         );
         let no_key = "has a private key that is not a valid Ed25519 key";
         assert_eq!(why(&key[1..], &certificate), no_key);
