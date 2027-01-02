@@ -17,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use cq::bridge::locks;
 use cq::bridge::outgoing::{Content, Entry, State};
@@ -677,8 +678,8 @@ impl Sender {
 }
 
 impl Queue for Sender {
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
-        self.receiver.lock(computer)
+    fn lock(&self, computer: &ComputerName, until: Instant) -> Result<Box<dyn Any>, End> {
+        self.receiver.lock(computer, until)
     }
 
     fn answer(&self, request: &Request) -> Result<Receipt, End> {

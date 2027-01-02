@@ -16,6 +16,7 @@ use std::any::Any;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use cq::bridge::incoming::{Content, Finished, Prepared, Received, Remote, Replay, Target};
 use cq::bridge::locks::{self, Lock};
@@ -210,9 +211,10 @@ impl Receiver {
 }
 
 impl Queue for Receiver {
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
-        match locks::computer(&self.bridge, computer) {
-            Ok(lock) => Ok(Box::new(lock)),
+    fn lock(&self, computer: &ComputerName, until: Instant) -> Result<Box<dyn Any>, End> {
+        match locks::computer_until(&self.bridge, computer, until) {
+            Ok(Some(lock)) => Ok(Box::new(lock)),
+            Ok(None) => Err(End::Ours(CloseReason::Slow)),
             Err(e) => {
                 let event = format!("in connect failed computer={computer}");
                 self.log.problem(&event, &e.message);

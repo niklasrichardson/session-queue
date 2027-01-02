@@ -3,15 +3,16 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cq::bridge::receipt::{Outcome, Receipt};
 use cq::bridge::values::ComputerName;
 use cq::timefmt;
 
-use super::setup::{Node, access, name, peer, times, until};
+use super::setup::{Node, access, ms, name, peer, times, until};
 use crate::net::fixtures::Side;
 use crate::net::session::End;
-use crate::net::{Caller, Queue, Refusal, Request, hello, locked};
+use crate::net::{Caller, Queue, Refusal, Request, Times, hello, locked};
 use crate::wire::{CloseReason, Frame, Purpose, Query, QueryKind};
 
 #[derive(Default)]
@@ -48,7 +49,7 @@ impl Queues {
 }
 
 impl Queue for Queues {
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
+    fn lock(&self, computer: &ComputerName, _until: Instant) -> Result<Box<dyn Any>, End> {
         assert_eq!(*computer, name("mac"));
         self.wait(&self.0.locks_wait);
         if self.0.locks_fail.load(SeqCst) {
@@ -139,6 +140,29 @@ fn a_connection_becomes_the_live_one_under_the_lock_of_the_computer() {
     assert_eq!(old.close_reason(), Some(CloseReason::Replaced));
     // The answer came after the lock.
     assert_eq!(queues.0.held.load(SeqCst), 0);
+}
+
+/// The lock came after the time for the login. The good connection stays.
+#[test]
+fn a_login_that_got_the_lock_too_late_replaces_nothing() {
+    let login = ms(2000);
+    let (queues, mac) = (Queues::default(), Side::new());
+    let pc = Node::with_queue(Times { login, ..times() }, queues.clone());
+    pc.apply(access(&[("mac", peer(&mac, 1))]));
+    let mut old = pc.hostile(&mac).logged_in(Purpose::Queue);
+    let before = pc.contacts("mac").last_hello;
+    queues.0.locks_wait.store(true, SeqCst);
+    let mut new = pc.hostile(&mac);
+    new.send(&Frame::Hello(hello(Purpose::Queue)));
+    until(|| queues.0.waiting.load(SeqCst) == 1);
+    std::thread::sleep(login);
+    queues.0.locks_wait.store(false, SeqCst);
+    assert_eq!(new.close_reason(), Some(CloseReason::Slow));
+    let slow = Refusal::Login(Some(name("mac")), End::Ours(CloseReason::Slow));
+    assert_eq!(pc.notes.refusal(), slow);
+    old.is_alive();
+    assert!(pc.contacts("mac").has_incoming);
+    assert_eq!(pc.contacts("mac").last_hello, before);
 }
 
 /// What failed is in the log of this side only.

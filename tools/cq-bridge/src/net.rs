@@ -134,8 +134,9 @@ pub trait Log: Send + Sync + 'static {
 pub trait Queue: Send + Sync + 'static {
     /// The lock of this computer, until the value is dropped. Under it a
     /// connection becomes the live one, so no step for an older one is half
-    /// done then (section 5.4).
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End>;
+    /// done then (section 5.4). It waits until this time at the latest, and
+    /// then gives `slow`.
+    fn lock(&self, computer: &ComputerName, until: Instant) -> Result<Box<dyn Any>, End>;
 
     /// The answer, once it is true also after a power cut. Else the
     /// connection ends. The caller holds no lock.
@@ -160,8 +161,8 @@ pub trait Queue: Send + Sync + 'static {
 }
 
 impl<T: Queue> Queue for Arc<T> {
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
-        (**self).lock(computer)
+    fn lock(&self, computer: &ComputerName, until: Instant) -> Result<Box<dyn Any>, End> {
+        (**self).lock(computer, until)
     }
 
     fn answer(&self, request: &Request) -> Result<Receipt, End> {

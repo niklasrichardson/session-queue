@@ -34,7 +34,7 @@ struct Asks {
 struct Asker(Arc<Asks>);
 
 impl Queue for Asker {
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
+    fn lock(&self, computer: &ComputerName, _until: Instant) -> Result<Box<dyn Any>, End> {
         assert_eq!(*computer, name("mac"));
         until(|| !self.0.is_locked.load(SeqCst));
         if self.0.fails.load(SeqCst) {

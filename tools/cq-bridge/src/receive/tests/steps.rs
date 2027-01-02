@@ -5,6 +5,7 @@ use std::fs::{File, TryLockError};
 use std::rc::Rc;
 use std::sync::Barrier;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use cq::bridge::aliases::Command;
 use cq::bridge::fixtures::{CONTROL_IN, PAUSES, finished, task_in_prepared};
@@ -144,15 +145,22 @@ fn a_lock_that_cannot_be_had_ends_the_login_and_says_why() {
         let file = File::options().write(true).open(&path).unwrap();
         file.try_lock().is_ok()
     };
-    let lock = pc.receiver.lock(&mac).unwrap();
+    let soon = || Instant::now() + Duration::from_millis(50);
+    let lock = pc.receiver.lock(&mac, soon()).unwrap();
     assert!(!is_free());
+    // Another thread, because this one may not take two.
+    let late = thread::scope(|scope| {
+        let wait = || pc.receiver.lock(&mac, soon()).err();
+        scope.spawn(wait).join().unwrap()
+    });
+    assert_eq!(late, Some(End::Ours(CloseReason::Slow)));
     drop(lock);
     assert!(is_free());
     assert!(!pc.bridge.log().exists());
 
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    assert_eq!(pc.receiver.lock(&mac).err(), Some(End::Failed));
+    assert_eq!(pc.receiver.lock(&mac, soon()).err(), Some(End::Failed));
     let log = fs::read_to_string(pc.bridge.log()).unwrap();
     assert_eq!(log.lines().count(), 1);
     assert!(

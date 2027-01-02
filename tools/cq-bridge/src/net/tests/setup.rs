@@ -152,7 +152,7 @@ impl Notes {
 pub struct Nothing;
 
 impl Queue for Nothing {
-    fn lock(&self, _computer: &ComputerName) -> Result<Box<dyn Any>, End> {
+    fn lock(&self, _computer: &ComputerName, _until: Instant) -> Result<Box<dyn Any>, End> {
         Ok(Box::new(()))
     }
 

@@ -278,7 +278,8 @@ fn dial(
         identity: job.identity.clone(),
     };
     // Only until it is the live one.
-    let opened = shared.queue.lock(computer).and_then(|_lock| {
+    let until = Instant::now() + times.answer;
+    let opened = shared.queue.lock(computer, until).and_then(|_lock| {
         let before = shared.open(me.number, link, greeting);
         before.map_err(End::Ours)
     });
