@@ -145,8 +145,7 @@ mod tests {
     use crate::bridge::aliases::State as InForce;
     use crate::bridge::fixtures::*;
     use crate::bridge::outgoing::State;
-    use crate::bridge::values::{Time, TransferId};
-    use crate::bridge::{self, Folder};
+    use crate::bridge::values::Time;
     use crate::error::exit;
     use crate::faults::Disk;
     use crate::outbox::tests::{Fx, fx};
