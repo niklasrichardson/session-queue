@@ -103,7 +103,7 @@ impl Step<'_> {
                 if !self.is_in_force(&record, &received.message.from, &to, kind) {
                     return self.end(record, Outcome::Refused, Some(Code::NoRule));
                 }
-                self.make_inbox(&to)?;
+                make_inbox(&self.of.root, &to)?;
                 let record = self.publish(record, *received)?;
                 self.end(record, Outcome::Stored, None)
             }

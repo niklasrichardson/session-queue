@@ -1,0 +1,495 @@
+//! Messages on their way to the real receiver, over simulated time.
+
+use cq::faults::Step;
+
+use super::*;
+
+/// Let the PC look and send until nothing is left to do now.
+#[track_caller]
+fn go_on(pc: &Pc, mac: &Mac) {
+    for _ in 0..20 {
+        pc.look();
+        if pc.deliver(mac).is_none() {
+            return;
+        }
+    }
+    panic!("it does not end");
+}
+
+#[test]
+fn a_task_and_an_info_arrive_as_they_were_sent() {
+    let (pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&info(2));
+    pc.put(&entry(1));
+    let mac_name = value::<ComputerName>("mac");
+    let ready = |is_new| {
+        vec![Ready {
+            computer: mac_name.clone(),
+            is_new,
+        }]
+    };
+    assert_eq!(pc.look(), ready(true));
+    assert_eq!(pc.look(), ready(false));
+    go_on(&pc, &mac);
+    assert!(pc.look().is_empty());
+
+    let all = mac.has();
+    assert_eq!(all.len(), 2);
+    for (received, sent) in all.iter().zip([entry(1), info(2)]) {
+        let Content::Message { message, .. } = &sent.content else {
+            unreachable!()
+        };
+        let got = &received.message;
+        assert_eq!(
+            (got.from.as_str(), got.to.as_str()),
+            ("pc-queue-admin", "admin")
+        );
+        assert_eq!(got.kind, message.kind);
+        assert_eq!((&got.subject, &got.body), (&message.subject, &message.body));
+        assert_eq!(received.remote.transfer_id, sent.transfer_id);
+        assert_eq!(received.remote.original_id, message.id);
+
+        let entry = pc.entry(sent.transfer_id.as_str());
+        assert_eq!(
+            (entry.state, entry.code, entry.tries),
+            (State::Stored, None, 1)
+        );
+        assert_eq!(
+            (entry.last_try, entry.finished_at),
+            (Some(pc.now.into()), Some(pc.now.into()))
+        );
+        let receipt = entry.receipt.unwrap();
+        assert_eq!(receipt.local_id.as_ref(), Some(&got.id));
+        assert_eq!(entry.content, sent.content);
+    }
+    let local = |n: usize| all[n - 1].message.id.clone();
+    let expected = [
+        format!(
+            "out message stored computer=mac from=queue-admin to=mac-admin type=task transfer={} local={}",
+            id(1),
+            local(1)
+        ),
+        format!(
+            "out message stored computer=mac from=queue-admin to=mac-admin type=info transfer={} local={}",
+            id(2),
+            local(2)
+        ),
+    ];
+    // `take_receipt` logs these. `deliver` asks for the same lines.
+    assert!(pc.notices().is_empty());
+    let lines = [1, 2].map(|n| line(&pc.entry(&id(n))));
+    assert_eq!(lines, expected);
+}
+
+/// Every step of an attempt, in their order.
+const STEPS: [&str; 3] = ["send.tried", "send.answered", "send.moved"];
+
+/// The bridge ends after `step` of the first delivery, and the power is cut.
+/// Then a new one starts.
+fn ended_after(step: &str, mac: &Mac) -> Pc {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    let disk = Disk::watch();
+    let ended = disk.crash_after(step, || pc.deliver(mac));
+    assert!(ended.is_none(), "{step}");
+    disk.power_cut();
+    pc.restart();
+    pc
+}
+
+#[test]
+fn a_bridge_that_ends_at_any_step_delivers_it_once() {
+    for step in STEPS {
+        let mac = Mac::new();
+        let pc = ended_after(step, &mac);
+        // Nothing was sent before the entry said so on the disk.
+        assert_eq!(mac.has().len(), usize::from(step != STEPS[0]), "{step}");
+        assert_eq!(pc.all(&id(1))[0].1.tries, 1, "{step}");
+        go_on(&pc, &mac);
+        assert_eq!(mac.subjects(), ["Task 1"], "{step}");
+        pc.is(&id(1), State::Stored, None);
+        // An answer that is on the disk is not asked for again.
+        let tries = if step == STEPS[0] { 2 } else { 1 };
+        assert_eq!(pc.entry(&id(1)).tries, tries, "{step}");
+        assert!(pc.notices().is_empty());
+    }
+}
+
+#[test]
+fn a_lost_receipt_makes_another_attempt_and_no_second_message() {
+    let (pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&entry(1));
+    for _ in 0..3 {
+        let request = pc.next().unwrap();
+        assert_eq!(mac.take(&request, pc.now).outcome, Outcome::Stored);
+        pc.is(&id(1), State::Tried, None);
+        pc.look();
+    }
+    go_on(&pc, &mac);
+    assert_eq!(pc.entry(&id(1)).tries, 4);
+    pc.is(&id(1), State::Stored, None);
+    assert_eq!(mac.subjects(), ["Task 1"]);
+}
+
+/// The receipt never came, and the entry has expired. Only a query can tell
+/// what became of it.
+#[test]
+fn a_query_finds_out_what_became_of_it() {
+    for has_arrived in [true, false] {
+        let (mut pc, mac) = (Pc::new(), Mac::new());
+        pc.put(&entry(1));
+        let request = pc.next().unwrap();
+        if has_arrived {
+            mac.take(&request, pc.now);
+        }
+        pc.after(DAY);
+        pc.look();
+        pc.is(&id(1), State::Unclear, None);
+        assert_eq!(pc.notices().len(), 1);
+        pc.after(5);
+        let receipt = pc.deliver(&mac).unwrap();
+        assert_eq!(mac.has().len(), usize::from(has_arrived));
+        pc.look();
+        if has_arrived {
+            assert_eq!(receipt.outcome, Outcome::Stored);
+            pc.is(&id(1), State::Stored, None);
+            assert_eq!(pc.notices().len(), 1);
+        } else {
+            assert_eq!(receipt.outcome, Outcome::Unknown);
+            pc.is(&id(1), State::Expired, None);
+            // Now it is certain that the message did not arrive.
+            assert_eq!(pc.notices().len(), 2);
+        }
+        assert_eq!(pc.entry(&id(1)).tries, 1);
+        assert!(pc.next().is_none());
+    }
+}
+
+#[test]
+fn a_query_comes_once_an_hour_for_30_days() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    pc.next().unwrap();
+    pc.after(DAY);
+    pc.look();
+    let last_try = pc.entry(&id(1)).last_try.unwrap().get().as_second();
+    let mut queries = 0;
+    // The days between are like the first hours.
+    for start in [pc.now.as_second(), last_try + QUERY_FOR - 3 * QUERY_EVERY] {
+        pc.now = Timestamp::from_second(start).unwrap();
+        for _ in 0..5 {
+            let Some(frame) = pc.next() else { break };
+            assert!(matches!(frame, Frame::Query(_)));
+            queries += 1;
+            // Also when the bridge starts again in between.
+            pc.restart();
+            assert!(pc.next().is_none());
+            pc.after(QUERY_EVERY - 1);
+            assert!(pc.next().is_none());
+            pc.after(1);
+        }
+    }
+    // The last one goes exactly 30 days after the last attempt.
+    assert_eq!(queries, 5 + 4);
+    pc.look();
+    pc.is(&id(1), State::Unclear, None);
+}
+
+/// The last words of the other side may be lost at every step of a query.
+#[test]
+fn a_bridge_that_ends_at_any_step_of_a_query_asks_again() {
+    for step in ["send.asking", "send.answered", "send.moved"] {
+        let (mut pc, mac) = (Pc::new(), Mac::new());
+        pc.put(&entry(1));
+        mac.take(&pc.next().unwrap(), pc.now);
+        pc.after(DAY);
+        pc.look();
+        let disk = Disk::watch();
+        assert!(disk.crash_after(step, || pc.deliver(&mac)).is_none());
+        disk.power_cut();
+        pc.restart();
+        pc.look();
+        if step == "send.asking" {
+            assert!(pc.next().is_none());
+            pc.after(QUERY_EVERY);
+            go_on(&pc, &mac);
+        }
+        pc.is(&id(1), State::Stored, None);
+        assert_eq!(mac.subjects(), ["Task 1"]);
+    }
+}
+
+/// The receiver counts an attempt that comes too early, so this must not
+/// happen: with a limit of 2 in an hour each message is put off exactly once.
+#[test]
+fn a_limit_of_the_receiver_is_waited_for_and_not_tested() {
+    let limit = "limits = { messages_per_hour = 2 }\nfingerprints = [\"SHA256:0333-";
+    let mac = Mac::with(|text| edit(&text, "fingerprints = [\"SHA256:0333-", limit));
+    let mut pc = Pc::new();
+    for n in 1..=6 {
+        pc.put(&entry(n));
+    }
+    let start = pc.now.as_second();
+    let (mut later, mut attempts) = (0, 0);
+    while let Some(next) = first_time(&pc) {
+        pc.now = pc.now.max(next);
+        pc.look();
+        while let Some(receipt) = pc.deliver(&mac) {
+            attempts += 1;
+            if receipt.outcome == Outcome::Later {
+                assert_eq!(receipt.code, Some(Code::Limit));
+                later += 1;
+                let wait = i64::from(receipt.retry_after.unwrap());
+                let entry = pc.entry(receipt.transfer_id.as_str());
+                let until = in_seconds(pc.now, wait + MARGIN);
+                assert_eq!((entry.state, entry.next_try), (State::Waiting, Some(until)));
+                // All messages to this computer wait, not only this one.
+                assert!(pc.look().is_empty() && pc.next().is_none());
+                pc.after(wait + MARGIN - 1);
+                assert!(pc.look().is_empty() && pc.next().is_none());
+            }
+        }
+    }
+    let subjects: Vec<_> = (1..=6).map(|n| format!("Task {n}")).collect();
+    assert_eq!(mac.subjects(), subjects);
+    assert_eq!(attempts, 6 + later);
+    let hours = (pc.now.as_second() - start) / 3600;
+    assert!(
+        later <= 3 && hours <= 3,
+        "{later} times later, {hours} hours"
+    );
+}
+
+/// When the next attempt may come, or `None` when nothing is left.
+fn first_time(pc: &Pc) -> Option<Timestamp> {
+    let stems = fsutil::json_stems(&pc.bridge.folder(Folder::Outbox).join("mac"), |_| true);
+    let entries = stems.iter().map(|id| pc.entry(id));
+    let times = entries.map(|e| e.next_try.map_or(Timestamp::MIN, Time::get));
+    times.max()
+}
+
+/// The answer of another side with its own idea of the time.
+#[test]
+fn a_wait_counts_for_the_messages_to_this_computer_only() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    pc.put(&entry(2));
+    pc.put(&to_nas(&pc, 3));
+    let mut asked = in_state(entry(4), State::Unclear);
+    asked.noticed = true;
+    pc.put(&asked);
+    let request = pc.next().unwrap();
+    let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+    pc.answer(&request, &later);
+    pc.is(&id(1), State::Waiting, Some(Code::Limit));
+
+    // A query has no such limit, and it is for the same computer.
+    assert_eq!(pc.next_id(), Some(id(4)));
+    assert!(pc.next().is_none());
+    let to_nas = pc.try_next("nas").unwrap().unwrap();
+    assert_eq!(id_of(&to_nas).as_str(), id(3));
+    // Something new does not end the wait.
+    pc.put(&entry(5));
+    pc.look();
+    assert!(pc.next().is_none());
+    pc.after(61);
+    assert!(pc.next().is_none());
+    pc.after(1);
+    assert_eq!(pc.next_id(), Some(id(1)));
+}
+
+#[test]
+fn a_pause_of_the_other_queue_is_waited_for() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    fs::write(mac.root.pause(), "").unwrap();
+    pc.put(&entry(1));
+    assert_eq!(pc.deliver(&mac).unwrap().code, Some(Code::Paused));
+    pc.is(&id(1), State::Waiting, Some(Code::Paused));
+    fs::remove_file(mac.root.pause()).unwrap();
+    pc.after(61);
+    assert!(pc.next().is_none());
+    pc.after(1);
+    go_on(&pc, &mac);
+    pc.is(&id(1), State::Stored, None);
+    assert_eq!(mac.subjects(), ["Task 1"]);
+}
+
+/// The PAUSE of the owner, and a hold from the other computer.
+#[test]
+fn in_a_pause_here_nothing_is_sent_but_time_goes_on() {
+    for pause in cq::bridge::fixtures::PAUSES {
+        let (mut pc, mac) = (Pc::new(), Mac::new());
+        pc.put(&entry(1));
+        pc.put(&in_state(entry(2), State::Unclear));
+        pc.put(&entry(3));
+        let file = pause(&pc.root);
+        // A query is not a message.
+        assert_eq!(pc.next_id(), Some(id(2)));
+        assert!(pc.look().is_empty() && pc.next().is_none());
+        fs::remove_file(&file).unwrap();
+        assert_eq!(pc.next_id(), Some(id(1)));
+        pause(&pc.root);
+
+        pc.after(DAY);
+        pc.look();
+        pc.is(&id(1), State::Unclear, None);
+        pc.is(&id(3), State::Expired, None);
+        // The notices are messages too, so they wait.
+        assert!(pc.notices().is_empty());
+        fs::remove_file(&file).unwrap();
+        pc.after(61);
+        pc.look();
+        assert_eq!(pc.notices().len(), 3);
+        go_on(&pc, &mac);
+        assert!(mac.has().is_empty());
+    }
+}
+
+#[test]
+fn the_oldest_goes_first() {
+    let pc = Pc::new();
+    for n in [3, 1, 2] {
+        pc.put(&entry(n));
+    }
+    // Of two from one second, the lower transfer ID.
+    let mut same = entry(1);
+    same.transfer_id = value(&"f".repeat(32));
+    pc.put(&same);
+    let mac = Mac::new();
+    let mut order = Vec::new();
+    while let Some(receipt) = pc.deliver(&mac) {
+        order.push(receipt.transfer_id.to_string());
+    }
+    assert_eq!(order, [id(1), "f".repeat(32), id(2), id(3)]);
+}
+
+#[test]
+fn a_clock_that_jumps_loses_nothing() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    // Ahead: a message that was never sent has expired, and stays so.
+    pc.put(&entry(2));
+    let request = pc.next().unwrap();
+    let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+    pc.after(3 * 3600);
+    pc.answer(&request, &later);
+    // Back: a wait that is longer than any receipt can ask for is none.
+    pc.after(-3 * 3600);
+    assert_eq!(pc.next_id(), Some(id(1)));
+
+    pc.after(2 * DAY);
+    pc.look();
+    pc.is(&id(1), State::Unclear, None);
+    pc.is(&id(2), State::Expired, None);
+    assert_eq!(pc.next_id(), Some(id(1)));
+    pc.after(-2 * DAY);
+    pc.look();
+    pc.is(&id(2), State::Expired, None);
+    // The next query would be in two days.
+    assert!(matches!(pc.next(), Some(Frame::Query(_))));
+    assert!(pc.next().is_none());
+}
+
+/// Exactly at `expires_at` it can still go.
+#[test]
+fn what_has_expired_is_not_sent_before_the_next_look_either() {
+    let mut pc = Pc::new();
+    pc.put(&entry(0));
+    pc.now = task_out().expires_at.get();
+    assert!(matches!(pc.next(), Some(Frame::Message(_))));
+    pc.after(1);
+    assert!(pc.next().is_none());
+}
+
+/// The receipt came while the entry expired: it is the truth.
+#[test]
+fn a_receipt_that_comes_after_the_expiry_counts() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&entry(1));
+    let request = pc.next().unwrap();
+    let receipt = mac.take(&request, pc.now);
+    pc.after(DAY);
+    pc.look();
+    pc.is(&id(1), State::Unclear, None);
+    pc.answer(&request, &receipt);
+    pc.is(&id(1), State::Stored, None);
+}
+
+/// Slices 12 and 13 send these. Until then the other side would refuse them.
+#[test]
+fn a_result_and_a_command_wait_until_they_expire() {
+    use cq::bridge::fixtures::{control_out, result_out};
+    let mut pc = Pc::new();
+    for entry in [result_out(), control_out()] {
+        pc.put(&entry);
+    }
+    assert!(pc.look().is_empty() && pc.next().is_none());
+    pc.after(8 * DAY);
+    pc.look();
+    for entry in [result_out(), control_out()] {
+        pc.is(entry.transfer_id.as_str(), State::Expired, None);
+    }
+}
+
+/// An entry that no frame can carry. `cq` makes none, so the test says that
+/// this was found.
+#[test]
+fn an_entry_that_cannot_be_sent_does_not_hold_up_the_others() {
+    let (pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&entry(1));
+    pc.put(&entry(2));
+    pc.look();
+    locked(&pc.sender.stuck).insert(value(&id(1)));
+    go_on(&pc, &mac);
+    assert!(pc.look().is_empty());
+    assert_eq!(mac.subjects(), ["Task 2"]);
+    let after = pc.entry(&id(1));
+    assert_eq!((after.state, after.tries), (State::Waiting, 0));
+}
+
+/// Every try of the next rename to `path` fails.
+fn fail_renames(disk: &Disk, path: &Path) {
+    for _ in 0..=fsutil::RETRIES {
+        disk.at(Step::Rename, path, || {
+            Err(io::Error::other("the disk fails"))
+        });
+    }
+}
+
+/// The write that says `tried` fails, so nothing may be sent.
+#[test]
+fn without_the_entry_on_the_disk_nothing_is_sent() {
+    let pc = Pc::new();
+    pc.put(&entry(1));
+    let path = pc
+        .bridge
+        .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
+    let disk = Disk::watch();
+    fail_renames(&disk, &path);
+    assert!(matches!(pc.try_next("mac"), Err(Stop::Failed(_))));
+    assert!(locked(&pc.sender.asked).is_empty());
+    drop(disk);
+    assert!(pc.next().is_some());
+}
+
+#[test]
+fn a_receipt_that_cannot_be_written_is_asked_for_again() {
+    let (pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&entry(1));
+    let path = pc
+        .bridge
+        .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
+    let request = pc.next().unwrap();
+    let receipt = mac.take(&request, pc.now);
+    let disk = Disk::watch();
+    fail_renames(&disk, &path);
+    let computer = value("mac");
+    let result = pc
+        .sender
+        .take_answer(&computer, &request, &receipt, pc.now, &mut Vec::new());
+    assert!(matches!(result, Err(Stop::Failed(_))));
+    drop(disk);
+    go_on(&pc, &mac);
+    pc.is(&id(1), State::Stored, None);
+    assert_eq!(mac.subjects(), ["Task 1"]);
+}

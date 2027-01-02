@@ -35,7 +35,7 @@ use serde::Serialize;
 use crate::files::Files;
 use crate::folders::rules_lock;
 use crate::log::LogFile;
-use crate::net::access::Access;
+use crate::net::access::{Access, Peer};
 use crate::net::session::End;
 use crate::net::{Caller, Queue, Request};
 use crate::rules::{Rules, Session};
@@ -51,7 +51,7 @@ const MIN_FREE: u64 = 100 * 1024 * 1024;
 const AFTER_PAUSE: u32 = 60;
 const AFTER_FULL: u32 = 300;
 /// How many message IDs are tried, when one is taken.
-const MAX_IDS: usize = 20;
+pub const MAX_IDS: usize = 20;
 
 /// Answers the requests. Each connection calls it from its own thread.
 pub struct Receiver {
@@ -70,7 +70,7 @@ pub struct Receiver {
 
 /// Why there is no answer.
 #[derive(Debug)]
-enum Stop {
+pub enum Stop {
     /// The connection has to end for this reason.
     End(End),
     /// This computer could not finish it. The text is for the log.
@@ -90,13 +90,13 @@ impl From<CqError> for Stop {
 }
 
 /// `what` could not be done with the file at `path`.
-fn failed(what: &str, path: &Path) -> impl FnOnce(io::Error) -> Stop {
+pub fn failed(what: &str, path: &Path) -> impl FnOnce(io::Error) -> Stop {
     let text = format!("{what} {}", path.display());
     move |e| Stop::Failed(format!("{text}: {e}"))
 }
 
 /// Without the content of the file, because it goes into the log.
-fn unreadable(path: &Path, e: ReadError) -> Stop {
+pub fn unreadable(path: &Path, e: ReadError) -> Stop {
     let path = path.display();
     Stop::Failed(match e {
         ReadError::Missing => format!("{path} is gone"),
@@ -106,7 +106,7 @@ fn unreadable(path: &Path, e: ReadError) -> Stop {
 }
 
 /// The record at `path`, or `None` when there is none.
-fn read<T: bridge::Record>(path: &Path) -> Result<Option<T>, Stop> {
+pub fn read<T: bridge::Record>(path: &Path) -> Result<Option<T>, Stop> {
     match bridge::read(path) {
         Ok(record) => Ok(Some(record)),
         Err(ReadError::Missing) => Ok(None),
@@ -115,7 +115,7 @@ fn read<T: bridge::Record>(path: &Path) -> Result<Option<T>, Stop> {
 }
 
 /// As the JSON files write it.
-fn word(value: impl Serialize) -> String {
+pub fn word(value: impl Serialize) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(s)) => s,
         _ => "-".to_owned(),
@@ -142,7 +142,7 @@ impl Receiver {
 
     /// The rules in force, and the lock that keeps them (R15). A removal that
     /// is not saved yet counts.
-    fn rules(&self) -> Result<(Lock, Rules), Stop> {
+    pub fn rules(&self) -> Result<(Lock, Rules), Stop> {
         let lock = rules_lock(&self.settings)?;
         let mut files = Files::read(&self.settings);
         remember(&mut files, &mut self.unsaved());
@@ -154,15 +154,16 @@ impl Receiver {
 
     /// The steps of section 8.1. What `lines` gets is for the log, after the
     /// locks are free again.
-    fn take(
+    pub fn take(
         &self,
         request: &Request,
         clock: &dyn Fn() -> Timestamp,
         lines: &mut Vec<String>,
     ) -> Result<Receipt, Stop> {
         let (_rules_lock, rules) = self.rules()?;
-        check_caller(&rules, request.caller)?;
-        let computer = &request.caller.computer;
+        let caller = request.caller;
+        check_caller(&rules, caller, |peer| peer.may_come_from(caller.address))?;
+        let computer = &caller.computer;
         let _lock = locks::computer(&self.bridge, computer)?;
         (request.check_live)()?;
         let mut step = Step::new(self, computer, &rules, clock(), lines)?;
@@ -241,6 +242,13 @@ impl Queue for Receiver {
     }
 }
 
+/// The inbox of `name`, on the disk.
+pub fn make_inbox(root: &Root, name: &str) -> Result<(), Stop> {
+    make_local(root, "recipient", name)?;
+    let inbox = root.inbox(name);
+    fsutil::durable_dir(&inbox).map_err(failed("make durable", &inbox))
+}
+
 fn transfer(frame: &Frame) -> Option<&TransferId> {
     match frame {
         Frame::Message(m) => Some(&m.transfer_id),
@@ -250,15 +258,21 @@ fn transfer(frame: &Frame) -> Option<&TransferId> {
     }
 }
 
-/// The network part has looked already, at the rules that it had then.
-fn check_caller(rules: &Rules, caller: &Caller) -> Result<(), End> {
+/// The computer of a connection is in force, and `is_listed` says that its
+/// address is. The network part has looked already, at the rules that it had
+/// then.
+pub fn check_caller(
+    rules: &Rules,
+    caller: &Caller,
+    is_listed: impl Fn(&Peer) -> bool,
+) -> Result<(), End> {
     let access = Access::of(rules);
     let peer = access
         .computer(&caller.fingerprint)
         .filter(|(name, _)| **name == caller.computer)
         .ok_or(End::Ours(CloseReason::Removed))?
         .1;
-    if peer.may_come_from(caller.address) {
+    if is_listed(peer) {
         Ok(())
     } else {
         Err(End::Ours(CloseReason::Address))
@@ -609,7 +623,7 @@ impl<'a> Step<'a> {
         sender: &Sender,
     ) -> Result<Finished, Stop> {
         // Before anything is written, because without it no attempt can end.
-        self.make_inbox(values.to)?;
+        make_inbox(&self.of.root, values.to)?;
         let outgoing = Outgoing {
             from: sender.alias.to_owned(),
             to: values.to.to_owned(),
@@ -678,13 +692,6 @@ impl<'a> Step<'a> {
         let path = self.prepared(&record.transfer_id);
         let result = self.bridge.write(&path, record);
         result.map_err(failed("write", &path))
-    }
-
-    /// The inbox of `name`, on the disk.
-    fn make_inbox(&self, name: &str) -> Result<(), Stop> {
-        make_local(&self.of.root, "recipient", name)?;
-        let inbox = self.of.root.inbox(name);
-        fsutil::durable_dir(&inbox).map_err(failed("make durable", &inbox))
     }
 
     /// Step 8: the staging file becomes the message. Gives the record with
