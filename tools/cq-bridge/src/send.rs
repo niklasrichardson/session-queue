@@ -89,7 +89,7 @@ struct Asked {
 /// What `look` keeps for the next time.
 #[derive(Default)]
 struct Seen {
-    /// Every entry that was in `outbox/`.
+    /// Every entry that was ready once.
     entries: BTreeSet<TransferId>,
     /// The entries in `sent/` that need nothing any more.
     done: BTreeSet<TransferId>,
@@ -102,7 +102,7 @@ struct Seen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ready {
     pub computer: ComputerName,
-    /// An entry was not there before.
+    /// An entry was not ready before.
     pub is_new: bool,
 }
 
@@ -849,18 +849,19 @@ impl Look<'_> {
     }
 
     fn ready(&mut self, entries: &[Entry]) -> Result<Option<Ready>, Stop> {
-        let mut is_new = false;
-        for entry in entries {
-            is_new |= self.seen.entries.insert(entry.transfer_id.clone());
-        }
         let Some(rules) = self.rules else {
             return Ok(None);
         };
         let of = self.of;
         let may_send = !pause::is_paused(&of.root) && !of.is_later(self.computer, self.now)?;
-        let found = ready(entries, rules, may_send, self.now);
+        let (mut is_ready, mut is_new) = (false, false);
         let stuck = locked(&of.stuck);
-        let is_ready = found.iter().any(|e| !stuck.contains(&e.transfer_id));
+        for entry in ready(entries, rules, may_send, self.now) {
+            if !stuck.contains(&entry.transfer_id) {
+                is_ready = true;
+                is_new |= self.seen.entries.insert(entry.transfer_id.clone());
+            }
+        }
         Ok(is_ready.then(|| Ready {
             computer: self.computer.clone(),
             is_new,

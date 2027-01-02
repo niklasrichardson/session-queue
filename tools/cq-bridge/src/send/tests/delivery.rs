@@ -405,6 +405,25 @@ fn in_a_pause_here_nothing_is_sent_but_time_goes_on() {
     }
 }
 
+/// A new message shortens the wait after dials that failed. One that could
+/// not go at first does so when it can.
+#[test]
+fn a_message_is_new_when_it_can_go_for_the_first_time() {
+    let pc = Pc::new();
+    let is_new = || pc.look().first().map(|ready| ready.is_new);
+    fs::write(pc.root.pause(), "").unwrap();
+    pc.put(&entry(1));
+    assert_eq!(is_new(), None);
+    fs::remove_file(pc.root.pause()).unwrap();
+    assert_eq!(is_new(), Some(true));
+    assert_eq!(is_new(), Some(false));
+    // A short pause after that changes nothing.
+    fs::write(pc.root.pause(), "").unwrap();
+    assert_eq!(is_new(), None);
+    fs::remove_file(pc.root.pause()).unwrap();
+    assert_eq!(is_new(), Some(false));
+}
+
 #[test]
 fn the_oldest_goes_first() {
     let pc = Pc::new();
