@@ -281,14 +281,25 @@ pub fn read<T: Record>(path: &Path) -> std::result::Result<T, ReadError> {
     parse(&read_bytes(path)?, path).map_err(ReadError::Damaged)
 }
 
+/// `read` with one try, for a caller that looks again soon. A file that
+/// another program has open for a moment is `Failed`.
+pub fn read_once<T: Record>(path: &Path) -> std::result::Result<T, ReadError> {
+    let bytes = fsutil::read_regular_once(path, MAX_FILE_BYTES).map_err(read_error)?;
+    parse(&bytes, path).map_err(ReadError::Damaged)
+}
+
 /// Every session can write in `bridge/`, so this never waits, for example for
 /// a FIFO. What is no regular file, or has too much, is `Failed`: nothing
 /// shows what was there before.
 fn read_bytes(path: &Path) -> std::result::Result<Vec<u8>, ReadError> {
-    fsutil::read_regular(path, MAX_FILE_BYTES).map_err(|e| match e.kind() {
+    fsutil::read_regular(path, MAX_FILE_BYTES).map_err(read_error)
+}
+
+fn read_error(e: io::Error) -> ReadError {
+    match e.kind() {
         io::ErrorKind::NotFound => ReadError::Missing,
         _ => ReadError::Failed(e),
-    })
+    }
 }
 
 fn parse<T: Record>(bytes: &[u8], path: &Path) -> std::result::Result<T, String> {
