@@ -153,6 +153,11 @@ impl Files {
         }
     }
 
+    /// There is no `bridge.toml`.
+    pub fn is_edited_missing(&self) -> bool {
+        matches!(&self.edited, Err(problems) if problems[0].rule == MISSING)
+    }
+
     /// The accepted queue root is another one than `root`.
     pub fn is_elsewhere(&self, root: &Root) -> bool {
         match &self.accepted {

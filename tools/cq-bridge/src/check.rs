@@ -14,7 +14,7 @@ use crate::force::{
 };
 use crate::rules::{Control, Problem, Rules};
 
-const ACCEPT: &str = "the owner runs cq-bridge accept in a terminal";
+pub const ACCEPT: &str = "the owner runs cq-bridge accept in a terminal";
 
 pub fn report(files: &Files) -> Report {
     let mut r = Report::new("cq-bridge", env!("CARGO_PKG_VERSION"));
@@ -22,10 +22,14 @@ pub fn report(files: &Files) -> Report {
     match &files.edited {
         Ok(_) => r.ok("rules.valid", None, files.edited_path.display().to_string()),
         Err(problems) => {
-            let fix = format!(
-                "repair {}; until then nothing is in force",
-                files.edited_path.display()
-            );
+            let fix = if files.is_edited_missing() {
+                "bring it back, or make one: cq-bridge init --name NAME, with the name that the other computers have for this one. Until then nothing is in force".to_owned()
+            } else {
+                format!(
+                    "repair {}; until then nothing is in force",
+                    files.edited_path.display()
+                )
+            };
             fail_each(&mut r, "rules.valid", EDITED, problems, &fix);
         }
     }

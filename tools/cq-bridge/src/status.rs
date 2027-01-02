@@ -3,7 +3,7 @@
 //! It writes nothing.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cq::bridge::{Bridge, locks};
 use cq::error::{Result, exit};
@@ -50,10 +50,7 @@ pub struct Status {
 /// `bridge.toml` and in `cq`'s `own`.
 pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status> {
     let files = Files::read(settings);
-    let mut all = roots(&files, own);
-    if let Accepted::Copy(rules) = &files.accepted {
-        all.insert(0, rules.queue_root.path.clone());
-    }
+    let all = places(&files, own);
     let mut status = Status {
         schema,
         running: false,
@@ -71,21 +68,17 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
         queue: BTreeMap::new(),
     };
     let mut root = all.first().cloned();
-    for at in all {
-        let bridge = Bridge::of(&Root::at(at.clone()));
-        if let Some(state) = running(&bridge)? {
-            status.running = true;
-            root = Some(at);
-            match state {
-                Ok(state) => {
-                    status.problem = old(&state);
-                    status.rules_problem.clone_from(&state.rules.problem);
-                    status.waiting = state.rules.waiting;
-                    status.state = Some(state);
-                }
-                Err(why) => status.problem = Some(format!("its state.json {why}")),
+    if let Some((at, state)) = find(all)? {
+        status.running = true;
+        root = Some(at);
+        match state {
+            Ok(state) => {
+                status.problem = old(&state);
+                status.rules_problem.clone_from(&state.rules.problem);
+                status.waiting = state.rules.waiting;
+                status.state = Some(state);
             }
-            break;
+            Err(why) => status.problem = Some(why),
         }
     }
     if let Some(root) = root {
@@ -98,9 +91,31 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
     Ok(status)
 }
 
+/// The queue roots where a bridge can run, the most likely one first.
+pub fn places(files: &Files, own: Option<&Path>) -> Vec<PathBuf> {
+    let mut all = roots(files, own);
+    if let Accepted::Copy(rules) = &files.accepted {
+        all.insert(0, rules.queue_root.path.clone());
+    }
+    all
+}
+
+/// What a running bridge says, or why that cannot be read.
+pub type Said = std::result::Result<State, String>;
+
+/// The first of `places` with a running bridge.
+pub fn find(places: Vec<PathBuf>) -> Result<Option<(PathBuf, Said)>> {
+    for at in places {
+        if let Some(state) = running(&Bridge::of(&Root::at(at.clone())))? {
+            return Ok(Some((at, state.map_err(|e| format!("its state.json {e}")))));
+        }
+    }
+    Ok(None)
+}
+
 /// The state of the bridge that runs there, or why it cannot be read. `None`
 /// when none runs. Looking must not make the lock file.
-fn running(bridge: &Bridge) -> Result<Option<std::result::Result<State, String>>> {
+fn running(bridge: &Bridge) -> Result<Option<Said>> {
     // Perhaps `cq remote list` has the lock for a moment, or a bridge that is
     // about to end. A recent state does not show that this is not so. It is
     // read last, because a new bridge removes that of the one before it.
@@ -116,7 +131,8 @@ fn running(bridge: &Bridge) -> Result<Option<std::result::Result<State, String>>
     })))
 }
 
-fn old(state: &State) -> Option<String> {
+/// Why the state is that of a bridge with a problem.
+pub fn old(state: &State) -> Option<String> {
     let age = age(state.updated);
     (age > OLD).then(|| {
         format!(
@@ -127,12 +143,12 @@ fn old(state: &State) -> Option<String> {
 }
 
 /// In seconds. A time in the future is new.
-fn age(time: cq::bridge::values::Time) -> i64 {
+pub fn age(time: cq::bridge::values::Time) -> i64 {
     let age = timefmt::now().as_second() - time.get().as_second();
     age.max(0)
 }
 
-fn words(seconds: i64) -> String {
+pub fn words(seconds: i64) -> String {
     match seconds {
         1 => "1 second".to_owned(),
         s if s < 120 => format!("{s} seconds"),
@@ -144,7 +160,7 @@ fn words(seconds: i64) -> String {
 
 /// Every session can write in the queue root, so a text from the state gets
 /// no line of its own.
-fn safe(text: &str) -> String {
+pub fn safe(text: &str) -> String {
     line_text(text, TEXT_MAX)
 }
 

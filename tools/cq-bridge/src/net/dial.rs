@@ -21,7 +21,7 @@ use super::socket::{Ending, Socket};
 use super::tls::{self, Identity, Pins, Problem};
 use super::{
     About, Attempt, Caller, Dialled, Direction, Event, Failure, Greeting, Link, Registered, Shared,
-    Times, hello,
+    Tested, Times, hello,
 };
 use crate::values::{Address, Fingerprint};
 use crate::wire::{CloseReason, Frame, Hello, Kind, PROTOCOL, Purpose};
@@ -351,6 +351,40 @@ pub fn call(
     ending: &Ending,
     times: &Times,
 ) -> Result<Called, Failure> {
+    call_and_tell(own, identity, target, purpose, ending, times, &mut None)
+}
+
+/// `call` of `doctor`, which closes the connection at once.
+pub fn test(own: &[Address], identity: &Identity, target: &Target, times: &Times) -> Tested {
+    let mut group = None;
+    let ending = Ending::default();
+    let called = call_and_tell(
+        own,
+        identity,
+        target,
+        Purpose::Test,
+        &ending,
+        times,
+        &mut group,
+    );
+    let result = called.map(|called| {
+        called.session.close(End::Ours(CloseReason::Stopping));
+        called.greeting
+    });
+    Tested { group, result }
+}
+
+/// `group` is set when the handshake is done on this side. Then the other
+/// side has proved its key, and nobody knows yet whether it accepts ours.
+fn call_and_tell(
+    own: &[Address],
+    identity: &Identity,
+    target: &Target,
+    purpose: Purpose,
+    ending: &Ending,
+    times: &Times,
+    group: &mut Option<String>,
+) -> Result<Called, Failure> {
     let connect = |e: io::Error| Failure::Connect(e.kind());
     let other = target.address.socket(target.port).map_err(connect)?;
     let source = source_for(other, own).ok_or(Failure::NoOwnAddress)?;
@@ -370,6 +404,7 @@ pub fn call(
     let connection = Connection::Client(connection);
     let mut session =
         Session::start(connection, socket, pins, times.close).map_err(Failure::Login)?;
+    *group = Some(tls::group_name(session.tls()));
     let theirs = match greet(&mut session, purpose, until) {
         Ok(theirs) => theirs,
         Err(end) => return Err(Failure::Login(session.close(end))),

@@ -84,6 +84,11 @@ impl Address {
         self.ip.is_loopback()
     }
 
+    /// Without the interface.
+    pub fn ip(&self) -> IpAddr {
+        self.ip
+    }
+
     /// For a socket with this `port`. An error when the system does not know
     /// the interface now. The resolver of the system is not asked, so nothing
     /// is looked up on the network.
@@ -193,6 +198,11 @@ impl Subnet {
 
     pub fn is_loopback(&self) -> bool {
         self.net.is_loopback()
+    }
+
+    /// Its first address, and how many bits of it count.
+    pub fn parts(&self) -> (IpAddr, u8) {
+        (self.net, self.len)
     }
 }
 

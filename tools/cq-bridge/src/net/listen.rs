@@ -297,7 +297,7 @@ impl Listener {
 }
 
 /// A listener on this one address, with a port that nobody shares.
-fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
+pub fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
     let at = address.socket(port)?;
     let socket = Plain::new(Domain::for_address(at), Type::STREAM, Some(Protocol::TCP))?;
     if at.is_ipv6() {
