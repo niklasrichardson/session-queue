@@ -1882,7 +1882,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 ```
 
 - Each accepted or refused message and control command has one line, on both computers. An answer from a record has none, because the record had its line. Queries have none.
-- When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
+- When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. The mark that this line was written is saved first. So when the bridge is killed between the two, the line is lost, and the next one comes an hour later at the earliest. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
 - A sender that is not registered shows as `from=? name=builder`. A line with `bad-value`, `id-reused` or `pruned` has no names, because nobody has checked them then.
 - What recovery finishes has the same line with ` recovered` at its end.
 - `in message failed` (or `query`, `control`, `connect`) and `recovery failed` say why there was no answer. They can have a path, but not the content of a file. There are also lines for `receipts pruned count=...`, `receipts not pruned` and `limits damaged`.
