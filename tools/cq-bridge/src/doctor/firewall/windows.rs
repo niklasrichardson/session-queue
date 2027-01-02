@@ -4,7 +4,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use super::{Need, quote};
+use super::{Need, Windows, quote};
 use crate::status::safe;
 
 const TCP: &str = "6";
@@ -28,8 +28,9 @@ pub struct Rule {
     /// Empty for every port.
     ports: Vec<(u16, u16)>,
     from: Option<Vec<Range>>,
-    /// Also from the local subnet, whatever that is now.
-    from_local: bool,
+    /// Also from the local subnet, whatever that is now, or from others that
+    /// are not known here, for example `Internet`.
+    from_others: bool,
 }
 
 impl Rule {
@@ -44,7 +45,7 @@ impl Rule {
             app: None,
             ports: Vec::new(),
             from: None,
-            from_local: false,
+            from_others: false,
         };
         let (mut is_active, mut is_in) = (false, false);
         let mut has_ports = false;
@@ -66,10 +67,11 @@ impl Rule {
                 "RA4" | "RA6" | "RA42" | "RA62" => {
                     let from = rule.from.get_or_insert_default();
                     if value.eq_ignore_ascii_case("LocalSubnet") {
-                        rule.from_local = true;
+                        rule.from_others = true;
                     } else if let Some(range) = addresses(value) {
                         from.push(range);
                     } else {
+                        rule.from_others = true;
                         rule.is_sure = false;
                     }
                 }
@@ -115,7 +117,7 @@ impl Rule {
         let is_apart = |other: &Range| {
             one.0.is_ipv4() != other.0.is_ipv4() || one.1 < other.0 || other.1 < one.0
         };
-        self.from_local || !self.is_sure || !from.iter().all(is_apart)
+        self.from_others || !self.is_sure || !from.iter().all(is_apart)
     }
 
     /// It lets in an address that is not in `listed`.
@@ -125,17 +127,40 @@ impl Rule {
         };
         let is_listed =
             |one: &Range| one.0.is_loopback() || listed.iter().any(|all| is_in(*one, *all));
-        self.from_local || !from.iter().all(is_listed)
+        self.from_others || !from.iter().all(is_listed)
+    }
+
+    /// Nothing but the bridge needs it. The rule is about the bridge, so its
+    /// program can only be this one.
+    pub fn is_ours(&self, port: u16) -> bool {
+        self.app.is_some() || self.ports == [(port, port)]
+    }
+
+    /// How to end that it blocks the bridge.
+    pub fn no_block(&self, need: &Need) -> String {
+        let id = quote(&self.id);
+        if self.is_ours(need.port) {
+            format!(
+                "in PowerShell as administrator: Disable-NetFirewallRule -Name {id}. Then run cq-bridge doctor again, which shows how to make a rule for the listed addresses if there is none"
+            )
+        } else {
+            format!(
+                "it is not for cq-bridge alone, so do not switch it off. Look at it: Get-NetFirewallRule -Name {id} in PowerShell. A rule that blocks goes before every rule that allows, so take TCP port {} from {} out of what it blocks. Then run cq-bridge doctor again",
+                need.port,
+                need.words.join(", ")
+            )
+        }
     }
 
     /// How to limit it to what is needed.
-    pub fn narrower(&self, need: &Need) -> String {
-        let is_ours = self.app.is_some() || self.ports == [(need.port, need.port)];
-        if is_ours {
+    pub fn narrower(&self, need: &Need, windows: &Windows) -> String {
+        if self.is_ours(need.port) {
             format!(
-                "in PowerShell as administrator: Set-NetFirewallRule -Name {} -RemoteAddress {} -Profile Private",
+                "in PowerShell as administrator: Set-NetFirewallRule -Name {} -RemoteAddress {} -Profile {}{}",
                 quote(&self.id),
-                need.words.join(",")
+                need.words.join(","),
+                windows.wanted_kind(),
+                windows.network_too()
             )
         } else {
             format!(
@@ -421,6 +446,7 @@ mod registry {
             profiles,
             has_policy: has_content(GROUP_POLICY)? || has_content(&format!(r"{POLICY}\Mdm"))?,
             others: others()?,
+            connected: super::connected::kinds(),
         })
     }
 
@@ -467,5 +493,99 @@ mod registry {
             }
         }
         Ok(out)
+    }
+}
+
+/// The kinds of the networks that this computer is in. The registry has them
+/// for administrators only, so this asks the firewall service itself.
+#[cfg(windows)]
+mod connected {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows_sys::core::{GUID, HRESULT};
+
+    /// The service answers at once, or hangs.
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// `NetFwPolicy2` and `INetFwPolicy2` of `netfw.h`.
+    const CLASS: GUID = GUID::from_u128(0xe2b3c97f_6ae1_41ac_817a_f6f92166d7dd);
+    const INTERFACE: GUID = GUID::from_u128(0x98325047_c671_4174_8d81_defcd3f03186);
+    /// The bits of `NET_FW_PROFILE_TYPE2`.
+    const KINDS: [(i32, &str); 3] = [(1, "Domain"), (2, "Private"), (4, "Public")];
+
+    /// The start of the table of `INetFwPolicy2`. The methods before the one
+    /// that is wanted are those of `IUnknown` and `IDispatch`.
+    #[repr(C)]
+    struct Methods {
+        _query: *const c_void,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        _dispatch: [*const c_void; 4],
+        current_types: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    }
+
+    /// Empty when there is no answer.
+    pub fn kinds() -> Vec<&'static str> {
+        let (tell, told) = mpsc::channel();
+        // A thread of its own has no COM settings yet, and can be left alone.
+        let asked = thread::Builder::new().spawn(move || {
+            let _ = tell.send(types());
+        });
+        let types = asked.ok().and_then(|_| told.recv_timeout(LIMIT).ok());
+        let types = types.flatten().unwrap_or(0);
+        let is_set = |(bit, kind): &(i32, &'static str)| (types & bit != 0).then_some(*kind);
+        KINDS.iter().filter_map(is_set).collect()
+    }
+
+    fn types() -> Option<i32> {
+        // SAFETY: the reserved pointer is null. This thread is new, and it
+        // gives COM back after the last use of it.
+        unsafe {
+            if CoInitializeEx(null_mut(), COINIT_MULTITHREADED as u32) < 0 {
+                return None;
+            }
+            let types = ask();
+            CoUninitialize();
+            types
+        }
+    }
+
+    /// # Safety
+    ///
+    /// COM works in this thread.
+    unsafe fn ask() -> Option<i32> {
+        let mut policy: *mut c_void = null_mut();
+        // SAFETY: both names live until after the call, and `policy` is a
+        // place for the result.
+        let made = unsafe {
+            CoCreateInstance(
+                &CLASS,
+                null_mut(),
+                CLSCTX_INPROC_SERVER,
+                &INTERFACE,
+                &raw mut policy,
+            )
+        };
+        if made < 0 || policy.is_null() {
+            return None;
+        }
+        let mut types = 0;
+        // SAFETY: an object of this interface starts with a pointer to its
+        // table, which never changes. It is given back once, after its use.
+        let asked = unsafe {
+            let methods: *const Methods = *policy.cast();
+            let asked = ((*methods).current_types)(policy, &raw mut types);
+            ((*methods).release)(policy);
+            asked
+        };
+        (asked >= 0).then_some(types)
     }
 }

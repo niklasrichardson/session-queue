@@ -34,6 +34,7 @@ fn windows(rules: &[&str]) -> Windows {
         profiles: profiles(),
         has_policy: false,
         others: Vec::new(),
+        connected: vec!["Private"],
     }
 }
 
@@ -56,6 +57,72 @@ fn a_rule_for_the_listed_addresses_is_ok() {
     }
     let text = &one(&on(windows(&[GOOD])), ID).detail.clone();
     assert!(text.ends_with("networks of the kind Private"), "{text}");
+}
+
+/// The same rules, in networks of other kinds.
+#[test]
+fn a_rule_for_another_kind_of_network_is_not_ok() {
+    let at = |rules: &[&str], connected: &[&'static str]| {
+        let mut w = windows(rules);
+        w.connected = connected.to_vec();
+        on(w)
+    };
+    let r = at(&[GOOD], &["Public"]);
+    says(&r, ID, WARN, "in a network of the kind Public");
+    says(&r, ID, WARN, "must be Private: Get-NetConnectionProfile");
+    // Windows makes such a rule when somebody cancels its question. To take
+    // it away would not help here.
+    let cancelled = "Action=Block|Protocol=6|Profile=Public|App=C:/Tools/cq-bridge.exe";
+    let r = at(&[GOOD, cancelled], &["Public"]);
+    says(&r, ID, WARN, "must be Private");
+    assert_eq!(all(&r, ID).len(), 1);
+    // Nobody knows which one the other computer is in.
+    for (connected, words) in [
+        (&["Private", "Public"][..], "more than one network"),
+        (&[], "could not be read"),
+    ] {
+        let r = at(&[GOOD], connected);
+        says(&r, ID, WARN, words);
+        says(&r, ID, WARN, "must be Private. To change");
+        assert!(all(&r, ID).iter().all(|c| c.status == WARN));
+    }
+    let everywhere = GOOD.replace("Profile=Private|", "");
+    for connected in [&["Private", "Public"][..], &["Public"], &[]] {
+        assert_eq!(one(&at(&[&everywhere], connected), ID).status, OK);
+    }
+    // A new rule is for the right kind, and says what else it needs.
+    let r = at(&[], &["Domain"]);
+    says(&r, ID, WARN, "-Profile Domain");
+    assert!(!r.text().contains("Get-NetConnectionProfile"));
+    for rules in [&[][..], &["Action=Allow|Protocol=6|LPort=47810"]] {
+        let r = at(rules, &["Public"]);
+        let fix = "-RemoteAddress 192.168.1.20 -Profile Private. This computer is in a network of the kind Public now. For this rule, the network of the bridge must be Private: Get-NetConnectionProfile";
+        says(&r, ID, WARN, fix);
+    }
+    // Where the firewall is off, the line about that is enough.
+    let mut w = windows(&[GOOD]);
+    w.profiles[1].is_on = false;
+    w.connected = vec!["Public"];
+    says(&on(w), ID, WARN, "is off");
+}
+
+#[test]
+fn only_who_is_in_force_gets_a_rule() {
+    let t = Setup::new();
+    t.write_edited(&t.pc());
+    let mut f = facts(&t);
+    f.firewall = Found::Windows(Box::new(windows(&[])));
+    let r = run_with(&t, &f);
+    says(&r, ID, WARN, "nothing is in force");
+    assert!(!r.text().contains("192.168.1.20 -Profile"));
+    crate::fixtures::accept(&t, &t.pc());
+    t.update().unwrap();
+    says(
+        &run_with(&t, &f),
+        ID,
+        WARN,
+        "-RemoteAddress 192.168.1.20 -Profile Private",
+    );
 }
 
 #[test]
@@ -84,7 +151,14 @@ fn a_rule_that_is_not_for_the_bridge_does_not_count() {
 
 #[test]
 fn a_rule_that_lets_in_more_is_said_with_its_command() {
-    for from in ["", "|RA4=LocalSubnet", "|RA4=192.168.1.0/24"] {
+    for from in [
+        "",
+        "|RA4=LocalSubnet",
+        "|RA4=192.168.1.0/24",
+        // A word that is not known here, also next to a good address.
+        "|RA4=Internet",
+        "|RA4=192.168.1.20|RA4=Internet",
+    ] {
         let rule = format!("Action=Allow|Protocol=6|LPort=47810{from}");
         let r = on(windows(&[GOOD, &rule]));
         let fix = "Set-NetFirewallRule -Name '{1}' -RemoteAddress 192.168.1.20 -Profile Private";
@@ -105,6 +179,16 @@ fn what_blocks_the_bridge_is_said() {
         WARN,
         "Disable-NetFirewallRule -Name '{1}'",
     );
+    // One that other programs need stays as it is.
+    for block in [
+        "Action=Block|Protocol=6",
+        "Action=Block|Protocol=6|LPort2_10=40000-50000",
+        "Action=Block|RA4=192.168.1.20",
+    ] {
+        let r = on(windows(&[GOOD, block]));
+        says(&r, ID, WARN, "not for cq-bridge alone");
+        assert!(!r.text().contains("Disable-NetFirewallRule"), "{block}");
+    }
     // Where it does not matter it is right.
     let public = format!("{block}|Profile=Public");
     assert_eq!(one(&on(windows(&[GOOD, &public])), ID).status, OK);
@@ -118,7 +202,11 @@ fn what_blocks_the_bridge_is_said() {
 #[test]
 fn what_is_not_known_is_never_ok() {
     let unsure = format!("{GOOD}|LUAuth=O:LSD:(A;;CC;;;S-1-5-84-0-0-0-0-0)");
-    says(&on(windows(&[&unsure])), ID, WARN, "not certain");
+    for rules in [&[&*unsure][..], &[GOOD, &unsure]] {
+        let r = on(windows(rules));
+        says(&r, ID, WARN, "not certain");
+        assert!(all(&r, ID).iter().all(|c| c.status == WARN), "{rules:?}");
+    }
     says(
         &with(Found::Unknown("no right".to_owned())),
         ID,
@@ -192,8 +280,16 @@ fn without_another_computer_there_is_nothing_to_let_in() {
     let text = t.pc();
     let own = &text[..text.find("[computers.").unwrap()];
     t.write_edited(own);
-    let r = run_with(&t, &facts(&t));
-    says(&r, ID, WARN, "no other computer is registered");
+    says(&run_with(&t, &facts(&t)), ID, WARN, "nothing is in force");
+    crate::fixtures::accept(&t, own);
+    t.update().unwrap();
+    says(
+        &run_with(&t, &facts(&t)),
+        ID,
+        WARN,
+        "no other computer is in force",
+    );
+    let t = Setup::new();
     t.write_edited(&edit(own, "192.168.1.10", "127.0.0.1"));
     says(&run_with(&t, &facts(&t)), ID, OK, "this computer only");
 }
@@ -208,5 +304,8 @@ fn the_real_firewall_can_be_read_without_rights() {
         };
         assert_eq!(w.profiles.len(), 3);
         assert!(!w.rules.is_empty());
+        // A computer without a network has none.
+        let kinds = ["Domain", "Private", "Public"];
+        assert!(w.connected.iter().all(|k| kinds.contains(k)));
     }
 }

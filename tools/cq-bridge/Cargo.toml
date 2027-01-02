@@ -33,8 +33,9 @@ toml_edit = { version = "0.25.16", default-features = false, features = ["displa
 [target."cfg(unix)".dependencies]
 libc = "0.2.191"
 
+# The wait for a socket, and the Windows firewall for cq-bridge doctor.
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_Registry"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_Com", "Win32_System_Registry"] }
 
 # The feature `faults` of cq is for the crash and power-cut tests (section 17).
 [dev-dependencies]
