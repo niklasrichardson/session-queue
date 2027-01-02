@@ -4,7 +4,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
@@ -14,7 +14,7 @@ use crate::net::fixtures::{CLASSIC, Side};
 use crate::net::session::End;
 use crate::net::socket::Ending;
 use crate::net::tls::{self, Problem};
-use crate::net::{Direction, Event, Failure, Queue, State, Times, hello};
+use crate::net::{Direction, Event, Failure, Queue, State, Times, hello, test_call, test_listen};
 use crate::values::Fingerprint;
 use crate::wire::stream::{Deadline, Reader};
 use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
@@ -520,4 +520,52 @@ fn it_dials_from_its_own_address_in_the_rules_only() {
     pc.apply(rules);
     pc.network.wake(&name("mac"));
     assert_eq!(pc.notes.failure(), Failure::NoOwnAddress);
+}
+
+/// What `doctor` sees of a computer whose clock is two hours ahead.
+#[test]
+fn a_test_call_says_how_far_the_other_clock_is_ahead() {
+    const AHEAD: i64 = 7200;
+    let (pc, mac) = (Side::new(), Side::new());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = tls::listener(&mac.identity(), pc.pinned()).unwrap();
+    let tested = thread::scope(|scope| {
+        let (at, pins) = (address("127.0.0.1"), [mac.pin()]);
+        let own = [at.clone()];
+        let identity = pc.identity();
+        let test = scope.spawn(move || test_call(&own, &identity, &at, port, &pins));
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(LONG)).unwrap();
+        let tls = ServerConnection::new(Arc::new(config)).unwrap();
+        let mut accepted = (StreamOwned::new(tls, tcp), Reader::new());
+        let Frame::Hello(theirs) = next(&mut accepted) else {
+            panic!("no hello");
+        };
+        assert_eq!(theirs.purpose, Purpose::Test);
+        let ahead = Duration::from_secs(AHEAD.unsigned_abs());
+        let time = (cq::timefmt::now() + ahead).into();
+        let ours = Hello {
+            time,
+            ..hello(Purpose::Test)
+        };
+        send(&mut accepted, &Frame::Hello(ours));
+        test.join().unwrap()
+    });
+    let ahead = tested.result.unwrap().clock_ahead;
+    assert!((AHEAD - 60..AHEAD + 60).contains(&ahead), "{ahead}");
+    assert_eq!(tested.group.as_deref(), Some("X25519MLKEM768"));
+}
+
+/// The port is free again, and one that is taken is an error.
+#[test]
+fn a_test_of_a_port_keeps_nothing() {
+    let free = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    let at = address("127.0.0.1");
+    assert!(test_listen(&at, port).is_err());
+    drop(free);
+    for _ in 0..3 {
+        test_listen(&at, port).unwrap();
+    }
 }
