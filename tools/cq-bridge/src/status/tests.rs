@@ -1,4 +1,5 @@
 use std::fs;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use cq::bridge::values::Time;
@@ -148,6 +149,31 @@ fn a_running_bridge_without_a_state_that_can_be_used() {
 }
 
 /// As in `docs/BRIDGE.md`, section 15.2.
+/// The lock is that of a new bridge, which could not remove the state.
+#[test]
+fn a_state_of_a_bridge_that_has_ended_is_not_shown() {
+    let setup = Setup::accepted();
+    let _lock = held(&setup);
+    let mut state = written(&setup, 0);
+    assert!(of(&setup).state.is_some());
+    let mut ended = Command::new(std::env::current_exe().unwrap())
+        .arg("--list")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    state.pid = ended.id();
+    ended.wait().unwrap();
+    state.write(&setup.bridge()).unwrap();
+    let status = of(&setup);
+    assert!(status.running && status.state.is_none());
+    let text = status.text();
+    assert!(
+        text.contains("problem   its state.json is from a bridge that has ended\n"),
+        "{text}"
+    );
+    assert!(!text.contains("listening"), "{text}");
+}
+
 #[test]
 fn the_text_is_that_of_the_spec() {
     let setup = Setup::accepted();
