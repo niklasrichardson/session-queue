@@ -274,8 +274,11 @@ fn a_wake_looks_twice_for_other_flags() {
         let stops = pc.bridge.folder(Folder::Stops);
         let disk = Disk::watch();
         let dir = stops.clone();
+        // A move frees the name at once. After a removal, Windows can keep it
+        // for as long as another program has something in there open.
+        let aside = pc.setup.root().join("aside");
         disk.at_step("receive.flag_gone", move || {
-            fs::remove_dir_all(&dir).unwrap();
+            fsutil::move_with_retry(&dir, &aside).unwrap();
             fs::write(&dir, "").unwrap();
         });
         disk.at_step("receive.look_again", move || {
