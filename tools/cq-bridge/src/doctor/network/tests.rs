@@ -323,14 +323,16 @@ fn a_port_that_the_bridge_does_not_have_is_a_fail() {
 /// of one, and each has its own answer.
 #[test]
 fn computers_that_say_nothing_are_tested_at_the_same_time() {
-    let silent: Vec<TcpListener> = (0..3)
+    let silent: Vec<TcpListener> = (0..10)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
     let t = Setup::accepted();
     let mut rules = t.read().in_force.unwrap();
     let home = Address::parse("127.0.0.1", cfg!(windows)).unwrap();
     rules.listen.addresses = vec![home.clone()];
-    let names = ["a", "b", "c"].map(|n| ComputerName::try_from(n.to_owned()).unwrap());
+    let names: Vec<ComputerName> = (0..10)
+        .map(|n| ComputerName::try_from(format!("c{n}")).unwrap())
+        .collect();
     let all: Vec<Computer> = silent
         .iter()
         .map(|l| Computer {
@@ -342,13 +344,14 @@ fn computers_that_say_nothing_are_tested_at_the_same_time() {
     let computers: Vec<(&ComputerName, &Computer)> = names.iter().zip(&all).collect();
     let start = Instant::now();
     let found = test(&rules, &Side::new().identity(), &computers);
-    // One has 10 seconds after the connection.
+    // Each waits 10 seconds after the connection, so one after the other
+    // takes 100 seconds on every computer. A busy one has time for the rest.
     assert!(
-        start.elapsed() < Duration::from_secs(20),
+        start.elapsed() < Duration::from_secs(60),
         "{:?}",
         start.elapsed()
     );
-    assert_eq!(found.len(), 3);
+    assert_eq!(found.len(), 10);
     for (_, tested) in &found {
         let failure = tested[0].1.result.as_ref().unwrap_err();
         assert_eq!(failure.to_string(), "code=slow");
