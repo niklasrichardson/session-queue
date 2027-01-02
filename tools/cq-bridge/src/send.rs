@@ -16,7 +16,6 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
-use std::mem;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -92,8 +91,6 @@ struct Talk {
     line: VecDeque<TransferId>,
     /// The requests since the last turn of an entry that was sent before.
     since_turn: u32,
-    /// An entry went to `sent/`, and `look` has not listed it yet.
-    has_moved: bool,
 }
 
 /// What the receipt is compared with.
@@ -747,7 +744,7 @@ impl Sender {
 
     fn move_to_sent(&self, entry: &Entry) -> Result<(), Stop> {
         move_to_sent(&self.bridge, entry)?;
-        self.talk(&entry.computer, |talk| talk.has_moved = true);
+        self.receiver.say_moved(&entry.computer);
         Ok(())
     }
 
@@ -999,7 +996,7 @@ impl Look<'_> {
     fn list_sent(&mut self) -> Result<(), Stop> {
         let of = self.of;
         // Before the listing: what changes after this is for the next time.
-        let has_moved = of.talk(self.computer, |talk| mem::take(&mut talk.has_moved));
+        let has_moved = of.receiver.take_moved(self.computer);
         let dir = fs::metadata(of.folder(Folder::Sent, self.computer));
         let changed = dir.and_then(|m| m.modified()).ok();
         let now = self.now.as_second();

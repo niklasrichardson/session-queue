@@ -10,6 +10,7 @@ use cq::error::exit;
 use cq::remote::{self, Settled};
 
 use super::*;
+use crate::send::tests::results::arrive;
 use crate::wire::CloseReason;
 
 /// The owner types the name of the Mac, after `meanwhile`.
@@ -469,6 +470,21 @@ fn what_the_bridge_moves_to_sent_is_found_at_once() {
     make_time_the_same(&pc);
     pc.look();
     assert_eq!(pc.notices().len(), 1);
+}
+
+/// The receiver moves the task, and it has no notice: the result says enough.
+#[test]
+fn a_task_that_its_result_moves_to_sent_is_found_at_once() {
+    let pc = Pc::new();
+    pc.put_in(Folder::Sent, &in_state(entry(1), State::Stored));
+    pc.put(&in_state(task_out(), State::Tried));
+    pc.look();
+    assert_eq!(arrive(&pc, TASK_OUT), Outcome::Stored);
+    make_time_the_same(&pc);
+    pc.look();
+    let seen = locked(&pc.sender.seen);
+    let sent = &seen.computers[&value("mac")].sent;
+    assert!(sent.all.contains(&value(TASK_OUT)));
 }
 
 #[test]

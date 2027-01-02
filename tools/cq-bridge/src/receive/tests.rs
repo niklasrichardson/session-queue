@@ -6,7 +6,6 @@ mod recovering;
 mod results;
 mod steps;
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::net::SocketAddr;
 

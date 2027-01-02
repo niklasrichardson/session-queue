@@ -14,6 +14,7 @@ mod results;
 mod tests;
 
 use std::any::Any;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -72,6 +73,9 @@ pub struct Receiver {
     /// with the loop that saves it. Who needs the rules lock too takes that
     /// first.
     unsaved: Mutex<Option<Unsaved>>,
+    /// An entry for these computers went to `sent/`, and `look` of the sender
+    /// has not listed it yet.
+    moved: Mutex<BTreeSet<ComputerName>>,
     /// Others in the tests.
     free_space: fn(&Path) -> io::Result<u64>,
     new_id: fn(&str, Timestamp) -> String,
@@ -139,6 +143,7 @@ impl Receiver {
             bridge: Bridge::of(root),
             log,
             unsaved: Mutex::new(None),
+            moved: Mutex::default(),
             free_space: platform::free_space,
             new_id: send::new_id,
         }
@@ -147,6 +152,20 @@ impl Receiver {
     /// A panic of one thread leaves nothing half done here.
     pub fn unsaved(&self) -> MutexGuard<'_, Option<Unsaved>> {
         self.unsaved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn moved(&self) -> MutexGuard<'_, BTreeSet<ComputerName>> {
+        self.moved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An entry for `computer` went to `sent/`.
+    pub fn say_moved(&self, computer: &ComputerName) {
+        self.moved().insert(computer.clone());
+    }
+
+    /// One did since the last call.
+    pub fn take_moved(&self, computer: &ComputerName) -> bool {
+        self.moved().remove(computer)
     }
 
     /// The rules in force, and the lock that keeps them (R15). A removal that

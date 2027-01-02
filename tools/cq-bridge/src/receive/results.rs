@@ -158,6 +158,7 @@ impl Step<'_> {
         fsutil::step_done("receive.noted");
         if folder == Folder::Outbox && entry.state.is_final() {
             move_to_sent(self.bridge, &entry)?;
+            self.of.say_moved(self.computer);
         }
         Ok(())
     }
