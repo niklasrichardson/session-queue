@@ -6,19 +6,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use cq::bridge::aliases::BRIDGE_NAME;
-use cq::bridge::incoming::{Content, Finished, Prepared, Received, Target};
+use cq::bridge::aliases::{BRIDGE_NAME, FORMATS};
+use cq::bridge::incoming::{Content, Prepared, Received, Target};
 use cq::bridge::names::{Aliases, format_problem, is_unused};
 use cq::bridge::outgoing::{self, Entry};
-use cq::bridge::values::{ComputerName, TransferId};
-use cq::bridge::{self, Bridge, Folder, ReadError, Record};
+use cq::bridge::values::{ComputerName, Time, TransferId};
+use cq::bridge::{self, Bridge, Folder, ReadError};
 use cq::check::Report;
 use cq::doctor::{known_names, pause, restart};
 use cq::message::MsgType;
+use cq::names::is_valid_name;
 use cq::remote::{StopFlag, Trouble, Troubles};
 use cq::root::{Root, Source};
 use cq::watch::Liveness;
-use cq::{fsutil, platform};
+use cq::{fsutil, members, platform, timefmt};
 
 use super::{Facts, Installed, REPAIR, Scope, rules_of};
 use crate::aliases::THIS_BRIDGE;
@@ -31,6 +32,9 @@ const LONG: i64 = 60 * 60;
 const SLOW: Duration = Duration::from_secs(3 * 60);
 /// More broken files than this get one line together.
 const BROKEN_MAX: usize = 10;
+
+/// The file has one number.
+const PID_MAX: usize = 1024;
 
 const NO_ROOT: &str =
     "the queue was not checked, because no rules file with a queue root can be read";
@@ -193,10 +197,30 @@ fn cq_on_path(r: &mut Report, facts: &Facts) {
             ),
             UPDATE,
         ),
+        Installed::Known {
+            path,
+            version,
+            formats,
+        } if !formats.iter().any(|f| FORMATS.contains(f)) => r.fail(
+            ID,
+            None,
+            format!(
+                "{version} at {} supports the bridge files with format {}, and this cq-bridge those with format {}",
+                path.display(),
+                numbers(formats),
+                numbers(&FORMATS)
+            ),
+            "update cq or cq-bridge so that both support the same format, then restart each watcher",
+        ),
         Installed::Known { path, version, .. } => {
             r.ok(ID, None, format!("{version} at {} supports the bridge", path.display()));
         }
     }
+}
+
+fn numbers(all: &[u64]) -> String {
+    let all: Vec<String> = all.iter().map(u64::to_string).collect();
+    all.join(", ")
 }
 
 /// Something that shows a `cq` which does not know the bridge.
@@ -215,6 +239,11 @@ impl Older {
     pub fn event(&self) -> String {
         match self {
             Self::Watcher(name) => format!("cq too old watcher={name}"),
+            Self::Inbox {
+                name,
+                is_unused: true,
+                ..
+            } => format!("empty inbox with a reserved name name={name}"),
             Self::Inbox { name, .. } => format!("name in use by a local session name={name}"),
         }
     }
@@ -223,25 +252,39 @@ impl Older {
 /// What a `cq` without support for the bridge has running or has left in
 /// this queue. The bridge says it at its start too.
 pub fn older(root: &Root, aliases: &Aliases) -> io::Result<Vec<Older>> {
+    // `known_names` and `Liveness` leave out what cannot be read.
+    if_there(fs::read_dir(root.path().join("heartbeat")))?;
+    let names = known_names(root);
+    for name in &names {
+        if_there(fsutil::read_regular(&root.pid_file(name), PID_MAX))?;
+    }
     let is_older = |name: &String| {
         let live = Liveness::read(root, name);
         live.running() && live.record.is_none_or(|r| r.bridge_formats.is_empty())
     };
-    let watchers = known_names(root).into_iter().filter(is_older);
+    let watchers = names.into_iter().filter(is_older);
     let mut out: Vec<Older> = watchers.map(Older::Watcher).collect();
     for name in aliases.reserved() {
         let path = root.inbox(name);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => out.push(Older::Inbox {
+        if if_there(fs::symlink_metadata(&path))?.is_some() {
+            let members = members::all_names(root).map_err(|e| io::Error::other(e.message))?;
+            out.push(Older::Inbox {
                 name: name.to_owned(),
-                is_unused: is_unused(root, name)?,
+                is_unused: !members.iter().any(|m| m == name) && is_unused(root, name)?,
                 path,
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+            });
         }
     }
     Ok(out)
+}
+
+/// `None` for what does not exist.
+fn if_there<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn programs(r: &mut Report, root: &Root, aliases: &Aliases) {
@@ -328,8 +371,20 @@ pub fn stuck(
             stopped(r, stop, gone);
         }
     }
-    let mut is_stuck = false;
-    for (path, problem) in troubles.broken.iter().take(BROKEN_MAX) {
+    let unfinished: Vec<Unfinished> = unfinished(root, files, &troubles.broken, is_running)
+        .into_iter()
+        .filter(|u| scope.has(u.computer.as_str()))
+        .collect();
+    // The line of the transfer names the file, and has its own fix.
+    let is_reason = |path: &Path| {
+        let mut reasons = unfinished.iter().filter_map(|u| u.reason.as_ref());
+        reasons.any(|(reason, _)| reason == path)
+    };
+    let broken: Vec<_> = (troubles.broken.iter())
+        .filter(|(path, _)| !is_reason(path))
+        .collect();
+    let mut is_stuck = !unfinished.is_empty();
+    for (path, problem) in broken.iter().take(BROKEN_MAX) {
         is_stuck = true;
         r.fail(
             ID,
@@ -338,7 +393,7 @@ pub fn stuck(
             how_to_repair(root, path),
         );
     }
-    if let Some(more) = troubles.broken.len().checked_sub(BROKEN_MAX + 1) {
+    if let Some(more) = broken.len().checked_sub(BROKEN_MAX + 1) {
         r.fail(
             ID,
             None,
@@ -346,11 +401,8 @@ pub fn stuck(
             "first repair the files that are named here, then run cq-bridge doctor again",
         );
     }
-    for unfinished in unfinished(root, files, is_running) {
-        if scope.has(unfinished.computer.as_str()) {
-            is_stuck = true;
-            unfinished.report(r, root);
-        }
+    for unfinished in &unfinished {
+        unfinished.report(r, root);
     }
     if troubles.strays > 0 {
         is_stuck = true;
@@ -370,10 +422,14 @@ pub fn stuck(
         }
     }
     if !is_stuck {
+        let what = match scope.only {
+            Some(name) => format!("nothing of {name} waits"),
+            None => "nothing waits".to_owned(),
+        };
         r.ok(
             ID,
             None,
-            "nothing waits for more than an hour or for a person",
+            format!("{what} for more than an hour or for a person"),
         );
     }
 }
@@ -406,14 +462,30 @@ fn stopped(r: &mut Report, stop: &StopFlag, is_gone: bool) {
 fn how_to_repair(root: &Root, path: &Path) -> String {
     let bridge = Bridge::of(root);
     if path == bridge.replay() {
-        return "bring it back from a backup. Until then the bridge answers nothing that it does not know already. Without a backup, stop the bridge and move the file away: then it counts as if no old record was deleted yet".to_owned();
+        return format!(
+            "give your own user access to it. If it is damaged, put this line in the place of what it holds: {{\"time\": \"{}\"}}. Until then the bridge answers nothing that it does not know already. \
+             Do not delete it, and use no copy from a backup: then an old message can arrive a second time. A message that was sent before that time and did not arrive yet will have an unknown outcome, and waits for a person",
+            String::from(Time::from(timefmt::now()))
+        );
     }
     if path.parent() == Some(&bridge.folder(Folder::Holds)) {
         return "to end a hold that cannot be read: cq remote lift COMPUTER, with the computer that paused this queue".to_owned();
     }
     if path.starts_with(bridge.folder(Folder::Stops)) {
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        return format!("to end a stop flag that cannot be read: cq wake --as {name} {name}");
+        let flag = path.extension().is_some_and(|e| e == "json");
+        let name = path.file_stem().filter(|_| flag).and_then(|s| s.to_str());
+        return match name.filter(|name| is_valid_name(name)) {
+            Some(name) => {
+                format!("to end a stop flag that cannot be read: cq wake --as {name} {name}")
+            }
+            None => "give your own user access to it. It can hold stop flags, and nobody can tell for which sessions. If it is no folder or file of the queue, move it out of bridge/".to_owned(),
+        };
+    }
+    if [Folder::Receipts, Folder::Prepared]
+        .into_iter()
+        .any(|f| path.starts_with(bridge.folder(f)))
+    {
+        return "give your own user access to it. If it is damaged, bring back an undamaged copy from a backup. Do not move or delete it while the other computer can still send that transfer, because the message can then arrive a second time: cq remote show there says whether it is waiting or tried".to_owned();
     }
     if path.starts_with(bridge.folder(Folder::Outbox)) {
         return "repair the file, or look at what it holds and then move it out of bridge/. Until then no result and, for a while, no control command goes to that computer".to_owned();
@@ -530,7 +602,12 @@ impl Unfinished {
 /// With a stopped bridge, a transfer on its way is normal: the next start
 /// finishes it. Then only one with a reason counts. The start also finishes
 /// those of computers that are not in the rules any more.
-fn unfinished(root: &Root, files: &Files, is_running: bool) -> Vec<Unfinished> {
+fn unfinished(
+    root: &Root,
+    files: &Files,
+    broken: &[(PathBuf, String)],
+    is_running: bool,
+) -> Vec<Unfinished> {
     let bridge = Bridge::of(root);
     let mut out = Vec::new();
     let prepared = bridge.folder(Folder::Prepared);
@@ -544,11 +621,14 @@ fn unfinished(root: &Root, files: &Files, is_running: bool) -> Vec<Unfinished> {
         for id in ids.into_iter().flat_map(TransferId::try_from) {
             let path = bridge.transfer(Folder::Prepared, &computer, &id);
             let is_slow = is_running && is_older_than(&path, SLOW);
-            // So is a broken one.
+            // So is a broken one. To read it again can take a second.
+            if problem(broken, &path).is_some() {
+                continue;
+            }
             let Ok(record) = bridge::read::<Prepared>(&path) else {
                 continue;
             };
-            let reason = reason(&bridge, &computer, &record);
+            let reason = reason(&bridge, broken, &computer, &record);
             // It can be finished since.
             if (reason.is_some() || is_slow) && path.exists() {
                 out.push(Unfinished {
@@ -561,6 +641,11 @@ fn unfinished(root: &Root, files: &Files, is_running: bool) -> Vec<Unfinished> {
         }
     }
     out
+}
+
+fn problem(broken: &[(PathBuf, String)], path: &Path) -> Option<String> {
+    let mut found = broken.iter().filter(|(file, _)| file == path);
+    found.next().map(|(_, why)| why.clone())
 }
 
 fn is_older_than(path: &Path, limit: Duration) -> bool {
@@ -576,12 +661,13 @@ fn is_older_than(path: &Path, limit: Duration) -> bool {
 /// the recovery reads them.
 fn reason(
     bridge: &Bridge,
+    broken: &[(PathBuf, String)],
     computer: &ComputerName,
     record: &Prepared,
 ) -> Option<(PathBuf, String)> {
     let id = &record.transfer_id;
     let receipt = bridge.receipt(id);
-    if let Some(why) = unusable::<Finished>(&receipt) {
+    if let Some(why) = problem(broken, &receipt) {
         return Some((receipt, why));
     }
     let Content::Message {
@@ -601,6 +687,9 @@ fn reason(
     }
     if *target == Target::Held {
         let held = bridge.transfer(Folder::Held, computer, id);
+        if let Some(why) = problem(broken, &held) {
+            return Some((held, why));
+        }
         return match bridge::read::<Received>(&held) {
             Err(ReadError::Missing) => None,
             Ok(found) if found.message.id == *local_id => None,
@@ -631,15 +720,7 @@ fn reason(
             return None;
         }
         let earlier = bridge.receipt(&note.transfer_id);
-        return unusable::<Finished>(&earlier).map(|why| (earlier, why));
+        return problem(broken, &earlier).map(|why| (earlier, why));
     }
     None
-}
-
-fn unusable<T: Record>(path: &Path) -> Option<String> {
-    match bridge::read::<T>(path) {
-        Ok(_) | Err(ReadError::Missing) => None,
-        Err(ReadError::Failed(e)) => Some(e.to_string()),
-        Err(ReadError::Damaged(e)) => Some(e),
-    }
 }

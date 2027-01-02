@@ -109,7 +109,9 @@ pub fn at_home() -> (Setup, String) {
 }
 
 fn rewrite(t: &Setup, name: &str, text: &str) {
-    fs::write(t.root().join(name), text).unwrap();
+    let path = t.root().join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
 }
 
 #[test]
@@ -351,6 +353,12 @@ fn a_cq_that_is_too_old_is_a_fail() {
         "does not support",
     );
     says(
+        &with(installed(vec![7])),
+        "cq.version",
+        FAIL,
+        "with format 7, and this cq-bridge those with format 1",
+    );
+    says(
         &with(Installed::Missing),
         "cq.version",
         WARN,
@@ -367,6 +375,20 @@ fn a_session_with_the_name_of_a_remote_one_is_said() {
     let inbox = t.root().join("inbox/mac-admin");
     fs::create_dir_all(&inbox).unwrap();
     says(&look(&t), "cq.version", WARN, "empty folder");
+    let root = Root::at(t.root());
+    let events = || -> Vec<String> {
+        let older = queue::older(&root, &cq::bridge::names::Aliases::of(&root));
+        older.unwrap().iter().map(queue::Older::event).collect()
+    };
+    assert_eq!(
+        events(),
+        ["empty inbox with a reserved name name=mac-admin"]
+    );
+    // A session that has not started yet.
+    rewrite(&t, "members/key", "mac-admin\n");
+    assert_eq!(events(), ["name in use by a local session name=mac-admin"]);
+    says(&look(&t), "cq.version", FAIL, "another name");
+    fs::remove_file(t.root().join("members/key")).unwrap();
     fs::create_dir_all(inbox.join("new")).unwrap();
     fs::write(inbox.join("new/20261231T101500Z-a-b-3f9a.json"), "{}").unwrap();
     says(&look(&t), "cq.version", FAIL, "another name");
@@ -384,6 +406,24 @@ fn a_running_watcher_without_bridge_support_is_a_fail() {
     says(&r, "cq.version", FAIL, "sees no hold");
     let text = r.text();
     assert!(text.contains("worker: its watcher is older"), "{text}");
+}
+
+/// Then nobody knows which watchers run.
+#[test]
+fn watchers_that_cannot_be_looked_at_are_not_ok() {
+    let t = Setup::accepted();
+    t.update().unwrap();
+    let heartbeat = t.root().join("heartbeat");
+    let _ = fs::remove_dir_all(&heartbeat);
+    says(&look(&t), "cq.version", OK, "no running watcher");
+    fs::write(&heartbeat, "").unwrap();
+    says(&look(&t), "cq.version", WARN, "cannot be read");
+    fs::remove_file(&heartbeat).unwrap();
+    // No regular file.
+    fs::create_dir_all(heartbeat.join("worker.pid")).unwrap();
+    let r = look(&t);
+    says(&r, "cq.version", WARN, "cannot be read");
+    assert!(!r.text().contains("no running watcher"));
 }
 
 fn time_ago(seconds: i64) -> Time {
@@ -505,7 +545,12 @@ fn task_out_subject() -> String {
 fn a_broken_file_is_a_fail_with_its_name() {
     let t = with_bridge();
     for (name, words) in [
-        ("bridge/replay.json", "from a backup"),
+        ("bridge/replay.json", "can arrive a second time"),
+        ("bridge/receipts/x.json", "can then arrive a second time"),
+        (
+            "bridge/prepared/mac/x.json",
+            "can then arrive a second time",
+        ),
         ("bridge/outbox/mac/x.json", "no result"),
         ("bridge/sent/mac/x.json", "access"),
     ] {
@@ -519,12 +564,51 @@ fn a_broken_file_is_a_fail_with_its_name() {
         assert!(!r.text().contains("secret words"));
         fs::remove_file(&path).unwrap();
     }
+    // The line that it gives keeps the bound: nothing from before passes.
+    let replay = t.bridge().replay();
+    fs::write(&replay, "{").unwrap();
+    let before = Time::from(cq::timefmt::now());
+    let fix = all(&look(&t), "queue.stuck")[0].fix.clone().unwrap();
+    let line = &fix[fix.find("{\"time").unwrap()..=fix.find('}').unwrap()];
+    fs::write(&replay, line).unwrap();
+    let saved = cq::bridge::read::<cq::bridge::incoming::Replay>(&replay).unwrap();
+    assert!(saved.time >= before);
+    says(&look(&t), "queue.stuck", OK, "nothing waits");
     for n in 0..13 {
         rewrite(&t, &format!("bridge/outbox/mac/{n}.json"), "{");
     }
     let r = look(&t);
     assert_eq!(all(&r, "queue.stuck").len(), 11);
     says(&r, "queue.stuck", FAIL, "3 more files");
+}
+
+/// Every session can write in `bridge/stops/`, and a fix is run as it is.
+#[test]
+fn a_name_from_a_file_gets_in_no_command_unchecked() {
+    let t = with_bridge();
+    let folder = format!("bridge/stops/{MAC}");
+    rewrite(&t, &format!("{folder}/worker.json"), "{");
+    rewrite(&t, &format!("{folder}/a & calc.json"), "{");
+    let r = look(&t);
+    says(&r, "queue.stuck", FAIL, "cq wake --as worker worker");
+    let fixes = all(&r, "queue.stuck")
+        .into_iter()
+        .map(|c| c.fix.clone().unwrap());
+    let fixes: Vec<String> = fixes.collect();
+    assert_eq!(fixes.len(), 2);
+    assert!(fixes.iter().all(|f| !f.contains("calc")), "{fixes:?}");
+    // The folder of a computer is no name of a session.
+    let t = with_bridge();
+    let root = Root::at(t.root());
+    let troubles = remote::Troubles {
+        broken: vec![(t.root().join(folder), "access denied".to_owned())],
+        ..remote::Troubles::default()
+    };
+    let mut r = Report::new("test", "1");
+    let scope = Scope { only: None };
+    queue::stuck(&mut r, Some(&root), &troubles, &t.read(), false, &scope);
+    says(&r, "queue.stuck", FAIL, "access to it");
+    assert!(!r.text().contains("cq wake"));
 }
 
 /// The cases in which the recovery stops, each with the file that is named.
@@ -592,6 +676,8 @@ fn a_transfer_that_cannot_be_finished_names_the_file() {
         let found = all.iter().find(|c| c.detail.starts_with(what));
         let found = found.unwrap_or_else(|| panic!("case {i}: {all:#?}"));
         assert_eq!(found.status, FAIL);
+        let fails = all.iter().filter(|c| c.status == FAIL).count();
+        assert_eq!(fails, 1, "case {i}: two fixes for one file");
         let file = path.file_name().unwrap().to_str().unwrap();
         assert!(found.detail.contains(file), "case {i}: {found:?}");
         // The start of a bridge looks at it too when its computer is gone.
@@ -699,6 +785,8 @@ fn one_computer_can_be_asked_for() {
     };
     assert_eq!(subjects(look(&t)), ["mac", "nas"]);
     assert_eq!(subjects(ask("nas").unwrap()), ["nas"]);
+    let one = ask("nas").unwrap();
+    says(&one, "queue.stuck", OK, "nothing of nas waits");
     let e = ask("other").err().unwrap();
     assert_eq!(e.code, exit::NOT_FOUND);
     // Then nobody knows which ones there are.
