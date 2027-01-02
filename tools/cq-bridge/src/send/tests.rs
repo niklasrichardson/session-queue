@@ -111,7 +111,7 @@ impl Pc {
 
     fn try_next(&self, computer: &str) -> Result<Option<Frame>, Stop> {
         let caller = self.caller(computer);
-        self.sender.take_next(&caller, &|| Ok(()), self.now)
+        self.sender.take_next(&caller, &|| Ok(()), &|| self.now)
     }
 
     #[track_caller]
@@ -132,7 +132,7 @@ impl Pc {
         let (mac, mut lines) = (value("mac"), Vec::new());
         let result = self
             .sender
-            .take_answer(&mac, request, receipt, self.now, &mut lines);
+            .take_answer(&mac, request, receipt, &|| self.now, &mut lines);
         result.unwrap();
         lines
     }
@@ -149,7 +149,7 @@ impl Pc {
     /// As the running bridge does each second.
     fn look(&self) -> Vec<Ready> {
         let rules = self.setup.read_accepted();
-        self.sender.look(Some(&rules), self.now)
+        self.sender.look(Some(&rules), &|| self.now)
     }
 
     /// The copies of an entry of `mac`, with their folders.
@@ -441,7 +441,7 @@ fn every_outcome_and_code_does_what_the_spec_says() {
             let receipt = receipt_for(&task_out(), outcome, code);
             let (mac, mut lines) = (value("mac"), Vec::new());
             let sender = &pc.sender;
-            let result = sender.take_answer(&mac, &request, &receipt, pc.now, &mut lines);
+            let result = sender.take_answer(&mac, &request, &receipt, &|| pc.now, &mut lines);
             let is_query = state == State::Unclear;
             let expected = match outcome {
                 Stored => State::Stored,

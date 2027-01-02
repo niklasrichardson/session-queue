@@ -510,7 +510,7 @@ fn a_receipt_that_cannot_be_written_is_asked_for_again() {
     let computer = value("mac");
     let result = pc
         .sender
-        .take_answer(&computer, &request, &receipt, pc.now, &mut Vec::new());
+        .take_answer(&computer, &request, &receipt, &|| pc.now, &mut Vec::new());
     assert!(matches!(result, Err(Stop::Failed(_))));
     drop(disk);
     go_on(&pc, &mac);
@@ -530,7 +530,7 @@ fn a_receipt_for_another_request_changes_nothing() {
     let mac = value("mac");
     let result = pc
         .sender
-        .take_answer(&mac, &requests[0], &receipt, pc.now, &mut Vec::new());
+        .take_answer(&mac, &requests[0], &receipt, &|| pc.now, &mut Vec::new());
     assert!(matches!(result, Err(Stop::Failed(why)) if why == "nothing was asked"));
     pc.is(&id(1), State::Tried, None);
     pc.is(&id(2), State::Tried, None);

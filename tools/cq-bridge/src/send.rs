@@ -4,8 +4,9 @@
 //! has expired or needs a notice.
 //!
 //! A change to an entry happens under the lock of its computer, after the
-//! entry was read again there, because `cq` changes entries too. No lock is
-//! held while the network waits.
+//! entry was read again there, because `cq` changes entries too. The clock is
+//! read there too, because the lock can take long. No lock is held while the
+//! network waits.
 
 mod notice;
 #[cfg(test)]
@@ -19,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use cq::bridge::locks;
+use cq::bridge::locks::{self, Lock};
 use cq::bridge::outgoing::{Content, Entry, State};
 use cq::bridge::receipt::{Code, Outcome, Receipt};
 use cq::bridge::values::{ComputerName, Digest, Time, TransferId};
@@ -417,13 +418,14 @@ impl Sender {
         &self,
         to: &Caller,
         check_live: &dyn Fn() -> Result<(), End>,
-        now: Timestamp,
+        clock: &dyn Fn() -> Timestamp,
     ) -> Result<Option<Frame>, Stop> {
         let (_rules_lock, rules) = self.receiver.rules()?;
         check_caller(&rules, to, |peer| peer.may_be_at(to.address))?;
         let computer = &to.computer;
         let _lock = locks::computer(&self.bridge, computer)?;
         check_live()?;
+        let now = clock();
         self.check_folders(computer)?;
         let sent = self.ids(Folder::Sent, computer)?;
         // `look` says what cannot be read. It does not hold up the others.
@@ -496,7 +498,7 @@ impl Sender {
         computer: &ComputerName,
         request: &Frame,
         receipt: &Receipt,
-        now: Timestamp,
+        clock: &dyn Fn() -> Timestamp,
         lines: &mut Vec<String>,
     ) -> Result<(), Stop> {
         let asked = locked(&self.asked).remove(computer);
@@ -510,6 +512,7 @@ impl Sender {
         fits.map_err(End::Broken)?;
         let id = &receipt.transfer_id;
         let _lock = locks::computer(&self.bridge, computer)?;
+        let now = clock();
         self.check_folders(computer)?;
         let path = self.bridge.transfer(Folder::Outbox, computer, id);
         let entry = read::<Entry>(&path)?.filter(|e| !e.state.is_final());
@@ -579,7 +582,7 @@ impl Sender {
     /// Do what the time and the rules in force ask for, and say which
     /// computers have something to send. What fails is logged, and tried again
     /// at the next look.
-    pub fn look(&self, rules: Option<&Rules>, now: Timestamp) -> Vec<Ready> {
+    pub fn look(&self, rules: Option<&Rules>, clock: &dyn Fn() -> Timestamp) -> Vec<Ready> {
         let mut seen = locked(&self.seen);
         let mut names = BTreeSet::new();
         let (mut all, mut problems) = (Vec::new(), BTreeSet::new());
@@ -598,7 +601,8 @@ impl Sender {
                 of: self,
                 computer: &computer,
                 rules,
-                now,
+                clock,
+                now: clock(),
                 seen: &mut seen,
                 there: &mut there,
                 problems: Vec::new(),
@@ -706,14 +710,14 @@ impl Queue for Sender {
         to: &Caller,
         check_live: &dyn Fn() -> Result<(), End>,
     ) -> Result<Option<Frame>, End> {
-        let result = self.take_next(to, check_live, timefmt::now());
+        let result = self.take_next(to, check_live, &timefmt::now);
         result.map_err(|stop| self.end(stop, &to.computer, None))
     }
 
     fn take_receipt(&self, to: &Caller, request: &Frame, receipt: &Receipt) -> Result<(), End> {
         let mut lines = Vec::new();
         let computer = &to.computer;
-        let result = self.take_answer(computer, request, receipt, timefmt::now(), &mut lines);
+        let result = self.take_answer(computer, request, receipt, &timefmt::now, &mut lines);
         lines.iter().for_each(|line| self.log.line(line));
         result.map_err(|stop| self.end(stop, computer, Some(request)))
     }
@@ -724,6 +728,8 @@ struct Look<'a> {
     of: &'a Sender,
     computer: &'a ComputerName,
     rules: Option<&'a Rules>,
+    clock: &'a dyn Fn() -> Timestamp,
+    /// As of the last lock.
     now: Timestamp,
     seen: &'a mut Seen,
     /// Every entry that was found, of all computers.
@@ -749,7 +755,7 @@ impl Look<'_> {
         let mut is_changed = false;
         // Without the lock this finds only that there may be something.
         if !waiting.is_disjoint(&sent) || entries.iter().any(needs_step) {
-            let _lock = locks::computer(&self.of.bridge, self.computer)?;
+            let _lock = self.lock()?;
             for id in &waiting {
                 let result = self.step(id);
                 self.note(result);
@@ -764,6 +770,13 @@ impl Look<'_> {
             entries
         };
         Ok(self.ready(&entries))
+    }
+
+    /// The lock of the computer, and the time when it was there.
+    fn lock(&mut self) -> Result<Lock, Stop> {
+        let lock = locks::computer(&self.of.bridge, self.computer)?;
+        self.now = (self.clock)();
+        Ok(lock)
     }
 
     /// One entry that fails does not hold up the others.
@@ -845,7 +858,7 @@ impl Look<'_> {
             if !self.is_time_for_notice(&entry) {
                 continue;
             }
-            let _lock = locks::computer(&self.of.bridge, self.computer)?;
+            let _lock = self.lock()?;
             let result = match read::<Entry>(&path) {
                 Ok(Some(entry)) => self.give_notice(Folder::Sent, entry),
                 Ok(None) => Ok(()),

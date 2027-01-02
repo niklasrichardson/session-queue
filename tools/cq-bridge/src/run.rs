@@ -294,7 +294,7 @@ impl Running {
             self.seen = Some(seen);
             self.take_rules(is_new || self.next == Next::Save);
         }
-        for ready in self.sender.look(self.in_force.as_ref(), timefmt::now()) {
+        for ready in self.sender.look(self.in_force.as_ref(), &timefmt::now) {
             if ready.is_new {
                 self.network.wake(&ready.computer);
             } else {

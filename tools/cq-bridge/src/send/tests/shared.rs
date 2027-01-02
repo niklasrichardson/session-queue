@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use cq::ask::Terminal;
 use cq::bridge::file_bytes;
@@ -112,7 +113,7 @@ fn a_connection_that_is_not_in_force_any_more_gets_nothing() {
     let end = |caller: &Caller, live: Result<(), End>| match pc.sender.take_next(
         caller,
         &|| live,
-        pc.now,
+        &|| pc.now,
     ) {
         Err(Stop::End(end)) => end,
         other => panic!("{other:?}"),
@@ -139,10 +140,10 @@ fn without_rules_entries_only_expire() {
     let mut blocked = entry(1);
     blocked.code = Some(Code::NoRule);
     pc.put(&blocked);
-    assert!(pc.sender.look(None, pc.now).is_empty());
+    assert!(pc.sender.look(None, &|| pc.now).is_empty());
     pc.is(&id(1), State::Waiting, Some(Code::NoRule));
     pc.after(2 * DAY);
-    assert!(pc.sender.look(None, pc.now).is_empty());
+    assert!(pc.sender.look(None, &|| pc.now).is_empty());
     pc.is(&id(1), State::Expired, Some(Code::NoRule));
     assert_eq!(pc.notices().len(), 1);
 }
@@ -303,6 +304,54 @@ fn nothing_changes_while_cq_has_the_computer() {
         pc.is(&id(1), State::Stored, None);
         assert!(pc.notices().is_empty());
     }
+}
+
+/// `cq` has the lock of the computer for 3 days while `step` runs. Gives the
+/// time when that ends.
+fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Timestamp {
+    let late = in_seconds(pc.now, 3 * DAY).get();
+    let is_late = AtomicBool::new(false);
+    let clock = || if is_late.load(SeqCst) { late } else { pc.now };
+    let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
+    std::thread::scope(|scope| {
+        let bridge = scope.spawn(|| step(&clock));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!bridge.is_finished());
+        is_late.store(true, SeqCst);
+        drop(held);
+    });
+    late
+}
+
+/// What a step does goes by the time when it has the lock.
+#[test]
+fn a_long_wait_for_the_lock_counts() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    while_locked(&pc, |clock| {
+        let request = pc.sender.take_next(&pc.caller("mac"), &|| Ok(()), clock);
+        assert!(request.unwrap().is_none());
+    });
+    pc.is(&id(1), State::Waiting, None);
+
+    let request = pc.next().unwrap();
+    let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+    let late = while_locked(&pc, |clock| {
+        let mac = value("mac");
+        let sender = &pc.sender;
+        let result = sender.take_answer(&mac, &request, &later, clock, &mut Vec::new());
+        result.unwrap();
+    });
+    let until = in_seconds(late, 60 + MARGIN);
+    assert_eq!(pc.entry(&id(1)).next_try, Some(until));
+
+    pc.after(2 * DAY);
+    let late = while_locked(&pc, |clock| {
+        let rules = pc.setup.read_accepted();
+        pc.sender.look(Some(&rules), clock);
+    });
+    pc.is(&id(1), State::Expired, Some(Code::Limit));
+    assert_eq!(pc.entry(&id(1)).finished_at, Some(late.into()));
 }
 
 /// `clean` removes the entry while its request is on the way.
