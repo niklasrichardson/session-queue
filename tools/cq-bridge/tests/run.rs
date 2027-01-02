@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 mod dialler;
+mod doctor;
 
 /// Longer than the third dial after two that failed, also on a slow computer.
 const LONG: Duration = Duration::from_secs(120);

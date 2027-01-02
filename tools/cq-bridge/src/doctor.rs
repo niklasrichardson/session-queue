@@ -24,6 +24,8 @@ use cq::private::{self, PrivateError};
 use cq::root::{self, Root, Source};
 use cq::{platform, remote};
 
+pub use queue::older;
+
 use crate::accepted::same_access;
 use crate::check::{self, ACCEPT};
 use crate::files::{Accepted, EDITED, Files, outside, trouble};

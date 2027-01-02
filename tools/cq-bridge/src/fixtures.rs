@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,6 +16,7 @@ use cq::error::Result;
 use cq::faults::Disk;
 use cq::fsutil;
 use cq::root::Root;
+use cq::watch::Liveness;
 
 use crate::files::Files;
 use crate::folders::{Folders, roots};
@@ -131,6 +133,16 @@ pub fn accepted(text: &str) -> Rules {
     parse(text.as_bytes(), File::Accepted).unwrap_or_else(|p| panic!("{p:?} in {text}"))
 }
 
+/// A process that waits for its stdin, and ends with it or with this.
+pub struct OldWatcher(Child);
+
+impl Drop for OldWatcher {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A temporary settings folder and queue, for one test.
 pub struct Setup {
     dir: tempfile::TempDir,
@@ -206,7 +218,7 @@ impl Setup {
         }
         #[cfg(windows)]
         {
-            let out = std::process::Command::new("icacls")
+            let out = Command::new("icacls")
                 .arg(path)
                 .args(["/grant", "*S-1-1-0:R"])
                 .output()
@@ -220,6 +232,20 @@ impl Setup {
         let all = self.content();
         let is_tmp = |p: &&PathBuf| p.extension().is_some_and(|e| e == "tmp");
         all.iter().map(|(p, _)| p).filter(is_tmp).count()
+    }
+
+    /// What a running watcher of an older `cq` for `name` leaves.
+    pub fn old_watcher(&self, name: &str) -> OldWatcher {
+        let mut command = Command::new("sort");
+        let command = command.stdin(Stdio::piped()).stdout(Stdio::null());
+        let watcher = OldWatcher(command.spawn().unwrap());
+        let root = Root::at(self.root());
+        std::fs::create_dir_all(root.inbox(name)).unwrap();
+        std::fs::create_dir_all(root.path().join("heartbeat")).unwrap();
+        std::fs::write(root.pid_file(name), watcher.0.id().to_string()).unwrap();
+        std::fs::write(root.heartbeat(name), "").unwrap();
+        assert!(Liveness::read(&root, name).running());
+        watcher
     }
 
     /// Every file and folder of the setup, with the content of the files. Do

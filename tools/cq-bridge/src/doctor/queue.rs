@@ -210,6 +210,16 @@ pub enum Older {
     },
 }
 
+impl Older {
+    /// Its line in the log of the bridge. A name has no spaces or quotes.
+    pub fn event(&self) -> String {
+        match self {
+            Self::Watcher(name) => format!("cq too old watcher={name}"),
+            Self::Inbox { name, .. } => format!("name in use by a local session name={name}"),
+        }
+    }
+}
+
 /// What a `cq` without support for the bridge has running or has left in
 /// this queue. The bridge says it at its start too.
 pub fn older(root: &Root, aliases: &Aliases) -> io::Result<Vec<Older>> {

@@ -1,6 +1,7 @@
 use std::fs;
 use std::net::TcpListener;
-use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use cq::bridge::Folder;
@@ -378,20 +379,8 @@ fn a_session_with_the_name_of_a_remote_one_is_said() {
 fn a_running_watcher_without_bridge_support_is_a_fail() {
     let t = Setup::accepted();
     t.update().unwrap();
-    let root = Root::at(t.root());
-    fs::create_dir_all(t.root().join("inbox/worker")).unwrap();
-    // It waits for its stdin, and ends with it.
-    let mut other = Command::new("sort");
-    let other = other.stdin(Stdio::piped()).stdout(Stdio::null());
-    let mut other = other.spawn().unwrap();
-    fs::create_dir_all(t.root().join("heartbeat")).unwrap();
-    fs::write(root.pid_file("worker"), other.id().to_string()).unwrap();
-    fs::write(root.heartbeat("worker"), "").unwrap();
-    let is_running = cq::watch::Liveness::read(&root, "worker").running();
+    let _worker = t.old_watcher("worker");
     let r = look(&t);
-    drop(other.stdin.take());
-    other.wait().unwrap();
-    assert!(is_running);
     says(&r, "cq.version", FAIL, "sees no hold");
     let text = r.text();
     assert!(text.contains("worker: its watcher is older"), "{text}");

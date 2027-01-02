@@ -13,6 +13,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime};
 
 use cq::bridge::incoming::Replay;
+use cq::bridge::names::Aliases;
 use cq::bridge::names::is_unused;
 use cq::bridge::values::Time;
 use cq::bridge::{self, Bridge, Folder, locks};
@@ -22,6 +23,7 @@ use cq::{fsutil, members, platform, timefmt};
 
 use crate::accepted::same_access;
 use crate::check;
+use crate::doctor::older;
 use crate::files::{Accepted, Files, NOTHING_ACCEPTED, root_problems, trouble, unusable};
 use crate::folders::{Folders, roots};
 use crate::force::in_force;
@@ -305,6 +307,9 @@ impl Running {
             }
         }
         self.write_state();
+        if self.swept.is_none() {
+            self.log_older();
+        }
         if self.swept.is_none_or(|at| at.elapsed() >= SWEEP) {
             self.swept = Some(Instant::now());
             // Also when the last try has failed.
@@ -321,6 +326,19 @@ impl Running {
                 self.log
                     .line(&format!("sent entries deleted count={count}"));
             }
+        }
+    }
+
+    /// What an older `cq` has running or has left here, as `doctor` shows it.
+    /// It knows no hold, no stop flag and no reserved name.
+    fn log_older(&self) {
+        match older(&self.root, &Aliases::of(&self.root)) {
+            Ok(found) => {
+                for older in found {
+                    self.log.line(&older.event());
+                }
+            }
+            Err(e) => self.log.problem("watchers not checked", &e.to_string()),
         }
     }
 

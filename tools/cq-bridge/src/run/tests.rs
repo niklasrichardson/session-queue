@@ -682,6 +682,19 @@ fn another_key_with_the_same_time_is_noticed() {
 }
 
 /// The name of an alias in force has an empty inbox at one look, which goes.
+/// An older `cq` sees no hold and no stop flag, so the log says it once.
+#[test]
+fn a_watcher_of_an_older_cq_is_in_the_log() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let _worker = setup.old_watcher("worker");
+    let mut running = start(&setup).unwrap().unwrap();
+    running.look();
+    running.look();
+    let count = |log: &str| log.matches(" cq too old watcher=worker\n").count();
+    assert_eq!(count(&log(&setup)), 1);
+}
+
 /// At the next one it is that of a session.
 #[test]
 fn a_session_in_the_place_of_an_empty_inbox_is_noticed() {
