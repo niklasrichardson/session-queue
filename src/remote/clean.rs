@@ -405,9 +405,28 @@ fn changed(computer: &ComputerName) -> CqError {
     ))
 }
 
+/// Remove the file at `path`, durably. Another program can hold the lock of
+/// another computer and change a hold, so that is looked at again under the
+/// hold lock. The lock is taken only for that: the bridge can wait for it
+/// while it holds the rules lock.
+fn remove_one(bridge: &Bridge, path: &Path, seen: &Sha) -> Result<()> {
+    let _lock = if path.starts_with(bridge.folder(Folder::Holds)) {
+        let lock = locks::holds(bridge)?;
+        fsutil::step("clean.hold");
+        if contents(path)?.is_some_and(|bytes| digest(&bytes) != *seen) {
+            let path = path.display();
+            return Err(CqError::error(format!("{path}: it changed meanwhile")));
+        }
+        Some(lock)
+    } else {
+        None
+    };
+    fsutil::remove_durable(path, &bridge.folder(Folder::Tmp))
+        .map_err(|e| CqError::error(format!("{}: {e}", path.display())))
+}
+
 /// Remove `files`, durably. One that fails does not stop the others.
 fn remove(bridge: &Bridge, computer: &ComputerName, files: &BTreeMap<PathBuf, Sha>) -> Result<()> {
-    let tmp = bridge.folder(Folder::Tmp);
     let mut failed = Vec::new();
     // An earlier run may have removed a file and then failed to flush the
     // folder.
@@ -427,10 +446,10 @@ fn remove(bridge: &Bridge, computer: &ComputerName, files: &BTreeMap<PathBuf, Sh
             failed.push(format!("{}: {e}", dir.display()));
         }
     }
-    for path in files.keys() {
-        match fsutil::remove_durable(path, &tmp) {
+    for (path, seen) in files {
+        match remove_one(bridge, path, seen) {
             Ok(()) => fsutil::step_done("clean.removed"),
-            Err(e) => failed.push(format!("{}: {e}", path.display())),
+            Err(e) => failed.push(e.message),
         }
     }
     if failed.is_empty() {
@@ -479,7 +498,6 @@ pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Str
         None
     };
     let _lock = locks::computer(&bridge, &computer)?;
-    let _holds = locks::holds(&bridge)?;
     let (_, now, _) = look(root, name)?;
     if now != left {
         return Err(changed(&computer));
