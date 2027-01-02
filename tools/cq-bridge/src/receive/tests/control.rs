@@ -5,10 +5,10 @@ use std::thread;
 use std::time::Duration;
 
 use cq::bridge::aliases::Command;
-use cq::bridge::fixtures::PAUSES;
+use cq::bridge::fixtures::{PAUSES, alias_list};
 use cq::bridge::flags::{Hold, Stop as StopFlag};
 use cq::faults::{Disk, Step as At};
-use cq::remote;
+use cq::remote::{self, Settled, settle};
 use cq::sleep;
 use cq::timefmt::rfc3339;
 
@@ -567,6 +567,33 @@ fn a_query_says_that_a_crash_has_made_it_unclear() {
     };
     assert_is(&pc.ask(&Frame::Query(query)), Outcome::Unclear, Code::Crash);
     assert!(pc.hold("mac").exists());
+}
+
+/// The owner says what became of it. That is the answer from then on, and
+/// nothing is done again.
+#[test]
+fn what_the_owner_settles_is_the_answer() {
+    for (settled, outcome, code) in [
+        (Settled::Applied, APPLIED, None),
+        (Settled::NotApplied, Outcome::Refused, Some(Code::NotStored)),
+    ] {
+        let mut pc = pc();
+        pc.ends_after("receive.prepared", Pause);
+        pc.recover().unwrap();
+        let list = pc.bridge.remotes();
+        pc.bridge.write(&list, &alias_list()).unwrap();
+        settle(&pc.root, &mut Owner, "mac", &id(1), settled).unwrap();
+        let query = Query {
+            transfer_id: value(&id(1)),
+            kind: QueryKind::Control,
+            queued_at: value(QUEUED),
+        };
+        for request in [Frame::Query(query), command(1, Pause)] {
+            let receipt = pc.ask(&request);
+            assert_eq!((receipt.outcome, receipt.code), (outcome, code));
+        }
+        assert!(pc.flags().is_empty());
+    }
 }
 
 /// A rename that fails is tried again, so every try fails.
