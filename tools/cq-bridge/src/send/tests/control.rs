@@ -568,6 +568,27 @@ fn a_file_that_can_never_be_read_holds_up_others_for_a_while() {
     }
 }
 
+/// At the first look its time is too far ahead, and a few minutes later it is
+/// not. That gives it no more time.
+#[test]
+fn a_file_from_ahead_holds_up_commands_for_70_minutes_at_most() {
+    for ahead in [60 * MINUTE, 61 * MINUTE, 65 * MINUTE, 69 * MINUTE] {
+        let mut pc = pc();
+        assert!(pc.next().is_none());
+        put_unreadable(&pc, 1, ahead);
+        let mut pause = command(2, Command::Pause);
+        pause.expires_at = in_seconds(pc.now, DAY);
+        pc.put(&pause);
+        assert!(pc.next().is_none(), "{ahead}");
+        for _ in 0..7 {
+            pc.after(10 * MINUTE);
+            assert!(pc.next().is_none(), "{ahead}");
+        }
+        pc.after(1);
+        assert_eq!(pc.next_id(), Some(id(2)), "{ahead}");
+    }
+}
+
 /// When it was seen first is forgotten once it was read, and after the clock
 /// was set back.
 #[test]
