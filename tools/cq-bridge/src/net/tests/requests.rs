@@ -9,10 +9,11 @@ use cq::bridge::receipt::{Outcome, Receipt};
 use cq::bridge::values::ComputerName;
 use cq::timefmt;
 
-use super::setup::{Node, access, ms, name, peer, times, until};
+use super::setup::{LONG, Node, access, name, patient, peer, times, until};
 use crate::net::fixtures::Side;
 use crate::net::session::End;
 use crate::net::{Caller, Queue, Refusal, Request, Times, hello, locked};
+use crate::wire::stream::Deadline;
 use crate::wire::{CloseReason, Frame, Purpose, Query, QueryKind};
 
 #[derive(Default)]
