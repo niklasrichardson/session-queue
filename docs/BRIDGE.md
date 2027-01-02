@@ -1227,7 +1227,7 @@ If `cq-bridge` is stopped or removed, entries stay in `outbox/`. `cq list --outg
 All under the rules lock and the computer lock of the sending computer, from step 1 to step 11. No step waits for the network.
 
 1. Read the rules. If nothing is in force, close with `rules`. **Live check** ([5.4](#54-dialling)). Count the frame for the limits ([section 14](#14-limits)), also when it is refused later. If the count cannot be read or written, close without an answer.
-2. **Recovery.** Finish every transfer of this computer in `prepared/` and `staging/` ([8.3](#83-recovery)). Usually there is none. If that fails, close without an answer.
+2. **Recovery.** Finish every transfer of this computer in `prepared/` and `staging/` ([8.3](#83-recovery)). Usually there is none. If that fails, close without an answer. Only a result that cannot be finished does not stop every frame ([8.3](#83-recovery)).
 3. **Lookup** of the transfer ID: first in `prepared/` of every other computer, then in `receipts/`, then in `outbox/` and `sent/` of this computer.
    - A record in `receipts/` with the same computer registration, kind and digest: answer from the record, after making it durable ([3.5](#35-writing-safely)). A query has no digest, so only the first two count. The computer can have had another name then.
    - Any other record: `unclear`, `id-reused`.
@@ -1242,7 +1242,7 @@ All under the rules lock and the computer lock of the sending computer, from ste
 10. Write the final record, `stored` or `held`, to `receipts/`, durably. Then delete the one in `prepared/`.
 11. Release the locks and send the receipt.
 
-If the name is taken in step 8, choose a new ID, write the staging file again, then the prepared record, and repeat step 8. After 20 names that are taken, close without an answer. Recovery goes on from there. In `held/` the name is the transfer ID, so another ID does not help. A file that is there already stays, and there is no answer until the owner has looked at it.
+If the name is taken in step 8, choose a new ID, write the staging file again, then the prepared record, and repeat step 8. After 20 names that are taken, close without an answer. Recovery goes on from there. In `held/` the name is the transfer ID, so another ID does not help. A file that is there already stays, and so does the staged result. There is no answer until that file is gone, or until the local ID of the result is 13 days old. Then the result is `unclear`, `crash` ([8.3](#83-recovery)), and its text here is deleted.
 
 A refusal in step 4 leaves no record. That is safe: the sender never sends a refused entry again, and the live check stops an older attempt that is still waiting. If the refusal is lost, the next attempt is judged by the rules of that moment.
 
@@ -1287,6 +1287,7 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 - A staging file that cannot be read, less than 13 days after the local ID in the prepared record and with no such message in the queue, was never published. The bridge deletes its prepared record, then the file, and the retry starts again. From 13 days on, the row for that age applies.
 - **The staging file must still be the message that was sent.** With `queued_at` and `reply_to_transfer` of the prepared record, it has every field of the frame, so the bridge works out the digest again ([6.8](#68-digest)). If that is not the digest of the prepared record, the file counts as one that cannot be read, also when it is valid JSON. It is never published, and the retry brings the right text. The digest does not cover the local ID, which can change.
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
+- **A result that cannot be finished holds up only results.** When the prepared record can be read and says that it is a result, the recovery goes on with the other transfers of that computer. Every result from that computer, and every frame with the transfer ID of the open one, then gets no answer, because another result could answer the same task. An `info`, a `task`, or a query about another transfer goes on: it needs nothing from the open result, and its own record is complete. Every frame tries the open result again. Any other failure stops the computer, as 8.1 says. Cases that do not pass by themselves are in [8.5](#85-cases-for-a-person).
 - Apart from the 13 days, recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
 
 **Why a retry cannot publish twice.** Only step 8 publishes, and it moves the one staging file of that transfer ID. Recovery repeats step 8 only while the staging file is there, less than 13 days after the local ID was chosen, and when no message with this transfer ID is in the queue. A new staging file is made only when there is no staging file, no prepared record and no final record, and `queued_at` is later than everything that was ever pruned. All of this is checked under the lock, on the live connection.
@@ -1321,6 +1322,15 @@ All computers share one `receipts/` folder and one `replay.json`. The lookup als
 | Incoming `unclear`, `id-reused` or `pruned` | The log | Nothing here: there is no record and no text. The sender's side settles it. |
 | A result that was `held` | `cq remote show` on the receiving side; state `held` on the sending side | Read it with `cq remote show`, then `cq remote settle` |
 | A broken file in `bridge/` | `doctor`, the log | The bridge skips that file and never deletes it, with these exceptions. Recovery deletes a broken staging file ([8.3](#83-recovery)). A broken prepared record makes recovery fail, and a broken receipt record or `replay.json` makes a lookup fail. Then the bridge closes without an answer. |
+| A result that cannot be finished here, because of one of the files below | The log: `in message failed`, and `recovery failed` at a start. `doctor` | Repair, move or delete the file that the log names |
+
+**A result that cannot be finished** holds up the other results of its computer, but no other messages ([8.3](#83-recovery)). Its sender tries it until it expires there. Then the entry is `unclear`, and queries get no answer either. These files can be the reason:
+
+| File | It ends |
+| --- | --- |
+| Another file in `held/` with the name of the result | When that file is gone: the result is `held`. Else 13 days after the local ID was made: it is `unclear`, `crash`, and its text here is deleted. The sender still has the text in its own entry. |
+| The task entry in `outbox/` or `sent/`, when it cannot be read or written | When it can. No time ends it, because the decision of step 9 needs that entry. The result can be in the inbox already. A damaged or missing entry is no such case: the result goes on without a note, and the log says so. |
+| The receipt record of an earlier result that the task entry notes as `unclear`, when it is damaged or cannot be read | When it can be read, or is gone. No time ends it. Without that record the earlier result counts as `unclear`, so the new one gets no note. |
 
 ## 9. Results and replies
 
@@ -2146,9 +2156,10 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **11** is built. `tools/cq-bridge/src/send.rs` has the steps of 7.3, and `send/notice.rs` the notices of 15.3. `Sender` is what the network part gets as its `Queue`: it also has `next` and `take_receipt`, and passes requests from outside on to the `Receiver`. `Sender::look` runs once a second. It writes what the time and the rules change, moves final entries, gives notices, and says which computers have something to send. `run` then calls `wake` for a new entry, which shortens a wait, and `want` for one that still waits, which does not. `Talk` has what is known of the exchange with one computer: the last request, the time after a `later`, and the line of what goes next. Each request takes the first of that line, reads its entry and checks it again. `look` clears the line when something new is ready, so what has to go first does.
 - **12** is built. `tools/cq-bridge/src/receive/results.rs` has the checks of 9.2 (`place`) and step 9 (`note`). `receive.rs` and `receive/recovery.rs` call them under the locks that they have already. The sender treats a result as a message, but for `storage-full` (`is_only_for_it` in `send.rs`) and its place in the line.
 - **13, what is sent.** `is_sent_yet` keeps control commands back. They go before messages, pass a pause here, and stay in order among themselves, so one that waits holds up the next ones. `barred` checks only their computer so far, not their rule. Their notice is written already.
-- **13, control commands.** `Step::answer` in `receive.rs` counts them, looks them up, and then refuses them. Their limit has no effect until then.
+- **13, control commands.** `Step::answer` in `receive.rs` counts them, looks them up, and then refuses them. Their limit has no effect until then. A result that the recovery cannot finish does not stop them (`Step::recover` gives it back). A prepared control command that cannot be finished does stop the computer.
 - **A late part of a frame.** While the dialler waits for its next request or `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm: nothing is expected then, and the next request ends the connection before it uses an answer.
 - **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print. `status.rs` finds the running bridge and reads its state for `doctor` too.
+- **14, results.** `doctor` must report each result that the recovery cannot finish, with the file that is the reason: the three cases below the table of [8.5](#85-cases-for-a-person). A prepared record that is still there while the bridge runs, and is older than a few minutes, shows all of them. Only the log says so until then.
 - **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)).
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list and a history that cannot be read (3.4), and `cq-bridge` can refuse to repair the list and never repairs the history.
 

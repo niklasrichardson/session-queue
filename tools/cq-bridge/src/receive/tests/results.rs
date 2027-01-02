@@ -818,6 +818,83 @@ fn another_held_result_with_the_same_transfer_id_stays_and_proves_nothing() {
     }
 }
 
+/// The PC with `RESULT_IN` that no recovery can finish, and the file that is
+/// the reason.
+fn stuck(case: &str) -> (Pc, PathBuf) {
+    match case {
+        "a file in its way" => {
+            let pc = ended_after("receive.prepared", Pc::new(), &result());
+            let path = pc.file_of(Folder::Held, RESULT_IN);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "{").unwrap();
+            (pc, path)
+        }
+        "a task that cannot be read" => {
+            let pc = ended_after("receive.moved", with_task(State::Stored), &result());
+            let path = pc.file_of(Folder::Sent, TASK_OUT);
+            fs::write(&path, vec![b' '; 5 << 20]).unwrap();
+            (pc, path)
+        }
+        _ => {
+            let mut note = result_note(true);
+            note.transfer_id = value(OTHER);
+            let pc = lost(&answered_task(State::Stored, Some(note)));
+            let path = pc.bridge.receipt(&value(OTHER));
+            fs::write(&path, "{").unwrap();
+            (pc, path)
+        }
+    }
+}
+
+/// Only what could answer the same task has to wait for it, and a query about
+/// it.
+#[test]
+fn a_result_that_cannot_be_finished_stops_no_other_kind_of_message() {
+    for (case, outcome) in [
+        ("a file in its way", Outcome::Held),
+        ("a task that cannot be read", Outcome::Stored),
+        ("a damaged record of an unclear note", Outcome::Unclear),
+    ] {
+        let (mut pc, path) = stuck(case);
+        let why = pc.fail(&result());
+        for _ in 0..2 {
+            let asks = [result(), second(), query(RESULT_IN, QueryKind::Message)];
+            for frame in asks {
+                assert_eq!(pc.fail(&frame), why, "{case}");
+            }
+            assert_eq!(pc.ask(&task()).outcome, Outcome::Stored, "{case}");
+            let other = query(CONTROL_OUT, QueryKind::Message);
+            assert_eq!(pc.ask(&other).outcome, Outcome::Unknown, "{case}");
+            assert!(pc.record(RESULT_IN).is_none(), "{case}");
+            assert!(!pc.open().is_empty(), "{case}");
+            pc.restart();
+        }
+        {
+            let (_lock, rules) = pc.receiver.rules().unwrap();
+            pc.receiver.recover_all(&rules);
+        }
+        let log = fs::read_to_string(pc.bridge.log()).unwrap();
+        assert!(log.contains("recovery failed computer=mac problem="));
+        // The owner looks at it, and then the same result has its answer.
+        match case {
+            "a task that cannot be read" => put(&pc, &in_state(task_out(), State::Stored)),
+            _ => fs::remove_file(&path).unwrap(),
+        }
+        assert_eq!(pc.ask(&result()).outcome, outcome, "{case}");
+        assert!(pc.open().is_empty(), "{case}");
+    }
+}
+
+/// After that time nobody can tell whether the result was held before.
+#[test]
+fn a_held_result_that_waits_too_long_is_unclear() {
+    let (mut pc, path) = stuck("a file in its way");
+    pc.now = days_before(&pc, -13, 0).get();
+    assert_is(&pc.ask(&result()), Outcome::Unclear, Code::Crash);
+    assert!(pc.open().is_empty());
+    assert_eq!(fs::read(&path).unwrap(), b"{");
+}
+
 /// As for a task: the digest covers the transfer ID of its task too.
 #[test]
 fn a_staged_result_that_was_changed_is_not_published() {

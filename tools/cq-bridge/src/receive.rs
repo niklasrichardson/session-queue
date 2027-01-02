@@ -202,9 +202,11 @@ impl Receiver {
                     Step::new(self, &computer, rules, timefmt::now(), &mut lines)?.recover()
                 });
             self.write(&lines);
-            if let Err(Stop::Failed(why)) = result {
-                let event = format!("recovery failed computer={computer}");
-                self.log.problem(&event, &why);
+            let event = format!("recovery failed computer={computer}");
+            match result {
+                Ok(open) => open.iter().for_each(|o| self.log.problem(&event, &o.why)),
+                Err(Stop::Failed(why)) => self.log.problem(&event, &why),
+                Err(Stop::End(_)) => {}
             }
         }
     }
@@ -408,7 +410,12 @@ impl<'a> Step<'a> {
         };
         let later = self.count(asked, bytes)?;
         self.is_quiet = later.is_some();
-        self.recover()?;
+        // Another result could answer the same task, so it has to wait too.
+        let is_result = matches!(frame, Frame::Message(m) if m.kind == MsgType::Result);
+        let open = self.recover()?;
+        if let Some(open) = open.into_iter().find(|o| is_result || o.id == *transfer.id) {
+            return Err(Stop::Failed(open.why));
+        }
         if let Some(receipt) = self.look_up(&transfer)? {
             // That of a record had its line when the record was written.
             let is_new = matches!(receipt.code, Some(Code::IdReused | Code::Pruned));

@@ -64,8 +64,16 @@ fn is_of(received: &Received, record: &Prepared) -> bool {
         && digest(received, record).as_ref() == Some(&record.digest)
 }
 
+/// A result that the recovery could not finish, and why.
+pub(super) struct Open {
+    pub id: TransferId,
+    pub why: String,
+}
+
 impl Step<'_> {
-    pub(super) fn recover(&mut self) -> Result<(), Stop> {
+    /// Each transfer has its own files, so a result that fails is given back
+    /// and does not stop the others. Any other failure does.
+    pub(super) fn recover(&mut self) -> Result<Vec<Open>, Stop> {
         let folders = [Folder::Staging, Folder::Prepared];
         let folders = folders.map(|f| self.bridge.folder(f).join(self.computer.as_str()));
         let mut ids = Vec::new();
@@ -81,7 +89,23 @@ impl Step<'_> {
                 fsutil::durable_dir(dir).map_err(failed("make durable", dir))?;
             }
         }
-        ids.iter().try_for_each(|id| self.recover_one(id))
+        let mut open = Vec::new();
+        for id in ids {
+            match self.recover_one(&id) {
+                Ok(()) => {}
+                Err(Stop::Failed(why)) if self.is_result(&id) => open.push(Open { id, why }),
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(open)
+    }
+
+    /// Its prepared record says so.
+    fn is_result(&self, id: &TransferId) -> bool {
+        let record = bridge::read_once::<Prepared>(&self.prepared(id));
+        record.is_ok_and(
+            |r| matches!(r.content, Content::Message { kind, .. } if kind == MsgType::Result),
+        )
     }
 
     fn recover_one(&mut self, id: &TransferId) -> Result<(), Stop> {

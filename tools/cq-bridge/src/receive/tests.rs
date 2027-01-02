@@ -130,7 +130,9 @@ impl Pc {
         let (_rules_lock, rules) = self.receiver.rules()?;
         let mac = value("mac");
         let _lock = locks::computer(&self.bridge, &mac)?;
-        Step::new(&self.receiver, &mac, &rules, self.now, &mut self.lines)?.recover()
+        let mut step = Step::new(&self.receiver, &mac, &rules, self.now, &mut self.lines)?;
+        let open = step.recover()?.into_iter().next();
+        open.map_or(Ok(()), |open| Err(Stop::Failed(open.why)))
     }
 
     /// The messages from other computers in the queue of `queue-admin`, in
