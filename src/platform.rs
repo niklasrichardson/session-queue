@@ -12,7 +12,7 @@ use std::time::Duration;
 use crate::error::{CqError, Result};
 
 pub use imp::{
-    InboxConn, can_add_files, file_id, free_space, local_addresses, open_inbox,
+    InboxConn, can_add_files, file_id, free_space, is_network_volume, local_addresses, open_inbox,
     open_without_waiting, process_alive, rename_no_replace, stdin_has_input, terminate,
 };
 
@@ -53,6 +53,23 @@ fn is_other_start(theirs: Option<u64>, recorded: Option<u64>) -> bool {
 }
 
 pub use imp::start_token;
+
+/// Whether a volume of the type `magic` of Linux (`statfs(2)`) is on another
+/// computer. `None` for a type that can be either, such as FUSE, and for one
+/// that is not in the list.
+#[cfg(any(target_os = "linux", test))]
+fn network_type(magic: u32) -> Option<bool> {
+    match magic {
+        // NFS, SMB, CIFS, SMB2, Ceph, AFS and Coda.
+        0x6969 | 0x517B | 0xFF53_4D42 | 0xFE53_4D42 | 0x00C3_6400 | 0x5346_414F | 0x7375_7245 => {
+            Some(true)
+        }
+        // ext2 to ext4, btrfs, XFS, ZFS, F2FS, tmpfs and overlayfs.
+        0xEF53 | 0x9123_683E | 0x5846_5342 | 0x2FC1_2FC1 | 0xF2F5_2010 | 0x0102_1994
+        | 0x794C_7630 => Some(false),
+        _ => None,
+    }
+}
 
 #[cfg(windows)]
 mod imp {
@@ -143,6 +160,36 @@ mod imp {
             return Err(std::io::Error::last_os_error());
         }
         Ok(free)
+    }
+
+    /// Whether the folder `dir` is on a volume of another computer. `None`
+    /// when the system does not say what the volume is.
+    pub fn is_network_volume(dir: &Path) -> std::io::Result<Option<bool>> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumePathNameW};
+        // The return values of GetDriveTypeW, from winbase.h.
+        const REMOVABLE: u32 = 2;
+        const FIXED: u32 = 3;
+        const REMOTE: u32 = 4;
+        const CDROM: u32 = 5;
+        const RAMDISK: u32 = 6;
+        // Links and mounted folders are followed first.
+        let path = dir.canonicalize()?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut volume = vec![0u16; wide.len() + 1];
+        // SAFETY: `wide` is a NUL-terminated UTF-16 string that lives for the
+        // call, and `volume` has the length that is given.
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the call above ended `volume` with a NUL.
+        Ok(match unsafe { GetDriveTypeW(volume.as_ptr()) } {
+            REMOTE => Some(true),
+            REMOVABLE | FIXED | CDROM | RAMDISK => Some(false),
+            _ => None,
+        })
     }
 
     /// The addresses of the network interfaces that are up, each with its
@@ -709,6 +756,29 @@ mod imp {
         #[allow(clippy::unnecessary_cast)]
         let free = (info.f_bavail as u64).saturating_mul(info.f_frsize as u64);
         Ok(free)
+    }
+
+    /// Whether the folder `dir` is on a volume of another computer. `None`
+    /// when the system does not say what the volume is.
+    pub fn is_network_volume(dir: &Path) -> io::Result<Option<bool>> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        // SAFETY: an all-zero statfs is valid, `path` is a NUL-terminated
+        // string that lives for the call, and `info` receives the result.
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(path.as_ptr(), &mut info) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(target_os = "macos")]
+        return Ok(Some(info.f_flags & libc::MNT_LOCAL as u32 == 0));
+        // The size of this number is not the same on every system, and some
+        // give it a sign. Each of these has 32 bits.
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::unnecessary_cast)]
+        return Ok(super::network_type(info.f_type as u32));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Ok(None)
     }
 
     /// The addresses of the network interfaces that are up, each with its
@@ -1309,7 +1379,8 @@ fn install_console_handler() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        free_space, is_cq_name, is_other_start, local_addresses, process_alive, start_token,
+        free_space, is_cq_name, is_network_volume, is_other_start, local_addresses, network_type,
+        process_alive, start_token,
     };
     use std::ffi::OsStr;
 
@@ -1328,6 +1399,26 @@ mod tests {
         let free = free_space(dir.path()).unwrap();
         assert!(free > 0 && free < 1 << 60, "{free}");
         assert!(free_space(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_temporary_folder_is_not_on_another_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        // `None` on a Linux with an unusual volume: never a wrong `true`.
+        assert_ne!(is_network_volume(dir.path()).unwrap(), Some(true));
+        #[cfg(any(windows, target_os = "macos"))]
+        assert_eq!(is_network_volume(dir.path()).unwrap(), Some(false));
+        assert!(is_network_volume(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn a_volume_type_that_can_be_either_is_not_known() {
+        assert_eq!(network_type(0x6969), Some(true));
+        assert_eq!(network_type(0xFF53_4D42), Some(true));
+        assert_eq!(network_type(0xEF53), Some(false));
+        // FUSE, which sshfs also uses, and 9p, which WSL uses for C:.
+        assert_eq!(network_type(0x6573_5546), None);
+        assert_eq!(network_type(0x0102_1997), None);
     }
 
     /// This process has a start token, and it does not change.
