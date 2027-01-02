@@ -1851,7 +1851,7 @@ This is a part of the output, in the same form as that of `check`. The text does
 
 | Check | FAIL or WARN when |
 | --- | --- |
-| `settings.folder` | Somebody else can change the folder, a file in it or the accepted copy, or nobody can tell (WARN). On macOS and Linux, a folder that only you can enter is OK whatever is in it, so the fix is `chmod 700` for the folder. That stays when a program writes a file in it again with the usual mode, for example `0664` with the umask `002`. The folder does not exist (FAIL) |
+| `settings.folder` | Somebody else can change the folder, a file in it or the accepted copy, or nobody can tell (WARN). On macOS and Linux, a folder that only you can enter is OK whatever is in it, except a link that leads out of it. So the fix is `chmod 700` for the folder, on macOS after `chmod -N`, which takes an access list away. That stays when a program writes a file in it again with the usual mode, for example `0664` with the umask `002`. The folder does not exist (FAIL) |
 | `key.access` | Somebody else has access to a key (FAIL). Fix: `cq-bridge key protect` |
 | `rules.valid` | `cq-bridge check` has an error, or the accepted copy cannot be read; the warnings of `check` become WARN |
 | `rules.accepted` | The accepted copy has an error, its queue root cannot be used, or the queue follows another copy or a newer one (FAIL) |

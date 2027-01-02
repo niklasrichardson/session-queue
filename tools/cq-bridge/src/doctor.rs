@@ -235,13 +235,16 @@ fn settings_folder(r: &mut Report, settings: &Path, files: &Files, facts: &Facts
     ];
     // Nobody else gets at what is in a folder that is closed to them. On
     // Windows they do, when the file itself lets them.
-    let is_closed = cfg!(unix) && private::check_dir(settings).is_ok();
+    let is_closed = cfg!(unix)
+        && settings
+            .canonicalize()
+            .is_ok_and(|real| private::check_dir(&real).is_ok());
     // Most of the time a file has the access rights of its folder. Then the
     // folder alone is said.
     let mut told = BTreeSet::new();
     for path in places.iter().filter(|p| p.symlink_metadata().is_ok()) {
-        if is_closed {
-            break;
+        if is_closed && !leads_out(path, settings) {
+            continue;
         }
         let found = private::others_can_write(path);
         if let Some((why, detail, fix)) = write_access(path, settings, found)
@@ -252,6 +255,14 @@ fn settings_folder(r: &mut Report, settings: &Path, files: &Files, facts: &Facts
     }
     if told.is_empty() {
         r.ok(ID, None, format!("only you can change {shown}"));
+    }
+}
+
+/// Whether `path` is a link to something that is not in the settings folder.
+fn leads_out(path: &Path, settings: &Path) -> bool {
+    match (path.canonicalize(), settings.canonicalize()) {
+        (Ok(path), Ok(settings)) => !path.starts_with(settings),
+        _ => true,
     }
 }
 
@@ -270,12 +281,22 @@ fn write_access(
                 format!(
                     "in the Properties of {shown}, under Security, take the right to change it away from everybody but you, SYSTEM and Administrators, also for what is in it"
                 )
+            } else if leads_out(path, settings) {
+                format!(
+                    "{shown} leads out of the settings folder. Put the file or folder itself there, in place of the link"
+                )
             } else {
                 // The access rights of a file come back when it is written
                 // again, but nobody else gets at it then.
                 let settings = for_shell(&settings.to_string_lossy());
+                // On a Mac an access list stays when the mode changes.
+                let list = if cfg!(target_os = "macos") {
+                    format!("chmod -N {settings}, then ")
+                } else {
+                    String::new()
+                };
                 format!(
-                    "let only yourself into the settings folder: chmod 700 {settings}. If it belongs to somebody else, first: sudo chown -R \"$(id -un)\" {settings}"
+                    "let only yourself into the settings folder: {list}chmod 700 {settings}. If it belongs to somebody else, first: sudo chown -R \"$(id -un)\" {settings}"
                 )
             };
             let detail = format!(

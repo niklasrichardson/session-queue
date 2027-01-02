@@ -196,7 +196,12 @@ fn others_with_access_to_the_settings_or_the_key_are_said() {
             look(&t)
         };
         // Whatever mode this user gives to a new file.
-        for file in [EDITED, "state", "state/bridge"] {
+        for file in [
+            EDITED,
+            "state",
+            "state/bridge",
+            "state/bridge/accepted.toml",
+        ] {
             let file = t.settings().join(file);
             let mode = if file.is_dir() { 0o755 } else { 0o644 };
             if file.exists() {
@@ -210,6 +215,17 @@ fn others_with_access_to_the_settings_or_the_key_are_said() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
         says(&open(0o755), "settings.folder", WARN, "chmod 700 '");
         says(&open(0o700), "settings.folder", OK, "only you");
+        // Outside the folder its rights do not help.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("shared.toml");
+        fs::rename(&file, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        says(
+            &open(0o700),
+            "settings.folder",
+            WARN,
+            "in place of the link",
+        );
     }
     #[cfg(windows)]
     {
@@ -240,6 +256,15 @@ fn a_file_whose_rights_cannot_be_read_has_its_own_fix() {
         "{fix}"
     );
     assert!(write_access(path, path, Ok(None)).is_none());
+}
+
+#[test]
+fn a_path_out_of_the_settings_folder_is_seen() {
+    let t = Setup::new();
+    init::run(&t.settings(), &t.init()).unwrap();
+    assert!(!leads_out(&t.settings(), &t.settings()));
+    assert!(!leads_out(&t.settings().join(EDITED), &t.settings()));
+    assert!(leads_out(&t.root(), &t.settings()));
 }
 
 #[test]
