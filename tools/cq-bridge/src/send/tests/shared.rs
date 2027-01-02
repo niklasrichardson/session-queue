@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use cq::ask::Terminal;
+use cq::bridge::file_bytes;
 use cq::bridge::fixtures::alias_list;
 use cq::error::exit;
 use cq::remote::{self, Settled};
@@ -217,6 +218,55 @@ fn a_settled_entry_that_was_not_moved_is_moved() {
     assert_eq!(pc.notices().len(), 2);
 }
 
+/// The same while the answer is on its way: the first final state wins, also
+/// before it is in `sent/`.
+#[test]
+fn a_receipt_changes_no_final_entry_that_was_not_moved() {
+    let mac = Mac::new();
+    let pc = unclear(&mac);
+    let request = pc.next().unwrap();
+    let receipt = mac.take(&request, pc.now);
+    assert_eq!(receipt.outcome, Outcome::Stored);
+    pc.put(&in_state(entry(1), State::Expired));
+    let lines = pc.answer(&request, &receipt);
+    assert!(lines[0].starts_with("out receipt late"), "{lines:?}");
+    pc.look();
+    pc.is(&id(1), State::Expired, None);
+}
+
+/// Each step waits while `cq` has the lock of the computer, and then goes by
+/// what it finds.
+#[test]
+fn nothing_changes_while_cq_has_the_computer() {
+    type Step = fn(&Pc, &(Frame, Receipt));
+    let steps: [(State, Step); 3] = [
+        (State::Tried, |pc, _| assert!(pc.next().is_none())),
+        (State::Tried, |pc, (request, receipt)| {
+            let lines = pc.answer(request, receipt);
+            assert!(lines[0].starts_with("out receipt late"), "{lines:?}");
+        }),
+        (State::Unclear, |pc, _| drop(pc.look())),
+    ];
+    for (state, step) in steps {
+        let (pc, mac) = (Pc::new(), Mac::new());
+        pc.put(&entry(1));
+        let request = pc.next().unwrap();
+        let sent = (request.clone(), mac.take(&request, pc.now));
+        pc.put(&in_state(entry(1), state));
+        let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
+        std::thread::scope(|scope| {
+            let bridge = scope.spawn(|| step(&pc, &sent));
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(!bridge.is_finished(), "{state:?}");
+            pc.put(&in_state(entry(1), State::Stored));
+            drop(held);
+        });
+        pc.look();
+        pc.is(&id(1), State::Stored, None);
+        assert!(pc.notices().is_empty());
+    }
+}
+
 /// `clean` removes the entry while its request is on the way.
 #[test]
 fn nothing_comes_back_after_a_clean() {
@@ -304,6 +354,26 @@ fn of_two_copies_the_final_one_stays() {
         }
         pc.look();
         assert_eq!(pc.entry(&id(1)), stored);
+    }
+}
+
+/// A final state that is there, but not yet sure to last, is made so before
+/// something relies on it.
+#[test]
+fn a_final_state_that_was_found_lasts() {
+    for folder in [Folder::Outbox, Folder::Sent] {
+        let mut pc = Pc::new();
+        pc.put(&in_state(entry(1), State::Tried));
+        let stored = in_state(entry(1), State::Stored);
+        let path = pc.bridge.transfer(folder, &value("mac"), &value(&id(1)));
+        let disk = Disk::watch();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tmp = pc.bridge.folder(Folder::Tmp);
+        fsutil::write_atomic(&tmp, &path, &file_bytes(&stored)).unwrap();
+        pc.look();
+        disk.power_cut();
+        pc.restart();
+        assert_eq!(pc.entry(&id(1)), stored, "{folder:?}");
     }
 }
 

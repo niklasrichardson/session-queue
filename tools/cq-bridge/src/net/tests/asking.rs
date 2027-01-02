@@ -178,10 +178,12 @@ fn an_answer_makes_the_next_wait_short_again() {
         ..times()
     };
     let (trap, asker) = asking(short, &["a"]);
+    let start = Instant::now();
     for (n, id) in ["a", "b", "c"].into_iter().enumerate() {
         if n > 0 {
             asker.add(id);
-            trap.pc.network.wake(&name("mac"));
+            // `wake` would make any wait shorter.
+            trap.pc.network.want(&name("mac"));
         }
         let mut mac = trap.open();
         assert_eq!(next(&mut mac), message(id, "a body"));
@@ -190,6 +192,7 @@ fn an_answer_makes_the_next_wait_short_again() {
         send(&mut mac, &Frame::Close(CloseReason::Stopping));
         until(|| trap.pc.notes.ends().len() == n + 1);
     }
+    assert!(start.elapsed() < LONG, "{:?}", start.elapsed());
 }
 
 /// Something else than the answer, and the last words of the other side.
@@ -220,7 +223,7 @@ fn an_exchange_keeps_the_connection() {
     next(&mut mac);
     std::thread::sleep(ms(300));
     send(&mut mac, &Frame::Receipt(later("a")));
-    assert_eq!(trap.pc.notes.end(), End::Ours(CloseReason::Idle));
+    assert_eq!(next(&mut mac), Frame::Close(CloseReason::Idle));
     let (.., at) = locked(&asker.0.receipts)[0].clone();
     assert!(at.elapsed() >= ms(400), "{:?}", at.elapsed());
 }
