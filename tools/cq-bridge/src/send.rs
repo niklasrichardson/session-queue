@@ -30,8 +30,9 @@ use cq::bridge::{self, Bridge, Folder, ReadError};
 use cq::fsutil::{self, DurableMoveError, MoveError};
 use cq::message::MsgType;
 use cq::root::Root;
+use cq::send::{self, Recent};
 use cq::timefmt::Timestamp;
-use cq::{pause, send, timefmt};
+use cq::{pause, timefmt};
 
 use crate::log::LogFile;
 use crate::net::session::End;
@@ -728,7 +729,7 @@ impl Sender {
             seen.computers
                 .retain(|computer, _| names.contains(computer));
         }
-        let (mut there, mut full) = (BTreeSet::new(), BTreeSet::new());
+        let (mut there, mut recent) = (BTreeSet::new(), None);
         for computer in names {
             let mut look = Look {
                 of: self,
@@ -738,7 +739,7 @@ impl Sender {
                 now: clock(),
                 known: seen.computers.entry(computer.clone()).or_default(),
                 there: &mut there,
-                full: &mut full,
+                recent: &mut recent,
                 unread: BTreeSet::new(),
                 problems: Vec::new(),
                 lines: Vec::new(),
@@ -865,8 +866,8 @@ struct Look<'a> {
     known: &'a mut Known,
     /// Every entry in `outbox/`, of all computers.
     there: &'a mut BTreeSet<TransferId>,
-    /// The sessions that can get no notice now because of a limit.
-    full: &'a mut BTreeSet<String>,
+    /// For the limits of the notices, once one is due.
+    recent: &'a mut Option<Recent>,
     /// For `known`, after this look.
     unread: BTreeSet<TransferId>,
     problems: Vec<String>,

@@ -1191,6 +1191,7 @@ The bridge keeps this time for the computer, not only for the entry that got the
 - It waits for that lock for 1 second. Then it leaves the computer for the next look, and the log says so once. A program that hangs with the lock cannot stop the rules or the end of the bridge.
 - A file that another program has open is tried again at the next look. It gets its line in the log when it fails twice running.
 - `sent/` is listed when the time of the folder has changed, and once a minute. An entry there is read only until its notice was given or none is due.
+- It counts the messages for the limits of its notices once, when the first one is due, and adds its own.
 
 **Until slices 12 and 13**, results and control commands stay `waiting` until they expire. The other bridge would refuse them for good.
 

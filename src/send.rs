@@ -363,26 +363,44 @@ pub fn check_hops(root: &Root, out: &Outgoing, hops: Hops) -> Result<u32> {
 
 /// The pair, recipient and sender limits, for one more message at `now`.
 pub fn check_limits(root: &Root, from: &str, to: &str, now: Timestamp) -> Result<()> {
-    let recent = recent_messages(root, now);
-    let pair = recent.iter().filter(|(t, f)| t == to && f == from).count();
-    if pair >= RATE_LIMIT {
-        return Err(CqError::refused(format!(
-            "rate limit reached: {pair} messages from {from} to {to} in the last hour (limit {RATE_LIMIT})"
-        )));
+    Recent::of(root, now).check(from, to)
+}
+
+/// What the limits count, for a program that sends several messages at once.
+pub struct Recent(Vec<(String, String)>);
+
+impl Recent {
+    pub fn of(root: &Root, now: Timestamp) -> Self {
+        Self(recent_messages(root, now))
     }
-    let to_recipient = recent.iter().filter(|(t, _)| t == to).count();
-    if to_recipient >= RECIPIENT_LIMIT {
-        return Err(CqError::refused(format!(
-            "recipient limit reached: {to_recipient} messages to {to} from all senders in the last hour (limit {RECIPIENT_LIMIT})"
-        )));
+
+    /// Count a message that was sent since then.
+    pub fn add(&mut self, from: &str, to: &str) {
+        self.0.push((to.to_owned(), from.to_owned()));
     }
-    let from_sender = recent.iter().filter(|(_, f)| f == from).count();
-    if from_sender >= SENDER_LIMIT {
-        return Err(CqError::refused(format!(
-            "sender limit reached: {from_sender} messages from {from} to all recipients in the last hour (limit {SENDER_LIMIT})"
-        )));
+
+    pub fn check(&self, from: &str, to: &str) -> Result<()> {
+        let recent = &self.0;
+        let pair = recent.iter().filter(|(t, f)| t == to && f == from).count();
+        if pair >= RATE_LIMIT {
+            return Err(CqError::refused(format!(
+                "rate limit reached: {pair} messages from {from} to {to} in the last hour (limit {RATE_LIMIT})"
+            )));
+        }
+        let to_recipient = recent.iter().filter(|(t, _)| t == to).count();
+        if to_recipient >= RECIPIENT_LIMIT {
+            return Err(CqError::refused(format!(
+                "recipient limit reached: {to_recipient} messages to {to} from all senders in the last hour (limit {RECIPIENT_LIMIT})"
+            )));
+        }
+        let from_sender = recent.iter().filter(|(_, f)| f == from).count();
+        if from_sender >= SENDER_LIMIT {
+            return Err(CqError::refused(format!(
+                "sender limit reached: {from_sender} messages from {from} to all recipients in the last hour (limit {SENDER_LIMIT})"
+            )));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The message, with an ID that may still be taken. The session IDs come

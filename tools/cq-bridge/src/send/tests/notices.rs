@@ -175,6 +175,19 @@ fn a_notice_that_a_limit_stops_comes_later() {
     assert!(pc.log().is_empty(), "{:?}", pc.log());
 }
 
+/// The limits are counted once for a look, and its own notices count too.
+#[test]
+fn the_notices_of_one_look_stay_within_the_limit() {
+    let mut pc = Pc::new();
+    let limit = u32::try_from(message::RATE_LIMIT).unwrap();
+    for n in 1..=limit + 2 {
+        pc.put(&entry(n));
+    }
+    pc.after(2 * DAY);
+    pc.look();
+    assert_eq!(pc.notices().len(), message::RATE_LIMIT);
+}
+
 #[test]
 fn a_notice_replaces_no_message() {
     let mut pc = refused();

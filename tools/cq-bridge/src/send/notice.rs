@@ -12,7 +12,7 @@ use cq::fsutil::{self, DurableMoveError, MoveError};
 use cq::message::{Message, MsgType, line_text};
 use cq::pause;
 use cq::root::message_file;
-use cq::send::{self, Outgoing};
+use cq::send::{self, Outgoing, Recent};
 use cq::timefmt::Timestamp;
 
 use super::{Look, Sender, is_ahead};
@@ -208,12 +208,13 @@ impl Look<'_> {
     ) -> Result<bool, Stop> {
         let of = self.of;
         if !*is_given {
-            let (root, asker) = (&of.root, asker(&entry));
-            if pause::is_paused(root) || self.full.contains(asker) {
+            let (root, now) = (&of.root, self.now);
+            if pause::is_paused(root) {
                 return Ok(false);
             }
-            if send::check_limits(root, BRIDGE_NAME, asker, self.now).is_err() {
-                self.full.insert(asker.to_owned());
+            // To count takes long when `sent/` has thousands of entries.
+            let recent = self.recent.get_or_insert_with(|| Recent::of(root, now));
+            if recent.check(BRIDGE_NAME, asker(&entry)).is_err() {
                 return Ok(false);
             }
             // The notice must not say more than the disk does.
@@ -221,7 +222,8 @@ impl Look<'_> {
                 .bridge
                 .transfer(folder, self.computer, &entry.transfer_id);
             of.make_durable(&path)?;
-            of.publish(of.notice(&entry, self.now), self.now)?;
+            of.publish(of.notice(&entry, now), now)?;
+            recent.add(BRIDGE_NAME, asker(&entry));
             *is_given = true;
             fsutil::step_done("send.notice");
         }
