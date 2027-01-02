@@ -1112,7 +1112,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 | `computer`, `registration` | From the alias list when the entry was made. The registration is that of the alias; for `pause` and `resume` that of the computer. It is the one that the checks of [10.2](#102-cq-send-to-an-alias) were made with, never one from a later look at the list. Neither ever changes in the entry. |
 | `state` | See 7.2 |
 | `queued_at`, `expires_at` | By this computer's clock |
-| `tries`, `last_try`, `next_try`, `code` | For display and for the next attempt. `next_try` is set only after `later` and for a query, see 7.3. |
+| `tries`, `last_try`, `next_try`, `code` | For display and for the next attempt. `next_try` is set only after `later` and for a query, see 7.3. An entry that expires while it waits keeps it, because it counts for the whole computer. `cq list --outgoing` shows it only while the entry is not finished. |
 | `finished_at` | When the entry got its final state. The bridge deletes it from `sent/` 14 days later. |
 | `message` | The `cq` message as `cq send` would write it, with `to` as the alias, and without session IDs |
 | `reply_to_transfer` | For a result: the task's transfer ID |
@@ -1182,6 +1182,8 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 **A query** is for an entry that is `unclear`. It never sends the message, never sets `tried` and does not look at `expires_at`, the pause or the message rules. It needs only the computer's registration in force: the first 32 digits of the entry's registration. The answer goes through steps 5 and 6. The bridge asks when it is connected, or dials for it, at most once an hour, and until 30 days after `last_try`. It writes the time of the next query to `next_try` durably before it asks, so a restart asks no sooner. The digest in the answer is compared with that of the entry only while the entry's session is in force, because the frame has the name of the session there.
 
 **After `later`** no message goes to that computer until `next_try`, which is `retry_after` and 2 seconds later ([14](#14-limits)). A limit or a pause there counts for the whole computer, and each attempt counts for the limit. Queries do not wait for it. A `next_try` that is further ahead than any receipt can ask for comes from a clock that was set back, and does not count.
+
+The bridge keeps this time for the computer, not only for the entry that got the `later`. So it still counts when that entry expires or is gone. After a start the bridge reads it from the entries that are `waiting` or `expired`, and takes the latest. Two cases leave it on no entry: the entry was final or `unclear` when the `later` came, or someone deleted its file. Then a restart forgets it, and one message can come too early. The receiver counts that one and answers `later` again.
 
 **Until slices 12 and 13**, results and control commands stay `waiting` until they expire. The other bridge would refuse them for good.
 
@@ -1866,7 +1868,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Time to read a frame | 10 seconds in total, from the first byte of its first TLS record, also when that byte came together with the record before it. When the frame begins in the same record as the one before it, from the first byte of that record. If this side reads late, it still takes what has arrived by then, up to 256 KiB | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
 | Time to write a frame | 10 seconds in total, from **before** the first write | The other side may stop reading, so that not even one byte can be written. No lock is held while writing. |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
-| Added to a `retry_after` by the sender | 2 seconds | The receiver counts an attempt that comes too early, and the clocks of two computers do not run at the same speed. Both sides use full seconds. |
+| Added to a `retry_after` by the sender | 2 seconds | The receiver counts an attempt that comes too early, and the clocks of two computers do not run at the same speed. Both sides use full seconds. The wait counts for all messages to that computer, also after the entry that got it has expired ([7.3](#73-one-attempt-and-one-query)). |
 | Queries of one entry | 1 an hour, for 30 days after the last attempt | Receipt records are kept for 30 days |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
 | Test connections per computer | 16 a minute | `doctor` needs one per address, and there can be 8 addresses; this allows two runs in a minute |

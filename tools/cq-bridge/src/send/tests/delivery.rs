@@ -296,6 +296,68 @@ fn a_wait_counts_for_the_messages_to_this_computer_only() {
     assert_eq!(pc.next_id(), Some(id(1)));
 }
 
+/// The time is that of the computer, not of the entry that heard of it.
+#[test]
+fn a_wait_outlives_the_entry_that_had_to_wait() {
+    type End = fn(&mut Pc);
+    let ends: [(&str, End); 3] = [
+        ("expired", |pc| {
+            pc.look();
+            pc.is(&id(1), State::Expired, Some(Code::Limit));
+        }),
+        ("expired, and a restart", |pc| {
+            pc.look();
+            pc.is(&id(1), State::Expired, Some(Code::Limit));
+            pc.restart();
+        }),
+        ("deleted", |pc| {
+            let (mac, id) = (value("mac"), value(&id(1)));
+            fs::remove_file(pc.bridge.transfer(Folder::Outbox, &mac, &id)).unwrap();
+        }),
+    ];
+    for (name, end) in ends {
+        let mut pc = Pc::new();
+        let mut short = entry(1);
+        short.expires_at = in_seconds(pc.now, 30);
+        pc.put(&short);
+        pc.put(&entry(2));
+        let request = pc.next().unwrap();
+        let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+        pc.answer(&request, &later);
+        pc.after(31);
+        end(&mut pc);
+        assert!(pc.next().is_none(), "{name}");
+        assert!(pc.look().is_empty(), "{name}");
+        pc.after(30);
+        assert!(pc.look().is_empty() && pc.next().is_none(), "{name}");
+        pc.after(1);
+        assert_eq!(pc.look().len(), 1, "{name}");
+        assert_eq!(pc.next_id(), Some(id(2)), "{name}");
+    }
+}
+
+/// It expired while its request was on the way, and so did its `later`.
+#[test]
+fn a_later_that_comes_after_the_expiry_counts_for_the_others() {
+    let mut pc = Pc::new();
+    let mut short = entry(1);
+    short.expires_at = in_seconds(pc.now, 30);
+    pc.put(&short);
+    pc.put(&entry(2));
+    let request = pc.next().unwrap();
+    pc.after(31);
+    pc.look();
+    let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+    pc.answer(&request, &later);
+    pc.is(&id(1), State::Unclear, None);
+    // That it is unclear is asked at once.
+    assert_eq!(pc.next_id(), Some(id(1)));
+    pc.after(61);
+    assert!(pc.next().is_none());
+    pc.after(1);
+    assert_eq!(pc.next_id(), Some(id(2)));
+}
+
 #[test]
 fn a_pause_of_the_other_queue_is_waited_for() {
     let (mut pc, mac) = (Pc::new(), Mac::new());
@@ -491,7 +553,7 @@ fn without_the_entry_on_the_disk_nothing_is_sent() {
     let disk = Disk::watch();
     fail_renames(&disk, &path);
     assert!(matches!(pc.try_next("mac"), Err(Stop::Failed(_))));
-    assert!(locked(&pc.sender.asked).is_empty());
+    assert!(locked(&pc.sender.talks)[&value("mac")].asked.is_none());
     drop(disk);
     assert!(pc.next().is_some());
 }

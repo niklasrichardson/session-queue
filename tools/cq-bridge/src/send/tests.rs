@@ -335,7 +335,8 @@ fn request(pc: &Pc, entry: &Entry, outcome: Outcome) -> Frame {
         original: original(entry),
         digest: message.as_ref().map(|m| m.digest()),
     };
-    locked(&pc.sender.asked).insert(entry.computer.clone(), asked);
+    let mut talks = locked(&pc.sender.talks);
+    talks.entry(entry.computer.clone()).or_default().asked = Some(asked);
     match message {
         // `later` never answers a query: it is late for an attempt.
         Some(message) if entry.state != State::Unclear || outcome == Outcome::Later => {

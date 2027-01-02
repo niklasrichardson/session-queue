@@ -212,9 +212,9 @@ impl Outbox {
         if entry.state != State::Waiting || shown_state(entry, now) != State::Expired {
             return Ok(false);
         }
+        // `next_try` stays: until then no message goes to that computer.
         let expired = Entry {
             state: State::Expired,
-            next_try: None,
             finished_at: Some(now),
             ..entry.clone()
         };

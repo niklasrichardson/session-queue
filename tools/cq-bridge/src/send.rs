@@ -58,15 +58,23 @@ pub struct Sender {
     root: Root,
     bridge: Bridge,
     log: LogFile,
-    /// What each computer was asked last. Only the thread of its connection
-    /// uses it.
-    asked: Mutex<BTreeMap<ComputerName, Asked>>,
+    talks: Mutex<BTreeMap<ComputerName, Talk>>,
     /// Entries that no frame can carry.
     stuck: Mutex<BTreeSet<TransferId>>,
     /// Only for `look`, which takes it before every other lock.
     seen: Mutex<Seen>,
     /// Another one in the tests.
     new_id: fn(&str, Timestamp) -> String,
+}
+
+/// What is known of the exchange with one computer.
+#[derive(Default)]
+struct Talk {
+    /// The last request. Only the thread of the connection uses it.
+    asked: Option<Asked>,
+    /// Until then no message may go there, because of a `later`. The outer
+    /// `None` is for a bridge that has not looked into its files yet.
+    later: Option<Option<Time>>,
 }
 
 /// What the receipt is compared with.
@@ -114,9 +122,8 @@ fn is_ahead(at: i64, most: i64, now: Timestamp) -> bool {
     now < at && at <= now.saturating_add(most)
 }
 
-fn must_wait(entry: &Entry, most: i64, now: Timestamp) -> bool {
-    let at = entry.next_try.map(|at| at.get().as_second());
-    at.is_some_and(|at| is_ahead(at, most, now))
+fn must_wait(until: Option<Time>, most: i64, now: Timestamp) -> bool {
+    until.is_some_and(|at| is_ahead(at.get().as_second(), most, now))
 }
 
 fn in_seconds(now: Timestamp, seconds: i64) -> Time {
@@ -205,19 +212,16 @@ fn message(entry: &Entry, rules: &Rules) -> Option<Result<Message, String>> {
 
 /// The entries that can be sent now, in their order: the messages, then those
 /// whose last attempt had no answer, then those to ask about. So an entry that
-/// never gets an answer holds up no other.
+/// never gets an answer holds up no other. Without `may_send` only those.
 fn ready<'a>(
     entries: &'a [Entry],
     rules: &Rules,
-    is_paused: bool,
+    may_send: bool,
     now: Timestamp,
 ) -> Vec<&'a Entry> {
-    // A limit or a pause there is one for the whole computer.
-    let is_later = entries
-        .iter()
-        .any(|e| e.state == State::Waiting && is_sent_yet(e) && must_wait(e, MAX_LATER, now));
     let can_send = |e: &&Entry| {
-        matches!(e.state, State::Waiting | State::Tried)
+        may_send
+            && matches!(e.state, State::Waiting | State::Tried)
             && is_sent_yet(e)
             && !is_overdue(e, now)
             && barred(e, rules).is_none()
@@ -226,10 +230,9 @@ fn ready<'a>(
         let last = e.last_try.map_or(0, |t| t.get().as_second());
         e.state == State::Unclear
             && has_computer(e, rules)
-            && !must_wait(e, QUERY_EVERY, now)
+            && !must_wait(e.next_try, QUERY_EVERY, now)
             && now.as_second() - last <= QUERY_FOR
     };
-    let can_send = |e: &&Entry| !is_paused && !is_later && can_send(e);
     let mut all: Vec<_> = entries
         .iter()
         .filter(|e| can_send(e) || can_ask(e))
@@ -278,10 +281,12 @@ fn changed(entry: &Entry, rules: Option<&Rules>, now: Timestamp) -> Option<Entry
 /// session must know of has no notice yet.
 fn with_state(entry: &Entry, state: State, code: Option<Code>, now: Timestamp) -> Entry {
     let is_new = state != entry.state;
+    // The other messages wait for it too, also after a restart.
+    let is_later = entry.state == State::Waiting && state == State::Expired;
     Entry {
         state,
         code,
-        next_try: None,
+        next_try: entry.next_try.filter(|_| is_later),
         finished_at: state.is_final().then(|| now.into()),
         noticed: entry.noticed && !(is_new && notice::is_due_for(state)),
         ..entry.clone()
@@ -359,7 +364,7 @@ impl Sender {
             root: root.clone(),
             bridge: Bridge::of(root),
             log,
-            asked: Mutex::default(),
+            talks: Mutex::default(),
             stuck: Mutex::default(),
             seen: Mutex::default(),
             new_id: send::new_id,
@@ -412,6 +417,50 @@ impl Sender {
         Ok((entries, problems))
     }
 
+    /// No message may go to this computer now: a limit or a pause there
+    /// counts for all of them, whatever became of the one that heard of it.
+    fn is_later(&self, computer: &ComputerName, now: Timestamp) -> Result<bool, Stop> {
+        let known = locked(&self.talks).get(computer).and_then(|t| t.later);
+        let until = match known {
+            Some(until) => until,
+            None => {
+                let found = self.find_later(computer, now)?;
+                let mut talks = locked(&self.talks);
+                let talk = talks.entry(computer.clone()).or_default();
+                *talk.later.get_or_insert(found)
+            }
+        };
+        Ok(must_wait(until, MAX_LATER, now))
+    }
+
+    /// The time that the last bridge has left in an entry that waits, or that
+    /// expired meanwhile.
+    fn find_later(&self, computer: &ComputerName, now: Timestamp) -> Result<Option<Time>, Stop> {
+        let mut found = None;
+        for folder in [Folder::Outbox, Folder::Sent] {
+            for id in self.ids(folder, computer)? {
+                let path = self.bridge.transfer(folder, computer, &id);
+                // The time was written less than `MAX_LATER` before it.
+                let age = fs::metadata(&path).and_then(|m| m.modified());
+                let age = age.ok().and_then(|at| at.elapsed().ok());
+                if age.is_some_and(|age| age.as_secs() > MAX_LATER.unsigned_abs()) {
+                    continue;
+                }
+                // `look` says what cannot be read.
+                let Ok(entry) = bridge::read::<Entry>(&path) else {
+                    continue;
+                };
+                // That of another state is for a query.
+                if matches!(entry.state, State::Waiting | State::Expired)
+                    && must_wait(entry.next_try, MAX_LATER, now)
+                {
+                    found = found.max(entry.next_try);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Steps 1 to 3 of section 7.3, or the query. What the frame needs on the
     /// disk is there when this returns, and both locks are free.
     fn take_next(
@@ -430,8 +479,8 @@ impl Sender {
         let sent = self.ids(Folder::Sent, computer)?;
         // `look` says what cannot be read. It does not hold up the others.
         let (entries, _) = self.entries(computer, &sent)?;
-        let is_paused = pause::is_paused(&self.root);
-        for entry in ready(&entries, &rules, is_paused, now) {
+        let may_send = !pause::is_paused(&self.root) && !self.is_later(computer, now)?;
+        for entry in ready(&entries, &rules, may_send, now) {
             if locked(&self.stuck).contains(&entry.transfer_id) {
                 continue;
             }
@@ -486,7 +535,8 @@ impl Sender {
                 original: original(&entry),
                 digest: message.and_then(Result::ok).map(|m| m.digest()),
             };
-            locked(&self.asked).insert(computer.clone(), asked);
+            let mut talks = locked(&self.talks);
+            talks.entry(computer.clone()).or_default().asked = Some(asked);
             return Ok(Some(frame));
         }
         Ok(None)
@@ -501,8 +551,10 @@ impl Sender {
         clock: &dyn Fn() -> Timestamp,
         lines: &mut Vec<String>,
     ) -> Result<(), Stop> {
-        let asked = locked(&self.asked).remove(computer);
-        let asked = asked.filter(|a| transfer_id(request) == Some(&a.transfer_id));
+        let asked = locked(&self.talks)
+            .get_mut(computer)
+            .and_then(|t| t.asked.take())
+            .filter(|a| transfer_id(request) == Some(&a.transfer_id));
         let asked = asked.ok_or_else(|| Stop::Failed("nothing was asked".to_owned()))?;
         let fits = match request {
             Frame::Message(message) => message.check_answer(receipt),
@@ -513,6 +565,12 @@ impl Sender {
         let id = &receipt.transfer_id;
         let _lock = locks::computer(&self.bridge, computer)?;
         let now = clock();
+        // Also when the entry is gone or final by now.
+        if let Some(wait) = receipt.retry_after {
+            let until = in_seconds(now, i64::from(wait) + MARGIN);
+            let mut talks = locked(&self.talks);
+            talks.entry(computer.clone()).or_default().later = Some(Some(until));
+        }
         self.check_folders(computer)?;
         let path = self.bridge.transfer(Folder::Outbox, computer, id);
         let entry = read::<Entry>(&path)?.filter(|e| !e.state.is_final());
@@ -769,7 +827,7 @@ impl Look<'_> {
         } else {
             entries
         };
-        Ok(self.ready(&entries))
+        self.ready(&entries)
     }
 
     /// The lock of the computer, and the time when it was there.
@@ -786,19 +844,23 @@ impl Look<'_> {
         }
     }
 
-    fn ready(&mut self, entries: &[Entry]) -> Option<Ready> {
+    fn ready(&mut self, entries: &[Entry]) -> Result<Option<Ready>, Stop> {
         let mut is_new = false;
         for entry in entries {
             is_new |= self.seen.entries.insert(entry.transfer_id.clone());
         }
-        let is_paused = pause::is_paused(&self.of.root);
-        let found = ready(entries, self.rules?, is_paused, self.now);
-        let stuck = locked(&self.of.stuck);
+        let Some(rules) = self.rules else {
+            return Ok(None);
+        };
+        let of = self.of;
+        let may_send = !pause::is_paused(&of.root) && !of.is_later(self.computer, self.now)?;
+        let found = ready(entries, rules, may_send, self.now);
+        let stuck = locked(&of.stuck);
         let is_ready = found.iter().any(|e| !stuck.contains(&e.transfer_id));
-        is_ready.then(|| Ready {
+        Ok(is_ready.then(|| Ready {
             computer: self.computer.clone(),
             is_new,
-        })
+        }))
     }
 
     /// What one entry in `outbox/` needs, with the lock of the computer held.
