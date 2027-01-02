@@ -585,7 +585,7 @@ fn a_file_that_is_in_use_keeps_no_lock_at_the_start() {
     };
     let usual = quickest(&Pc::new());
     let waits = fsutil::RETRY_DELAY * fsutil::RETRIES;
-    assert!(quickest(&pc) < usual + waits);
+    assert!(quickest(&pc) < usual + waits / 2);
     drop(file);
     assert_eq!(pc.next_id(), Some(id(1)));
 }
