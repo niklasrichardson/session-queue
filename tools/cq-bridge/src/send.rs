@@ -543,12 +543,7 @@ impl Sender {
 
     /// Step 3 of section 7.3 for an entry that is ready, or the query. `None`
     /// when no frame can carry it.
-    fn request(
-        &self,
-        entry: &Entry,
-        rules: &Rules,
-        now: Timestamp,
-    ) -> Result<Option<Frame>, Stop> {
+    fn request(&self, entry: &Entry, rules: &Rules, now: Timestamp) -> Result<Option<Frame>, Stop> {
         let (computer, id) = (&entry.computer, &entry.transfer_id);
         let message = message(entry, rules);
         let (frame, new) = if entry.state == State::Unclear {
@@ -730,7 +725,8 @@ impl Sender {
         }
         // What is gone needs no memory.
         if problems.is_empty() {
-            seen.computers.retain(|computer, _| names.contains(computer));
+            seen.computers
+                .retain(|computer, _| names.contains(computer));
         }
         let (mut there, mut full) = (BTreeSet::new(), BTreeSet::new());
         for computer in names {
