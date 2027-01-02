@@ -172,6 +172,25 @@ impl Session {
         })
     }
 
+    /// What to make of the `end` that `send` gave. On Windows a write fails
+    /// when the other side has left, although its `close` can still be read,
+    /// and a write that was given up says nothing of it either. The `close`
+    /// has the reason, so this waits for one, as long as for the last words.
+    pub fn reason_after(&mut self, end: End) -> End {
+        if !matches!(end, End::Lost(_)) {
+            return end;
+        }
+        let until = Instant::now() + self.close_time;
+        self.socket.set_until(until);
+        let deadline = Deadline::after(self.close_time);
+        let mut stream = ReadOnly(&mut self.tls, &mut self.socket);
+        // An answer to an older request cannot come, so this is the next one.
+        match self.reader.read(&mut stream, &[Kind::Close], &deadline) {
+            Ok(Frame::Close(reason)) => End::Theirs(reason),
+            _ => end,
+        }
+    }
+
     /// Something has arrived, or the connection has ended. It does not wait.
     pub fn has_news(&mut self) -> bool {
         let waiting = self.tls.process_new_packets();
@@ -230,6 +249,24 @@ impl Read for Plain<'_> {
                 done => return done,
             }
             self.0.complete_io(self.1)?;
+        }
+    }
+}
+
+/// The same after a failed write. `Plain` would first write the rest of that.
+struct ReadOnly<'a>(&'a mut Connection, &'a mut Socket);
+
+impl Read for ReadOnly<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.0.reader().read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                done => return done,
+            }
+            if self.0.read_tls(self.1)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.0.process_new_packets().map_err(io::Error::other)?;
         }
     }
 }

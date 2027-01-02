@@ -462,12 +462,15 @@ fn outgoing_line(entry: &Entry, now: Time) -> String {
             word(control.command),
         ),
     };
+    let state = shown_state(entry, now);
+    // One that expired can keep the time of the whole computer there.
+    let next_try = entry.next_try.filter(|_| !state.is_final());
     format!(
         "OUTGOING id={id} to={to} type={kind} state={} tries={} last_try={} next_try={} expires={} code={} transfer={} subject={}",
-        word(shown_state(entry, now)),
+        word(state),
         entry.tries,
         or_dash(entry.last_try),
-        or_dash(entry.next_try),
+        or_dash(next_try),
         word(entry.expires_at),
         or_dash(entry.code),
         entry.transfer_id,

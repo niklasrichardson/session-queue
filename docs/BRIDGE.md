@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge run` connects two computers and can take messages, but it sends none yet. Built so far: slices 1 to 10 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info` and `task` messages between them. Results and control commands do not cross yet, and it has run only in tests on one computer. Built so far: slices 1 to 11 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -711,6 +711,7 @@ Locks, always taken in this order, and never held while waiting for the network 
    - To see whose record it is, both programs may read every file in `receipts/`. A record is replaced in one step, and its registration never changes.
    - The lookup of [8.1](#81-steps-for-a-message) also reads `prepared/` of other computers. Only the bridge writes there, always under the rules lock too, and the lookup holds that lock.
    - Pruning uses the rules lock instead ([8.4](#84-pruning-receipt-records)).
+   - The sender looks at all entries once a second without the lock, and so does the clean-up of `sent/`. This only finds that an entry may need a step ([7.3](#73-one-attempt-and-one-query)).
    - `cq remote list`, `cq remote show`, and every check for a pause or a sleep only read, and do so without the lock. Each file is replaced in one step, so they see a whole file, but not one moment for all files. A command that changes something looks again under the lock.
 4. `bridge/remotes.lock`, for the alias list, and for the first folder of a new local name ([10.1](#101-reserved-names)).
 
@@ -829,22 +830,24 @@ More about these limits:
 
 ### 5.4 Dialling
 
-- The bridge dials when an entry is ready to send, or when an entry needs a receipt query. It uses `addresses` in order. Each has 5 seconds to connect, then 10 seconds in total for TLS and the listener's `hello`.
+- The bridge dials when an entry is ready to send, or when an entry needs a receipt query. It looks at the outbox once a second, also at its start and after a connection has ended. So an entry that still waits leads to the next dial, and without one nobody is dialled. It uses `addresses` in order. Each has 5 seconds to connect, then 10 seconds in total for TLS and the listener's `hello`.
 - It binds the outgoing socket to one of its own `listen.addresses`: the one the system would choose for that target, or else the first one of the same family. Otherwise a computer with a VPN or changing IPv6 addresses could connect from an address that the other side does not list.
-- After a failure it waits 5 seconds, then 15, 60 and 300, and then 300 each time, plus up to 20% at random. A new entry starts an attempt at once if the last one is more than 5 seconds old. An attempt is one try of every address, and its age counts from its end.
+- After a failure it waits 5 seconds, then 15, 60 and 300, and then 300 each time, plus up to 20% at random. A new entry starts an attempt at once if the last one is more than 5 seconds old. An entry is new when it can be sent for the first time, for example after the end of a pause. An attempt is one try of every address, and its age counts from its end. A connection makes the next wait short again, unless it had a request and none got an answer: a request that fails each time must not come every 5 seconds.
 - After `removed`, `address` or `protocol` it waits 300 seconds ([6.6](#66-close-reasons)). A new entry does not make this wait shorter.
 - All waits end when the addresses, the port or the fingerprints of that computer change in the rules in force here, or this computer's own addresses or key. What failed before can work then. The same rules applied again end no wait.
-- It keeps the connection open for more entries, sends a `ping` every 30 seconds, and closes it after 5 minutes without other traffic. A `ping` without an answer in 10 seconds closes it with `slow`. The listener closes a connection with `idle` when no frame at all came for 5 minutes.
+- It keeps the connection open for more entries, sends a `ping` every 30 seconds, and closes it with `idle` 5 minutes after its last request was answered, or after its start. A `ping` without an answer in 10 seconds closes it with `slow`. The listener closes a connection with `idle` when no frame at all came for 5 minutes.
 - Each direction has its own connection. A connection carries messages, control commands and queries from the dialler, and the answers to them. The listener never sends a message on it.
-- One live connection per remote computer and direction. The listener makes a new connection the live one under the computer lock. Then it releases the lock, answers the `hello`, and closes the old one with `replaced`. A test connection never does this ([6.4](#64-hello-and-test-connections)).
+- One live connection per remote computer and direction. The listener makes a new connection the live one under the computer lock, and so does the dialler, which waits at most 10 seconds for it. The listener waits for that lock only until the 10 seconds of the login are over, and looks at the time again when it has the lock. After that time it ends the new connection with `slow`, and the old one stays. Else it releases the lock, answers the `hello`, and closes the old one with `replaced`. A test connection never does this ([6.4](#64-hello-and-test-connections)).
 
 **The live check.** Before each lookup, recovery, publication or control command, the listener checks under the computer lock that its connection is still the live one, and that the computer's fingerprint and address of this connection are still in force. If not, it does nothing, answers nothing and closes. When the listener cannot take the computer lock for a new connection, it ends that one without a `hello`, and the old one stays. So a request that was still waiting on an old connection can never act after a new connection was answered.
 
 **When this computer changes.** When the own address or the own key of a connection drops out, it closes with `stopping`, and not with `address` or `removed`. The other side has nothing to change, so it may try again after the short wait. This computer opens the connections again that it had dialled. After a `stopping` from the other side it does not: it dials when an entry needs it.
 
-**What ends at once.** A connection that must end does not wait for the other side. Nothing more is sent but the `close`: a write that waits because the other side does not read is given up, and a `hello` or a frame that has not started is not sent. The `close` still has its 1 second, but after a given-up write of a large frame the other side cannot read it ([18](#18-build-slices)). When this side has dialled and its last part of the handshake is not sent yet, it sends neither that nor a `close`.
+**What ends at once.** A connection that must end does not wait for the other side. Nothing more is sent but the `close`: a write that waits because the other side does not read is given up, and a `hello` or a frame that has not started is not sent. The `close` still has its 1 second, but after a given-up write of a large frame the other side cannot read it: TLS has sent only a part of that frame. When this side has dialled and its last part of the handshake is not sent yet, it sends neither that nor a `close`.
 
-The dialler uses one thread per remote computer. It has one connection and one request at a time. When it gives up on an answer, it closes the connection.
+**After a write that failed**, or that was given up, the dialler still reads for 1 second, because the other side may have said why it left. On Windows such a write fails although the `close` has arrived. So a `removed` gets its 300 seconds, and not the short wait.
+
+The dialler uses one thread per remote computer. It has one connection and one request at a time. When it gives up on an answer, it closes the connection with `slow`.
 
 ### 5.5 TLS settings
 
@@ -920,6 +923,8 @@ In the first version, one process does everything, under the owner's account ([s
 | Queue part | Rules, receipts, publishing, the outbox | Everything else |
 
 The network part gives the queue part, with each request: the computer and the fingerprint that the login proved, the address of the other side, the frame and its size, and a way to ask whether the connection is still the live one. The queue part trusts nothing more. Under its locks it looks up the fingerprint and the address in the rules itself, and asks that question ([5.4](#54-dialling)). The network part never sees the queue root or a rule for a session.
+
+For what this computer sends, the network part asks the queue part for the next frame, and brings back the receipt. The queue part gets the same things about the other side, and checks them in the same way. It holds no lock while the network waits.
 
 ## 6. Wire format
 
@@ -1070,7 +1075,7 @@ A receipt with another transfer ID, or with an outcome or code that does not fit
 
 ### 6.6 Close reasons
 
-`idle`, `stopping`, `replaced`, `removed` (the computer or its key is no longer in force), `address`, `limit`, `rules` (`bridge.toml` cannot be used now), `protocol`, `bad-frame`, `bad-order`, `too-large`, `slow` (a login, a frame or the answer to a `ping` took too long).
+`idle`, `stopping`, `replaced`, `removed` (the computer or its key is no longer in force), `address`, `limit`, `rules` (`bridge.toml` cannot be used now), `protocol`, `bad-frame`, `bad-order`, `too-large`, `slow` (a login, a frame, a receipt or the answer to a `ping` took too long, or the computer lock did not come in the time of the login).
 
 After `removed`, `address` or `protocol` the dialler waits 300 seconds before it tries again.
 
@@ -1108,7 +1113,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 | `computer`, `registration` | From the alias list when the entry was made. The registration is that of the alias; for `pause` and `resume` that of the computer. It is the one that the checks of [10.2](#102-cq-send-to-an-alias) were made with, never one from a later look at the list. Neither ever changes in the entry. |
 | `state` | See 7.2 |
 | `queued_at`, `expires_at` | By this computer's clock |
-| `tries`, `last_try`, `next_try`, `code` | For display and for the next attempt |
+| `tries`, `last_try`, `next_try`, `code` | For display and for the next attempt. `next_try` is set only after `later` and for a query, see 7.3. An entry that expires while it waits keeps it, because it counts for the whole computer. `cq list --outgoing` shows it only while the entry is not finished. |
 | `finished_at` | When the entry got its final state. The bridge deletes it from `sent/` 14 days later. |
 | `message` | The `cq` message as `cq send` would write it, with `to` as the alias, and without session IDs |
 | `reply_to_transfer` | For a result: the task's transfer ID |
@@ -1161,22 +1166,36 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 - **"Not delivered" is shown only when it is certain** (R9, R17): sending was never tried, or the receiver said `refused`, `later` or `unknown`. A timeout or a clock alone never leads there.
 - **The first final state wins.** A later receipt is logged and changes nothing. A result for a task that is already `refused` or `expired` is held at the receiver of the result ([9.2](#92-accepting-a-result)).
 - `unknown` is certain, because the answer comes on the live connection, and after `tried` became `unclear` the message is never sent again.
+- An `unclear` entry that becomes `expired` leads to a second notice, because the first one did not say that the message was lost.
 - A receipt whose digest differs from the entry's own digest changes the state to `unclear`, with `code` `id-reused`: the receiver has other content under this ID.
 
 ### 7.3 One attempt, and one query
 
 **An attempt** is for an entry that is `waiting` or `tried`:
 
-1. Take the rules lock and the computer lock. Read the entry, the rules in force, `PAUSE` and the holds again.
+1. Take the rules lock and the computer lock. Read the entry, the rules in force, `PAUSE`, the holds and the clock again.
 2. Stop here if the entry's registration is not in force, no outgoing rule allows it, the entry expired, or (for a message) the queue is paused. A control command passes during a pause.
-3. Set `tried`, clear `code`, raise `tries`, set `last_try`. Write it durably, in every attempt, also when the entry already says `tried`. **If the write is not durable, stop: nothing is sent**, and the next attempt writes again. From the durable write on, the message counts as sent (R15). A rule that is removed later stops a new attempt, but cannot call this one back.
+3. Make the frame. An entry that cannot be a frame stays as it is, has a line in the log, and does not hold up the others: `tried` would say that it may have arrived. Then set `tried`, clear `code`, raise `tries`, set `last_try`. Write it durably, in every attempt, also when the entry already says `tried`. **If the write is not durable, stop: nothing is sent**, and the next attempt writes again. From the durable write on, the message counts as sent (R15). A rule that is removed later stops a new attempt, but cannot call this one back.
 4. Release the locks. Send the frame. Wait up to 30 seconds for the receipt. With no receipt, close the connection and leave the entry as it is.
 5. Take the computer lock. Read the entry again. If it is gone or final, change nothing. Else write the new state of [7.2](#72-states) durably. If the entry became `unclear` while the receipt was on its way, the receipt counts as a query answer, and `later` changes nothing.
 6. For a final state, move the entry to `sent/` with `move_durable`.
 
-**A query** is for an entry that is `unclear`. It never sends the message, never sets `tried` and does not look at `expires_at`, the pause or the message rules. It needs only the computer's registration in force: the first 32 digits of the entry's registration. The answer goes through steps 5 and 6. The bridge asks when it is connected, or dials for it, at most once an hour and for 30 days.
+**A query** is for an entry that is `unclear`. It never sends the message, never sets `tried` and does not look at `expires_at`, the pause or the message rules. It needs only the computer's registration in force: the first 32 digits of the entry's registration. The answer goes through steps 5 and 6. The bridge asks when it is connected, or dials for it, at most once an hour, and until 30 days after `last_try`. It writes the time of the next query to `next_try` durably before it asks, so a restart asks no sooner. The digest in the answer is compared with that of the entry only while the entry's session is in force, because the frame has the name of the session there.
 
-Per computer, control commands go first, then messages. Each group goes in the order of `queued_at`. An entry that must wait does not block later messages. Control commands for one computer always stay in order.
+**After `later`** no message goes to that computer until `next_try`, which is `retry_after` and 2 seconds later ([14](#14-limits)). A limit or a pause there counts for the whole computer, and each attempt counts for the limit. Queries do not wait for it. A `next_try` that is further ahead than any receipt can ask for comes from a clock that was set back, and does not count.
+
+The bridge keeps this time for the computer, not only for the entry that got the `later`. So it still counts when that entry expires or is gone. After a start the bridge reads it from the entries that are `waiting` or `expired`, and takes the latest. Two cases leave it on no entry: the entry was final or `unclear` when the `later` came, or someone deleted its file. Then a restart forgets it, and one message can come too early. The receiver counts that one and answers `later` again.
+
+**Once a second the bridge looks at all entries**: what has expired, what the rules changed, what has to be moved, and which notice is due. It reads them without the lock. For each entry that needs a step it takes the computer lock, reads the entry and the clock again, does the step and releases the lock. So `cq` and the connection wait for one entry at most.
+
+- It waits for that lock for 1 second. Then it leaves the computer for the next look, and the log says so once. A program that hangs with the lock cannot stop the rules or the end of the bridge.
+- A file that another program has open is tried again at the next look. It gets its line in the log when it fails twice running.
+- `sent/` is listed when the time of the folder has changed, and once a minute. An entry there is read only until its notice was given or none is due.
+- It counts the messages for the limits of its notices once, when the first one is due, and adds its own.
+
+**Until slices 12 and 13**, results and control commands stay `waiting` until they expire. The other bridge would refuse them for good.
+
+Per computer, control commands go first, then messages, then queries. Each group goes in the order of `queued_at`. An entry that must wait does not block later messages. Control commands for one computer always stay in order. Messages have no such promise: one that is still `tried` when the bridge can send again had no answer. It goes after all messages that are `waiting`, and of several the one with the oldest `last_try` goes first. Otherwise one message that never gets an answer would hold up all others to that computer until it expires.
 
 ### 7.4 Crash points of the sender
 
@@ -1188,7 +1207,7 @@ Per computer, control commands go first, then messages. Each group goes in the o
 | Before step 3 is durable, or its write gave an error | `waiting` or `tried` | Nothing was sent. The next attempt writes `tried` again and sends. If the entry has expired: `waiting` becomes `expired`, which is true, and `tried` becomes `unclear`, which a query clears up. |
 | After step 3, before or during sending | `tried` | Sent again with the same transfer ID. The receiver does not publish it a second time ([8.3](#83-recovery)). |
 | After the receipt, before step 5 is durable | `tried` | Sent again. The receiver gives the same receipt. |
-| After step 5, before step 6 | A final state in `outbox/` | The bridge moves it at its next start. If `sent/` has the entry already, it deletes the one in `outbox/`. |
+| After step 5, before step 6 | A final state in `outbox/` | The bridge moves it when it next looks at the outbox, which is once a second and at its start. If `sent/` has the entry already, it deletes the one in `outbox/`. |
 
 ### 7.5 Waiting messages when the bridge is gone
 
@@ -1260,6 +1279,7 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 - A session can see a message as soon as step 8 has moved it. After a power cut before the flush, the message can come back as new, as a local message can today.
 - A file that has the local ID but is damaged, or is another message, is no proof. It counts as not found, and stays where it is. When the file cannot be read at all, for example because another program has it open, nobody can tell. Then the recovery fails, and the next frame tries again.
 - A staging file that cannot be read, less than 13 days after the local ID in the prepared record and with no such message in the queue, was never published. The bridge deletes its prepared record, then the file, and the retry starts again. From 13 days on, the row for that age applies.
+- **The staging file must still be the message that was sent.** With `queued_at` and `reply_to_transfer` of the prepared record, it has every field of the frame, so the bridge works out the digest again ([6.8](#68-digest)). If that is not the digest of the prepared record, the file counts as one that cannot be read, also when it is valid JSON. It is never published, and the retry brings the right text. The digest does not cover the local ID, which can change.
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
 - Apart from the 13 days, recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
 
@@ -1447,7 +1467,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 - `cq list --as B --outgoing`: one line per entry that `B` sent, oldest first, then a `TOTAL` line. No bodies.
 
   ```text
-  OUTGOING id=20261231T101500Z-queue-admin-3f9a to=mac-admin type=task state=tried tries=2 last_try=2026-12-31T10:16:05Z next_try=2026-12-31T10:17:05Z expires=2027-01-01T10:15:00Z code=- transfer=5b0c1a52e4c94f0d8a6be3b1f9d2c847 subject="Review the diff"
+  OUTGOING id=20261231T101500Z-queue-admin-3f9a to=mac-admin type=task state=tried tries=2 last_try=2026-12-31T10:16:05Z next_try=- expires=2027-01-01T10:15:00Z code=- transfer=5b0c1a52e4c94f0d8a6be3b1f9d2c847 subject="Review the diff"
   TOTAL outgoing=1 waiting=0 tried=1 unclear=0 finished=0
   ```
 
@@ -1491,7 +1511,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 - Any other outcome for a case is refused (exit 64), and the error lists the ones that fit. So a query always gets an answer that [6.5](#65-receipt-outcomes-and-codes) allows for its kind.
 - The record has all fields that the receipt needs. `stored_at` is the time of settling. For `held`, `code` becomes the `held_code` of the record. An outgoing entry gets no `code`, because no receipt gave one.
-- `settle` makes its decision in one durable write: the receipt record, or for an outgoing case the entry. For an outgoing case it then moves the entry to `sent/`. It exits 0 as soon as that write is durable, with a note when the move failed. If a crash or an error prevents the move, the bridge does it at its next start.
+- `settle` makes its decision in one durable write: the receipt record, or for an outgoing case the entry. For an outgoing case it then moves the entry to `sent/`. It exits 0 as soon as that write is durable, with a note when the move failed. If a crash or an error prevents the move, the bridge does it when it next looks at the outbox.
 - An outgoing entry that `settle` makes `held` or `expired` gets a new notice ([15.3](#153-notices-to-a-session)). `stored` and `applied` get none.
 - It needs proof of whose transfer it is, because the lock of one computer guards only the files of that computer. It exits 5 when a file names another computer than its place, when neither the list nor the history has a computer for a record, and when a folder is a link or a junction.
 - It never changes the note in a task entry. For an incoming result with an inbox as target, [9.2](#92-accepting-a-result) reads the outcome from the record. Settling a result for `held/` has no effect on the task.
@@ -1856,6 +1876,8 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Time to read a frame | 10 seconds in total, from the first byte of its first TLS record, also when that byte came together with the record before it. When the frame begins in the same record as the one before it, from the first byte of that record. If this side reads late, it still takes what has arrived by then, up to 256 KiB | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
 | Time to write a frame | 10 seconds in total, from **before** the first write | The other side may stop reading, so that not even one byte can be written. No lock is held while writing. |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
+| Added to a `retry_after` by the sender | 2 seconds | The receiver counts an attempt that comes too early, and the clocks of two computers do not run at the same speed. Both sides use full seconds. The wait counts for all messages to that computer, also after the entry that got it has expired ([7.3](#73-one-attempt-and-one-query)). |
+| Queries of one entry | 1 an hour, for 30 days after the last attempt | Receipt records are kept for 30 days |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
 | Test connections per computer | 16 a minute | `doctor` needs one per address, and there can be 8 addresses; this allows two runs in a minute |
 | Log | 1 MiB and one old file | As the other logs of `cq` |
@@ -1878,11 +1900,13 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 2026-12-31T10:16:40Z in message refused computer=mac from=mac-admin to=queue-admin type=info transfer=77aa03c1d6f24b7e9b2f4c5d6e7f8091 code=no-rule
 2026-12-31T10:16:55Z in message failed computer=mac transfer=0d1e77aa03c1d6f24b7e9b2f4c5d6e7f problem="write D:/queue/bridge/staging/mac/0d1e77aa03c1d6f24b7e9b2f4c5d6e7f.json: Access is denied. (os error 5)"
 2026-12-31T10:17:00Z in connect refused address=192.168.1.99 code=address count=12
+2026-12-31T10:18:20Z out message stored computer=mac from=queue-admin to=mac-admin type=info transfer=1c9e6679f4c94f0d8a6be3b1f9d2c8aa local=20261231T101820Z-pc-admin-81c2
 2026-12-31T10:20:11Z rules changed in-force=reduced waiting=2
 ```
 
 - Each accepted or refused message and control command has one line, on both computers. An answer from a record has none, because the record had its line. Queries have none.
-- When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
+- When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. The mark that this line was written is saved first. So when the bridge is killed between the two, the line is lost, and the next one comes an hour later at the earliest. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
+- **What this computer sends** has the lines `out message stored` (or `applied`, `held`, `refused`, `unclear`, `expired`), one for each new state of an entry. Another attempt, `later` and a query that changes nothing have none. `out receipt late` is a receipt for an entry that is already final or gone. `out message failed` is an entry that cannot be a frame, `out request failed` a step that failed here, and `outbox failed` an entry or a folder that cannot be used: one line until it is another problem. There are also `sent entries deleted count=...` and `sent entries not deleted`.
 - A sender that is not registered shows as `from=? name=builder`. A line with `bad-value`, `id-reused` or `pruned` has no names, because nobody has checked them then.
 - What recovery finishes has the same line with ` recovered` at its end.
 - `in message failed` (or `query`, `control`, `connect`) and `recovery failed` say why there was no answer. They can have a path, but not the content of a file. There are also lines for `receipts pruned count=...`, `receipts not pruned` and `limits damaged`.
@@ -1896,7 +1920,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 
 ### 15.2 State of the running bridge
 
-`bridge/state.json` is replaced (`write_atomic`) every 10 seconds and on every change. `status` and `doctor` read it. `cq remote list` does not: it shows only whether a bridge runs, and for that it tests `bridge.lock`. The file holds: `pid`, process start time, `version`, `updated`; whether `bridge.toml` and the accepted copy are valid (with the error) and the number of prepared changes; whether a removal waits to be saved; the time in `replay.json`; each listen address with its state and last error; and per remote computer: open connections, last contact, last dial with its result, the key exchange group and ALPN name of the last connection, clock difference and the program version of the other side. It holds no message data.
+`bridge/state.json` is replaced (`write_atomic`) every 10 seconds and on every change. A bridge that starts removes the one of the bridge before it. If it cannot, `status` does not show that state as its own: it says that the state is from a bridge that has ended, when no process has that `pid` any more. `status` and `doctor` read it. `cq remote list` does not: it shows only whether a bridge runs, and for that it tests `bridge.lock`. The file holds: `pid`, process start time, `version`, `updated`; whether `bridge.toml` and the accepted copy are valid (with the error) and the number of prepared changes; whether a removal waits to be saved; the time in `replay.json`; each listen address with its state and last error; and per remote computer: open connections, last contact, last dial with its result, the key exchange group and ALPN name of the last connection, clock difference and the program version of the other side. It holds no message data.
 
 ```json
 {
@@ -1933,7 +1957,7 @@ mac       connected, X25519MLKEM768, last contact 12 seconds ago, clock +1 s, wa
 An idle session does not poll its outbox. So the bridge publishes a local `info` message to the sender of an entry when the entry becomes `refused`, `expired`, `unclear` or `held`:
 
 - From the reserved name `cq-bridge`, subject `Not delivered: <subject>` or `Delivery unclear: <subject>`, with the ID, the alias, the state, the code if there is one, and the command that shows more.
-- The usual limits and the pause apply. If it cannot be published, the bridge tries again until it can.
+- The usual limits and the pause apply. If it cannot be published, the bridge tries again every 60 seconds until it can. An entry stays in `sent/` until then, also after its 14 days.
 - The notice comes only after the new state is durable. `noticed` is written after the notice is published and durable. After a crash between the two, the notice can appear twice. A crash does not lose it, apart from the limits in [3.5](#35-writing-safely).
 - When the owner settles an `unclear` entry as `held` or `expired`, `cq` clears `noticed`, so the session gets a second notice with the outcome. For `stored` and `applied` `noticed` stays as it was, and no new notice comes.
 - For `unclear` it says plainly: the other session may have the message. Do not send it again without asking.
@@ -1942,7 +1966,7 @@ An idle session does not poll its outbox. So the bridge publishes a local `info`
 
 | Situation | Sender's computer | Receiver's computer |
 | --- | --- | --- |
-| Other computer is off | `waiting` or `tried`, with next try; after 24 hours a notice | nothing |
+| Other computer is off | `waiting` or `tried`; `status` shows the last dial and its problem; after 24 hours a notice | nothing |
 | Bridge not running here | `cq send` works; `cq remote list` says `bridge=stopped` | nothing |
 | Rule prepared but not accepted here | `cq send` is refused and names `cq-bridge accept` | nothing |
 | No rule there | Notice `refused`, `no-rule` | Log line that says which rule is missing |
@@ -2095,7 +2119,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. 9b starts it | 6, 7b, 8 |
 | 9b | `run` and `status`, the log file, `state.json`, the rules read again in a running bridge (2.7), clean-up of temporary files (3.5) | Two computers connect and show it. No message is passed | 9a |
 | 10 | The hand-over of 5.8 from the network part to the queue part: the computer, the fingerprint, the address of the other side, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
-| 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
+| 11 | Sender: attempts, receipts, queries, expiry, notices. Until 12 and 13, results and control commands stay `waiting` and expire | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
 | 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9b |
@@ -2108,16 +2132,12 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **9a, for 9b and later.** `Network` in `tools/cq-bridge/src/net.rs` is the whole interface: `apply` with what is in force, `wake`, `status`, `stop`, and `Log` for the lines.
 - **9b** is built. `run.rs` has the loop: `look` runs once a second, and `put_in_force` tells the network part. The text of an `Event` is the log line after its time. `Log::log` is called by the threads of the connections, without a lock. It must not call `Network` and wait for it, and it must not panic: that would end the connection that logs. `Network::stop` waits 3 seconds at most. A dialler that is still connecting can outlive it, and then it can call `Log` after `stop` has returned. In that case the last counts of refused connections are not logged.
 - **10** is built. `tools/cq-bridge/src/receive.rs` has the steps of 8.1, `receive/recovery.rs` those of 8.3, `receive/limits.rs` the counts, and `prune.rs` 8.4. The network part calls it through the trait `Queue` in `net.rs`: `lock` around the moment when a connection becomes the live one, and `answer` for each request.
-- **11, the rules.** R15 asks for a read of the rules before each step, under the rules lock. `Receiver::rules` does that: it gives the lock and the rules in force, and an unsaved removal (`update::Unsaved`) counts. What sends needs the same. `Running::take_rules` is for the loop, and gives the lock back at its end.
-- **11, `wake`.** Whoever finds an entry that is ready calls `wake` for its computer: at the start, when the entry is new, and again when a connection has ended and entries still wait. The network part dials again by itself after a failed attempt, and after a change of the own addresses or key. It does not after a `stopping` from the other side or an idle close. Until then there are no entries to send, so `run` calls `wake` once for each computer that comes into force. Otherwise no connection would show. So after 5 minutes without traffic `status` says `not connected`, and no new dial comes. Slice 11 replaces this call (`put_in_force` in `run.rs`).
-- **11, in the code.** A dialled connection becomes the live one without the computer lock. It needs the lock when it sends requests. The 5 minutes of `keep_open` in `net/dial.rs` count from the start of the connection. They must then count from the last entry.
-- **11, `later`.** A `retry_after` counts for the whole computer, not only for one entry. Each attempt counts for the limit, also one over it, so a sender that tries its entries one after the other would keep itself out.
+- **11** is built. `tools/cq-bridge/src/send.rs` has the steps of 7.3, and `send/notice.rs` the notices of 15.3. `Sender` is what the network part gets as its `Queue`: it also has `next` and `take_receipt`, and passes requests from outside on to the `Receiver`. `Sender::look` runs once a second. It writes what the time and the rules change, moves final entries, gives notices, and says which computers have something to send. `run` then calls `wake` for a new entry, which shortens a wait, and `want` for one that still waits, which does not. `Talk` has what is known of the exchange with one computer: the last request, the time after a `later`, and the line of what goes next. Each request takes the first of that line, reads its entry and checks it again. `look` clears the line when something new is ready, so what has to go first does.
+- **12, what is sent.** `is_sent_yet` in `send.rs` keeps results back. A result needs no message rule (`barred` has that), but the code says it only so that its code is right: check it again against 10.3. Its `later` with `storage-full` can mean that the store for held results is full, and then it must not hold up the messages: `take_answer` keeps every `later` for the whole computer now, and `is_later` reads it. A task that is `tried` or `unclear` becomes `stored` when its result arrives: take the computer lock for it, as `take_answer` does, and then the receipt is the late one.
+- **13, what is sent.** `is_sent_yet` keeps control commands back too. They go before messages, pass a pause here, and stay in order among themselves, so one that waits holds up the next ones. `barred` checks only their computer so far, not their rule. Their notice is written already.
 - **12, recovery.** A prepared record of a result makes recovery fail for that computer, because nothing writes one yet. Slice 12 replaces that. Slice 12 also adds the count of held results to step 5.
 - **13, control commands.** `Step::answer` in `receive.rs` counts them, looks them up, and then refuses them. Their limit has no effect until then.
-- **11, large frames.** When a write of a large frame is given up, TLS has sent only a part of it, so the other side cannot read the `close` that follows. "The `close` still has its 1 second" (5.4) holds only for small frames.
-- **11, a failed write.** On Windows, a write with a full send buffer fails with `ConnectionReset` when the other side has sent its end, also while that side still reads for its 1 second. So after a failed write, a sender of large frames must still read the `close` of the other side. Otherwise a `removed` gets the short wait and not the 300 seconds.
-- **11, a late part of a frame.** While the dialler waits for its next `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm now.
-- **11, a restart of the other computer.** It closes with `stopping`, and nothing dials again from here until someone calls `wake`. `run` does not call it then, because of 5.4: the other bridge dials here when it starts again, so `status` shows a connection. Entries that wait must lead to that call.
+- **A late part of a frame.** While the dialler waits for its next request or `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm: nothing is expected then, and the next request ends the connection before it uses an answer.
 - **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print. `status.rs` finds the running bridge and reads its state for `doctor` too.
 - **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)).
 - **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list and a history that cannot be read (3.4), and `cq-bridge` can refuse to repair the list and never repairs the history.

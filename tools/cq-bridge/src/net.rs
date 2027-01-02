@@ -2,11 +2,11 @@
 //! (`docs/BRIDGE.md`, sections 5 and 6). It listens, dials and keeps the
 //! connections, and knows only the key, the addresses and the fingerprints
 //! in force. It never sees the queue or a rule for a session (section 5.8):
-//! `Queue` answers the requests that come.
+//! `Queue` answers the requests that come, and gives those to send.
 //!
 //! `Network` is the whole of it for the rest of the program: `apply` says
-//! what is in force, `wake` asks for a connection, `status` shows what there
-//! is, and `Log` takes the lines for the log. The files and the commands are
+//! what is in force, `wake` and `want` ask for a connection, `status` shows
+//! what there is, and `Log` takes the lines for the log. The files and the commands are
 //! not here.
 //!
 //! Each connection has a thread of its own, and so has each remote computer
@@ -26,6 +26,7 @@ pub mod session;
 mod socket;
 #[cfg(test)]
 mod tests {
+    mod asking;
     mod dialling;
     mod listening;
     mod live;
@@ -70,6 +71,8 @@ pub struct Times {
     pub answer: Duration,
     /// To read a frame from its first byte, and to write one.
     pub frame: Duration,
+    /// For the answer to a request.
+    pub receipt: Duration,
     /// Between two pings.
     pub ping: Duration,
     pub pong: Duration,
@@ -103,6 +106,7 @@ impl Default for Times {
             connect: secs(5),
             answer: secs(10),
             frame: crate::wire::stream::FRAME_TIME,
+            receipt: secs(30),
             ping: secs(30),
             pong: secs(10),
             idle: secs(300),
@@ -124,27 +128,57 @@ pub trait Log: Send + Sync + 'static {
     fn log(&self, event: &Event);
 }
 
-/// The queue part of the program, which answers the requests. Any thread of a
-/// connection may call it, and no lock of the network part is held then. It
-/// may wait for a file lock, but never for the network.
+/// The queue part of the program, which answers the requests and has those to
+/// send. Any thread of a connection may call it, and no lock of the network
+/// part is held then. It may wait for a file lock, but never for the network.
 pub trait Queue: Send + Sync + 'static {
     /// The lock of this computer, until the value is dropped. Under it a
     /// connection becomes the live one, so no step for an older one is half
-    /// done then (section 5.4).
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End>;
+    /// done then (section 5.4). It waits until this time at the latest, and
+    /// then gives `slow`.
+    fn lock(&self, computer: &ComputerName, until: Instant) -> Result<Box<dyn Any>, End>;
 
     /// The answer, once it is true also after a power cut. Else the
     /// connection ends. The caller holds no lock.
     fn answer(&self, request: &Request) -> Result<Receipt, End>;
+
+    /// The next request for the computer `to`, on a connection that this side
+    /// has dialled, once it is safe to send it. `None` when nothing is ready.
+    /// `check_live` is the live check, for when the locks are held. A queue
+    /// that only answers has none.
+    fn next(
+        &self,
+        _to: &Caller,
+        _check_live: &dyn Fn() -> Result<(), End>,
+    ) -> Result<Option<Frame>, End> {
+        Ok(None)
+    }
+
+    /// The answer of `to` to `request`, which came from `next`.
+    fn take_receipt(&self, _to: &Caller, _request: &Frame, _receipt: &Receipt) -> Result<(), End> {
+        Ok(())
+    }
 }
 
 impl<T: Queue> Queue for Arc<T> {
-    fn lock(&self, computer: &ComputerName) -> Result<Box<dyn Any>, End> {
-        (**self).lock(computer)
+    fn lock(&self, computer: &ComputerName, until: Instant) -> Result<Box<dyn Any>, End> {
+        (**self).lock(computer, until)
     }
 
     fn answer(&self, request: &Request) -> Result<Receipt, End> {
         (**self).answer(request)
+    }
+
+    fn next(
+        &self,
+        to: &Caller,
+        check_live: &dyn Fn() -> Result<(), End>,
+    ) -> Result<Option<Frame>, End> {
+        (**self).next(to, check_live)
+    }
+
+    fn take_receipt(&self, to: &Caller, request: &Frame, receipt: &Receipt) -> Result<(), End> {
+        (**self).take_receipt(to, request, receipt)
     }
 }
 
@@ -159,7 +193,7 @@ pub struct Request<'a> {
     pub check_live: &'a dyn Fn() -> Result<(), End>,
 }
 
-/// Who asks, as the login has proved it.
+/// The other side of a connection, as the login has proved it.
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub computer: ComputerName,
@@ -425,7 +459,8 @@ struct Computer {
     /// The live connections, by number.
     incoming: Option<u64>,
     outgoing: Option<u64>,
-    /// Something waits to be sent.
+    /// Something waits to be sent. An open connection takes it back when it
+    /// asks for that.
     is_wanted: bool,
     /// And it came after the last attempt.
     is_new: bool,
@@ -483,9 +518,7 @@ impl State {
         };
         let is_listed = match link.about.direction {
             Direction::In => peer.may_come_from(link.other),
-            Direction::Out => {
-                peer.port == link.other.port() && peer.addresses.iter().any(|a| a.is_of(link.other))
-            }
+            Direction::Out => peer.may_be_at(link.other),
         };
         if !is_listed {
             // Without its interface the connection is lost. Nothing was
@@ -743,6 +776,19 @@ impl Shared {
         }
         Ok(())
     }
+
+    /// Something waits for the computer of this open connection, and did not
+    /// at the last call.
+    fn take_wanted(&self, number: u64) -> bool {
+        let mut state = self.state();
+        let State {
+            links, computers, ..
+        } = &mut *state;
+        let computer = links
+            .get(&number)
+            .and_then(|link| computers.get_mut(&link.about.computer));
+        computer.is_some_and(|c| std::mem::take(&mut c.is_wanted))
+    }
 }
 
 /// Counts a thread for as long as it runs.
@@ -861,14 +907,29 @@ impl Network {
         self.0.changed.notify_all();
     }
 
-    /// Something waits for this computer, so there must be a connection to
-    /// it. The bridge tries until it has one, with the waits of section 5.4.
+    /// Something new waits for this computer. There must be a connection to
+    /// it, and the bridge tries until it has one, with the waits of section
+    /// 5.4. One that is open asks the queue for it.
     pub fn wake(&self, computer: &ComputerName) {
+        self.ask_for(computer, true);
+    }
+
+    /// The same for something that has waited before, so it makes no wait
+    /// shorter.
+    pub fn want(&self, computer: &ComputerName) {
+        self.ask_for(computer, false);
+    }
+
+    fn ask_for(&self, computer: &ComputerName, is_new: bool) {
         let mut state = self.0.state();
-        if let Some(computer) = state.computers.get_mut(computer) {
-            computer.is_wanted = true;
-            computer.is_new = true;
+        let Some(computer) = state.computers.get_mut(computer) else {
+            return;
+        };
+        if computer.is_wanted && !is_new {
+            return;
         }
+        computer.is_wanted = true;
+        computer.is_new |= is_new;
         drop(state);
         self.0.changed.notify_all();
     }

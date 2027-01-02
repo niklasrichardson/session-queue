@@ -263,11 +263,14 @@ pub fn read_with_retry(path: &Path) -> io::Result<Vec<u8>> {
 /// it is no regular file, for example a FIFO, and `FileTooLarge` when it has
 /// more.
 pub fn read_regular(path: &Path, max: usize) -> io::Result<Vec<u8>> {
-    with_retry(|| {
-        // Opening a device can do something, so look first.
-        check_regular(&fs::metadata(path)?)?;
-        read_open(platform::open_without_waiting(path)?, max)
-    })
+    with_retry(|| read_regular_once(path, max))
+}
+
+/// The same with one try, for a caller that looks again soon.
+pub fn read_regular_once(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    // Opening a device can do something, so look first.
+    check_regular(&fs::metadata(path)?)?;
+    read_open(platform::open_without_waiting(path)?, max)
 }
 
 /// Another file may have taken the place of the one that was looked at.

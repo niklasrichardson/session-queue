@@ -438,12 +438,19 @@ impl Login {
             fingerprint,
             address: source,
         };
-        let open = || shared.open(me.number, link, greeting).map_err(End::Ours);
+        let open = || {
+            // The lock can come late. Then this one must not replace another.
+            if Instant::now() >= until {
+                return Err(End::Ours(CloseReason::Slow));
+            }
+            shared.open(me.number, link, greeting).map_err(End::Ours)
+        };
         let opened = if is_test {
             open()
         } else {
             // Only until it is the live one: nothing is sent under the lock.
-            shared.queue.lock(computer).and_then(|_lock| open())
+            let lock = shared.queue.lock(computer, until);
+            lock.and_then(|_lock| open())
         };
         // The one before it ends after the answer, or when there is none.
         let before = match opened {

@@ -1,6 +1,7 @@
 //! Dialling (`docs/BRIDGE.md`, section 5.4). Each remote computer has one
 //! thread. It waits until something is to be sent, dials the addresses in
-//! their order, and keeps the connection that it gets.
+//! their order, sends what the queue part has, and keeps the connection for
+//! more.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -19,8 +20,8 @@ use super::session::{End, Session};
 use super::socket::{Ending, Socket};
 use super::tls::{self, Identity, Pins, Problem};
 use super::{
-    About, Attempt, Dialled, Direction, Event, Failure, Greeting, Link, Registered, Shared, Times,
-    hello,
+    About, Attempt, Caller, Dialled, Direction, Event, Failure, Greeting, Link, Registered, Shared,
+    Times, hello,
 };
 use crate::values::{Address, Fingerprint};
 use crate::wire::{CloseReason, Frame, Hello, Kind, PROTOCOL, Purpose};
@@ -75,7 +76,11 @@ struct Job {
 /// How an attempt at all addresses ended.
 enum Outcome {
     /// It had a connection, and how that ended.
-    Opened(End),
+    Opened {
+        end: End,
+        /// A request failed, and none was answered before it.
+        is_unanswered: bool,
+    },
     Failed {
         is_refused: bool,
     },
@@ -97,8 +102,12 @@ pub fn keep_dialling(shared: &Arc<Shared>, computer: &ComputerName, number: u64)
         let is_refused = match outcome {
             Outcome::Changed => continue,
             Outcome::Failed { is_refused } => is_refused,
-            Outcome::Opened(end) => {
-                waits = Waits::default();
+            Outcome::Opened { end, is_unanswered } => {
+                // A request that fails each time must not come every 5
+                // seconds only because there is a connection.
+                if !is_unanswered {
+                    waits = Waits::default();
+                }
                 match end {
                     End::Ours(CloseReason::Idle) => continue,
                     end => is_refusal(&end),
@@ -199,12 +208,12 @@ fn dial_all(
             return Outcome::Changed;
         };
         let failure = match dial(shared, &me, computer, job, address) {
-            Ok((session, about)) => {
+            Ok((session, about, other)) => {
                 note(address, None);
                 logged.clear();
-                let end = keep_open(shared, &me, session);
+                let (end, is_unanswered) = keep_open(shared, &me, &other, session);
                 shared.log(Event::Ended { about, end });
-                return Outcome::Opened(end);
+                return Outcome::Opened { end, is_unanswered };
             }
             Err(failure) => failure,
         };
@@ -235,7 +244,7 @@ fn dial(
     computer: &ComputerName,
     job: &Job,
     address: &Address,
-) -> Result<(Session, About), Failure> {
+) -> Result<(Session, About, Caller), Failure> {
     let target = Target {
         address,
         port: job.peer.port,
@@ -268,14 +277,25 @@ fn dial(
         other,
         identity: job.identity.clone(),
     };
-    if let Err(reason) = shared.open(me.number, link, greeting) {
-        return Err(Failure::Login(session.close(End::Ours(reason))));
+    // Only until it is the live one.
+    let until = Instant::now() + times.answer;
+    let opened = shared.queue.lock(computer, until).and_then(|_lock| {
+        let before = shared.open(me.number, link, greeting);
+        before.map_err(End::Ours)
+    });
+    if let Err(end) = opened.map(drop) {
+        return Err(Failure::Login(session.close(end)));
     }
     shared.log(Event::Opened {
         about: about.clone(),
         program,
     });
-    Ok((session, about))
+    let other = Caller {
+        computer: computer.clone(),
+        fingerprint,
+        address: other,
+    };
+    Ok((session, about, other))
 }
 
 /// Which computer to call, and where.
@@ -395,30 +415,50 @@ fn connect_from(
     Ok(socket.into())
 }
 
-/// Keep an open connection alive until one side ends it. Nothing is sent on
-/// it but pings.
-fn keep_open(shared: &Shared, me: &Registered, mut session: Session) -> End {
+/// Send what the queue part has, one request after the other, and keep the
+/// connection for more until one side ends it. Also gives whether a
+/// request failed and none was answered before it.
+fn keep_open(
+    shared: &Shared,
+    me: &Registered,
+    other: &Caller,
+    mut session: Session,
+) -> (End, bool) {
     let times = &shared.times;
     let opened = Instant::now();
     let mut next_ping = opened + times.ping;
+    let mut idle_at = opened + times.idle;
+    // Something can be ready that nobody has asked for.
+    let mut is_wanted = true;
+    let (mut is_unanswered, mut has_answer) = (false, false);
     let end = loop {
         if let Err(end) = shared.check_live(me.number, false) {
             break end;
         }
         let now = Instant::now();
-        if now >= opened + times.idle {
-            break End::Ours(CloseReason::Idle);
-        }
         let result = if session.has_news() {
             // Nothing was asked, so only a `close` can come.
             session
                 .next(&[], now + times.frame, CloseReason::Slow)
                 .map(drop)
+        } else if is_wanted || shared.take_wanted(me.number) {
+            is_unanswered = !has_answer;
+            ask(shared, me, other, &mut session).map(|has_asked| {
+                is_unanswered = false;
+                is_wanted = has_asked;
+                if has_asked {
+                    has_answer = true;
+                    let now = Instant::now();
+                    (next_ping, idle_at) = (now + times.ping, now + times.idle);
+                }
+            })
+        } else if now >= idle_at {
+            break End::Ours(CloseReason::Idle);
         } else if now >= next_ping {
             next_ping = now + times.ping;
             ping(shared, me, &mut session)
         } else {
-            let wait = next_ping.min(opened + times.idle) - now;
+            let wait = next_ping.min(idle_at) - now;
             drop(shared.wait(shared.state(), wait.min(times.look)));
             Ok(())
         };
@@ -426,12 +466,43 @@ fn keep_open(shared: &Shared, me: &Registered, mut session: Session) -> End {
             break end;
         }
     };
-    session.close(end)
+    (session.close(end), is_unanswered)
+}
+
+/// Send the next request and hand over its answer. False when there is none.
+/// A request without an answer is the end of the connection, because nobody
+/// could tell a late answer from that to the next request.
+fn ask(
+    shared: &Shared,
+    me: &Registered,
+    other: &Caller,
+    session: &mut Session,
+) -> Result<bool, End> {
+    let times = &shared.times;
+    let check_live = || shared.check_live(me.number, false);
+    let Some(request) = shared.queue.next(other, &check_live)? else {
+        return Ok(false);
+    };
+    send(session, &request, times)?;
+    let until = Instant::now() + times.receipt;
+    let Frame::Receipt(receipt) = session.next(&[Kind::Receipt], until, CloseReason::Slow)? else {
+        return Err(End::Ours(CloseReason::BadOrder));
+    };
+    // It is true also when this connection has to end now.
+    shared.queue.take_receipt(other, &request, &receipt)?;
+    shared.check_live(me.number, true)?;
+    Ok(true)
+}
+
+/// Send a frame. When that fails, the other side may have said why it left.
+fn send(session: &mut Session, frame: &Frame, times: &Times) -> Result<(), End> {
+    let sent = session.send(frame, Instant::now() + times.frame);
+    sent.map_err(|end| session.reason_after(end))
 }
 
 fn ping(shared: &Shared, me: &Registered, session: &mut Session) -> Result<(), End> {
     let times = &shared.times;
-    session.send(&Frame::Ping, Instant::now() + times.frame)?;
+    send(session, &Frame::Ping, times)?;
     let until = Instant::now() + times.pong;
     session.next(&[Kind::Pong], until, CloseReason::Slow)?;
     shared.check_live(me.number, true)

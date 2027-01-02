@@ -26,6 +26,7 @@ mod prune;
 mod receive;
 mod rules;
 mod run;
+mod send;
 mod state;
 mod status;
 mod sweep;

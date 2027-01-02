@@ -460,7 +460,8 @@ fn a_second_answer_needs_a_first_one_that_was_not_delivered() {
 #[test]
 fn an_overdue_waiting_answer_expires_and_makes_way() {
     let fx = fx();
-    let earlier = overdue(result_out());
+    let mut earlier = overdue(result_out());
+    earlier.next_try = Some(earlier.expires_at);
     let path = fx.entry(&earlier);
     let sent = fx
         .bridge
@@ -484,6 +485,8 @@ fn an_overdue_waiting_answer_expires_and_makes_way() {
     assert!(!path.exists());
     let expired: Entry = bridge::read(&sent).unwrap();
     assert_eq!(expired.state, State::Expired);
+    // The bridge needs it after a restart.
+    assert_eq!(expired.next_try, earlier.next_try);
     let answer = fx.only();
     assert_ne!(answer.transfer_id, earlier.transfer_id);
 }

@@ -3,13 +3,14 @@
 use std::io;
 use std::net::TcpListener;
 
-use cq::bridge::file_bytes;
 use cq::bridge::fixtures::{
-    QUEUED, TASK_IN, TASK_IN_ID, finished, task_in, task_in_prepared, value,
+    QUEUED, TASK_IN, TASK_IN_ID, finished, task_in, task_in_prepared, task_out, value,
 };
 use cq::bridge::incoming::Finished;
-use cq::bridge::receipt::Outcome;
+use cq::bridge::outgoing::Entry;
+use cq::bridge::receipt::{Code, Outcome};
 use cq::bridge::values::ComputerName;
+use cq::bridge::{self, file_bytes, outgoing};
 use cq::faults::{Disk, Step};
 use cq::message::MsgType;
 use cq::root::message_file;
@@ -93,6 +94,33 @@ fn changes(setup: &Setup) -> Vec<String> {
 
 fn state(setup: &Setup) -> State {
     State::read(&setup.bridge()).unwrap()
+}
+
+/// Put a task for `mac-admin` into the outbox, by the accepted copy. It has
+/// this digit in its ID.
+fn put(setup: &Setup, digit: &str) -> PathBuf {
+    let session = setup.read_accepted().sessions["mac-admin"]
+        .registration
+        .clone();
+    let now = timefmt::now();
+    let mut entry = task_out();
+    entry.transfer_id = value(&digit.repeat(32));
+    entry.registration = session.unwrap();
+    entry.queued_at = now.into();
+    entry.expires_at = (now + Duration::from_secs(3600)).into();
+    let bridge = setup.bridge();
+    bridge
+        .make_durable(&[Folder::Outbox, Folder::Sent, Folder::Tmp])
+        .unwrap();
+    let path = bridge.transfer(Folder::Outbox, &mac(), &entry.transfer_id);
+    bridge.write(&path, &entry).unwrap();
+    path
+}
+
+fn has_dialled(running: &Running) -> bool {
+    let status = running.network.status();
+    let mac = status.computers.get(&mac());
+    mac.is_some_and(|c| c.last_dial.is_some())
 }
 
 fn mac() -> ComputerName {
@@ -205,7 +233,8 @@ fn the_state_of_an_earlier_bridge_goes_at_the_start() {
 fn what_is_accepted_is_in_force_and_shown() {
     let (setup, _, mut running) = running();
     assert_eq!(changes(&setup), ["in-force=yes waiting=0"]);
-    // It listens, and it dials without anything to send.
+    // It listens, and it dials when something is to be sent.
+    put(&setup, "a");
     until(|| {
         running.look();
         let state = state(&setup);
@@ -311,14 +340,9 @@ fn a_broken_rules_file_stops_everything_until_it_is_repaired() {
 #[test]
 fn a_computer_that_goes_and_comes_is_dialled_again() {
     let (setup, text, mut running) = running();
-    let dialled = |running: &Running| {
-        let status = running.network.status();
-        status
-            .computers
-            .get(&mac())
-            .is_some_and(|c| c.last_dial.is_some())
-    };
-    until(|| dialled(&running));
+    put(&setup, "a");
+    running.look();
+    until(|| has_dialled(&running));
     // All that is left is the head.
     let end = text.find("[computers.mac]").unwrap();
     setup.write_edited(&text[..end]);
@@ -340,7 +364,69 @@ fn a_computer_that_goes_and_comes_is_dialled_again() {
             .computers
             .contains_key(&mac())
     );
-    until(|| dialled(&running));
+    // The first entry was for the computer that went.
+    put(&setup, "b");
+    running.look();
+    until(|| has_dialled(&running));
+}
+
+/// Also after a start: nobody has to be reached for nothing.
+#[test]
+fn without_anything_to_send_nobody_is_dialled() {
+    let (setup, text, mut running) = running();
+    until(|| {
+        let listening = running.network.status().listening;
+        listening.iter().any(|l| l.state.is_ok())
+    });
+    running.look();
+    assert!(!has_dialled(&running));
+    // One that the rules do not let go, and one that `cq` has held back.
+    let rule = "from = \"queue-admin\"\nto = \"mac-admin\"\ntypes = [\"task\", ";
+    setup.write_edited(&edit(&text, rule, &rule.replace("\"task\", ", "")));
+    let path = put(&setup, "a");
+    running.look();
+    running.look();
+    sleep(Duration::from_millis(200));
+    assert!(!has_dialled(&running));
+    let entry = bridge::read::<Entry>(&path).unwrap();
+    assert_eq!(entry.code, Some(Code::NoRule));
+    assert_eq!(entry.tries, 0);
+}
+
+/// An entry that the last bridge has left leads to a call too.
+#[test]
+fn what_waits_at_the_start_is_sent() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let path = put(&setup, "a");
+    let mut running = start(&setup).unwrap().unwrap();
+    running.look();
+    until(|| has_dialled(&running));
+    // Nobody was there, so there was no attempt.
+    assert_eq!(bridge::read::<Entry>(&path).unwrap().tries, 0);
+}
+
+#[test]
+fn old_sent_entries_are_deleted_and_counted() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let path = put(&setup, "a");
+    let bridge = setup.bridge();
+    let mut entry = bridge::read::<Entry>(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    entry.state = outgoing::State::Expired;
+    entry.noticed = true;
+    for (digit, days) in [("a", 13), ("b", 15)] {
+        entry.transfer_id = value(&digit.repeat(32));
+        let at = timefmt::now() - Duration::from_secs(days * 24 * 3600);
+        entry.finished_at = Some(at.into());
+        let path = bridge.transfer(Folder::Sent, &mac(), &entry.transfer_id);
+        bridge.write(&path, &entry).unwrap();
+    }
+    start(&setup).unwrap().unwrap().look();
+    let sent = bridge.folder(Folder::Sent).join("mac");
+    assert_eq!(fsutil::json_stems(&sent, |_| true), ["a".repeat(32)]);
+    assert!(log(&setup).contains(" sent entries deleted count=1\n"));
 }
 
 #[test]

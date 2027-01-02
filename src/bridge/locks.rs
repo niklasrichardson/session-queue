@@ -28,8 +28,10 @@
 
 use std::cell::RefCell;
 use std::fs::{File, TryLockError};
+use std::io;
 use std::marker::PhantomData;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::Bridge;
 use super::values::ComputerName;
@@ -37,6 +39,9 @@ use crate::error::{CqError, Result};
 use crate::fsutil;
 use crate::names::check_name;
 use crate::root::Root;
+
+/// Between two tries of a lock that is waited for with a time limit.
+const LOOK: Duration = Duration::from_millis(10);
 
 /// The place in the order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,26 +92,55 @@ pub fn computer(bridge: &Bridge, computer: &ComputerName) -> Result<Lock> {
     take(Kind::Computer, &bridge.computer_lock(computer))
 }
 
+/// The same, or `None` when others have it until then.
+pub fn computer_until(
+    bridge: &Bridge,
+    computer: &ComputerName,
+    until: Instant,
+) -> Result<Option<Lock>> {
+    let path = bridge.computer_lock(computer);
+    let try_it = |file: &File| loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::Error(e)) => return Err(e),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return Ok(false),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(LOOK),
+        }
+    };
+    take_with(Kind::Computer, &path, try_it)
+}
+
 /// The lock for replacing the alias list, from reading the old one on.
 pub fn aliases(bridge: &Bridge) -> Result<Lock> {
     take(Kind::Aliases, &bridge.remotes_lock())
 }
 
 fn take(kind: Kind, path: &Path) -> Result<Lock> {
+    let lock = take_with(kind, path, |file| file.lock().map(|()| true))?;
+    Ok(lock.expect("it waits until it has the lock"))
+}
+
+/// `wait` says whether it got the lock on the file.
+fn take_with(
+    kind: Kind,
+    path: &Path,
+    wait: impl FnOnce(&File) -> io::Result<bool>,
+) -> Result<Option<Lock>> {
     if let Some(held) = HELD.with_borrow(|held| held.iter().copied().find(|h| *h >= kind)) {
         return Err(CqError::error(format!(
             "bug: the {kind:?} lock was asked for while the {held:?} lock is held"
         )));
     }
     let file = open(path)?;
-    file.lock()
-        .map_err(|e| CqError::io(format!("lock {}", path.display()), e))?;
+    if !wait(&file).map_err(|e| CqError::io(format!("lock {}", path.display()), e))? {
+        return Ok(None);
+    }
     HELD.with_borrow_mut(|held| held.push(kind));
-    Ok(Lock {
+    Ok(Some(Lock {
         kind,
         _file: file,
         _thread: PhantomData,
-    })
+    }))
 }
 
 /// The lock that a running `cq-bridge` holds for its whole life, or `None`
@@ -143,7 +177,6 @@ fn open(path: &Path) -> Result<File> {
 mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
-    use std::time::Duration;
 
     use super::super::Folder;
     use super::super::fixtures::value;
@@ -257,6 +290,33 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
         drop(mac);
         assert_eq!(rx.recv_timeout(wait).unwrap(), "mac");
+        other.join().unwrap();
+    }
+
+    #[test]
+    fn a_wait_for_a_computer_ends_at_its_time() {
+        let fx = fx();
+        let mac = value("mac");
+        let (taken, is_taken) = mpsc::channel();
+        let (release, is_released) = mpsc::channel::<()>();
+        let bridge = fx.bridge.clone();
+        let other = std::thread::spawn(move || {
+            let held = computer(&bridge, &value("mac")).unwrap();
+            taken.send(()).unwrap();
+            is_released.recv().unwrap();
+            drop(held);
+        });
+        is_taken.recv().unwrap();
+        let until = Instant::now() + Duration::from_millis(50);
+        assert!(computer_until(&fx.bridge, &mac, until).unwrap().is_none());
+        assert!(Instant::now() >= until);
+        // What it did not get does not count as held.
+        drop(computer(&fx.bridge, &value("pc")).unwrap());
+
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        let held = computer_until(&fx.bridge, &mac, until).unwrap();
+        assert!(held.is_some() && computer(&fx.bridge, &value("pc")).is_err());
         other.join().unwrap();
     }
 

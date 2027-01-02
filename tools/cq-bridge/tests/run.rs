@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use cq::message::MsgType;
 use cq::root::Root;
+use cq::send::{self, Hops, Outgoing};
 use cq::{claim, faults, fsutil, timefmt};
 use dialler::{Dialler, MESSAGE, QUERY, RECEIPT};
 use serde_json::{Value, json};
@@ -200,8 +202,13 @@ remote_name = "admin"
 
 [[allow]]
 from = "{peer}-admin"
-to = "queue-admin"
-types = ["task"]
+to = "admin"
+types = ["task", "info"]
+
+[[allow]]
+from = "admin"
+to = "{peer}-admin"
+types = ["task", "info"]
 "#,
             self.port, other.port, other.fingerprint
         )
@@ -281,6 +288,69 @@ types = ["task"]
     fn log(&self) -> String {
         fs::read_to_string(self.path("queue/bridge/bridge.log")).unwrap()
     }
+
+    /// What `cq send` does, for the `admin` here and the one on `other`. It
+    /// waits for the list of the bridge: without that, the name would be one
+    /// of this queue.
+    fn send(&self, other: &Side, kind: MsgType, subject: &str) {
+        let root = Root::at(self.path("queue"));
+        let list = cq::bridge::Bridge::of(&root).remotes();
+        until("a message in the outbox", || {
+            if !list.exists() {
+                return false;
+            }
+            let out = Outgoing {
+                from: "admin".to_owned(),
+                to: format!("{}-admin", other.name),
+                kind,
+                subject: subject.to_owned(),
+                body: BODY.to_owned(),
+                reply_to: None,
+                parent: None,
+                status: None,
+            };
+            send::send(&root, out, Hops::Lookup).is_ok()
+        });
+    }
+
+    /// The JSON files in this folder of the queue.
+    fn read_all(&self, folder: &str) -> Vec<Value> {
+        let folder = self.path("queue").join(folder);
+        let read = |stem: String| {
+            let bytes = fs::read(folder.join(stem + ".json")).unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let stems = fsutil::json_stems(&folder, |_| true);
+        stems.into_iter().map(read).collect()
+    }
+
+    /// The subjects of what has arrived for `admin`, in the alphabet's order.
+    /// Nobody claims anything here.
+    fn subjects(&self) -> Vec<String> {
+        let all = self.read_all("inbox/admin");
+        let mut all: Vec<_> = all
+            .iter()
+            .map(|m| m["subject"].as_str().unwrap().to_owned())
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// Wait until this many messages to `other` have their receipt, and
+    /// nothing waits.
+    #[track_caller]
+    fn until_stored(&self, other: &Side, count: usize) {
+        let folder = |name| format!("bridge/{name}/{}", other.name);
+        until("the receipt", || {
+            let waits = self.path("queue").join(folder("outbox"));
+            fsutil::json_stems(&waits, |_| true).is_empty()
+                && fsutil::json_stems(&self.path("queue").join(folder("sent")), |_| true).len()
+                    == count
+        });
+        for entry in self.read_all(&folder("sent")) {
+            assert_eq!(entry["state"], "stored", "{entry}");
+        }
+    }
 }
 
 impl Bridge {
@@ -315,8 +385,9 @@ impl Bridge {
     }
 }
 
-/// Two bridges that are connected in both directions. Another program can
-/// take a port meanwhile, so it is tried again with others.
+/// Two bridges that are connected in both directions, because each has sent
+/// an info with the subject `hello`. Another program can take a port
+/// meanwhile, so it is tried again with others.
 fn connected() -> ([Side; 2], [Bridge; 2]) {
     for _ in 0..5 {
         let sides = [Side::new("pc"), Side::new("mac")];
@@ -326,6 +397,8 @@ fn connected() -> ([Side; 2], [Bridge; 2]) {
             own.write_accepted(other);
         }
         let bridges = [pc.start(), mac.start()];
+        pc.send(mac, MsgType::Info, "hello");
+        mac.send(pc, MsgType::Info, "hello");
         let mut is_taken = false;
         until("a connection in both directions", || {
             let has_problem = |side: &Side| {
@@ -358,11 +431,7 @@ fn two_bridges_connect_and_status_shows_it() {
     let state = mac.state().unwrap();
     let login = &state["computers"]["pc"]["last_login"];
     assert_eq!(login["version"], env!("CARGO_PKG_VERSION"), "{state}");
-    assert!(
-        pc_bridge
-            .screen()
-            .contains("It takes messages, and sends none yet")
-    );
+    assert!(pc_bridge.screen().contains(" runs for the queue in "));
 
     let (code, text) = pc.run(&["run"]);
     assert!(code == 5 && text.contains("runs already"), "{text}");
@@ -398,7 +467,8 @@ fn two_bridges_connect_and_status_shows_it() {
     }
 }
 
-/// The other side sees it at once, and connects again after a new start.
+/// The other side sees it at once. After a new start the next message makes a
+/// new connection.
 #[test]
 fn a_bridge_that_stops_says_so_and_can_start_again() {
     let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
@@ -409,6 +479,7 @@ fn a_bridge_that_stops_says_so_and_can_start_again() {
     assert!(mac.log().contains("code=stopping"), "{}", mac.log());
 
     let again = pc.start();
+    pc.send(&mac, MsgType::Info, "again");
     until("a new connection", || {
         pc.has(&again, "outgoing", &mac) && mac.has(&mac_bridge, "incoming", &pc)
     });
@@ -417,6 +488,7 @@ fn a_bridge_that_stops_says_so_and_can_start_again() {
     assert!(pc.state().is_none());
     assert_eq!(pc.run(&["status"]).0, 10);
     let again = pc.start();
+    pc.send(&mac, MsgType::Info, "again");
     until("a new connection", || {
         pc.has(&again, "outgoing", &mac) && mac.has(&mac_bridge, "incoming", &pc)
     });
@@ -490,7 +562,7 @@ fn task() -> Value {
         "transfer_id": "77aa03c1d6f24b7e9b2f4c5d6e7f8091",
         "type": "task",
         "from": "admin",
-        "to": "queue-admin",
+        "to": "admin",
         "subject": "Run the tests",
         "body": BODY,
         "hops": 0,
@@ -500,9 +572,9 @@ fn task() -> Value {
     })
 }
 
-/// The IDs of the messages for `queue-admin` that nobody has claimed.
+/// The IDs of the messages for `admin` that nobody has claimed.
 fn waiting(pc: &Side) -> Vec<String> {
-    let inbox = Root::at(pc.path("queue")).inbox("queue-admin");
+    let inbox = Root::at(pc.path("queue")).inbox("admin");
     fsutil::json_stems(&inbox, |_| true)
 }
 
@@ -518,7 +590,7 @@ fn a_message_from_another_computer_is_in_the_queue_once() {
 
     // What `cq claim` prints.
     let root = Root::at(pc.path("queue"));
-    let claimed = claim::claim(&root, "queue-admin", id).unwrap();
+    let claimed = claim::claim(&root, "admin", id).unwrap();
     let claimed: Value = serde_json::from_slice(&claimed).unwrap();
     assert_eq!(claimed["from"], "mac-admin");
     assert_eq!(claimed["body"], BODY);
@@ -540,7 +612,7 @@ fn a_message_from_another_computer_is_in_the_queue_once() {
     assert_eq!(bridge.stop(), 0);
     let log = pc.log();
     let line = format!(
-        " in message stored computer=mac from=mac-admin to=queue-admin type=task transfer={} local={id}\n",
+        " in message stored computer=mac from=mac-admin to=admin type=task transfer={} local={id}\n",
         task["transfer_id"].as_str().unwrap()
     );
     assert_eq!(log.matches(&line).count(), 1, "{log}");
@@ -572,4 +644,102 @@ fn a_bridge_that_ends_during_a_message_finishes_it_at_the_next_start() {
     assert_eq!(waiting(&pc).len(), 1);
     assert_eq!(bridge.stop(), 0);
     assert_eq!(pc.log().matches(" recovered\n").count(), 1, "{}", pc.log());
+}
+
+#[test]
+fn an_info_and_a_task_pass_in_both_directions() {
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    for (from, to) in [(&pc, &mac), (&mac, &pc)] {
+        from.send(to, MsgType::Task, "work");
+        from.until_stored(to, 2);
+        assert_eq!(to.subjects(), ["hello", "work"]);
+        let sent = from.read_all(&format!("bridge/sent/{}", to.name));
+        for message in to.read_all("inbox/admin") {
+            assert_eq!(message["from"], format!("{}-admin", from.name));
+            assert_eq!(message["body"], BODY);
+            let is_task = message["subject"] == "work";
+            assert_eq!(message["type"], if is_task { "task" } else { "info" });
+            let transfer = &message["remote"]["transfer_id"];
+            let entry = sent.iter().find(|e| e["transfer_id"] == *transfer);
+            let entry = entry.expect("its entry");
+            assert_eq!(entry["tries"], 1, "{entry}");
+            assert_eq!(entry["receipt"]["local_id"], message["id"], "{entry}");
+        }
+        // Each bridge has one connection that it dialled, for everything.
+        let log = from.log();
+        assert_eq!(log.matches(" out connect open ").count(), 1, "{log}");
+        assert_eq!(log.matches(" out message stored ").count(), 2, "{log}");
+        assert!(!log.contains(BODY) && !log.contains("hello"), "{log}");
+    }
+    assert_eq!(pc_bridge.stop(), 0);
+    assert_eq!(mac_bridge.stop(), 0);
+}
+
+fn crash_after(step: &'static str) -> impl Fn(&mut Command) {
+    move |command| {
+        command.env(faults::ENV_CRASH_AFTER, step);
+    }
+}
+
+/// The bridge that sends ends at each step, and the next one goes on.
+#[test]
+fn a_sender_that_ends_at_any_step_sends_it_once() {
+    let ([pc, mac], [pc_bridge, _mac_bridge]) = connected();
+    pc.until_stored(&mac, 1);
+    drop(pc_bridge);
+    let mut subjects = vec!["hello".to_owned()];
+    for step in ["send.tried", "send.answered", "send.moved"] {
+        let bridge = pc.start_with(crash_after(step));
+        pc.send(&mac, MsgType::Task, step);
+        assert_eq!(bridge.exit_code(), faults::CRASHED, "{step}");
+        let _bridge = pc.start();
+        subjects.push(step.to_owned());
+        pc.until_stored(&mac, subjects.len());
+        subjects.sort();
+        assert_eq!(mac.subjects(), subjects);
+    }
+}
+
+/// The same for the one that takes it, after the message is in the inbox.
+#[test]
+fn a_receiver_that_ends_before_its_receipt_has_it_once() {
+    let ([pc, mac], [_pc_bridge, mac_bridge]) = connected();
+    pc.until_stored(&mac, 1);
+    drop(mac_bridge);
+    let mut subjects = vec!["hello".to_owned()];
+    for step in ["receive.moved", "receive.finished"] {
+        let bridge = mac.start_with(crash_after(step));
+        pc.send(&mac, MsgType::Task, step);
+        assert_eq!(bridge.exit_code(), faults::CRASHED, "{step}");
+        let _bridge = mac.start();
+        subjects.push(step.to_owned());
+        pc.until_stored(&mac, subjects.len());
+        subjects.sort();
+        assert_eq!(mac.subjects(), subjects);
+    }
+}
+
+/// Without a fixed step: each side is killed while messages go both ways.
+#[test]
+fn nothing_is_lost_or_doubled_when_either_side_is_killed() {
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    let mut subjects: Vec<_> = (10..20).map(|n| format!("message {n}")).collect();
+    let send_all = |from: &Side, to| {
+        for subject in &subjects {
+            from.send(to, MsgType::Info, subject);
+        }
+    };
+    send_all(&pc, &mac);
+    until("the first of them", || mac.subjects().len() > 2);
+    drop(mac_bridge);
+    let _mac_bridge = mac.start();
+    send_all(&mac, &pc);
+    until("the first of them", || pc.subjects().len() > 2);
+    drop(pc_bridge);
+    let _pc_bridge = pc.start();
+    subjects.insert(0, "hello".to_owned());
+    for (from, to) in [(&pc, &mac), (&mac, &pc)] {
+        from.until_stored(to, subjects.len());
+        assert_eq!(to.subjects(), subjects);
+    }
 }

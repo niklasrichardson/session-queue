@@ -530,7 +530,7 @@ fn a_crash_leaves_an_outcome_that_the_same_command_ends() {
         assert!(done.is_none(), "{id}");
         disk.power_cut();
         if id == TASK_OUT {
-            // The bridge moves such an entry at its next start.
+            // The bridge moves such an entry when it runs.
             let entry: Entry = bridge::read(&fx.at(Folder::Outbox, id)).unwrap();
             assert_eq!(entry.state, State::Stored);
         }

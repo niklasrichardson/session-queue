@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cq::bridge::aliases::{AliasList, State};
+use cq::bridge::fixtures::{MAC, MAC_ADMIN, MAC_BUILDER};
 use cq::bridge::history::History;
 use cq::bridge::{Bridge, locks};
 use cq::error::Result;
@@ -31,6 +32,13 @@ pub const ROOT: &str = if cfg!(windows) {
 
 /// The ID of every accepted copy here.
 pub const COPY: &str = "4d6e1b0f95c2483ba7f01e9d3c5a8b72";
+
+/// The key of the Mac in the example.
+pub const MAC_KEY: &str =
+    "SHA256:6342-E78E-BCBC-30A5-F9F7-AB86-91BE-C794-3069-4973-7177-B54F-BF93-27D0-0349-DE2F";
+/// Another key, for `nas` in `rules`.
+pub const FP2: &str =
+    "SHA256:0333-A932-52A5-DAC8-20A4-B8F3-D13B-E337-E9DE-4891-636F-E00C-570F-2316-CFE9-AA34";
 
 /// The example for the computer `name`, with another queue root.
 pub fn example(name: &str, root: &str) -> String {
@@ -79,6 +87,39 @@ pub fn as_accepted(text: &str) -> String {
         }
     }
     out
+}
+
+/// The example for the PC, with a second computer that has an `admin` too.
+pub fn rules(setup: &Setup) -> String {
+    let nas = format!(
+        "[computers.nas]\naddresses = [\"192.168.1.30\"]\nfingerprints = [\"{FP2}\"]\n\n\
+         [sessions.nas-admin]\ncomputer = \"nas\"\nremote_name = \"admin\"\n\n\
+         [[allow]]\nfrom = \"nas-admin\"\nto = \"queue-admin\"\ntypes = [\"task\"]\n\n\
+         [scopes]\n"
+    );
+    edit(&setup.pc(), "[scopes]\n", &nas)
+}
+
+/// `text` as the accepted copy, with the registrations of the example files
+/// for the computer with the key of the Mac.
+pub fn accept(setup: &Setup, text: &str) {
+    let mut out = String::new();
+    let mut registration = None;
+    for line in as_accepted(text).lines() {
+        let line = match registration.take() {
+            Some(registration) => format!("registration = \"{registration}\""),
+            None => line.to_owned(),
+        };
+        registration = match &*line {
+            "[computers.mac]" | "[computers.laptop]" => Some(MAC),
+            "[sessions.mac-admin]" | "[sessions.laptop-admin]" => Some(MAC_ADMIN),
+            "[sessions.mac-builder]" | "[sessions.laptop-builder]" => Some(MAC_BUILDER),
+            _ => None,
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    setup.write_accepted_raw(&out);
 }
 
 pub fn edited(text: &str) -> Rules {

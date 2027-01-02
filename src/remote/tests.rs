@@ -225,6 +225,7 @@ fn outgoing_has_what_a_session_sent() {
     // Its time is over.
     let mut control = control_out();
     (control.queued_at, control.expires_at) = (hours_ago(2), hours_ago(1));
+    control.next_try = Some(hours_ago(0));
     fx.outbox(&control);
     let mut result = in_state(result_out(), State::Held);
     result.finished_at = Some(hours_ago(25));
@@ -238,7 +239,9 @@ fn outgoing_has_what_a_session_sent() {
     let out = of(&fx, false);
     assert!(out.contains(&task_line), "{out}");
     assert!(
-        out.contains("id=- to=mac-builder type=control state=expired tries=0"),
+        out.contains(
+            "id=- to=mac-builder type=control state=expired tries=0 last_try=- next_try=- "
+        ),
         "{out}"
     );
     assert!(out.contains(r#"subject="stop""#), "{out}");

@@ -1,7 +1,8 @@
 //! `cq-bridge run`: the running bridge (`docs/BRIDGE.md`, sections 2.5, 2.7
 //! and 15). Once a second it looks at the rules files, tells the network part
-//! what is in force, and writes `state.json` when something is new. It takes
-//! messages (see `receive`), and sends none yet.
+//! what is in force, looks at the outbox, and writes `state.json` when
+//! something is new. It takes messages (see `receive`) and sends them (see
+//! `send`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -32,6 +33,7 @@ use crate::net::{Network, Times};
 use crate::prune::Pruner;
 use crate::receive::Receiver;
 use crate::rules::Rules;
+use crate::send::Sender;
 use crate::state::{self, State};
 use crate::sweep::sweep;
 use crate::update::{not_saved, remember, update_again};
@@ -75,7 +77,7 @@ fn until_stopped(settings: &Path, own: Option<&Path>) -> Result<()> {
         }
     };
     say(&format!(
-        "cq-bridge {} runs for the queue in {}. It takes messages, and sends none yet. Ctrl+C ends it.",
+        "cq-bridge {} runs for the queue in {}. Ctrl+C ends it.",
         env!("CARGO_PKG_VERSION"),
         running.root.path().display()
     ));
@@ -174,6 +176,7 @@ struct Running {
     log: LogFile,
     /// It has the removals that are not saved yet.
     receiver: Arc<Receiver>,
+    sender: Arc<Sender>,
     /// These two are before the lock, so that they stop first.
     network: Network,
     /// From the recovery on.
@@ -223,6 +226,8 @@ impl Running {
             Folder::Prepared,
             Folder::Receipts,
             Folder::Limits,
+            Folder::Outbox,
+            Folder::Sent,
         ];
         let folders = used.iter().chain(&[Folder::Tmp]);
         bridge.check_not_redirected(folders.map(|f| bridge.folder(*f)))?;
@@ -244,7 +249,8 @@ impl Running {
             log.problem("state failed", &e.to_string());
         }
         let receiver = Arc::new(Receiver::new(settings, &root, log.clone()));
-        let network = Network::start(log.clone(), receiver.clone(), Times::default())
+        let sender = Arc::new(Sender::new(receiver.clone(), &root, log.clone()));
+        let network = Network::start(log.clone(), sender.clone(), Times::default())
             .map_err(|e| CqError::io("start the network part", e))?;
         log.line(&format!(
             "bridge started version={} pid={}",
@@ -258,6 +264,7 @@ impl Running {
             bridge,
             log,
             receiver,
+            sender,
             network,
             pruner: None,
             _lock: lock,
@@ -287,6 +294,13 @@ impl Running {
             self.seen = Some(seen);
             self.take_rules(is_new || self.next == Next::Save);
         }
+        for ready in self.sender.look(self.in_force.as_ref(), &timefmt::now) {
+            if ready.is_new {
+                self.network.wake(&ready.computer);
+            } else {
+                self.network.want(&ready.computer);
+            }
+        }
         self.write_state();
         if self.swept.is_none_or(|at| at.elapsed() >= SWEEP) {
             self.swept = Some(Instant::now());
@@ -298,6 +312,11 @@ impl Running {
             if count > 0 {
                 self.log
                     .line(&format!("temporary files deleted count={count}"));
+            }
+            let count = self.sender.delete_old(timefmt::now());
+            if count > 0 {
+                self.log
+                    .line(&format!("sent entries deleted count={count}"));
             }
         }
     }
@@ -424,14 +443,7 @@ impl Running {
     fn put_in_force(&mut self, now: Option<Rules>, shown: state::Rules) {
         let access = now.as_ref().map(Access::of);
         self.network.apply(access, self.identity.clone());
-        // Nothing waits to be sent yet, so this is what opens a connection.
         let before = std::mem::replace(&mut self.in_force, now);
-        for name in self.in_force.iter().flat_map(|r| r.computers.keys()) {
-            if !before.iter().any(|r| r.computers.contains_key(name)) {
-                self.network.wake(name);
-            }
-        }
-
         let change = change(before.as_ref(), self.in_force.as_ref());
         let is_new = self.rules.as_ref() != Some(&shown);
         if is_new || !matches!(change, "same" | "none") {

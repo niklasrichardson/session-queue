@@ -10,7 +10,7 @@ use cq::error::{Result, exit};
 use cq::message::line_text;
 use cq::remote::{self, Counts};
 use cq::root::Root;
-use cq::timefmt;
+use cq::{platform, timefmt};
 use serde::Serialize;
 
 use crate::check;
@@ -107,7 +107,13 @@ fn running(bridge: &Bridge) -> Result<Option<std::result::Result<State, String>>
     if !bridge.bridge_lock().exists() || locks::bridge_again(bridge)?.is_some() {
         return Ok(None);
     }
-    Ok(Some(State::read(bridge)))
+    Ok(Some(State::read(bridge).and_then(|state| {
+        // A new bridge that could not remove it, and has written none yet.
+        if platform::process_alive(state.pid) == Some(false) {
+            return Err("is from a bridge that has ended".to_owned());
+        }
+        Ok(state)
+    })))
 }
 
 fn old(state: &State) -> Option<String> {

@@ -36,6 +36,11 @@ impl Peer {
         self.allow_from.iter().any(|n| n.has(source.ip()))
             || self.addresses.iter().any(|a| a.is_of(source))
     }
+
+    /// This computer may dial it there.
+    pub fn may_be_at(&self, address: SocketAddr) -> bool {
+        self.port == address.port() && self.addresses.iter().any(|a| a.is_of(address))
+    }
 }
 
 /// The part of the rules in force that the network part needs.

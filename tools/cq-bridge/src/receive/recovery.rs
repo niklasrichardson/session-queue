@@ -6,6 +6,7 @@
 use std::io::ErrorKind;
 
 use cq::bridge::incoming::Origin;
+use cq::bridge::values::Digest;
 
 use super::*;
 
@@ -24,6 +25,32 @@ enum Staged {
     /// Nobody can read it, or it is not the message of the record.
     Damaged,
     Yes(Box<Received>),
+}
+
+/// The digest that the message in `staging/` had as a frame. With the record,
+/// it has every field of that.
+fn digest(received: &Received, record: &Prepared) -> Option<Digest> {
+    let Content::Message {
+        reply_to_transfer, ..
+    } = &record.content
+    else {
+        return None;
+    };
+    let remote = &received.remote;
+    let sent = cq::message::Message {
+        id: remote.original_id.clone(),
+        from: remote.from.clone(),
+        created: remote.created.into(),
+        ..received.message.clone()
+    };
+    let message = Message::new(
+        remote.transfer_id.clone(),
+        &sent,
+        &sent.to,
+        reply_to_transfer.clone(),
+        record.queued_at,
+    );
+    message.ok().map(|m| m.digest())
 }
 
 impl Step<'_> {
@@ -103,7 +130,7 @@ impl Step<'_> {
                 if !self.is_in_force(&record, &received.message.from, &to, kind) {
                     return self.end(record, Outcome::Refused, Some(Code::NoRule));
                 }
-                self.make_inbox(&to)?;
+                make_inbox(&self.of.root, &to)?;
                 let record = self.publish(record, *received)?;
                 self.end(record, Outcome::Stored, None)
             }
@@ -127,7 +154,8 @@ impl Step<'_> {
             Ok(r)
                 if r.message.kind == kind
                     && r.message.to == to
-                    && r.remote.registration == record.registration =>
+                    && r.remote.registration == record.registration
+                    && digest(&r, record).as_ref() == Some(&record.digest) =>
             {
                 Staged::Yes(Box::new(r))
             }

@@ -15,6 +15,52 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## The sender of cq-bridge on Windows, 2 January 2027
+
+Slice 11 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): what `cq send` puts into the outbox goes to the other bridge, with attempts, receipts, queries, expiry and notices. So the first `info` and `task` messages pass between two queues. Both are test queues on one computer. Results and control commands do not cross yet.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1531 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. After the last repair, the 10 tests with real programs ran ten times, and the tests of the sender, the requests and `run` ten times. All passed.
+
+- `send/tests.rs` (2 tests): each row of the table of states, and each outcome and code of [BRIDGE.md 6.5](BRIDGE.md#65-receipt-outcomes-and-codes).
+- `send/tests/delivery.rs` (24 tests) uses the real receiver with a second queue, without a network, and a clock that the test sets: an end after each durable step, with a power cut on the pretend disk; a lost receipt, then another attempt or a query; a receipt that comes after the expiry; a query once an hour for 30 days; a clock that jumps both ways; a pause on either side; a receiver with a low limit, which gets all messages over several simulated hours without one early attempt; a `later` that outlives its entry, also after a restart; and a message that never gets an answer and holds up no other.
+- `send/tests/shared.rs` (28 tests): what the owner and `cq` change meanwhile. A rule or a computer that goes, also with a removal that is not saved; `cq remote settle` and `clean` before, during and after a request, and at the same time in threads; each step waits while `cq` has the computer lock; two copies of an entry; files that cannot be read; several computers; a long wait for the lock, by the clock too; a lock that never comes; and how much of `sent/` is read and listed.
+- `send/tests/notices.rs` (9 tests): who gets a notice, with what text, once, also after an end at each step, a write that fails, a limit or a pause. It never has the body of the message.
+- `net/tests/asking.rs` (8 tests): the order of requests on a real connection, no answer, a wrong answer, the waits before the next dial, the 5 minutes, the computer lock, and the `close` that is read after a write that was given up.
+- `run/tests.rs` has 3 new tests: nobody is dialled without an entry, what waits at the start is sent, and old entries in `sent/` are deleted.
+- `tests/run.rs` has 4 new tests with two real programs over 127.0.0.1. An `info` and a `task` pass in both directions. The sender ends after each of three steps, and the receiver after each of two. Each side is killed while ten messages go its way. Each message is in the other inbox once.
+
+A full run found one fault. A test with two programs failed, because the sender waited up to 300 seconds after two starts of the receiver, although a request had been answered in between. Now one answer on a connection makes the next wait short again, and a test for that failed without the repair.
+
+A review of the sender by three reviewers then found faults too. A new state of an entry got no notice when the note about the old notice had failed. A `later` ended with its entry. The clock was read before a wait for a lock. And one message without an answer held up all others for up to a day. Each repair has a test that failed when the repair was taken out (23 changes, all caught in the end, 3 of them only after a new or better test).
+
+**The look of each second, with many entries.** Measured with a debug build on one computer, before and after the review. There were 200 entries for one computer in `outbox/`, and 7,000 finished ones in `sent/`:
+
+| Step | Before | After |
+| --- | --- | --- |
+| A look when nothing has changed | 113 ms | 95 ms |
+| 50 requests | 6.8 s | 2.7 s |
+| A look when 150 entries have expired | Stopped when it had taken over a minute, with one lock for all of it | 2.5 s, with one lock for each entry |
+| The first look after a start | 3.1 s | 3.8 s |
+
+Without finished entries, the third step took 21.6 s before and 2.0 s after.
+
+**CPU time when idle.** A release build of `cq-bridge run` used 0.4 to 0.6 % of one core in 30 seconds: with a connection and nothing to send, with 5 messages that wait because of `PAUSE` here or there, and with 5 for a computer that does not answer. With 505 entries for such a computer it used 11 %, because it reads each of them every second. The limit for one computer is 200. No thread runs in a loop without a wait.
+
+**Slow tests.** 94 of the 581 tests in the `cq-bridge` program take more than 10 seconds in a full run, because many run at once. 6 take more than a minute, and the slowest takes 91 seconds. Alone, the seven that were measured take 2 to 44 seconds. They repeat a whole set-up with real files for each step at which a program can end, some in up to 8 threads, or they fill the history up to its 4 MiB. Most of their time is file work of the system. None of the slowest ten is about the sender.
+
+A late review of code from before found three faults. Each repair has a test that failed without it. A login that got the computer lock too late replaced the good connection. Recovery published a staged message with a changed text. And `status` showed the state of a bridge that had ended, when a new one could not remove it.
+
+Each of 44 checks and steps of the sender was taken out or changed once, and for 42 of them at least one test failed (for six of these only after a new or better test; one of the six, the computer lock before an attempt, only when its test ran alone). Among them: `tried` on the disk before the message goes; no sending after a failed write; the 2 seconds after a `retry_after`; the digest in the receipt; the first final state; the rule, the registration, the live check and the expiry at each attempt; the order; and the notice after the state and before `noticed`.
+
+For two, no test failed. An answer `unknown` to a message, and not to a query, is refused before that step. And the entry in `sent/` is made durable before the copy in `outbox/` goes, but on the pretend disk of Windows the removal makes it durable too.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- **Two computers.** Everything ran on one, so with one clock.
+- **An entry that cannot be a frame.** `cq` writes none, and a file like that cannot be read. The test marks an entry as such by hand. It shows that the others go on, and not the line in the log.
+- **Real time.** The 30 days, the hourly limit and the expiry were tested with a clock that the test sets.
+
 ## The receiver of cq-bridge on Windows, 1 January 2027
 
 Slice 10 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): a message from another computer is stored once and gets a receipt, with queries, recovery and the removal of old records. `cq-bridge` sends nothing yet, so the tests are the other side.
