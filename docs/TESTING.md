@@ -15,6 +15,29 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## cq-bridge doctor on Windows, 2 January 2027
+
+Slice 14 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq-bridge doctor` tests the whole setup of the bridge and changes nothing ([BRIDGE.md 13](BRIDGE.md#13-doctor)).
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1695 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The tests of `doctor`, also those with real programs, ran five times in a row without a failure.
+
+- `tools/cq-bridge/src/doctor/tests.rs`: the checks of the settings folder, the key, the rules, the addresses, the queue, `cq` and its watchers, and of what waits for a person, each with OK and with its problems. With the bridge stopped, and with the state file of a running one that is fresh, old or damaged. Every file in the settings folder and the queue has the same content before and after.
+- `doctor/network/tests.rs`: each way in which a connection fails, with its check and its fix; clocks that differ by more than 60 seconds and by more than an hour; two addresses of which one works; many silent computers in the time of one.
+- `doctor/firewall/tests.rs`: the firewall rules of Windows and the answers of the macOS firewall, as pretend text. One test reads the real firewall of the computer that runs it, and accepts each result.
+- `tests/doctor/mod.rs` (9 tests) has two real `cq-bridge` setups in temporary folders on 127.0.0.1: a healthy pair, another key, a computer that does not accept this one or not its address, a closed port, a port that accepts and says nothing, another program at the port, and a port that is taken here. A test connection replaces no connection of a running bridge, and the log there calls it a test. All files of the computer that runs `doctor` are the same before and after.
+- `src/remote/trouble.rs` and `src/private.rs` have tests for what needs a person in `bridge/`, and for who can change a file. `src/platform.rs` has them for the kind of a volume.
+
+Seven faults were put in, one after the other, and each time at least one test failed: a write in the settings folder, a test connection that is not marked as one, a group policy that is left out, another limit for the clock, "accepted" said too early, an old watcher that is not seen, and the wrong result for two addresses.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- **Two real computers,** with a network and a firewall between them. Clocks that differ were tested with a clock that the test sets.
+- **The macOS firewall.** The answers of `socketfilterfw` in the tests were not taken from a Mac, and nobody has tried whether it answers without admin rights.
+- **A Windows firewall with a rule for the bridge, a group policy or a firewall of another maker.** No test changes the firewall. The texts of the rules are in the form that the registry of one computer has.
+- **The firewall commands that `doctor` prints.** Nobody has run them.
+- **A queue root on a real network volume.** The tests have a local folder, and the numbers of the Linux file systems.
+
 ## Control commands through cq-bridge on Windows, 2 January 2027
 
 Slice 13 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq remote ask` pauses or resumes the queue of another computer, or stops or wakes one of its sessions, when a control rule on both computers allows it.
