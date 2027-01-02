@@ -15,6 +15,11 @@ const LOOKS: usize = 3;
 /// proves that it was published.
 const PROOF: i64 = 13 * DAY;
 
+/// How long a result that could not be finished is left alone, in seconds.
+/// Another try can take as long as the retries of a file that is open, with
+/// both locks held.
+const AGAIN: i64 = 5;
+
 /// Far more than a message has.
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -65,14 +70,18 @@ fn is_of(received: &Received, record: &Prepared) -> bool {
 }
 
 /// A result that the recovery could not finish, and why.
+#[derive(Clone)]
 pub(super) struct Open {
     pub id: TransferId,
     pub why: String,
+    /// When it was tried, in seconds.
+    at: i64,
 }
 
 impl Step<'_> {
     /// Each transfer has its own files, so a result that fails is given back
-    /// and does not stop the others. Any other failure does.
+    /// and does not stop the others. Any other failure does. One that failed
+    /// a moment ago is given back without another try.
     pub(super) fn recover(&mut self) -> Result<Vec<Open>, Stop> {
         let folders = [Folder::Staging, Folder::Prepared];
         let folders = folders.map(|f| self.bridge.folder(f).join(self.computer.as_str()));
@@ -89,13 +98,25 @@ impl Step<'_> {
                 fsutil::durable_dir(dir).map_err(failed("make durable", dir))?;
             }
         }
+        let now = self.now.as_second();
+        let mut last = self.of.open().remove(self.computer).unwrap_or_default();
+        last.retain(|o| (0..AGAIN).contains(&now.saturating_sub(o.at)));
         let mut open = Vec::new();
         for id in ids {
+            if let Some(known) = last.iter().find(|o| o.id == id) {
+                open.push(known.clone());
+                continue;
+            }
             match self.recover_one(&id) {
                 Ok(()) => {}
-                Err(Stop::Failed(why)) if self.is_result(&id) => open.push(Open { id, why }),
+                Err(Stop::Failed(why)) if self.is_result(&id) => {
+                    open.push(Open { id, why, at: now });
+                }
                 Err(stop) => return Err(stop),
             }
+        }
+        if !open.is_empty() {
+            self.of.open().insert(self.computer.clone(), open.clone());
         }
         Ok(open)
     }

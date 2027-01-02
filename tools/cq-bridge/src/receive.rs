@@ -14,7 +14,7 @@ mod results;
 mod tests;
 
 use std::any::Any;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -45,6 +45,7 @@ use crate::rules::{Rules, Session};
 use crate::update::{Unsaved, remember};
 use crate::wire::{CloseReason, Frame, Message, MessageValues, QueryKind};
 use limits::{Asked, Counters};
+use recovery::Open;
 use results::Place;
 
 const DAY: i64 = 24 * 60 * 60;
@@ -76,6 +77,9 @@ pub struct Receiver {
     /// An entry for these computers went to `sent/`, and `look` of the sender
     /// has not listed it yet.
     moved: Mutex<BTreeSet<ComputerName>>,
+    /// The results that the recovery could not finish a moment ago. It is
+    /// only used under the lock of the computer.
+    open: Mutex<BTreeMap<ComputerName, Vec<Open>>>,
     /// Others in the tests.
     free_space: fn(&Path) -> io::Result<u64>,
     new_id: fn(&str, Timestamp) -> String,
@@ -144,6 +148,7 @@ impl Receiver {
             log,
             unsaved: Mutex::new(None),
             moved: Mutex::default(),
+            open: Mutex::default(),
             free_space: platform::free_space,
             new_id: send::new_id,
         }
@@ -156,6 +161,10 @@ impl Receiver {
 
     fn moved(&self) -> MutexGuard<'_, BTreeSet<ComputerName>> {
         self.moved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(&self) -> MutexGuard<'_, BTreeMap<ComputerName, Vec<Open>>> {
+        self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// An entry for `computer` went to `sent/`.

@@ -71,6 +71,10 @@ impl Pc {
         self.receiver = receiver(&self.setup, &self.root);
     }
 
+    fn pass(&mut self, seconds: i64) {
+        self.now = Timestamp::from_second(self.now.as_second() + seconds).unwrap();
+    }
+
     /// Change the rules, and accept that.
     fn accept(&self, old: &str, new: &str) {
         let text = edit(&rules(&self.setup), old, new);
