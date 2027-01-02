@@ -7,14 +7,15 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::thread::sleep;
+use std::thread;
 use std::time::{Duration, Instant};
 
+use cq::bridge::aliases::Command as Ask;
 use cq::done::{DoneRequest, done};
 use cq::message::{DoneInput, MsgType};
 use cq::root::Root;
 use cq::send::{self, Hops, Outgoing};
-use cq::{claim, faults, fsutil, timefmt};
+use cq::{claim, faults, fsutil, pause, remote, sleep, timefmt};
 use dialler::{Dialler, MESSAGE, QUERY, RECEIPT};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -23,6 +24,8 @@ mod dialler;
 
 /// Longer than the third dial after two that failed, also on a slow computer.
 const LONG: Duration = Duration::from_secs(120);
+
+const COMMANDS: [Ask; 4] = [Ask::Pause, Ask::Resume, Ask::Stop, Ask::Wake];
 
 /// One computer.
 struct Side {
@@ -110,11 +113,17 @@ fn free_port() -> u16 {
 }
 
 #[track_caller]
-fn until(what: &str, mut is_done: impl FnMut() -> bool) {
+fn until(what: &str, is_done: impl FnMut() -> bool) {
+    until_or(what, String::new, is_done);
+}
+
+/// `why` is shown when it does not happen.
+#[track_caller]
+fn until_or(what: &str, why: impl Fn() -> String, mut is_done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !is_done() {
-        assert!(start.elapsed() < LONG, "{what} does not happen");
-        sleep(Duration::from_millis(100));
+        assert!(start.elapsed() < LONG, "{what} does not happen\n{}", why());
+        thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -180,6 +189,20 @@ impl Side {
         let root = self.path("queue").display().to_string().replace('\\', "/");
         let (name, peer) = (self.name, other.name);
         let [computer, session] = registrations;
+        // Each `admin` may use every command at the other computer.
+        let control = |command: &Ask| {
+            let word = serde_json::to_value(command).unwrap();
+            let (here, there) = match command.for_session() {
+                true => ("admin".to_owned(), format!("{peer}-admin")),
+                false => (name.to_owned(), peer.to_owned()),
+            };
+            [(format!("{peer}-admin"), here), ("admin".to_owned(), there)].map(|(from, target)| {
+                format!(
+                    "\n[[control]]\nfrom = \"{from}\"\ncommand = {word}\ntarget = \"{target}\"\n"
+                )
+            })
+        };
+        let control = COMMANDS.iter().flat_map(control).collect::<String>();
         format!(
             r#"format = 1
 {stamp}
@@ -210,7 +233,7 @@ types = ["task", "info", "result"]
 from = "admin"
 to = "{peer}-admin"
 types = ["task", "info", "result"]
-"#,
+{control}"#,
             self.port, other.port, other.fingerprint
         )
     }
@@ -314,6 +337,52 @@ types = ["task", "info", "result"]
         });
     }
 
+    /// What `cq remote ask` does, for the `admin` here. Returns the transfer
+    /// ID.
+    fn ask(&self, other: &Side, command: Ask) -> String {
+        let root = Root::at(self.path("queue"));
+        let target = match command.for_session() {
+            true => format!("{}-admin", other.name),
+            false => other.name.to_owned(),
+        };
+        let (id, _) = remote::ask(&root, command, &target, "admin", false).unwrap();
+        id.trim().to_owned()
+    }
+
+    /// The outcome of what was asked, and its code, once it is known. An
+    /// unclear one stays in the outbox.
+    #[track_caller]
+    fn outcome(&self, other: &Side, id: &str) -> (String, Value) {
+        let path = |folder| format!("queue/bridge/{folder}/{}/{id}.json", other.name);
+        let mut entry = Value::Null;
+        let logs = || format!("{}\n{}", self.log(), other.log());
+        until_or("the outcome of a command", logs, || {
+            ["outbox", "sent"].iter().any(|folder| {
+                let bytes = fs::read(self.path(&path(folder))).unwrap_or_default();
+                entry = serde_json::from_slice(&bytes).unwrap_or_default();
+                let state = entry["state"].as_str().unwrap_or("waiting");
+                !["waiting", "tried"].contains(&state)
+            })
+        });
+        let state = entry["state"].as_str().unwrap().to_owned();
+        (state, entry["receipt"]["code"].clone())
+    }
+
+    /// Ask and wait for the outcome.
+    #[track_caller]
+    fn asks(&self, other: &Side, command: Ask) -> (String, Value) {
+        let id = self.ask(other, command);
+        self.outcome(other, &id)
+    }
+
+    fn is_paused(&self) -> bool {
+        pause::is_paused(&Root::at(self.path("queue")))
+    }
+
+    fn is_asleep(&self) -> bool {
+        sleep::is_asleep(&Root::at(self.path("queue")), "admin")
+    }
+
     /// The JSON files in this folder of the queue.
     fn read_all(&self, folder: &str) -> Vec<Value> {
         let folder = self.path("queue").join(folder);
@@ -400,7 +469,8 @@ types = ["task", "info", "result"]
     #[track_caller]
     fn until_stored(&self, other: &Side, count: usize) {
         let folder = |name| format!("bridge/{name}/{}", other.name);
-        until("the receipt", || {
+        let logs = || format!("{}\n{}", self.log(), other.log());
+        until_or("the receipt", logs, || {
             let waits = self.path("queue").join(folder("outbox"));
             fsutil::json_stems(&waits, |_| true).is_empty()
                 && fsutil::json_stems(&self.path("queue").join(folder("sent")), |_| true).len()
@@ -916,4 +986,144 @@ fn no_answer_is_lost_or_doubled_when_either_side_is_killed() {
     }
     pc.has_answers(&mac, &tasks);
     mac.has_answers(&pc, &tasks);
+}
+
+fn applied() -> (String, Value) {
+    ("applied".to_owned(), Value::Null)
+}
+
+/// Also while the other side is paused, and while the one that asks is. What
+/// the owner there has set stays.
+#[test]
+fn one_bridge_pauses_resumes_stops_and_wakes_the_other() {
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    for (from, to) in [(&pc, &mac), (&mac, &pc)] {
+        from.until_stored(to, 1);
+        let own_pause = Root::at(from.path("queue")).pause();
+        fs::write(&own_pause, "").unwrap();
+        assert_eq!(from.asks(to, Ask::Pause), applied());
+        fs::remove_file(own_pause).unwrap();
+        assert!(to.is_paused() && !from.is_paused());
+
+        // A message waits, and the commands go past it.
+        from.send(to, MsgType::Info, "later");
+        assert_eq!(from.asks(to, Ask::Stop), applied());
+        assert!(to.is_asleep() && !from.is_asleep());
+        assert_eq!(from.asks(to, Ask::Stop).1, "already");
+        let their_pause = Root::at(to.path("queue")).pause();
+        fs::write(&their_pause, "mine").unwrap();
+        assert_eq!(from.asks(to, Ask::Resume), applied());
+        assert!(to.is_paused() && to.read_all("bridge/holds").is_empty());
+        assert_eq!(fs::read(&their_pause).unwrap(), b"mine");
+        // Nothing watches there.
+        assert_eq!(from.asks(to, Ask::Wake).1, "flag-only");
+        assert!(!to.is_asleep());
+        assert_eq!(from.asks(to, Ask::Wake).1, "already");
+        // `from` can have a notice about its own refused `wake`.
+        let has_it = || to.subjects().iter().any(|s| s == "later");
+        assert!(!has_it());
+
+        let root = Root::at(to.path("queue"));
+        sleep::sleep(&root, "admin", "admin", None).unwrap();
+        let refused = ("refused".to_owned(), json!("not-yours"));
+        assert_eq!(from.asks(to, Ask::Wake), refused);
+        assert!(to.is_asleep());
+        sleep::wake(&root, "admin", "admin").unwrap();
+        fs::remove_file(their_pause).unwrap();
+        until("the message", has_it);
+    }
+    assert_eq!(pc_bridge.stop(), 0);
+    assert_eq!(mac_bridge.stop(), 0);
+    for side in [&pc, &mac] {
+        let log = side.log();
+        for event in ["in control applied", "out control applied"] {
+            assert_eq!(log.matches(&format!(" {event} ")).count(), 6, "{log}");
+        }
+        for event in ["in control refused", "out control refused"] {
+            assert_eq!(log.matches(&format!(" {event} ")).count(), 1, "{log}");
+        }
+    }
+}
+
+/// The bridge ends at a step of a command. Before the final record, the
+/// outcome is `unclear`, and the owner's `resume` in between stays.
+#[test]
+fn a_command_is_done_at_most_once_when_the_receiver_ends() {
+    let ([pc, mac], [_pc_bridge, mac_bridge]) = connected();
+    pc.until_stored(&mac, 1);
+    drop(mac_bridge);
+    let holds = mac.path("queue/bridge/holds");
+    let unclear = ("unclear".to_owned(), json!("crash"));
+    for (step, count, outcome) in [
+        ("receive.prepared", 0, unclear.clone()),
+        ("receive.carried_out", 1, unclear),
+        ("receive.finished", 1, applied()),
+    ] {
+        let bridge = mac.start_with(crash_after(step));
+        let id = pc.ask(&mac, Ask::Pause);
+        assert_eq!(bridge.exit_code(), faults::CRASHED, "{step}");
+        let all = fsutil::json_stems(&holds, |_| true);
+        assert_eq!(all.len(), count, "{step}");
+        for stem in all {
+            fs::remove_file(holds.join(stem + ".json")).unwrap();
+        }
+        let _bridge = mac.start();
+        assert_eq!(pc.outcome(&mac, &id), outcome, "{step}");
+        assert!(!mac.is_paused(), "{step}");
+    }
+}
+
+/// The one that asks ends at a step. The command is done once.
+#[test]
+fn a_command_is_done_once_when_the_sender_ends() {
+    let ([pc, mac], [pc_bridge, _mac_bridge]) = connected();
+    pc.until_stored(&mac, 1);
+    drop(pc_bridge);
+    for (i, step) in ["send.tried", "send.answered", "send.moved"]
+        .into_iter()
+        .enumerate()
+    {
+        let command = [Ask::Stop, Ask::Wake][i % 2];
+        let bridge = pc.start_with(crash_after(step));
+        let id = pc.ask(&mac, command);
+        assert_eq!(bridge.exit_code(), faults::CRASHED, "{step}");
+        let _bridge = pc.start();
+        assert_eq!(pc.outcome(&mac, &id).0, "applied", "{step}");
+        assert_eq!(mac.is_asleep(), command == Ask::Stop, "{step}");
+        let log = mac.log();
+        assert_eq!(log.matches(" in control applied ").count(), i + 1, "{log}");
+    }
+}
+
+/// Without a fixed step: each side is killed while commands cross. Every one
+/// has an outcome, and the last one that was applied is what counts.
+#[test]
+fn commands_have_an_outcome_when_either_side_is_killed() {
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    pc.until_stored(&mac, 1);
+    let mut bridges = [Some(pc_bridge), Some(mac_bridge)];
+    let mut ids = Vec::new();
+    for round in 0..4 {
+        ids.push(pc.ask(&mac, Ask::Pause));
+        ids.push(pc.ask(&mac, Ask::Resume));
+        ids.push(pc.ask(&mac, Ask::Stop));
+        // At another moment each time.
+        thread::sleep(Duration::from_millis(150 * round));
+        let n = usize::try_from(round).unwrap() % 2;
+        bridges[n] = None;
+        bridges[n] = Some([&pc, &mac][n].start());
+    }
+    for id in &ids {
+        let (state, code) = pc.outcome(&mac, id);
+        let is_known = state == "applied" || state == "unclear" && code == "crash";
+        assert!(is_known, "{state} {code}");
+    }
+    assert_eq!(pc.asks(&mac, Ask::Resume).0, "applied");
+    assert_eq!(pc.asks(&mac, Ask::Wake).0, "applied");
+    assert!(!mac.is_paused() && !mac.is_asleep());
+    assert!(mac.read_all("bridge/holds").is_empty());
+    for folder in ["prepared/pc", "staging/pc"] {
+        let path = mac.path("queue/bridge").join(folder);
+        assert!(fsutil::json_stems(&path, |_| true).is_empty());
+    }
 }
