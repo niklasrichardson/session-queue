@@ -145,18 +145,26 @@ fn a_connection_becomes_the_live_one_under_the_lock_of_the_computer() {
 /// The lock came after the time for the login. The good connection stays.
 #[test]
 fn a_login_that_got_the_lock_too_late_replaces_nothing() {
-    let login = ms(2000);
-    let (queues, mac) = (Queues::default(), Side::new());
-    let pc = Node::with_queue(Times { login, ..times() }, queues.clone());
-    pc.apply(access(&[("mac", peer(&mac, 1))]));
-    let mut old = pc.hostile(&mac).logged_in(Purpose::Queue);
-    let before = pc.contacts("mac").last_hello;
-    queues.0.locks_wait.store(true, SeqCst);
-    let mut new = pc.hostile(&mac);
-    new.send(&Frame::Hello(hello(Purpose::Queue)));
-    until(|| queues.0.waiting.load(SeqCst) == 1);
-    std::thread::sleep(login);
-    queues.0.locks_wait.store(false, SeqCst);
+    let (pc, mut old, mut new, before) = patient(|login| {
+        let (queues, mac) = (Queues::default(), Side::new());
+        let pc = Node::with_queue(Times { login, ..times() }, queues.clone());
+        pc.apply(access(&[("mac", peer(&mac, 1))]));
+        let old = pc.hostile(&mac).logged_in_time(Purpose::Queue)?;
+        let before = pc.contacts("mac").last_hello;
+        queues.0.locks_wait.store(true, SeqCst);
+        let mut new = pc.hostile(&mac);
+        let encoded = Frame::Hello(hello(Purpose::Queue)).encode().unwrap();
+        // The lock or the refusal says whether it has arrived in time.
+        let _ = encoded.write_to(&mut new.tls, &Deadline::after(LONG));
+        let has_waiting = || queues.0.waiting.load(SeqCst) == 1;
+        until(|| has_waiting() || !pc.notes.refusals().is_empty());
+        if !has_waiting() {
+            return None;
+        }
+        std::thread::sleep(login);
+        queues.0.locks_wait.store(false, SeqCst);
+        Some((pc, old, new, before))
+    });
     assert_eq!(new.close_reason(), Some(CloseReason::Slow));
     let slow = Refusal::Login(Some(name("mac")), End::Ours(CloseReason::Slow));
     assert_eq!(pc.notes.refusal(), slow);

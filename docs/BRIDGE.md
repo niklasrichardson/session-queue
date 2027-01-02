@@ -711,6 +711,7 @@ Locks, always taken in this order, and never held while waiting for the network 
    - To see whose record it is, both programs may read every file in `receipts/`. A record is replaced in one step, and its registration never changes.
    - The lookup of [8.1](#81-steps-for-a-message) also reads `prepared/` of other computers. Only the bridge writes there, always under the rules lock too, and the lookup holds that lock.
    - Pruning uses the rules lock instead ([8.4](#84-pruning-receipt-records)).
+   - The sender looks at all entries once a second without the lock, and so does the clean-up of `sent/`. This only finds that an entry may need a step ([7.3](#73-one-attempt-and-one-query)).
    - `cq remote list`, `cq remote show`, and every check for a pause or a sleep only read, and do so without the lock. Each file is replaced in one step, so they see a whole file, but not one moment for all files. A command that changes something looks again under the lock.
 4. `bridge/remotes.lock`, for the alias list, and for the first folder of a new local name ([10.1](#101-reserved-names)).
 
@@ -1172,7 +1173,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 
 **An attempt** is for an entry that is `waiting` or `tried`:
 
-1. Take the rules lock and the computer lock. Read the entry, the rules in force, `PAUSE` and the holds again.
+1. Take the rules lock and the computer lock. Read the entry, the rules in force, `PAUSE`, the holds and the clock again.
 2. Stop here if the entry's registration is not in force, no outgoing rule allows it, the entry expired, or (for a message) the queue is paused. A control command passes during a pause.
 3. Make the frame. An entry that cannot be a frame stays as it is, has a line in the log, and does not hold up the others: `tried` would say that it may have arrived. Then set `tried`, clear `code`, raise `tries`, set `last_try`. Write it durably, in every attempt, also when the entry already says `tried`. **If the write is not durable, stop: nothing is sent**, and the next attempt writes again. From the durable write on, the message counts as sent (R15). A rule that is removed later stops a new attempt, but cannot call this one back.
 4. Release the locks. Send the frame. Wait up to 30 seconds for the receipt. With no receipt, close the connection and leave the entry as it is.
@@ -1184,6 +1185,12 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 **After `later`** no message goes to that computer until `next_try`, which is `retry_after` and 2 seconds later ([14](#14-limits)). A limit or a pause there counts for the whole computer, and each attempt counts for the limit. Queries do not wait for it. A `next_try` that is further ahead than any receipt can ask for comes from a clock that was set back, and does not count.
 
 The bridge keeps this time for the computer, not only for the entry that got the `later`. So it still counts when that entry expires or is gone. After a start the bridge reads it from the entries that are `waiting` or `expired`, and takes the latest. Two cases leave it on no entry: the entry was final or `unclear` when the `later` came, or someone deleted its file. Then a restart forgets it, and one message can come too early. The receiver counts that one and answers `later` again.
+
+**Once a second the bridge looks at all entries**: what has expired, what the rules changed, what has to be moved, and which notice is due. It reads them without the lock. For each entry that needs a step it takes the computer lock, reads the entry and the clock again, does the step and releases the lock. So `cq` and the connection wait for one entry at most.
+
+- It waits for that lock for 1 second. Then it leaves the computer for the next look, and the log says so once. A program that hangs with the lock cannot stop the rules or the end of the bridge.
+- A file that another program has open is tried again at the next look. It gets its line in the log when it fails twice running.
+- `sent/` is listed when the time of the folder has changed, and once a minute. An entry there is read only until its notice was given or none is due.
 
 **Until slices 12 and 13**, results and control commands stay `waiting` until they expire. The other bridge would refuse them for good.
 
@@ -1459,7 +1466,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 - `cq list --as B --outgoing`: one line per entry that `B` sent, oldest first, then a `TOTAL` line. No bodies.
 
   ```text
-  OUTGOING id=20261231T101500Z-queue-admin-3f9a to=mac-admin type=task state=tried tries=2 last_try=2026-12-31T10:16:05Z next_try=2026-12-31T10:17:05Z expires=2027-01-01T10:15:00Z code=- transfer=5b0c1a52e4c94f0d8a6be3b1f9d2c847 subject="Review the diff"
+  OUTGOING id=20261231T101500Z-queue-admin-3f9a to=mac-admin type=task state=tried tries=2 last_try=2026-12-31T10:16:05Z next_try=- expires=2027-01-01T10:15:00Z code=- transfer=5b0c1a52e4c94f0d8a6be3b1f9d2c847 subject="Review the diff"
   TOTAL outgoing=1 waiting=0 tried=1 unclear=0 finished=0
   ```
 
