@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use cq::ask::Terminal;
 use cq::bridge::file_bytes;
@@ -307,21 +306,19 @@ fn nothing_changes_while_cq_has_the_computer() {
     }
 }
 
-/// `cq` has the lock of the computer for 3 days while `step` runs. Gives the
-/// time when that ends.
-fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Timestamp {
-    let late = in_seconds(pc.now, 3 * DAY).get();
-    let is_late = AtomicBool::new(false);
-    let clock = || if is_late.load(SeqCst) { late } else { pc.now };
-    let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
-    std::thread::scope(|scope| {
-        let bridge = scope.spawn(|| step(&clock));
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!bridge.is_finished());
-        is_late.store(true, SeqCst);
-        drop(held);
-    });
-    late
+/// A clock that is 3 days later once a step has the lock of the computer, as
+/// after a long wait for it. Returns that time too.
+fn late_with_the_lock(pc: &Pc) -> (Timestamp, impl Fn() -> Timestamp + use<>) {
+    let (now, late) = (pc.now, in_seconds(pc.now, 3 * DAY).get());
+    let path = pc.bridge.computer_lock(&value("mac"));
+    let clock = move || {
+        let file = fsutil::open_lock_file(&path).unwrap();
+        match file.try_lock() {
+            Ok(()) => now,
+            Err(_) => late,
+        }
+    };
+    (late, clock)
 }
 
 /// What a step does goes by the time when it has the lock.
@@ -329,36 +326,24 @@ fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Ti
 fn a_long_wait_for_the_lock_counts() {
     let mut pc = Pc::new();
     pc.put(&entry(1));
-    // The live check comes when the lock is there.
-    let has_lock = Cell::new(false);
-    let check_live = || {
-        has_lock.set(true);
-        Ok(())
-    };
-    let clock = || {
-        let wait = if has_lock.get() { 3 * DAY } else { 0 };
-        in_seconds(pc.now, wait).get()
-    };
-    let request = pc.sender.take_next(&pc.caller("mac"), &check_live, &clock);
+    let (_, clock) = late_with_the_lock(&pc);
+    assert_eq!(clock(), pc.now);
+    let request = pc.sender.take_next(&pc.caller("mac"), &|| Ok(()), &clock);
     assert!(request.unwrap().is_none());
     pc.is(&id(1), State::Waiting, None);
 
     let request = pc.next().unwrap();
     let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
-    let late = while_locked(&pc, |clock| {
-        let mac = value("mac");
-        let sender = &pc.sender;
-        let result = sender.take_answer(&mac, &request, &later, clock, &mut Vec::new());
-        result.unwrap();
-    });
+    let (late, clock) = late_with_the_lock(&pc);
+    let (mac, sender) = (value("mac"), &pc.sender);
+    let result = sender.take_answer(&mac, &request, &later, &clock, &mut Vec::new());
+    result.unwrap();
     let until = in_seconds(late, 60 + MARGIN);
     assert_eq!(pc.entry(&id(1)).next_try, Some(until));
 
     pc.after(2 * DAY);
-    let late = while_locked(&pc, |clock| {
-        let rules = pc.setup.read_accepted();
-        pc.sender.look(Some(&rules), clock);
-    });
+    let (late, clock) = late_with_the_lock(&pc);
+    pc.sender.look(Some(&pc.setup.read_accepted()), &clock);
     pc.is(&id(1), State::Expired, Some(Code::Limit));
     assert_eq!(pc.entry(&id(1)).finished_at, Some(late.into()));
 }
