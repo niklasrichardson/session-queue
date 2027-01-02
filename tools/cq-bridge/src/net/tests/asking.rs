@@ -196,26 +196,29 @@ fn an_answer_makes_the_next_wait_short_again() {
 }
 
 /// The last request has no answer, but the one before it had. So the other
-/// side works, for example after a start in between.
+/// side works, for example after a start in between. But when that happens
+/// again, the last one always fails, and then the wait grows.
 #[test]
-fn one_answer_is_enough_for_a_short_wait() {
+fn an_answer_before_the_last_request_makes_the_wait_short_only_once() {
     let short = Times {
         after_failure: [ms(10), LONG, LONG, LONG],
         ..times()
     };
     let (trap, asker) = asking(short, &["a", "b", "c", "d"]);
-    let start = Instant::now();
-    for (n, id) in ["a", "b", "c"].into_iter().enumerate() {
+    for (n, answers) in [&["a", "b"][..], &["c"]].into_iter().enumerate() {
         let mut mac = trap.open();
-        assert_eq!(next(&mut mac), message(id, "a body"));
-        send(&mut mac, &Frame::Receipt(later(id)));
+        let before = asker.receipts();
+        for id in answers {
+            assert_eq!(next(&mut mac), message(id, "a body"));
+            send(&mut mac, &Frame::Receipt(later(id)));
+        }
         next(&mut mac);
         send(&mut mac, &Frame::Close(CloseReason::Stopping));
         until(|| trap.pc.notes.ends().len() == n + 1);
-        assert_eq!(asker.receipts(), n + 1);
+        assert_eq!(asker.receipts(), before + answers.len());
         trap.pc.network.want(&name("mac"));
     }
-    assert!(start.elapsed() < LONG, "{:?}", start.elapsed());
+    trap.stays_quiet();
 }
 
 /// Something else than the answer, and the last words of the other side.

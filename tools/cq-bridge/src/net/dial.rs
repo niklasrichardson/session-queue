@@ -35,6 +35,8 @@ struct Waits {
     next: Option<Instant>,
     /// The other side has said that it does not want this computer.
     is_refused: bool,
+    /// The last request of the last connection had no answer.
+    is_unanswered: bool,
 }
 
 impl Waits {
@@ -46,6 +48,17 @@ impl Waits {
             }
             (_, next) => next,
         }
+    }
+
+    /// A connection has ended. The next wait is short again, but not each
+    /// time when its last request had no answer: one that always fails would
+    /// come every 5 seconds, only because others are answered before it.
+    fn opened(&mut self, requests: Requests) {
+        let is_unanswered = requests.is_unanswered;
+        if !is_unanswered || (requests.has_answer && !self.is_unanswered) {
+            *self = Self::default();
+        }
+        self.is_unanswered = is_unanswered;
     }
 
     /// `extra` is a random number up to 200: a part of 1000, added to the
@@ -78,14 +91,21 @@ enum Outcome {
     /// It had a connection, and how that ended.
     Opened {
         end: End,
-        /// A request failed, and none was answered before it.
-        is_unanswered: bool,
+        requests: Requests,
     },
     Failed {
         is_refused: bool,
     },
     /// The rules have changed on the way, or the program stops.
     Changed,
+}
+
+/// What became of the requests of a connection.
+#[derive(Clone, Copy, Default)]
+struct Requests {
+    has_answer: bool,
+    /// The last one had no answer.
+    is_unanswered: bool,
 }
 
 /// The work of the thread, until the rules do not have the computer any more.
@@ -102,12 +122,8 @@ pub fn keep_dialling(shared: &Arc<Shared>, computer: &ComputerName, number: u64)
         let is_refused = match outcome {
             Outcome::Changed => continue,
             Outcome::Failed { is_refused } => is_refused,
-            Outcome::Opened { end, is_unanswered } => {
-                // A request that fails each time must not come every 5
-                // seconds only because there is a connection.
-                if !is_unanswered {
-                    waits = Waits::default();
-                }
+            Outcome::Opened { end, requests } => {
+                waits.opened(requests);
                 match end {
                     End::Ours(CloseReason::Idle) => continue,
                     end => is_refusal(&end),
@@ -211,9 +227,9 @@ fn dial_all(
             Ok((session, about, other)) => {
                 note(address, None);
                 logged.clear();
-                let (end, is_unanswered) = keep_open(shared, &me, &other, session);
+                let (end, requests) = keep_open(shared, &me, &other, session);
                 shared.log(Event::Ended { about, end });
-                return Outcome::Opened { end, is_unanswered };
+                return Outcome::Opened { end, requests };
             }
             Err(failure) => failure,
         };
@@ -416,21 +432,20 @@ fn connect_from(
 }
 
 /// Send what the queue part has, one request after the other, and keep the
-/// connection for more until one side ends it. Also gives whether a
-/// request failed and none was answered before it.
+/// connection for more until one side ends it.
 fn keep_open(
     shared: &Shared,
     me: &Registered,
     other: &Caller,
     mut session: Session,
-) -> (End, bool) {
+) -> (End, Requests) {
     let times = &shared.times;
     let opened = Instant::now();
     let mut next_ping = opened + times.ping;
     let mut idle_at = opened + times.idle;
     // Something can be ready that nobody has asked for.
     let mut is_wanted = true;
-    let (mut is_unanswered, mut has_answer) = (false, false);
+    let mut requests = Requests::default();
     let end = loop {
         if let Err(end) = shared.check_live(me.number, false) {
             break end;
@@ -442,12 +457,12 @@ fn keep_open(
                 .next(&[], now + times.frame, CloseReason::Slow)
                 .map(drop)
         } else if is_wanted || shared.take_wanted(me.number) {
-            is_unanswered = !has_answer;
+            requests.is_unanswered = true;
             ask(shared, me, other, &mut session).map(|has_asked| {
-                is_unanswered = false;
+                requests.is_unanswered = false;
                 is_wanted = has_asked;
                 if has_asked {
-                    has_answer = true;
+                    requests.has_answer = true;
                     let now = Instant::now();
                     (next_ping, idle_at) = (now + times.ping, now + times.idle);
                 }
@@ -466,7 +481,7 @@ fn keep_open(
             break end;
         }
     };
-    (session.close(end), is_unanswered)
+    (session.close(end), requests)
 }
 
 /// Send the next request and hand over its answer. False when there is none.
@@ -526,6 +541,38 @@ mod tests {
         }
         waits.failed(false, 200, now, &times);
         assert_eq!(waits.due(false, &times), Some(now + secs(360)));
+    }
+
+    #[test]
+    fn what_became_of_the_requests_decides_about_the_next_wait() {
+        let (times, now) = (Times::default(), Instant::now());
+        let requests = |has_answer, is_unanswered| Requests {
+            has_answer,
+            is_unanswered,
+        };
+        let (idle, good) = (requests(false, false), requests(true, false));
+        let (bad, mixed) = (requests(false, true), requests(true, true));
+        // Each after three attempts without a connection.
+        for (ends, wait) in [
+            (&[idle][..], 5),
+            (&[good], 5),
+            (&[bad], 300),
+            (&[mixed], 5),
+            (&[mixed, mixed], 15),
+            (&[mixed, mixed, mixed], 60),
+            (&[bad, mixed], 300),
+            (&[mixed, mixed, good], 5),
+            (&[mixed, idle, mixed], 5),
+        ] {
+            let mut waits = Waits::default();
+            (0..3).for_each(|_| waits.failed(false, 0, now, &times));
+            for end in ends {
+                waits.opened(*end);
+                waits.failed(false, 0, now, &times);
+            }
+            let due = now + Duration::from_secs(wait);
+            assert_eq!(waits.due(false, &times), Some(due), "{wait}");
+        }
     }
 
     #[test]
