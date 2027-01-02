@@ -78,7 +78,7 @@ enum Outcome {
     /// It had a connection, and how that ended.
     Opened {
         end: End,
-        /// The last request has no answer.
+        /// A request failed, and none was answered before it.
         is_unanswered: bool,
     },
     Failed {
@@ -416,8 +416,8 @@ fn connect_from(
 }
 
 /// Send what the queue part has, one request after the other, and keep the
-/// connection for more until one side ends it. Also gives whether the last
-/// request has no answer.
+/// connection for more until one side ends it. Also gives whether a
+/// request failed and none was answered before it.
 fn keep_open(
     shared: &Shared,
     me: &Registered,
@@ -430,7 +430,7 @@ fn keep_open(
     let mut idle_at = opened + times.idle;
     // Something can be ready that nobody has asked for.
     let mut is_wanted = true;
-    let mut is_unanswered = false;
+    let (mut is_unanswered, mut has_answer) = (false, false);
     let end = loop {
         if let Err(end) = shared.check_live(me.number, false) {
             break end;
@@ -442,11 +442,12 @@ fn keep_open(
                 .next(&[], now + times.frame, CloseReason::Slow)
                 .map(drop)
         } else if is_wanted || shared.take_wanted(me.number) {
-            is_unanswered = true;
+            is_unanswered = !has_answer;
             ask(shared, me, other, &mut session).map(|has_asked| {
                 is_unanswered = false;
                 is_wanted = has_asked;
                 if has_asked {
+                    has_answer = true;
                     let now = Instant::now();
                     (next_ping, idle_at) = (now + times.ping, now + times.idle);
                 }
