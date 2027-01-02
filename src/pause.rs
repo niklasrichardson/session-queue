@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::bridge::aliases::{AliasError, AliasList};
 use crate::bridge::flags::Hold;
 use crate::bridge::names::Aliases;
 use crate::bridge::{self, Bridge, Folder, ReadError};
@@ -137,8 +138,10 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
             "run cq remote lift COMPUTER, which also removes such a hold unless its file name or its contents name another computer".to_owned(),
         ),
     };
+    // `Aliases` does not say so when the history is damaged too.
+    let has_other_format = matches!(AliasList::read(&bridge), Err(AliasError::Format(_)));
     match (Aliases::of(root), &held.hold) {
-        (Aliases::Format(_), _) => format!(
+        _ if has_other_format => format!(
             "queue paused by {by}: the owner must first update cq or cq-bridge so that both support the same format of the bridge files, and can then {lift}"
         ),
         // The bridge takes nothing from that computer without a usable list.
@@ -290,6 +293,9 @@ mod tests {
         assert!(e.starts_with("queue paused by mac: "), "{e}");
         assert!(e.contains("first update cq or cq-bridge"), "{e}");
         assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
+        fs::write(bridge.names(), "").unwrap();
+        assert_eq!(hint(), e);
+        fs::remove_file(bridge.names()).unwrap();
         let only_lift = "queue paused by mac: the owner can run cq remote lift mac";
         fs::write(bridge.remotes(), "{").unwrap();
         assert_eq!(hint(), only_lift);

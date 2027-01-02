@@ -555,6 +555,30 @@ fn lift_works_with_a_damaged_list_or_history() {
     }
 }
 
+/// A damaged history does not hide that the list has another format, neither
+/// at first nor while the owner types.
+#[test]
+fn lift_refuses_another_format_next_to_a_damaged_history() {
+    const OTHER: &str = r#"{"format":2,"written_by":"x","reserved":[]}"#;
+    for is_late in [false, true] {
+        let fx = fx();
+        let hold = fx.hold(MAC, "mac", NOON);
+        fs::write(fx.bridge.names(), "{").unwrap();
+        let mut t = Pretend::typing("mac");
+        let list = fx.bridge.remotes();
+        if is_late {
+            t.meanwhile = Box::new(move || fs::write(&list, OTHER).unwrap());
+        } else {
+            fs::write(&list, OTHER).unwrap();
+        }
+        let e = fx.lift(&mut t).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED, "{is_late}: {e}");
+        assert!(e.message.contains("format"), "{is_late}: {e}");
+        assert_eq!(!t.shown.is_empty(), is_late);
+        assert!(hold.exists(), "{is_late}");
+    }
+}
+
 /// The list still says whose a registration is when only the history is
 /// damaged.
 #[test]

@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ask::{self, Terminal};
-use crate::bridge::aliases::{Alias, AliasList, State as InForce, THIS_CQ};
+use crate::bridge::aliases::{Alias, AliasError, AliasList, State as InForce, THIS_CQ};
 use crate::bridge::flags::{Hold, Stop};
 use crate::bridge::history::History;
 use crate::bridge::incoming::{self, Finished, Received};
@@ -945,7 +945,7 @@ fn remove(seen: &[Seen], tmp: &Path) -> Result<()> {
 /// What `lift` goes by, and which file it has to do without. A hold must have
 /// an end also when nothing can repair the alias list or its history: then the
 /// holds themselves say whose they are. Another format is refused (exit 5),
-/// because an update ends that.
+/// because an update ends that, also when the history is damaged too.
 fn view_to_lift(root: &Root) -> Result<(View, Option<PathBuf>)> {
     let mut view = View::of(root);
     let Aliases::Unreadable { path, .. } = &view.aliases else {
@@ -954,8 +954,12 @@ fn view_to_lift(root: &Root) -> Result<(View, Option<PathBuf>)> {
     };
     let unusable = path.clone();
     // It still says whose a registration is when only the history is damaged.
-    if let Ok(list) = AliasList::read(&view.bridge) {
-        view.aliases = Aliases::List(list);
+    match AliasList::read(&view.bridge) {
+        Ok(list) => view.aliases = Aliases::List(list),
+        Err(AliasError::Format(fixed)) => {
+            return Err(CqError::refused(format_problem(&fixed, THIS_CQ)));
+        }
+        Err(AliasError::File(_)) => {}
     }
     Ok((view, Some(unusable)))
 }
