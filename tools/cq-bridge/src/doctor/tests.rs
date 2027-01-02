@@ -649,7 +649,13 @@ fn a_running_bridge_answers_for_itself() {
     t.update().unwrap();
     let bridge = t.bridge();
     let lock = cq::bridge::locks::bridge(&bridge).unwrap();
-    says(&look(&t), "bridge.state", FAIL, "cannot be read");
+    // As in the first seconds of a bridge.
+    let r = look(&t);
+    says(&r, "bridge.state", WARN, "has just started");
+    says(&r, "bridge.state", WARN, "run cq-bridge doctor again");
+    assert!(all(&r, "listen.port").is_empty());
+    fs::write(bridge.state(), "{").unwrap();
+    says(&look(&t), "bridge.state", FAIL, "is damaged");
     let mut state = example();
     state.pid = std::process::id();
     state.updated = time_ago(0);

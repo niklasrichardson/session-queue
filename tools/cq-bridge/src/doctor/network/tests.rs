@@ -24,6 +24,7 @@ fn tested(found: Vec<(&str, Tested)>) -> Report {
         name: "mac",
         rules: &rules,
         own: "pc",
+        listen: &[],
         fingerprint: Some(FP2),
     };
     let found: Vec<(Address, Tested)> = found
@@ -115,6 +116,7 @@ fn each_problem_has_its_check_and_its_fix() {
         name: "mac",
         rules: &rules,
         own: "pc",
+        listen: &[],
         fingerprint: None,
     };
     let unknown = format!("code=unknown-certificate fingerprint={FP2}");
@@ -142,6 +144,11 @@ fn each_problem_has_its_check_and_its_fix() {
             "permission denied",
         ),
         (&unknown, FINGERPRINT, MAC_KEY),
+        (
+            "code=unknown-certificate fingerprint=SHA256:12; calc",
+            FINGERPRINT,
+            "has another key than",
+        ),
         (&unknown, FINGERPRINT, "do not add it"),
         ("code=bad-proof", FINGERPRINT, "does not prove"),
         (
@@ -186,9 +193,48 @@ fn each_problem_has_its_check_and_its_fix() {
             "{text}"
         );
     }
+    for problem in ["fingerprint=SHA256:12; calc", "fingerprint=", ""] {
+        let found = other.blame(
+            "192.168.1.20",
+            &format!("code=unknown-certificate {problem}"),
+            false,
+        );
+        assert!(!format!("{} {}", found.detail, found.fix).contains("--add"));
+        assert!(!format!("{} {}", found.detail, found.fix).contains("calc"));
+    }
     let lost = other.blame("192.168.1.20", "code=lost problem=\"x\"", true);
     assert!(lost.detail.contains("had seen the key"), "{}", lost.detail);
     assert_eq!(other.blame("", "code=slow", true).id, ACCEPTS_US);
+}
+
+/// A laptop that has changed its network has an address in the rules.
+#[test]
+fn an_own_address_that_is_not_here_is_not_one_that_is_missing() {
+    let t = Setup::accepted();
+    let rules = mac(&t);
+    let own = ["192.168.1.10", "fd00::10"].map(|a| parse(a).unwrap());
+    let fix = |listen, address| {
+        let other = Other {
+            name: "mac",
+            rules: &rules,
+            own: "pc",
+            listen,
+            fingerprint: None,
+        };
+        let found = other.blame(address, "code=no-own-address", false);
+        (found.detail, found.fix)
+    };
+    for (address, mine, other) in [
+        ("192.168.1.20", "(192.168.1.10)", &own[1..]),
+        ("fd00::20", "(fd00::10)", &own[..1]),
+    ] {
+        let (detail, how) = fix(&own, address);
+        assert!(detail.contains(mine), "{detail}");
+        assert!(how.contains("under This computer"), "{how}");
+        let (detail, how) = fix(other, address);
+        assert!(detail.contains("no address in its listen.addresses"));
+        assert!(how.contains("listen --add"), "{how}");
+    }
 }
 
 /// What the state of a running bridge shows about the Mac.
@@ -222,13 +268,29 @@ fn the_state_of_a_running_bridge_is_read_out() {
             problem: Some(problem.to_owned()),
         })
     };
+    // The last contact of the example came after that.
     let r = told(|c| c.last_dial = dial("code=certificate-refused"));
+    says(&r, ACCEPTS_US, WARN, "does not accept the key");
+    says(&r, ACCEPTS_US, WARN, "has connected to this one since then");
+    assert!(!r.failed(), "{}", r.text());
+    let told = |change: &dyn Fn(&mut state::Computer)| {
+        told(|c| {
+            c.last_contact = None;
+            change(c);
+        })
+    };
+    let r = told(&|c| c.last_dial = dial("code=certificate-refused"));
     says(&r, ACCEPTS_US, FAIL, "does not accept the key");
-    let r = told(|c| c.last_dial = dial("code=no-common-group"));
+    let r = told(&|c| c.last_dial = dial("code=no-common-group"));
     assert_eq!(one(&r, KEY_EXCHANGE).status, FAIL);
     // Every session can write in the state.
-    let r = told(|c| c.last_dial = dial("code=x\nFAIL  forged"));
+    let r = told(&|c| c.last_dial = dial("code=x\nFAIL  forged"));
     assert!(!r.text().contains("\nFAIL  forged"), "{}", r.text());
+    let r = told(&|c| {
+        let address = Some("; calc".to_owned());
+        c.last_dial = dial("code=slow").map(|d| state::Dial { address, ..d });
+    });
+    assert!(!r.text().contains("calc"), "{}", r.text());
 }
 
 #[test]

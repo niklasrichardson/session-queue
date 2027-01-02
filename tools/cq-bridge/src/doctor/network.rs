@@ -18,7 +18,7 @@ use crate::net::{self, Tested};
 use crate::rules::{Computer, Rules};
 use crate::state;
 use crate::status::{self, Said, age, safe, words};
-use crate::values::Address;
+use crate::values::{Address, Fingerprint};
 
 const PORT: &str = "listen.port";
 const STATE: &str = "bridge.state";
@@ -44,6 +44,8 @@ struct Other<'a> {
     rules: &'a Computer,
     /// The name of this computer.
     own: &'a str,
+    /// Those of this computer in the rules.
+    listen: &'a [Address],
     fingerprint: Option<&'a str>,
 }
 
@@ -53,11 +55,20 @@ pub fn running(r: &mut Report, at: &Path, said: &Said, files: &Files, scope: &Sc
     const RESTART: &str = "look at the last lines of bridge.log in the folder bridge of the queue root, stop that cq-bridge process and start it again: cq-bridge run";
     let state = match said {
         Ok(state) => state,
-        Err(why) => {
+        Err(unknown) if unknown.is_new => {
+            r.warn(
+                STATE,
+                None,
+                "a bridge has just started, or it cannot write in the queue root: it has not said anything yet. So its port and the other computers were not checked",
+                format!("wait 10 seconds, then run cq-bridge doctor again. If it says the same after a minute: {RESTART}"),
+            );
+            return;
+        }
+        Err(unknown) => {
             r.fail(
                 STATE,
                 None,
-                format!("a bridge runs, but {}", safe(why)),
+                format!("a bridge runs, but {}", safe(&unknown.why)),
                 RESTART,
             );
             return;
@@ -111,6 +122,7 @@ pub fn running(r: &mut Report, at: &Path, said: &Said, files: &Files, scope: &Sc
             name: name.as_str(),
             rules: computer,
             own: rules.name.as_str(),
+            listen: &rules.listen.addresses,
             fingerprint: None,
         };
         match state.computers.get(name.as_str()) {
@@ -164,10 +176,22 @@ impl Other<'_> {
             Some(dial) => {
                 let when = words(age(dial.time));
                 if let Some(problem) = &dial.problem {
-                    let address = dial.address.as_deref().map_or("no address".to_owned(), safe);
-                    let found = self.blame(&address, &safe(problem), false);
+                    // Every session can write in the state, and a fix names it.
+                    let address = dial.address.as_ref().filter(|a| parse(a).is_some());
+                    let address = address.map_or("an unknown address", String::as_str);
+                    let found = self.blame(address, &safe(problem), false);
                     let detail = format!("the last try, {when} ago: {}", found.detail);
-                    r.fail(found.id, subject, detail, found.fix);
+                    // Only the other computer can have made that contact.
+                    let since = now.last_contact.filter(|t| t.get() > dial.time.get());
+                    match since {
+                        Some(time) => r.warn(
+                            found.id,
+                            subject,
+                            format!("{detail}. That computer has connected to this one since then, {} ago", words(age(time))),
+                            format!("if that stays: {}", found.fix),
+                        ),
+                        None => r.fail(found.id, subject, detail, found.fix),
+                    }
                     failed = Some(found.id);
                 } else {
                     r.ok(
@@ -239,6 +263,7 @@ pub fn stopped(r: &mut Report, files: &Files, key: Option<KeyFile>, scope: &Scop
                     name: name.as_str(),
                     rules: &rules.computers[name],
                     own: rules.name.as_str(),
+                    listen: &rules.listen.addresses,
                     fingerprint: fingerprint.as_deref(),
                 };
                 other.tested(r, &tested);
@@ -382,45 +407,88 @@ impl Other<'_> {
         let refused = |detail: String| found(ACCEPTS_US, detail, self.let_us_in());
         let port = self.rules.port;
         match code {
-            "no-own-address" => found(
-                REACHABLE,
-                format!("nothing was sent to {address}: this computer has no address in its listen.addresses, of the same kind (IPv4 or IPv6), to send from"),
-                "to add one: cq-bridge listen --add ADDRESS, then the owner runs cq-bridge accept in a terminal".to_owned(),
-            ),
+            "no-own-address" => match self.sent_from(address) {
+                None => found(
+                    REACHABLE,
+                    format!(
+                        "nothing was sent to {address}: this computer has no address in its listen.addresses, of the same kind (IPv4 or IPv6), to send from"
+                    ),
+                    format!("to add one: cq-bridge listen --add ADDRESS, then {ACCEPT}"),
+                ),
+                // A laptop in another network, for example.
+                Some(own) => found(
+                    REACHABLE,
+                    format!(
+                        "nothing was sent to {address}: cq-bridge may send only from an address in listen.addresses ({own}), and this computer did not have it"
+                    ),
+                    "do what the lines about the addresses say, under This computer".to_owned(),
+                ),
+            },
             "connect" if rest.contains("refused") => found(
                 REACHABLE,
-                format!("the computer at {address} is there, but it refuses connections to port {port}"),
-                format!("on {name}, start the bridge: cq-bridge run. If it runs there, cq-bridge doctor on {name} shows its port and its addresses"),
+                format!(
+                    "the computer at {address} is there, but it refuses connections to port {port}"
+                ),
+                format!(
+                    "on {name}, start the bridge: cq-bridge run. If it runs there, cq-bridge doctor on {name} shows its port and its addresses"
+                ),
             ),
             "connect" if rest.contains("timed out") || rest.contains("unreachable") => found(
                 REACHABLE,
                 format!("no answer from {place} ({})", quoted(rest)),
-                format!("make sure that {name} is on, is in the same network and has the address {address} now (ipconfig on Windows, ifconfig on macOS). If so, its firewall blocks the port: run cq-bridge doctor on {name}, which checks it"),
+                format!(
+                    "make sure that {name} is on, is in the same network and has the address {address} now (ipconfig on Windows, ifconfig on macOS). If so, its firewall blocks the port: run cq-bridge doctor on {name}, which checks it"
+                ),
             ),
             "connect" if rest.contains("address not available") => found(
                 REACHABLE,
-                format!("nothing was sent to {place}, because this computer does not have its own address now"),
+                format!(
+                    "nothing was sent to {place}, because this computer does not have its own address now"
+                ),
                 SEE_ADDRESSES.to_owned(),
             ),
             "connect" => found(
                 REACHABLE,
                 format!("no connection to {place}: {}", quoted(rest)),
-                format!("check the network of both computers, and a firewall on this one. Then run cq-bridge doctor on {name}"),
+                format!(
+                    "check the network of both computers, and a firewall on this one. Then run cq-bridge doctor on {name}"
+                ),
             ),
             "unknown-certificate" => {
-                let theirs = rest.strip_prefix("fingerprint=").unwrap_or("unknown");
-                let expected: Vec<String> =
-                    self.rules.fingerprints.iter().map(ToString::to_string).collect();
+                let theirs = rest.strip_prefix("fingerprint=");
+                let theirs = theirs.and_then(|f| Fingerprint::parse(f).ok());
+                let expected: Vec<String> = self
+                    .rules
+                    .fingerprints
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let expected = expected.join(" or ");
+                let Some(theirs) = theirs else {
+                    return found(
+                        FINGERPRINT,
+                        format!("{place} has another key than {expected}, which the rules have"),
+                        format!(
+                            "on {name}, run cq-bridge fingerprint. If it shows another one than the rules have, stop the bridge here and run cq-bridge doctor, which says what to do"
+                        ),
+                    );
+                };
                 found(
                     FINGERPRINT,
-                    format!("{place} has the key {theirs}, and the rules have {}", expected.join(" or ")),
-                    format!("on {name}, run cq-bridge fingerprint. Only if it shows {theirs}: cq-bridge computer key {name} --add {theirs} here, and {ACCEPT}. If it shows another one, something else answers at that address: do not add it"),
+                    format!("{place} has the key {theirs}, and the rules have {expected}"),
+                    format!(
+                        "on {name}, run cq-bridge fingerprint. Only if it shows {theirs}: cq-bridge computer key {name} --add {theirs} here, and {ACCEPT}. If it shows another one, something else answers at that address: do not add it"
+                    ),
                 )
             }
             "no-certificate" | "more-than-one-certificate" | "bad-proof" => found(
                 FINGERPRINT,
-                format!("what answers at {place} does not prove that it has the right key ({code})"),
-                format!("make sure that the address is that of {name} and that only cq-bridge uses the port there"),
+                format!(
+                    "what answers at {place} does not prove that it has the right key ({code})"
+                ),
+                format!(
+                    "make sure that the address is that of {name} and that only cq-bridge uses the port there"
+                ),
             ),
             "no-common-group" => found(
                 KEY_EXCHANGE,
@@ -429,15 +497,26 @@ impl Other<'_> {
             ),
             "not-tls" | "no-common-version" | "no-common-protocol" | "tls" => found(
                 KEY_EXCHANGE,
-                format!("what answers at {place} does not speak the protocol of cq-bridge ({code})"),
-                format!("make sure that port {port} on {name} is that of cq-bridge, and that both computers have the same version of it: cq-bridge --version"),
+                format!(
+                    "what answers at {place} does not speak the protocol of cq-bridge ({code})"
+                ),
+                format!(
+                    "make sure that port {port} on {name} is that of cq-bridge, and that both computers have the same version of it: cq-bridge --version"
+                ),
             ),
-            "certificate-refused" => refused(format!("{name} does not accept the key of this computer")),
-            "removed" => refused(format!("{name} has this computer or its key no longer in force")),
+            "certificate-refused" => {
+                refused(format!("{name} does not accept the key of this computer"))
+            }
+            "removed" => refused(format!(
+                "{name} has this computer or its key no longer in force"
+            )),
             "address" => found(
                 ACCEPTS_US,
                 format!("{name} does not accept this computer from its present address"),
-                format!("on {name}: cq-bridge computer address {} --add ADDRESS, with the address of this computer, and {ACCEPT} there", self.own),
+                format!(
+                    "on {name}: cq-bridge computer address {} --add ADDRESS, with the address of this computer, and {ACCEPT} there",
+                    self.own
+                ),
             ),
             "rules" => found(
                 ACCEPTS_US,
@@ -457,7 +536,9 @@ impl Other<'_> {
             "slow" => found(
                 if knows_it { ACCEPTS_US } else { KEY_EXCHANGE },
                 format!("{place} took the connection, and then did not answer in time"),
-                format!("make sure that port {port} on {name} is that of cq-bridge. If it is, its bridge hangs or waits for its disk: see bridge.log there"),
+                format!(
+                    "make sure that port {port} on {name} is that of cq-bridge. If it is, its bridge hangs or waits for its disk: see bridge.log there"
+                ),
             ),
             "protocol" | "bad-frame" | "bad-order" | "too-large" => found(
                 ACCEPTS_US,
@@ -471,10 +552,27 @@ impl Other<'_> {
                     "run cq-bridge doctor on {name}: its bridge must run with rules in force. {}",
                     self.let_us_in()
                 ),
-                ..refused(format!("{place} closed the connection without a word. {name} does that when the address of this computer is not in its rules, or when nothing is in force there"))
+                ..refused(format!(
+                    "{place} closed the connection without a word. {name} does that when the address of this computer is not in its rules, or when nothing is in force there"
+                ))
             },
-            _ => refused(format!("{name} closed the connection after it had seen the key of this computer ({})", safe(problem))),
+            _ => refused(format!(
+                "{name} closed the connection after it had seen the key of this computer ({})",
+                safe(problem)
+            )),
         }
+    }
+
+    /// The addresses from which this computer may send to `address`: the ones
+    /// of the same kind.
+    fn sent_from(&self, address: &str) -> Option<String> {
+        let other = parse(address)?.ip();
+        let own = self
+            .listen
+            .iter()
+            .filter(|a| a.ip().is_ipv4() == other.is_ipv4());
+        let own: Vec<String> = own.map(ToString::to_string).collect();
+        (!own.is_empty()).then(|| own.join(", "))
     }
 
     /// Both steps are at the other computer.
@@ -488,6 +586,10 @@ impl Other<'_> {
             self.name, self.own
         )
     }
+}
+
+fn parse(address: &str) -> Option<Address> {
+    Address::parse(address, cfg!(windows)).ok()
 }
 
 fn place(address: &str, port: u16) -> String {

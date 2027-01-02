@@ -78,7 +78,7 @@ pub fn status(settings: &Path, own: Option<&Path>, schema: u32) -> Result<Status
                 status.waiting = state.rules.waiting;
                 status.state = Some(state);
             }
-            Err(why) => status.problem = Some(why),
+            Err(unknown) => status.problem = Some(unknown.why),
         }
     }
     if let Some(root) = root {
@@ -100,14 +100,22 @@ pub fn places(files: &Files, own: Option<&Path>) -> Vec<PathBuf> {
     all
 }
 
-/// What a running bridge says, or why that cannot be read.
-pub type Said = std::result::Result<State, String>;
+/// What a running bridge says, or why that is not known.
+pub type Said = std::result::Result<State, Unknown>;
+
+/// Why nothing is known from a running bridge.
+#[derive(Debug)]
+pub struct Unknown {
+    pub why: String,
+    /// It has written no state yet, as one that has just started.
+    pub is_new: bool,
+}
 
 /// The first of `places` with a running bridge.
 pub fn find(places: Vec<PathBuf>) -> Result<Option<(PathBuf, Said)>> {
     for at in places {
         if let Some(state) = running(&Bridge::of(&Root::at(at.clone())))? {
-            return Ok(Some((at, state.map_err(|e| format!("its state.json {e}")))));
+            return Ok(Some((at, state)));
         }
     }
     Ok(None)
@@ -122,10 +130,16 @@ fn running(bridge: &Bridge) -> Result<Option<Said>> {
     if !bridge.bridge_lock().exists() || locks::bridge_again(bridge)?.is_some() {
         return Ok(None);
     }
-    Ok(Some(State::read(bridge).and_then(|state| {
+    let unknown = |why: &str, is_new| Unknown {
+        why: format!("its state.json {why}"),
+        is_new,
+    };
+    let is_there = bridge.state().symlink_metadata().is_ok();
+    let said = State::read(bridge).map_err(|e| unknown(&e, !is_there));
+    Ok(Some(said.and_then(|state| {
         // A new bridge that could not remove it, and has written none yet.
         if platform::process_alive(state.pid) == Some(false) {
-            return Err("is from a bridge that has ended".to_owned());
+            return Err(unknown("is from a bridge that has ended", true));
         }
         Ok(state)
     })))

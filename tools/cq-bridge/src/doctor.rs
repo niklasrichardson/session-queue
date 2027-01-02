@@ -34,7 +34,7 @@ use crate::init::private_addresses;
 use crate::keys::{self, CURRENT, KeyFile, NEXT, Unusable};
 use crate::rules::Rules;
 use crate::state::State;
-use crate::status::{self, Said};
+use crate::status::{self, Said, Unknown};
 use crate::update::NOT_SAVED;
 use crate::values::Address;
 
@@ -172,7 +172,10 @@ fn running(files: &Files, facts: &Facts) -> Option<(PathBuf, Said)> {
         Ok(found) => found,
         Err(e) => Some((
             first,
-            Err(format!("nobody can tell whether it works: {}", e.message)),
+            Err(Unknown {
+                why: format!("nobody can tell whether it works: {}", e.message),
+                is_new: false,
+            }),
         )),
     }
 }

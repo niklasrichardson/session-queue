@@ -1840,7 +1840,7 @@ This is a part of the output, in the same form as that of `check`. The text does
 - **Not done is not OK.** A check that could not be made is a WARN that says so, or it has no line when an earlier FAIL is the reason. For example, a computer that cannot be reached has no line about its clock.
 - **Every WARN and FAIL has a fix.** It names the command, and the computer when that is the other one. No fix gives more access without `accept`, and none switches a firewall off.
 
-**Is a bridge running?** `doctor` looks at `bridge.lock` as `cq-bridge status` does, without keeping it. A held lock means yes. When that is not clear, it counts as yes, so that no test disturbs a bridge. It then reads `bridge/state.json` ([15.2](#152-state-of-the-running-bridge)). A state file older than 30 seconds is a FAIL `bridge.state`: the process hangs or cannot write. Nothing that it says is used then. Without a bridge, `bridge.state` is OK and says that none runs.
+**Is a bridge running?** `doctor` looks at `bridge.lock` as `cq-bridge status` does, without keeping it. A held lock means yes. When that is not clear, it counts as yes, so that no test disturbs a bridge. It then reads `bridge/state.json` ([15.2](#152-state-of-the-running-bridge)). No state file, or one of a bridge that has ended, is a WARN `bridge.state`: this bridge has just started, and `doctor` can run again after 10 seconds. A state file older than 30 seconds is a FAIL: the process hangs or cannot write. Nothing that it says is used then. Without a bridge, `bridge.state` is OK and says that none runs.
 
 **On this computer, always:**
 
@@ -1875,7 +1875,7 @@ This is a part of the output, in the same form as that of `check`. The text does
 | `computer.key-exchange` | The group of the last connection, for example `X25519MLKEM768`. FAIL when the last handshake ended because there was no common group |
 | `computer.clock` | The clock difference from the last `hello` |
 
-The error of the last dial belongs to one of these checks or to `computer.reachable` or `computer.fingerprint`, which are described below. It has the same text and fix as with a stopped bridge.
+When the last contact is later than a dial that failed, the other computer has connected since, and the error is a WARN. The error of the last dial belongs to one of these checks or to `computer.reachable` or `computer.fingerprint`, which are described below. It has the same text and fix as with a stopped bridge.
 
 **Bridge stopped:** `doctor` tests by itself, with the time limits of [5.4](#54-dialling) for each address, all computers at the same time, and one address of each computer after the other. It tests only what is in force. A computer that is only prepared is a WARN "not tested". When one address of a computer works, the FAIL of another address is a WARN.
 
