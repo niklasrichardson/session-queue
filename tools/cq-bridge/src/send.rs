@@ -202,8 +202,9 @@ fn message(entry: &Entry, rules: &Rules) -> Option<Result<Message, String>> {
     Some(message.map_err(|e| e.to_string()))
 }
 
-/// The entries that can be sent now, in their order: first the messages, then
-/// those to ask about.
+/// The entries that can be sent now, in their order: the messages, then those
+/// whose last attempt had no answer, then those to ask about. So an entry that
+/// never gets an answer holds up no other.
 fn ready<'a>(
     entries: &'a [Entry],
     rules: &Rules,
@@ -227,15 +228,19 @@ fn ready<'a>(
             && !must_wait(e, QUERY_EVERY, now)
             && now.as_second() - last <= QUERY_FOR
     };
-    let in_order = |mut found: Vec<&'a Entry>| {
-        found.sort_by_key(|e| (e.queued_at, &e.transfer_id));
-        found
-    };
-    let mut all = Vec::new();
-    if !is_paused && !is_later {
-        all = in_order(entries.iter().filter(can_send).collect());
-    }
-    all.extend(in_order(entries.iter().filter(can_ask).collect()));
+    let can_send = |e: &&Entry| !is_paused && !is_later && can_send(e);
+    let mut all: Vec<_> = entries
+        .iter()
+        .filter(|e| can_send(e) || can_ask(e))
+        .collect();
+    all.sort_by_key(|e| {
+        let (place, last_try) = match e.state {
+            State::Waiting => (0, None),
+            State::Tried => (1, e.last_try),
+            _ => (2, None),
+        };
+        (place, last_try, e.queued_at, &e.transfer_id)
+    });
     all
 }
 

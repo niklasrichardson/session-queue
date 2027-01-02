@@ -1185,7 +1185,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 
 **Until slices 12 and 13**, results and control commands stay `waiting` until they expire. The other bridge would refuse them for good.
 
-Per computer, control commands go first, then messages, then queries. Each group goes in the order of `queued_at`. An entry that must wait does not block later messages. Control commands for one computer always stay in order.
+Per computer, control commands go first, then messages, then queries. Each group goes in the order of `queued_at`. An entry that must wait does not block later messages. Control commands for one computer always stay in order. Messages have no such promise: one that is still `tried` when the bridge can send again had no answer. It goes after all messages that are `waiting`, and of several the one with the oldest `last_try` goes first. Otherwise one message that never gets an answer would hold up all others to that computer until it expires.
 
 ### 7.4 Crash points of the sender
 

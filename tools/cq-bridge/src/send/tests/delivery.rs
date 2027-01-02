@@ -361,6 +361,41 @@ fn the_oldest_goes_first() {
     assert_eq!(order, [id(1), "f".repeat(32), id(2), id(3)]);
 }
 
+/// Something in an entry makes the other side end without an answer, each
+/// time. The others arrive, also after a restart, and it has its turns.
+#[test]
+fn an_entry_that_never_has_an_answer_holds_up_no_other() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    for n in 1..=4 {
+        pc.put(&entry(n));
+    }
+    let mut asked = in_state(entry(5), State::Unclear);
+    asked.noticed = true;
+    pc.put(&asked);
+    let never = [id(1), id(2)];
+    let mut order = Vec::new();
+    // One pass for each connection: what has no answer ends it.
+    for _ in 0..7 {
+        pc.restart();
+        pc.after(10);
+        while let Some(request) = pc.next() {
+            let id = id_of(&request).to_string();
+            order.push(id.clone());
+            if never.contains(&id) {
+                break;
+            }
+            pc.answer(&request, &mac.take(&request, pc.now));
+        }
+    }
+    let expected = [1, 2, 3, 4, 1, 2, 1, 2, 1].map(id);
+    assert_eq!(order, expected);
+    // A query comes after all of them.
+    pc.put(&in_state(entry(1), State::Stored));
+    pc.put(&in_state(entry(2), State::Stored));
+    assert_eq!(pc.next_id(), Some(id(5)));
+    assert_eq!(mac.subjects(), ["Task 3", "Task 4"]);
+}
+
 #[test]
 fn a_clock_that_jumps_loses_nothing() {
     let mut pc = Pc::new();
