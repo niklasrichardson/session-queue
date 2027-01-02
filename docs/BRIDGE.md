@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info` and `task` messages between them. Results and control commands do not cross yet, and it has run only in tests on one computer. Built so far: slices 1 to 11 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info`, `task` and `result` messages between them. Control commands do not cross yet, and it has run only in tests on one computer. Built so far: slices 1 to 12 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
