@@ -338,6 +338,51 @@ fn a_wait_outlives_the_entry_that_had_to_wait() {
     }
 }
 
+/// Only this entry has the time, and the new bridge cannot read it at first.
+#[test]
+fn a_wait_that_cannot_be_read_yet_counts() {
+    for state in [State::Waiting, State::Expired] {
+        let mut pc = Pc::new();
+        let mut short = entry(1);
+        short.expires_at = in_seconds(pc.now, 30);
+        pc.put(&short);
+        pc.put(&entry(2));
+        let mut asked = in_state(entry(3), State::Unclear);
+        asked.noticed = true;
+        pc.put(&asked);
+        let request = pc.next().unwrap();
+        let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+        pc.answer(&request, &later);
+        let folder = if state == State::Expired {
+            pc.after(31);
+            pc.look();
+            Folder::Sent
+        } else {
+            Folder::Outbox
+        };
+        pc.is(&id(1), state, Some(Code::Limit));
+        pc.restart();
+
+        let path = pc.bridge.transfer(folder, &value("mac"), &value(&id(1)));
+        let aside = pc.setup.root().join("aside");
+        fs::rename(&path, &aside).unwrap();
+        // No system reads a file that is this long.
+        fs::write(&path, vec![b' '; 5 << 20]).unwrap();
+        // A query has no such limit.
+        assert_eq!(pc.next_id(), Some(id(3)), "{state:?}");
+        for _ in 0..2 {
+            assert!(pc.look().is_empty() && pc.next().is_none(), "{state:?}");
+        }
+        let log = pc.log();
+        let failed = log.iter().filter(|l| l.starts_with("outbox failed "));
+        assert_eq!(failed.count(), 1, "{log:?}");
+        fs::rename(&aside, &path).unwrap();
+        assert!(pc.look().is_empty() && pc.next().is_none(), "{state:?}");
+        pc.after(62);
+        assert_eq!(pc.next_id(), Some(id(2)), "{state:?}");
+    }
+}
+
 /// It expired while its request was on the way, and so did its `later`.
 #[test]
 fn a_later_that_comes_after_the_expiry_counts_for_the_others() {
@@ -501,6 +546,69 @@ fn an_entry_that_never_has_an_answer_holds_up_no_other() {
     assert_eq!(mac.subjects(), ["Task 3", "Task 4"]);
 }
 
+/// A new message is ready before each request. Those that had no answer get
+/// their turn all the same, also behind one that never has an answer.
+#[test]
+fn new_messages_without_end_hold_up_nothing() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    for n in 1..=2 {
+        pc.put(&entry(n));
+        mac.take(&pc.next().unwrap(), pc.now);
+    }
+    let mut asked = in_state(entry(3), State::Unclear);
+    asked.noticed = true;
+    pc.put(&asked);
+    let mut order = Vec::new();
+    for n in 10..10 + 3 * TURN_AFTER {
+        pc.after(5);
+        pc.put(&entry(n));
+        pc.look();
+        let request = pc.next().unwrap();
+        order.push(id_of(&request).to_string());
+        if order.last() != Some(&id(1)) {
+            pc.answer(&request, &mac.take(&request, pc.now));
+        }
+    }
+    let turns = order.iter().filter(|o| **o < id(10));
+    // The query is the one whose last attempt is the longest ago.
+    assert_eq!(turns.collect::<Vec<_>>(), [&id(3), &id(1), &id(2)]);
+    pc.is(&id(3), State::Expired, None);
+    pc.is(&id(2), State::Stored, None);
+    // The others kept their order.
+    order.retain(|o| *o >= id(10));
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+/// The line that was made for a turn has the others too, so the next request
+/// does not read the whole outbox again.
+#[test]
+fn a_turn_keeps_the_others_in_the_line() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&entry(1));
+    pc.next().unwrap();
+    let last = TURN_AFTER + 5;
+    for n in 2..=last {
+        pc.put(&entry(n));
+    }
+    pc.restart();
+    let line = || pc.sender.talk(&value("mac"), |talk| talk.line.clone());
+    let mut order = Vec::new();
+    for _ in 1..=last {
+        let request = pc.next().unwrap();
+        let id = id_of(&request).to_string();
+        if id == self::id(1) {
+            let rest = (TURN_AFTER + 2..=last).map(|n| value(&self::id(n)));
+            assert!(line().into_iter().eq(rest), "{:?}", line());
+        }
+        order.push(id);
+        pc.answer(&request, &mac.take(&request, pc.now));
+    }
+    let (before, after) = (2..=TURN_AFTER + 1, TURN_AFTER + 2..=last);
+    let expected = before.chain([1]).chain(after).map(id);
+    assert!(expected.eq(order));
+    assert!(pc.next().is_none());
+}
+
 #[test]
 fn a_clock_that_jumps_loses_nothing() {
     let mut pc = Pc::new();
@@ -553,20 +661,16 @@ fn a_receipt_that_comes_after_the_expiry_counts() {
     pc.is(&id(1), State::Stored, None);
 }
 
-/// Slices 12 and 13 send these. Until then the other side would refuse them.
+/// Slice 13 sends it. Until then the other side would refuse it.
 #[test]
-fn a_result_and_a_command_wait_until_they_expire() {
-    use cq::bridge::fixtures::{control_out, result_out};
+fn a_command_waits_until_it_expires() {
+    use cq::bridge::fixtures::{CONTROL_OUT, control_out};
     let mut pc = Pc::new();
-    for entry in [result_out(), control_out()] {
-        pc.put(&entry);
-    }
+    pc.put(&control_out());
     assert!(pc.look().is_empty() && pc.next().is_none());
     pc.after(8 * DAY);
     pc.look();
-    for entry in [result_out(), control_out()] {
-        pc.is(entry.transfer_id.as_str(), State::Expired, None);
-    }
+    pc.is(CONTROL_OUT, State::Expired, None);
 }
 
 /// An entry that no frame can carry. `cq` makes none, so the test says that

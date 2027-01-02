@@ -15,9 +15,31 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Results through cq-bridge on Windows, 2 January 2027
+
+Slice 12 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the answer of `cq done --reply` or `--reject` to a task from another computer goes back to the session that sent the task, once. Control commands do not cross yet.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1577 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The tests of results ran 10 times in a row, and the 13 tests with real programs 5 times, without a failure.
+
+- `receive/tests/results.rs` (28 tests): each line of the table in [BRIDGE.md 9.2](BRIDGE.md#92-accepting-a-result), and which one counts when several apply; a rule that goes between the task and the result; the same result twice and a second one; a hostile result; damaged and unreadable files; folders that lead elsewhere; the limit of 100 held results. An end after each durable step, with a power cut on the pretend disk, then a retry or another result. A write of the note that fails or may not last. A lost result that the owner settles with the function behind `cq remote settle`. Another result in `held/` with the same transfer ID, through a retry and a restart. A result that cannot be finished, while the other kinds of message go on.
+- `receive/tests/recovering.rs`: the rows of the recovery table for results, also with an end after each step of the recovery itself.
+- `send/tests/results.rs` (9 tests): an end after each step of the sender; the rule for results; a receipt that comes after the result of its task; a full store for held results, which stops no other message, also after a restart; every other `later`, which stops all; and the turn of a result that had to wait. `send/tests.rs` now has the result in each row of the table of states, and each outcome and code for a result too.
+- `tests/run.rs` has 3 new tests with two real programs over 127.0.0.1. Tasks go both ways, the functions behind `cq claim` and `cq done` answer them with a reply and with a rejection, and each answer arrives once. Either bridge ends at four steps in all. And both bridges are killed twice while twelve answers are on their way.
+
+Each of 22 checks and steps was taken out or changed once, and for 21 of them at least one test failed (for one of these only after a better test). Among them: the registration, the sender, the state and the age of the task; the entry in `sent/` before the one in `outbox/`; the record that decides about an unclear note; the state that the owner settled; the note that is made durable; the move to `sent/`; the rule for a result; and what a `storage-full` holds up. For one, no test failed: a note that is not unclear never becomes unclear, and recovery does not try that, because such a note already proves the publication.
+
+Three reviewers then found faults, which have 8 new tests. The main one: another result that was already in `held/` under the same transfer ID counted as proof that the new one was held, and the text of the new one was deleted. Now the file must be the message of the record. 17 changes to the repairs were tried, and for 16 of them at least one test failed. The other one only saves a second look at the outbox when nothing was ready in the first. One of the new tests, for a file that another program has open, runs only on Windows.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- **Two computers,** and a session that claims and answers with the built `cq`. The tests call the functions of the library.
+- **A result for a task that is 14 days old, in real time.** The tests set the clock.
+- **A disk that is really full, and a real power cut.**
+
 ## The sender of cq-bridge on Windows, 2 January 2027
 
-Slice 11 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): what `cq send` puts into the outbox goes to the other bridge, with attempts, receipts, queries, expiry and notices. So the first `info` and `task` messages pass between two queues. Both are test queues on one computer. Results and control commands do not cross yet.
+Slice 11 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): what `cq send` puts into the outbox goes to the other bridge, with attempts, receipts, queries, expiry and notices. So the first `info` and `task` messages pass between two queues. Both are test queues on one computer. Results and control commands did not cross yet.
 
 Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1531 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. After the last repair, the 10 tests with real programs ran ten times, and the tests of the sender, the requests and `run` ten times. All passed.
 
@@ -87,7 +109,7 @@ Not verified:
 - **A disk that is really full, and a real power cut.** The tests give the free space, and the power cut is that of the pretend disk.
 - The real day between two removals of old records, and a system that gives no thread for them.
 - **Who gets the rules lock on macOS and Linux** while many old records go. The test only shows that the lock is free in the pause.
-- Results and commands from another computer. They are refused until slices 12 and 13.
+- Commands from another computer. They are refused until slice 13. Results came with slice 12, above.
 
 ## The running bridge on Windows, 1 January 2027
 

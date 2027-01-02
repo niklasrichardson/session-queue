@@ -5,7 +5,6 @@
 
 use std::io::ErrorKind;
 
-use cq::bridge::incoming::Origin;
 use cq::bridge::values::Digest;
 
 use super::*;
@@ -53,8 +52,28 @@ fn digest(received: &Received, record: &Prepared) -> Option<Digest> {
     message.ok().map(|m| m.digest())
 }
 
+/// The message is the one of the record. Its local ID can be another one.
+fn is_of(received: &Received, record: &Prepared) -> bool {
+    let (Content::Message { kind, to, .. }, message) = (&record.content, &received.message) else {
+        return false;
+    };
+    message.kind == *kind
+        && message.to == *to
+        && received.remote.transfer_id == record.transfer_id
+        && received.remote.registration == record.registration
+        && digest(received, record).as_ref() == Some(&record.digest)
+}
+
+/// A result that the recovery could not finish, and why.
+pub(super) struct Open {
+    pub id: TransferId,
+    pub why: String,
+}
+
 impl Step<'_> {
-    pub(super) fn recover(&mut self) -> Result<(), Stop> {
+    /// Each transfer has its own files, so a result that fails is given back
+    /// and does not stop the others. Any other failure does.
+    pub(super) fn recover(&mut self) -> Result<Vec<Open>, Stop> {
         let folders = [Folder::Staging, Folder::Prepared];
         let folders = folders.map(|f| self.bridge.folder(f).join(self.computer.as_str()));
         let mut ids = Vec::new();
@@ -70,7 +89,23 @@ impl Step<'_> {
                 fsutil::durable_dir(dir).map_err(failed("make durable", dir))?;
             }
         }
-        ids.iter().try_for_each(|id| self.recover_one(id))
+        let mut open = Vec::new();
+        for id in ids {
+            match self.recover_one(&id) {
+                Ok(()) => {}
+                Err(Stop::Failed(why)) if self.is_result(&id) => open.push(Open { id, why }),
+                Err(stop) => return Err(stop),
+            }
+        }
+        Ok(open)
+    }
+
+    /// Its prepared record says so.
+    fn is_result(&self, id: &TransferId) -> bool {
+        let record = bridge::read_once::<Prepared>(&self.prepared(id));
+        record.is_ok_and(
+            |r| matches!(r.content, Content::Message { kind, .. } if kind == MsgType::Result),
+        )
     }
 
     fn recover_one(&mut self, id: &TransferId) -> Result<(), Stop> {
@@ -85,30 +120,33 @@ impl Step<'_> {
             return self.clear(id);
         };
         self.make_durable(&path)?;
-        let (kind, to, local_id) = match &record.content {
+        let (kind, to, target, local_id) = match &record.content {
             Content::Message {
-                kind, to, local_id, ..
-            } => (*kind, to.clone(), local_id.clone()),
+                kind,
+                to,
+                target,
+                local_id,
+                ..
+            } => (*kind, to.clone(), *target, local_id.clone()),
             // Nobody can tell whether it was carried out.
             Content::Control { .. } => return self.give_up(record),
         };
-        if kind == MsgType::Result {
-            let path = path.display();
-            return Err(Stop::Failed(format!(
-                "{path} is for a result, and this version takes none"
-            )));
-        }
-        let staged = self.read_staged(&record, kind, &to)?;
+        let staged = self.read_staged(&record)?;
         // That of the staging file counts, when a new one was being chosen.
         let id_now = match &staged {
             Staged::Yes(received) => received.message.id.clone(),
             _ => local_id.clone(),
         };
         for local_id in [&id_now, &local_id] {
-            if self.is_published(id, &to, local_id)? {
+            if self.is_published(&record, target, &to, local_id)? {
                 set_local_id(&mut record, local_id);
-                return self.end(record, Outcome::Stored, None);
+                return self.end_published(record);
             }
+        }
+        // The task says so, also when the message is gone.
+        if let Some(note) = self.noted(&record)? {
+            set_local_id(&mut record, &note.local_id);
+            return self.end_published(record);
         }
         match staged {
             Staged::No => self.give_up(record),
@@ -127,12 +165,15 @@ impl Step<'_> {
                     self.prepare(&record)?;
                     fsutil::step_done("receive.reprepared");
                 }
-                if !self.is_in_force(&record, &received.message.from, &to, kind) {
+                // What is held needs no rule.
+                let is_in_force = target == Target::Held
+                    || self.is_in_force(&record, &received.message.from, &to, kind);
+                if !is_in_force {
                     return self.end(record, Outcome::Refused, Some(Code::NoRule));
                 }
-                make_inbox(&self.of.root, &to)?;
+                self.make_target(target, &to)?;
                 let record = self.publish(record, *received)?;
-                self.end(record, Outcome::Stored, None)
+                self.end_published(record)
             }
         }
     }
@@ -143,59 +184,78 @@ impl Step<'_> {
         Ok(())
     }
 
+    /// From step 9.
+    fn end_published(&mut self, record: Prepared) -> Result<(), Stop> {
+        self.note(&record, false)?;
+        let (outcome, code) = published(&record);
+        self.end(record, outcome, code)
+    }
+
     /// A person has to look.
     fn give_up(&mut self, record: Prepared) -> Result<(), Stop> {
+        self.note(&record, true)?;
         self.end(record, Outcome::Unclear, Some(Code::Crash))
     }
 
-    fn read_staged(&self, record: &Prepared, kind: MsgType, to: &str) -> Result<Staged, Stop> {
+    fn read_staged(&self, record: &Prepared) -> Result<Staged, Stop> {
         let path = self.staged(&record.transfer_id);
         Ok(match bridge::read::<Received>(&path) {
-            Ok(r)
-                if r.message.kind == kind
-                    && r.message.to == to
-                    && r.remote.registration == record.registration
-                    && digest(&r, record).as_ref() == Some(&record.digest) =>
-            {
-                Staged::Yes(Box::new(r))
-            }
+            Ok(r) if is_of(&r, record) => Staged::Yes(Box::new(r)),
             Ok(_) | Err(ReadError::Damaged(_)) => Staged::Damaged,
             Err(ReadError::Missing) => Staged::No,
             Err(e) => return Err(unreadable(&path, e)),
         })
     }
 
-    /// The message of the transfer `id` is in the queue, and now on the disk.
-    /// Sessions move it while this looks, mostly in the order of the folders.
-    fn is_published(&self, id: &TransferId, to: &str, local_id: &str) -> Result<bool, Stop> {
+    /// The message of the record is in the queue as `local_id`, or in `held/`
+    /// when that is its `target`, and now on the disk. Sessions move it while
+    /// this looks, mostly in the order of the folders.
+    fn is_published(
+        &self,
+        record: &Prepared,
+        target: Target,
+        to: &str,
+        local_id: &str,
+    ) -> Result<bool, Stop> {
         let root = &self.of.root;
+        let paths = match target {
+            Target::Held => {
+                let id = &record.transfer_id;
+                vec![self.bridge.transfer(Folder::Held, self.computer, id)]
+            }
+            Target::Inbox => [
+                root.inbox(to),
+                root.processing(to),
+                root.done(to),
+                root.rejected(to),
+                root.dlq(to),
+            ]
+            .map(|dir| message_file(&dir, local_id))
+            .to_vec(),
+        };
         let staging = self.bridge.folder(Folder::Staging);
         let staging = staging.join(self.computer.as_str());
         for look in 0..LOOKS {
             if look > 0 {
                 fsutil::step("receive.look_again");
             }
-            for dir in [
-                root.inbox(to),
-                root.processing(to),
-                root.done(to),
-                root.rejected(to),
-                root.dlq(to),
-            ] {
-                let path = message_file(&dir, local_id);
-                let bytes = match fsutil::read_regular(&path, MAX_BYTES) {
+            for path in &paths {
+                let bytes = match fsutil::read_regular(path, MAX_BYTES) {
                     Ok(bytes) => bytes,
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                    Err(e) => return Err(failed("read", &path)(e)),
+                    Err(e) => return Err(failed("read", path)(e)),
                 };
-                if !matches!(Origin::of(&bytes), Origin::Remote(r) if r.transfer_id == *id) {
+                // Another message can have the name, in `held/` also one with
+                // the same transfer ID.
+                let found = serde_json::from_slice::<Received>(&bytes);
+                if !found.is_ok_and(|r| r.message.id == local_id && is_of(&r, record)) {
                     continue;
                 }
-                match fsutil::flush_moved(&staging, &path) {
+                match fsutil::flush_moved(&staging, path) {
                     Ok(()) => return Ok(true),
                     // It was moved on.
                     Err(e) if e.kind() == ErrorKind::NotFound => {}
-                    Err(e) => return Err(failed("make durable", &path)(e)),
+                    Err(e) => return Err(failed("make durable", path)(e)),
                 }
             }
         }

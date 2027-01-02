@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use cq::ask::Terminal;
 use cq::bridge::file_bytes;
@@ -11,6 +10,7 @@ use cq::error::exit;
 use cq::remote::{self, Settled};
 
 use super::*;
+use crate::send::tests::results::arrive;
 use crate::wire::CloseReason;
 
 /// The owner types the name of the Mac, after `meanwhile`.
@@ -307,21 +307,19 @@ fn nothing_changes_while_cq_has_the_computer() {
     }
 }
 
-/// `cq` has the lock of the computer for 3 days while `step` runs. Gives the
-/// time when that ends.
-fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Timestamp {
-    let late = in_seconds(pc.now, 3 * DAY).get();
-    let is_late = AtomicBool::new(false);
-    let clock = || if is_late.load(SeqCst) { late } else { pc.now };
-    let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
-    std::thread::scope(|scope| {
-        let bridge = scope.spawn(|| step(&clock));
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!bridge.is_finished());
-        is_late.store(true, SeqCst);
-        drop(held);
-    });
-    late
+/// A clock that is 3 days later once a step has the lock of the computer, as
+/// after a long wait for it. Returns that time too.
+fn late_with_the_lock(pc: &Pc) -> (Timestamp, impl Fn() -> Timestamp + use<>) {
+    let (now, late) = (pc.now, in_seconds(pc.now, 3 * DAY).get());
+    let path = pc.bridge.computer_lock(&value("mac"));
+    let clock = move || {
+        let file = fsutil::open_lock_file(&path).unwrap();
+        match file.try_lock() {
+            Ok(()) => now,
+            Err(_) => late,
+        }
+    };
+    (late, clock)
 }
 
 /// What a step does goes by the time when it has the lock.
@@ -329,36 +327,24 @@ fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Ti
 fn a_long_wait_for_the_lock_counts() {
     let mut pc = Pc::new();
     pc.put(&entry(1));
-    // The live check comes when the lock is there.
-    let has_lock = Cell::new(false);
-    let check_live = || {
-        has_lock.set(true);
-        Ok(())
-    };
-    let clock = || {
-        let wait = if has_lock.get() { 3 * DAY } else { 0 };
-        in_seconds(pc.now, wait).get()
-    };
-    let request = pc.sender.take_next(&pc.caller("mac"), &check_live, &clock);
+    let (_, clock) = late_with_the_lock(&pc);
+    assert_eq!(clock(), pc.now);
+    let request = pc.sender.take_next(&pc.caller("mac"), &|| Ok(()), &clock);
     assert!(request.unwrap().is_none());
     pc.is(&id(1), State::Waiting, None);
 
     let request = pc.next().unwrap();
     let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
-    let late = while_locked(&pc, |clock| {
-        let mac = value("mac");
-        let sender = &pc.sender;
-        let result = sender.take_answer(&mac, &request, &later, clock, &mut Vec::new());
-        result.unwrap();
-    });
+    let (late, clock) = late_with_the_lock(&pc);
+    let (mac, sender) = (value("mac"), &pc.sender);
+    let result = sender.take_answer(&mac, &request, &later, &clock, &mut Vec::new());
+    result.unwrap();
     let until = in_seconds(late, 60 + MARGIN);
     assert_eq!(pc.entry(&id(1)).next_try, Some(until));
 
     pc.after(2 * DAY);
-    let late = while_locked(&pc, |clock| {
-        let rules = pc.setup.read_accepted();
-        pc.sender.look(Some(&rules), clock);
-    });
+    let (late, clock) = late_with_the_lock(&pc);
+    pc.sender.look(Some(&pc.setup.read_accepted()), &clock);
     pc.is(&id(1), State::Expired, Some(Code::Limit));
     assert_eq!(pc.entry(&id(1)).finished_at, Some(late.into()));
 }
@@ -417,6 +403,27 @@ fn a_lock_that_never_comes_stops_only_its_computer() {
     assert_eq!(count(pc.log()), 1);
 }
 
+#[test]
+fn a_lock_that_never_comes_has_a_line_for_each_computer() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    pc.put(&to_nas(&pc, 2));
+    pc.after(2 * DAY);
+    let held = ["mac", "nas"].map(|name| {
+        let file = fsutil::open_lock_file(&pc.bridge.computer_lock(&value(name))).unwrap();
+        file.lock().unwrap();
+        file
+    });
+    (0..2).for_each(|_| drop(pc.look()));
+    drop(held);
+    let log = pc.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    for (line, name) in log.iter().zip(["mac", "nas"]) {
+        let start = format!("outbox failed computer={name} problem=");
+        assert!(line.starts_with(&start) && line.contains("another program"));
+    }
+}
+
 /// The line of what goes next was made before all of this.
 #[test]
 fn what_changes_behind_the_line_counts() {
@@ -465,6 +472,21 @@ fn what_the_bridge_moves_to_sent_is_found_at_once() {
     assert_eq!(pc.notices().len(), 1);
 }
 
+/// The receiver moves the task, and it has no notice: the result says enough.
+#[test]
+fn a_task_that_its_result_moves_to_sent_is_found_at_once() {
+    let pc = Pc::new();
+    pc.put_in(Folder::Sent, &in_state(entry(1), State::Stored));
+    pc.put(&in_state(task_out(), State::Tried));
+    pc.look();
+    assert_eq!(arrive(&pc, TASK_OUT), Outcome::Stored);
+    make_time_the_same(&pc);
+    pc.look();
+    let seen = locked(&pc.sender.seen);
+    let sent = &seen.computers[&value("mac")].sent;
+    assert!(sent.all.contains(&value(TASK_OUT)));
+}
+
 #[test]
 fn an_entry_in_sent_is_found_within_a_minute() {
     let mut pc = Pc::new();
@@ -510,6 +532,8 @@ fn a_file_that_is_in_use_for_a_moment_is_no_problem() {
     let pc = Pc::new();
     pc.put(&entry(1));
     pc.put(&entry(2));
+    // Now it knows that no entry has a time to wait for.
+    assert_eq!(pc.look().len(), 1);
     let path = pc
         .bridge
         .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
@@ -532,6 +556,31 @@ fn a_file_that_is_in_use_for_a_moment_is_no_problem() {
     let log = pc.log();
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(log[0].starts_with("outbox failed computer=mac problem="));
+    drop(file);
+    assert_eq!(pc.next_id(), Some(id(1)));
+}
+
+/// The first look needs the time in every entry, and asks again a second
+/// later. Until then the others get the locks.
+#[cfg(windows)]
+#[test]
+fn a_file_that_is_in_use_keeps_no_lock_at_the_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let pc = Pc::new();
+    pc.put(&entry(1));
+    let path = pc
+        .bridge
+        .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
+    let mut alone = fs::OpenOptions::new();
+    let file = alone.read(true).share_mode(0).open(&path).unwrap();
+    // A busy computer can be slow once, but not each time.
+    let quickest = (0..5).map(|_| {
+        let start = Instant::now();
+        assert!(pc.next().is_none());
+        start.elapsed()
+    });
+    let waits = fsutil::RETRY_DELAY * fsutil::RETRIES;
+    assert!(quickest.min().unwrap() < waits);
     drop(file);
     assert_eq!(pc.next_id(), Some(id(1)));
 }
@@ -573,7 +622,8 @@ fn a_clean_sees_what_the_bridge_has_sent_meanwhile() {
 /// Many of each at once, with real threads: every entry ends once.
 #[test]
 fn the_owner_and_the_bridge_work_at_the_same_time() {
-    const ENTRIES: u32 = 12;
+    // So many requests go in the order of the entries.
+    const ENTRIES: u32 = TURN_AFTER;
     let mac = Mac::new();
     let mut pc = with_list();
     (1..=ENTRIES).for_each(|n| pc.put(&entry(n)));

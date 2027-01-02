@@ -225,6 +225,7 @@ impl Running {
             Folder::Staging,
             Folder::Prepared,
             Folder::Receipts,
+            Folder::Held,
             Folder::Limits,
             Folder::Outbox,
             Folder::Sent,

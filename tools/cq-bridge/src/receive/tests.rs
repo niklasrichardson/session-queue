@@ -3,16 +3,17 @@
 
 mod power;
 mod recovering;
+mod results;
 mod steps;
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::net::SocketAddr;
 
 use cq::bridge::fixtures::{
-    MAC, MAC_ADMIN, QUEUED, SOON, TASK_IN, TASK_IN_DIGEST, TASK_IN_ID, task_in, value,
+    MAC, MAC_ADMIN, QUEUED, SOON, TASK_IN, TASK_IN_DIGEST, TASK_IN_ID, TASK_OUT, task_in, value,
 };
 use cq::bridge::incoming::Origin;
+use cq::bridge::outgoing::{self, Entry, ResultNote};
 
 use super::*;
 use crate::fixtures::{FP2, MAC_KEY, Setup, accept, edit, rules};
@@ -49,7 +50,10 @@ impl Pc {
             Folder::Staging,
             Folder::Prepared,
             Folder::Receipts,
+            Folder::Held,
             Folder::Limits,
+            Folder::Outbox,
+            Folder::Sent,
         ];
         bridge.make_durable(&used).unwrap();
         Self {
@@ -125,11 +129,13 @@ impl Pc {
         let (_rules_lock, rules) = self.receiver.rules()?;
         let mac = value("mac");
         let _lock = locks::computer(&self.bridge, &mac)?;
-        Step::new(&self.receiver, &mac, &rules, self.now, &mut self.lines)?.recover()
+        let mut step = Step::new(&self.receiver, &mac, &rules, self.now, &mut self.lines)?;
+        let open = step.recover()?.into_iter().next();
+        open.map_or(Ok(()), |open| Err(Stop::Failed(open.why)))
     }
 
     /// The messages from other computers in the queue of `queue-admin`, in
-    /// every folder, with their paths.
+    /// every folder, and the held ones of `mac`, with their paths.
     fn messages(&self) -> Vec<(PathBuf, Received)> {
         let name = "queue-admin";
         let root = &self.root;
@@ -139,6 +145,7 @@ impl Pc {
             root.done(name),
             root.rejected(name),
             root.dlq(name),
+            self.bridge.folder(Folder::Held).join("mac"),
         ];
         let mut all = Vec::new();
         for dir in dirs {
@@ -151,6 +158,26 @@ impl Pc {
             }
         }
         all
+    }
+
+    /// The entry of a message to `mac`, with its folder.
+    fn task_entry(&self, id: &str) -> Option<(Folder, Entry)> {
+        let found = [Folder::Outbox, Folder::Sent].map(|folder| {
+            let path = self.file_of(folder, id);
+            Some((folder, bridge::read(&path).ok()?))
+        });
+        let mut found = found.into_iter().flatten();
+        let first = found.next();
+        assert!(found.next().is_none(), "{id} is in both folders");
+        first
+    }
+
+    /// What the entry of `TASK_OUT` notes about a result.
+    fn note(&self) -> Option<ResultNote> {
+        match self.task_entry(TASK_OUT)?.1.content {
+            outgoing::Content::Message { result, .. } => result,
+            outgoing::Content::Control { .. } => None,
+        }
     }
 
     #[track_caller]

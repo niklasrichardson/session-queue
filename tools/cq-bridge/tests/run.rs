@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use cq::message::MsgType;
+use cq::done::{DoneRequest, done};
+use cq::message::{DoneInput, MsgType};
 use cq::root::Root;
 use cq::send::{self, Hops, Outgoing};
 use cq::{claim, faults, fsutil, timefmt};
@@ -203,12 +204,12 @@ remote_name = "admin"
 [[allow]]
 from = "{peer}-admin"
 to = "admin"
-types = ["task", "info"]
+types = ["task", "info", "result"]
 
 [[allow]]
 from = "admin"
 to = "{peer}-admin"
-types = ["task", "info"]
+types = ["task", "info", "result"]
 "#,
             self.port, other.port, other.fingerprint
         )
@@ -334,6 +335,64 @@ types = ["task", "info"]
             .collect();
         all.sort();
         all
+    }
+
+    /// What `cq claim` and `cq done` do with the message for `admin` that has
+    /// this subject. The answer is `text`, as a reply or as the reason of a
+    /// rejection.
+    fn answer(&self, subject: &str, text: &str, is_reply: bool) {
+        let root = Root::at(self.path("queue"));
+        let messages = self.read_all("inbox/admin");
+        let message = messages.iter().find(|m| m["subject"] == subject);
+        let id = message.expect("the task")["id"].as_str().unwrap();
+        claim::claim(&root, "admin", id).unwrap();
+        let text = Some(text.to_owned());
+        let input = match is_reply {
+            true => DoneInput {
+                reply: text,
+                ..DoneInput::default()
+            },
+            false => DoneInput {
+                reason: text,
+                ..DoneInput::default()
+            },
+        };
+        let request = DoneRequest {
+            name: "admin".to_owned(),
+            id: id.to_owned(),
+            status: None,
+            reply: is_reply,
+            reject: !is_reply,
+            no_answer: false,
+            input,
+        };
+        let report = done(&root, request).unwrap();
+        assert!(report.reply_id.is_some(), "{report:?}");
+    }
+
+    /// The tasks to `other` are all stored, and each one has its answer in
+    /// the inbox of `admin` once.
+    #[track_caller]
+    fn has_answers(&self, other: &Side, tasks: &[&str]) {
+        let entries = self.read_all(&format!("bridge/sent/{}", other.name));
+        let inbox = self.read_all("inbox/admin");
+        let results: Vec<_> = inbox.iter().filter(|m| m["type"] == "result").collect();
+        assert_eq!(results.len(), tasks.len(), "{results:?}");
+        for task in tasks {
+            let entry = entries.iter().find(|e| e["message"]["subject"] == *task);
+            let entry = entry.expect("the entry of the task");
+            let id = &entry["message"]["id"];
+            let mut found = results.iter().filter(|r| r["reply_to"] == *id);
+            let result = found.next().expect("the answer");
+            assert!(found.next().is_none(), "two answers for {task}");
+            assert_eq!(entry["state"], "stored", "{entry}");
+            let note = &entry["result"];
+            assert_eq!(note["transfer_id"], result["remote"]["transfer_id"]);
+            assert_eq!(note["local_id"], result["id"], "{entry}");
+            assert_eq!(result["from"], format!("{}-admin", other.name));
+        }
+        let held = self.path("queue/bridge/held").join(other.name);
+        assert!(fsutil::json_stems(&held, |_| true).is_empty());
     }
 
     /// Wait until this many messages to `other` have their receipt, and
@@ -742,4 +801,119 @@ fn nothing_is_lost_or_doubled_when_either_side_is_killed() {
         from.until_stored(to, subjects.len());
         assert_eq!(to.subjects(), subjects);
     }
+}
+
+const ANSWER: &str = "All tests pass on main.";
+
+#[test]
+fn the_answer_to_a_task_comes_back_in_both_directions() {
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    for (from, to) in [(&pc, &mac), (&mac, &pc)] {
+        for (subject, is_reply) in [("work", true), ("more work", false)] {
+            from.send(to, MsgType::Task, subject);
+            until("the task", || {
+                to.subjects().iter().any(|found| found == subject)
+            });
+            to.answer(subject, ANSWER, is_reply);
+        }
+        let results = || {
+            let mut all = from.read_all("inbox/admin");
+            all.retain(|m| m["type"] == "result");
+            all
+        };
+        until("the answers", || results().len() == 2);
+        for result in results() {
+            let is_reply = result["status"] == "ok";
+            assert!(is_reply || result["status"] == "rejected", "{result}");
+            assert_eq!(result["body"], ANSWER);
+            assert_eq!(result["hops"], 1);
+        }
+    }
+    for (from, to) in [(&pc, &mac), (&mac, &pc)] {
+        // `hello`, two tasks and two answers.
+        from.until_stored(to, 5);
+        from.has_answers(to, &["work", "more work"]);
+        let count = |event: &str| {
+            let log = from.log();
+            let lines = log.lines().filter(|l| l.contains(event));
+            lines.filter(|l| l.contains(" type=result ")).count()
+        };
+        // A line comes after the files that it is about.
+        until("the lines in the log", || {
+            count(" in message stored ") >= 2 && count(" out message stored ") >= 2
+        });
+        let log = from.log();
+        assert_eq!(count(" in message stored "), 2, "{log}");
+        assert_eq!(count(" out message stored "), 2, "{log}");
+        assert!(!log.contains(ANSWER) && !log.contains("more work"), "{log}");
+    }
+    assert_eq!(pc_bridge.stop(), 0);
+    assert_eq!(mac_bridge.stop(), 0);
+}
+
+/// The PC asks and the Mac answers. First the one that takes the answer ends,
+/// then the one that sends it. The other steps are tested without a network.
+#[test]
+fn an_answer_arrives_once_when_either_bridge_ends() {
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    let mut bridges = [Some(pc_bridge), Some(mac_bridge)];
+    let steps = [
+        (0, "receive.moved"),
+        (0, "receive.noted"),
+        (1, "send.tried"),
+        (1, "send.answered"),
+    ];
+    let mut tasks = Vec::new();
+    for (side, step) in steps {
+        let own = [&pc, &mac][side];
+        pc.send(&mac, MsgType::Task, step);
+        tasks.push(step);
+        pc.until_stored(&mac, 1 + tasks.len());
+        bridges[side] = None;
+        let bridge = own.start_with(crash_after(step));
+        mac.answer(step, ANSWER, true);
+        assert_eq!(bridge.exit_code(), faults::CRASHED, "{step}");
+        bridges[side] = Some(own.start());
+        mac.until_stored(&pc, 1 + tasks.len());
+        pc.has_answers(&mac, &tasks);
+    }
+}
+
+/// Without a fixed step: tasks go both ways, and each one is answered as soon
+/// as it is there.
+#[test]
+fn no_answer_is_lost_or_doubled_when_either_side_is_killed() {
+    const COUNT: usize = 6;
+    let ([pc, mac], [pc_bridge, mac_bridge]) = connected();
+    let mut bridges = [Some(pc_bridge), Some(mac_bridge)];
+    let names: Vec<_> = (0..COUNT).map(|n| format!("task {n}")).collect();
+    let tasks: Vec<_> = names.iter().map(String::as_str).collect();
+    for task in &tasks {
+        pc.send(&mac, MsgType::Task, task);
+        mac.send(&pc, MsgType::Task, task);
+    }
+    let mut answered = 0;
+    until("an answer to each task", || {
+        for side in [&pc, &mac] {
+            for message in side.read_all("inbox/admin") {
+                if message["type"] != "task" {
+                    continue;
+                }
+                side.answer(message["subject"].as_str().unwrap(), ANSWER, true);
+                answered += 1;
+                // Twice each, while the others are on their way.
+                if answered % 3 == 0 {
+                    let n = answered / 3 % 2;
+                    bridges[n] = None;
+                    bridges[n] = Some([&pc, &mac][n].start());
+                }
+            }
+        }
+        answered == 2 * COUNT
+    });
+    for (from, to) in [(&pc, &mac), (&mac, &pc)] {
+        from.until_stored(to, 1 + 2 * COUNT);
+    }
+    pc.has_answers(&mac, &tasks);
+    mac.has_answers(&pc, &tasks);
 }

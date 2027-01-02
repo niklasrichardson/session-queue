@@ -11,7 +11,7 @@ use cq::bridge::aliases::Command;
 use cq::bridge::fixtures::{CONTROL_IN, PAUSES, finished, task_in_prepared};
 use cq::claim;
 use cq::faults::Disk;
-use cq::message::{MAX_BODY_BYTES, RATE_LIMIT, Status};
+use cq::message::{MAX_BODY_BYTES, RATE_LIMIT};
 
 use super::*;
 use crate::wire::Control;
@@ -257,17 +257,6 @@ fn what_no_rule_allows_is_refused() {
         &mut pc,
         |m| m.to = "builder".into(),
         "from=mac-admin to=builder type=task",
-    );
-    // The rules allow it, and nothing can take it yet.
-    refused(
-        &mut pc,
-        |m| {
-            m.kind = MsgType::Result;
-            m.status = Some(Status::Ok);
-            m.reply_to = Some(String::new());
-            m.hops = 1;
-        },
-        "from=mac-admin to=queue-admin type=result",
     );
 }
 

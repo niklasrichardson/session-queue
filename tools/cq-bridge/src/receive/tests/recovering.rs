@@ -1,17 +1,17 @@
-//! Each row of the recovery table in section 8.3. Those for a result come
-//! with slice 12, which takes results.
+//! Each row of the recovery table in section 8.3.
 
-use cq::bridge::fixtures::{
-    RESULT_IN, RecoveryRow, recovery_rows, result_in_prepared, task_in_prepared,
-};
-use cq::bridge::{file_bytes, incoming::Target};
+use cq::bridge::file_bytes;
+use cq::bridge::fixtures::{RecoveryRow, TASK_OUT, recovery_rows, task_in_prepared};
+use cq::bridge::outgoing::State;
 use cq::faults::Disk;
 
 use super::*;
 
 /// Every durable step of a recovery.
-const STEPS: [&str; 5] = [
+const STEPS: [&str; 7] = [
     "receive.moved",
+    "receive.noted",
+    "send.moved",
     "receive.finished",
     "receive.unstaged",
     "receive.cleared",
@@ -19,9 +19,8 @@ const STEPS: [&str; 5] = [
 ];
 
 fn rows() -> Vec<RecoveryRow> {
-    let rows = recovery_rows().into_iter();
-    let rows: Vec<_> = rows.filter(|r| r.transfer != value(RESULT_IN)).collect();
-    assert!(rows.len() >= 15, "{}", rows.len());
+    let rows = recovery_rows();
+    assert!(rows.len() >= 25, "{}", rows.len());
     rows
 }
 
@@ -31,7 +30,10 @@ fn with(row: &RecoveryRow) -> Pc {
     row.put(&pc.root);
     pc.now = row.now.get();
     if !row.allowed {
-        pc.accept(ALLOWED, &ALLOWED.replace("\"task\", ", ""));
+        pc.accept(
+            ALLOWED,
+            &ALLOWED.replace("\"task\", \"result\"", "\"info\""),
+        );
     }
     pc
 }
@@ -50,7 +52,24 @@ fn check(row: &RecoveryRow, pc: &Pc, when: &str) {
         let Content::Message { local_id, .. } = &record.transfer.content else {
             panic!("{name}: a command has no message");
         };
-        assert_eq!(path.file_stem().unwrap(), &**local_id, "{name}");
+        let is_held = record.outcome == Outcome::Held;
+        let stem = if is_held {
+            row.transfer.as_str()
+        } else {
+            local_id
+        };
+        assert_eq!(path.file_stem().unwrap(), stem, "{name}");
+    }
+    let of = |note: &ResultNote| {
+        let id = note.transfer_id.clone();
+        (id, note.local_id.clone(), note.unclear)
+    };
+    let (found, expected) = (pc.note(), row.note.as_ref());
+    assert_eq!(found.as_ref().map(of), expected.map(of), "{name}");
+    if found.is_some() {
+        let (folder, task) = pc.task_entry(TASK_OUT).unwrap();
+        let expected = (Folder::Sent, State::Stored);
+        assert_eq!((folder, task.state), expected, "{name}");
     }
     for path in &row.untouched {
         let bytes = fs::read(pc.root.path().join(path)).unwrap();
@@ -124,6 +143,25 @@ fn a_message_that_is_in_staging_too_is_not_stored_again() {
     pc.has_it_once_after_a_retry();
 }
 
+/// A file with its name and its transfer ID, but with another text, is not
+/// this message.
+#[test]
+fn another_message_with_its_ids_is_no_proof() {
+    let row = rows().into_iter().find(|r| r.name == "not published yet");
+    let mut pc = with(&row.unwrap());
+    let mut other = task_in();
+    other.message.body.push('!');
+    let inbox = pc.root.inbox("queue-admin");
+    fs::create_dir_all(&inbox).unwrap();
+    let path = message_file(&inbox, TASK_IN_ID);
+    fs::write(&path, file_bytes(&other)).unwrap();
+    pc.recover().unwrap();
+    assert_eq!(bridge::read::<Received>(&path).unwrap(), other);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(pc.only_message().1.message.body, task_in().message.body);
+    pc.has_it_once_after_a_retry();
+}
+
 /// It can still be read, but it is not what the sender sent. So it is not
 /// published, and the retry brings the right text.
 #[test]
@@ -190,21 +228,6 @@ fn a_message_that_moves_during_the_look_is_found() {
     });
     pc.recover().unwrap();
     pc.has_it_once();
-}
-
-/// It waits for the version that can finish it.
-#[test]
-fn a_result_is_left_as_it_is() {
-    let mut pc = Pc::new();
-    let path = pc.file_of(Folder::Prepared, RESULT_IN);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, file_bytes(&result_in_prepared(Target::Inbox))).unwrap();
-    let why = match pc.recover() {
-        Err(Stop::Failed(why)) => why,
-        other => panic!("{other:?}"),
-    };
-    assert!(why.contains("is for a result"), "{why}");
-    assert!(path.exists() && pc.record(RESULT_IN).is_none());
 }
 
 /// Before the first connection, for each computer that has left something.

@@ -3,10 +3,12 @@
 
 mod delivery;
 mod notices;
+mod results;
 mod shared;
 
 use cq::bridge::fixtures::{
-    Event, MAC_ADMIN, SOON, TASK_OUT, in_state, receipt_for, state_rows, task_out, value,
+    Event, MAC_ADMIN, SOON, TASK_OUT, in_state, receipt_for, result_out, state_rows, task_out,
+    value,
 };
 use cq::bridge::receipt;
 use cq::faults::{Disk, Step};
@@ -207,8 +209,7 @@ fn sender(setup: &Setup, root: &Root) -> (Arc<Receiver>, Sender) {
 
 /// The Mac of the example, with the real receiver.
 struct Mac {
-    /// Its folders go with it.
-    _setup: Setup,
+    setup: Setup,
     root: Root,
     receiver: Receiver,
 }
@@ -231,7 +232,7 @@ impl Mac {
         Self {
             receiver: Receiver::new(&setup.settings(), &root, log),
             root,
-            _setup: setup,
+            setup,
         }
     }
 
@@ -335,8 +336,8 @@ fn a_receipt(id: &str, outcome: Outcome, code: Option<Code>) -> Receipt {
     }
 }
 
-/// The request whose answer the event of a row is. Slices 12 and 13 send the
-/// results and commands, so `next` does not give those.
+/// The request whose answer the event of a row is. Slice 13 sends the
+/// commands, so `next` does not give those.
 fn request(pc: &Pc, entry: &Entry, outcome: Outcome) -> Frame {
     let message = message(entry, &pc.setup.read_accepted()).map(|m| m.unwrap());
     let asked = Asked {
@@ -376,7 +377,7 @@ fn fail_the_note(disk: &Disk, pc: &Pc, folder: Folder) {
     fail_renames(disk, &path);
 }
 
-/// Section 7.2. What `cq` and a result do is tested in `cq` and in slice 12.
+/// Section 7.2. What `cq` does is tested there.
 #[test]
 fn every_row_of_the_table_of_states_holds() {
     let mut count = 0;
@@ -392,7 +393,10 @@ fn every_row_of_the_table_of_states_holds() {
         };
         pc.put_in(folder, &before);
         match &row.event {
-            Event::Created | Event::ResultArrived | Event::Settled(_) => continue,
+            Event::Created | Event::Settled(_) => continue,
+            Event::ResultArrived => {
+                assert_eq!(results::arrive(&pc, TASK_OUT), Outcome::Stored, "{name}");
+            }
             Event::Sending => assert!(matches!(pc.next(), Some(Frame::Message(_))), "{name}"),
             Event::TimePassed | Event::NoAnswer => {}
             Event::RuleRemoved => pc.forbid(),
@@ -441,14 +445,26 @@ fn every_outcome_and_code_does_what_the_spec_says() {
         Code::StorageFull,
     ];
     let with_code = codes.map(|c| (c.outcome().unwrap(), Some(c)));
+    let for_results = [
+        Code::NoTask,
+        Code::TaskExpired,
+        Code::SecondResult,
+        Code::ResultUnclear,
+    ];
     let without = [(Stored, None), (Unknown, None)];
+    let all = with_code.into_iter().chain(without);
+    let all: Vec<_> = all
+        .chain(for_results.map(|c| (Held, Some(c))))
+        .flat_map(|answer| [(task_out(), answer), (result_out(), answer)])
+        .collect();
     for state in [State::Waiting, State::Unclear] {
-        for (outcome, code) in with_code.into_iter().chain(without) {
+        for (original, (outcome, code)) in &all {
+            let (id, outcome, code) = (original.transfer_id.as_str(), *outcome, *code);
             receipt::check_code(outcome, code).unwrap();
             let pc = Pc::new();
-            pc.put(&in_state(task_out(), state));
+            pc.put(&in_state(original.clone(), state));
             let request = pc.next().unwrap();
-            let receipt = receipt_for(&task_out(), outcome, code);
+            let receipt = receipt_for(original, outcome, code);
             let (mac, mut lines) = (value("mac"), Vec::new());
             let sender = &pc.sender;
             let result = sender.take_answer(&mac, &request, &receipt, &|| pc.now, &mut lines);
@@ -458,23 +474,25 @@ fn every_outcome_and_code_does_what_the_spec_says() {
                 Refused => State::Refused,
                 Unclear => State::Unclear,
                 Later => State::Waiting,
+                Held => State::Held,
                 _ => State::Expired,
             };
             let fits = match outcome {
                 Later => !is_query,
                 Unknown => is_query,
+                Held => is_result(original),
                 Refused => !is_query || matches!(code, Some(Code::NoRule | Code::NotStored)),
                 _ => true,
             };
-            let what = format!("{state:?} {outcome:?} {code:?}");
+            let what = format!("{id} {state:?} {outcome:?} {code:?}");
             if fits {
                 result.unwrap();
-                pc.is(TASK_OUT, expected, code);
-                assert_eq!(pc.entry(TASK_OUT).receipt, Some(receipt), "{what}");
+                pc.is(id, expected, code);
+                assert_eq!(pc.entry(id).receipt, Some(receipt), "{what}");
             } else {
                 assert!(matches!(result, Err(Stop::End(End::Broken(_)))), "{what}");
                 let now = if is_query { state } else { State::Tried };
-                pc.is(TASK_OUT, now, None);
+                pc.is(id, now, None);
             }
         }
     }
