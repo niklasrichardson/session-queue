@@ -1843,7 +1843,7 @@ Summary: 15 OK, 3 WARN, 2 FAIL
 This is a part of the output, in the same form as that of `check`. The text does not show the names of the checks, so a fix never uses one. Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3](#123-the-commands-in-detail)), with the names as `id`. For a check of one computer, `subject` is its name. `--computer NAME` limits the checks per computer to that one, and the OK of `queue.stuck` then speaks of that one only. It exits 6 when no computer has this name.
 
 - **Not done is not OK.** A check that could not be made is a WARN that says so, or it has no line when an earlier FAIL is the reason. For example, a computer that cannot be reached has no line about its clock.
-- **Every WARN and FAIL has a fix.** It names the command, and the computer when that is the other one. No fix gives more access without `accept`, and none switches a firewall off.
+- **Every WARN and FAIL has a fix.** It names the command, and the computer when that is the other one. A fix is never cut, and a path in a command is quoted for the shell of that system. No fix gives more access without `accept`, and none switches a firewall off.
 
 **Is a bridge running?** `doctor` looks at `bridge.lock` as `cq-bridge status` does, without keeping it. A held lock means yes. When that is not clear, it counts as yes, so that no test disturbs a bridge. It then reads `bridge/state.json` ([15.2](#152-state-of-the-running-bridge)). No state file, or one of a bridge that has ended, is a WARN `bridge.state`: this bridge has just started, and `doctor` can run again after 10 seconds. A state file older than 30 seconds is a FAIL: the process hangs or cannot write. Nothing that it says is used then. Without a bridge, `bridge.state` is OK and says that none runs.
 
@@ -1851,7 +1851,7 @@ This is a part of the output, in the same form as that of `check`. The text does
 
 | Check | FAIL or WARN when |
 | --- | --- |
-| `settings.folder` | Somebody else can change the folder, a file in it or the accepted copy (WARN). The folder does not exist (FAIL) |
+| `settings.folder` | Somebody else can change the folder, a file in it or the accepted copy, or nobody can tell (WARN). On macOS and Linux, a folder that only you can enter is OK whatever is in it, so the fix is `chmod 700` for the folder. That stays when a program writes a file in it again with the usual mode, for example `0664` with the umask `002`. The folder does not exist (FAIL) |
 | `key.access` | Somebody else has access to a key (FAIL). Fix: `cq-bridge key protect` |
 | `rules.valid` | `cq-bridge check` has an error, or the accepted copy cannot be read; the warnings of `check` become WARN |
 | `rules.accepted` | The accepted copy has an error, its queue root cannot be used, or the queue follows another copy or a newer one (FAIL) |

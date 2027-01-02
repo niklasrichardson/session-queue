@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use cq::check::Report;
 
-use super::{Facts, REPAIR, program, rules_of};
+use super::{Facts, REPAIR, for_shell, program, rules_of};
 use crate::files::Files;
 use windows::Rule;
 
@@ -158,9 +158,8 @@ pub fn check(r: &mut Report, files: &Files, facts: &Facts) {
 fn on_mac(r: &mut Report, need: &Need, state: &str, app: &str) {
     let app = app.to_lowercase();
     let exe = need.exe.as_deref().unwrap_or(Path::new("cq-bridge"));
-    let exe = exe.display();
-    let allow =
-        format!("sudo {MAC_TOOL} --add \"{exe}\", then sudo {MAC_TOOL} --unblockapp \"{exe}\"");
+    let exe = for_shell(&exe.to_string_lossy());
+    let allow = format!("sudo {MAC_TOOL} --add {exe}, then sudo {MAC_TOOL} --unblockapp {exe}");
     if state.contains("State = 0") {
         r.warn(
             ID,

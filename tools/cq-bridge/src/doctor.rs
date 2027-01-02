@@ -13,6 +13,7 @@ mod queue;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use cq::bridge::aliases;
@@ -232,43 +233,69 @@ fn settings_folder(r: &mut Report, settings: &Path, files: &Files, facts: &Facts
         state,
         files.accepted_path.clone(),
     ];
+    // Nobody else gets at what is in a folder that is closed to them. On
+    // Windows they do, when the file itself lets them.
+    let is_closed = cfg!(unix) && private::check_dir(settings).is_ok();
     // Most of the time a file has the access rights of its folder. Then the
     // folder alone is said.
     let mut told = BTreeSet::new();
     for path in places.iter().filter(|p| p.symlink_metadata().is_ok()) {
-        let (why, detail) = match private::others_can_write(path) {
-            Ok(None) => continue,
-            Ok(Some(why)) => {
-                let detail = format!(
-                    "another user can change {}: {why}. Who can change the rules can give access",
-                    path.display()
-                );
-                (why, detail)
-            }
-            Err(e) => {
-                let detail = format!("cannot tell who can change {}: {e}", path.display());
-                (e.to_string(), detail)
-            }
-        };
-        if !told.insert(why) {
-            continue;
+        if is_closed {
+            break;
         }
-        let fix = if cfg!(windows) {
-            format!(
-                "in the Properties of {}, under Security, take the right to change it away from everybody but you, SYSTEM and Administrators, also for what is in it",
-                path.display()
-            )
-        } else {
-            format!(
-                "make {} yours, and take the right to change it away from others: chmod go-w {0}",
-                path.display()
-            )
-        };
-        r.warn(ID, None, detail, fix);
+        let found = private::others_can_write(path);
+        if let Some((why, detail, fix)) = write_access(path, settings, found)
+            && told.insert(why)
+        {
+            r.warn(ID, None, detail, fix);
+        }
     }
     if told.is_empty() {
         r.ok(ID, None, format!("only you can change {shown}"));
     }
+}
+
+/// Why somebody else can change `path`, or nobody can tell, with the text and
+/// the fix.
+fn write_access(
+    path: &Path,
+    settings: &Path,
+    found: io::Result<Option<String>>,
+) -> Option<(String, String, String)> {
+    let shown = path.display();
+    match found {
+        Ok(None) => None,
+        Ok(Some(why)) => {
+            let fix = if cfg!(windows) {
+                format!(
+                    "in the Properties of {shown}, under Security, take the right to change it away from everybody but you, SYSTEM and Administrators, also for what is in it"
+                )
+            } else {
+                // The access rights of a file come back when it is written
+                // again, but nobody else gets at it then.
+                let settings = for_shell(&settings.to_string_lossy());
+                format!(
+                    "let only yourself into the settings folder: chmod 700 {settings}. If it belongs to somebody else, first: sudo chown -R \"$(id -un)\" {settings}"
+                )
+            };
+            let detail = format!(
+                "another user can change {shown}: {why}. Who can change the rules can give access"
+            );
+            Some((why, detail, fix))
+        }
+        Err(e) => Some((
+            e.to_string(),
+            format!("cannot tell who can change {shown}: {e}"),
+            format!(
+                "make sure that {shown} is a real file or folder that you can open, on a disk that keeps access rights (FAT and exFAT keep none). Then run cq-bridge doctor again"
+            ),
+        )),
+    }
+}
+
+/// `text` as one word of a command for a shell of Unix.
+fn for_shell(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// The key of this computer, when it can be used.

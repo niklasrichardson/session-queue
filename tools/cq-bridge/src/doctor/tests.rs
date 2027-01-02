@@ -195,8 +195,21 @@ fn others_with_access_to_the_settings_or_the_key_are_said() {
             fs::set_permissions(t.settings(), mode).unwrap();
             look(&t)
         };
+        // Whatever mode this user gives to a new file.
+        for file in [EDITED, "state", "state/bridge"] {
+            let file = t.settings().join(file);
+            let mode = if file.is_dir() { 0o755 } else { 0o644 };
+            if file.exists() {
+                fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
         says(&open(0o755), "settings.folder", OK, "only you");
-        says(&open(0o777), "settings.folder", WARN, "chmod go-w");
+        says(&open(0o777), "settings.folder", WARN, "chmod 700 '");
+        // The fix holds, also when a file is written again with such rights.
+        let file = t.settings().join(EDITED);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
+        says(&open(0o755), "settings.folder", WARN, "chmod 700 '");
+        says(&open(0o700), "settings.folder", OK, "only you");
     }
     #[cfg(windows)]
     {
@@ -214,6 +227,25 @@ fn others_with_access_to_the_settings_or_the_key_are_said() {
         says(&r, "settings.folder", WARN, "Everyone can write there");
         assert_eq!(all(&r, "settings.folder").len(), 1);
     }
+}
+
+/// To take a right away from others does not help who could not look.
+#[test]
+fn a_file_whose_rights_cannot_be_read_has_its_own_fix() {
+    let path = Path::new("/home/me/.cq");
+    let (_, detail, fix) = write_access(path, path, Err(io::Error::other("no answer"))).unwrap();
+    assert!(detail.contains("cannot tell who"), "{detail}");
+    assert!(
+        fix.contains("that you can open") && !fix.contains("chmod"),
+        "{fix}"
+    );
+    assert!(write_access(path, path, Ok(None)).is_none());
+}
+
+#[test]
+fn a_path_is_one_word_of_a_command() {
+    assert_eq!(for_shell("/a b/$(c)"), "'/a b/$(c)'");
+    assert_eq!(for_shell("/it's"), r"'/it'\''s'");
 }
 
 #[test]
