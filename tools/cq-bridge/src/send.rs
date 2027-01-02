@@ -13,12 +13,14 @@ mod notice;
 mod tests;
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use cq::bridge::locks::{self, Lock};
 use cq::bridge::outgoing::{Content, Entry, State};
@@ -51,6 +53,13 @@ const MAX_LATER: i64 = 60 * 60 + MARGIN;
 const QUERY_EVERY: i64 = 60 * 60;
 const QUERY_FOR: i64 = 30 * DAY;
 
+/// The main thread waits this long for the lock of a computer. A program that
+/// hangs with it must not stop the rules and the end of the bridge.
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+/// `sent/` is listed again after this many seconds, also when its time says
+/// that nothing has changed.
+const LIST_EVERY: i64 = 60;
+
 /// Has the entries for the network part, and answers the requests with the
 /// receiver.
 pub struct Sender {
@@ -75,6 +84,10 @@ struct Talk {
     /// Until then no message may go there, because of a `later`. The outer
     /// `None` is for a bridge that has not looked into its files yet.
     later: Option<Option<Time>>,
+    /// What goes next, as far as it was ready when the line was made.
+    line: VecDeque<TransferId>,
+    /// An entry went to `sent/`, and `look` has not listed it yet.
+    has_moved: bool,
 }
 
 /// What the receipt is compared with.
@@ -89,13 +102,31 @@ struct Asked {
 /// What `look` keeps for the next time.
 #[derive(Default)]
 struct Seen {
-    /// Every entry that was ready once.
-    entries: BTreeSet<TransferId>,
-    /// The entries in `sent/` that need nothing any more.
-    done: BTreeSet<TransferId>,
+    computers: BTreeMap<ComputerName, Known>,
     /// The problems of the last time. Each has one line in the log.
     problems: BTreeSet<String>,
+}
+
+/// The same for one computer.
+#[derive(Default)]
+struct Known {
+    /// Every entry in `outbox/` that was ready once.
+    ready: BTreeSet<TransferId>,
     notices: BTreeMap<TransferId, notice::Wait>,
+    /// The entries whose files could not be read the last time.
+    unread: BTreeSet<TransferId>,
+    sent: Sent,
+}
+
+/// The entries in `sent/`. There can be thousands, so the folder is listed
+/// only when it has changed, and a file is read only while it is `open`.
+#[derive(Default)]
+struct Sent {
+    all: BTreeSet<TransferId>,
+    /// Those that may need a notice.
+    open: BTreeSet<TransferId>,
+    /// When the folder was listed, in seconds, and its time before that.
+    listed: Option<(i64, Option<SystemTime>)>,
 }
 
 /// What `look` has found for one computer.
@@ -394,40 +425,49 @@ impl Sender {
         Ok(stems.into_iter().flat_map(TransferId::try_from).collect())
     }
 
-    /// The entries in `outbox/` that are not in `sent` too, and why others
-    /// cannot be read.
-    fn entries(
+    /// The entry in `outbox/`, unless it is in `sent/` too. `look` says what
+    /// cannot be read. It does not hold up the others.
+    fn waiting(&self, computer: &ComputerName, id: &TransferId) -> Option<Entry> {
+        let path = |folder| self.bridge.transfer(folder, computer, id);
+        let is_sent = path(Folder::Sent).try_exists().unwrap_or(true);
+        if is_sent {
+            return None;
+        }
+        bridge::read_once(&path(Folder::Outbox)).ok()
+    }
+
+    /// What can be sent now, in its order.
+    fn line_up(
         &self,
         computer: &ComputerName,
-        sent: &BTreeSet<TransferId>,
-    ) -> Result<(Vec<Entry>, Vec<String>), Stop> {
-        let (mut entries, mut problems) = (Vec::new(), Vec::new());
-        for id in self.ids(Folder::Outbox, computer)?.difference(sent) {
-            let path = self.bridge.transfer(Folder::Outbox, computer, id);
-            match bridge::read(&path) {
-                Ok(entry) => entries.push(entry),
-                Err(ReadError::Missing) => {}
-                Err(e) => {
-                    if let Stop::Failed(why) = unreadable(&path, e) {
-                        problems.push(why);
-                    }
-                }
-            }
-        }
-        Ok((entries, problems))
+        rules: &Rules,
+        may_send: bool,
+        now: Timestamp,
+    ) -> Result<VecDeque<TransferId>, Stop> {
+        let ids = self.ids(Folder::Outbox, computer)?;
+        let entries: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.waiting(computer, id))
+            .collect();
+        let stuck = locked(&self.stuck);
+        let found = ready(&entries, rules, may_send, now).into_iter();
+        let ids = found.map(|entry| entry.transfer_id.clone());
+        Ok(ids.filter(|id| !stuck.contains(id)).collect())
+    }
+
+    /// Change what is known of the exchange with `computer`.
+    fn talk<T>(&self, computer: &ComputerName, change: impl FnOnce(&mut Talk) -> T) -> T {
+        change(locked(&self.talks).entry(computer.clone()).or_default())
     }
 
     /// No message may go to this computer now: a limit or a pause there
     /// counts for all of them, whatever became of the one that heard of it.
     fn is_later(&self, computer: &ComputerName, now: Timestamp) -> Result<bool, Stop> {
-        let known = locked(&self.talks).get(computer).and_then(|t| t.later);
-        let until = match known {
+        let until = match self.talk(computer, |talk| talk.later) {
             Some(until) => until,
             None => {
                 let found = self.find_later(computer, now)?;
-                let mut talks = locked(&self.talks);
-                let talk = talks.entry(computer.clone()).or_default();
-                *talk.later.get_or_insert(found)
+                self.talk(computer, |talk| *talk.later.get_or_insert(found))
             }
         };
         Ok(must_wait(until, MAX_LATER, now))
@@ -476,70 +516,92 @@ impl Sender {
         check_live()?;
         let now = clock();
         self.check_folders(computer)?;
-        let sent = self.ids(Folder::Sent, computer)?;
-        // `look` says what cannot be read. It does not hold up the others.
-        let (entries, _) = self.entries(computer, &sent)?;
         let may_send = !pause::is_paused(&self.root) && !self.is_later(computer, now)?;
-        for entry in ready(&entries, &rules, may_send, now) {
-            if locked(&self.stuck).contains(&entry.transfer_id) {
+        let mut is_new_line = false;
+        loop {
+            let Some(id) = self.talk(computer, |talk| talk.line.pop_front()) else {
+                if is_new_line {
+                    return Ok(None);
+                }
+                is_new_line = true;
+                let line = self.line_up(computer, &rules, may_send, now)?;
+                self.talk(computer, |talk| talk.line = line);
+                continue;
+            };
+            // Much can have changed since the line was made.
+            let Some(entry) = self.waiting(computer, &id) else {
+                continue;
+            };
+            if ready(slice::from_ref(&entry), &rules, may_send, now).is_empty() {
                 continue;
             }
-            let message = message(entry, &rules);
-            let (frame, entry) = if entry.state == State::Unclear {
-                let query = Query {
-                    transfer_id: entry.transfer_id.clone(),
-                    kind: original(entry).kind(),
-                    queued_at: entry.queued_at,
-                };
-                // Before the query, so that a restart asks no sooner.
-                let asked = Entry {
-                    next_try: Some(in_seconds(now, QUERY_EVERY)),
-                    ..entry.clone()
-                };
-                (Ok(Frame::Query(query)), asked)
-            } else {
-                let message = message
-                    .clone()
-                    .expect("only a message with a session is ready");
-                let tried = Entry {
-                    tries: entry.tries.saturating_add(1),
-                    last_try: Some(now.into()),
-                    ..with_state(entry, State::Tried, None, now)
-                };
-                (message.map(Frame::Message), tried)
-            };
-            // First, because an entry that says `tried` may have arrived.
-            let encoded = frame.and_then(|frame| match frame.encode() {
-                Ok(_) => Ok(frame),
-                Err(e) => Err(e.to_string()),
-            });
-            let frame = match encoded {
-                Ok(frame) => frame,
-                Err(why) => {
-                    let id = &entry.transfer_id;
-                    self.log.problem(
-                        &format!("out message failed computer={computer} transfer={id}"),
-                        &why,
-                    );
-                    locked(&self.stuck).insert(id.clone());
-                    continue;
-                }
-            };
-            self.write(&entry)?;
-            fsutil::step_done(match frame {
-                Frame::Query(_) => "send.asking",
-                _ => "send.tried",
-            });
-            let asked = Asked {
-                transfer_id: entry.transfer_id.clone(),
-                original: original(&entry),
-                digest: message.and_then(Result::ok).map(|m| m.digest()),
-            };
-            let mut talks = locked(&self.talks);
-            talks.entry(computer.clone()).or_default().asked = Some(asked);
-            return Ok(Some(frame));
+            if let Some(frame) = self.request(&entry, &rules, now)? {
+                return Ok(Some(frame));
+            }
         }
-        Ok(None)
+    }
+
+    /// Step 3 of section 7.3 for an entry that is ready, or the query. `None`
+    /// when no frame can carry it.
+    fn request(
+        &self,
+        entry: &Entry,
+        rules: &Rules,
+        now: Timestamp,
+    ) -> Result<Option<Frame>, Stop> {
+        let (computer, id) = (&entry.computer, &entry.transfer_id);
+        let message = message(entry, rules);
+        let (frame, new) = if entry.state == State::Unclear {
+            let query = Query {
+                transfer_id: id.clone(),
+                kind: original(entry).kind(),
+                queued_at: entry.queued_at,
+            };
+            // Before the query, so that a restart asks no sooner.
+            let asked = Entry {
+                next_try: Some(in_seconds(now, QUERY_EVERY)),
+                ..entry.clone()
+            };
+            (Ok(Frame::Query(query)), asked)
+        } else {
+            let message = message
+                .clone()
+                .expect("only a message with a session is ready");
+            let tried = Entry {
+                tries: entry.tries.saturating_add(1),
+                last_try: Some(now.into()),
+                ..with_state(entry, State::Tried, None, now)
+            };
+            (message.map(Frame::Message), tried)
+        };
+        // First, because an entry that says `tried` may have arrived.
+        let encoded = frame.and_then(|frame| match frame.encode() {
+            Ok(_) => Ok(frame),
+            Err(e) => Err(e.to_string()),
+        });
+        let frame = match encoded {
+            Ok(frame) => frame,
+            Err(why) => {
+                self.log.problem(
+                    &format!("out message failed computer={computer} transfer={id}"),
+                    &why,
+                );
+                locked(&self.stuck).insert(id.clone());
+                return Ok(None);
+            }
+        };
+        self.write(&new)?;
+        fsutil::step_done(match frame {
+            Frame::Query(_) => "send.asking",
+            _ => "send.tried",
+        });
+        let asked = Asked {
+            transfer_id: id.clone(),
+            original: original(entry),
+            digest: message.and_then(Result::ok).map(|m| m.digest()),
+        };
+        self.talk(computer, |talk| talk.asked = Some(asked));
+        Ok(Some(frame))
     }
 
     /// Steps 5 and 6 of section 7.3.
@@ -551,9 +613,8 @@ impl Sender {
         clock: &dyn Fn() -> Timestamp,
         lines: &mut Vec<String>,
     ) -> Result<(), Stop> {
-        let asked = locked(&self.talks)
-            .get_mut(computer)
-            .and_then(|t| t.asked.take())
+        let asked = self
+            .talk(computer, |talk| talk.asked.take())
             .filter(|a| transfer_id(request) == Some(&a.transfer_id));
         let asked = asked.ok_or_else(|| Stop::Failed("nothing was asked".to_owned()))?;
         let fits = match request {
@@ -568,8 +629,10 @@ impl Sender {
         // Also when the entry is gone or final by now.
         if let Some(wait) = receipt.retry_after {
             let until = in_seconds(now, i64::from(wait) + MARGIN);
-            let mut talks = locked(&self.talks);
-            talks.entry(computer.clone()).or_default().later = Some(Some(until));
+            self.talk(computer, |talk| {
+                talk.later = Some(Some(until));
+                talk.line.clear();
+            });
         }
         self.check_folders(computer)?;
         let path = self.bridge.transfer(Folder::Outbox, computer, id);
@@ -626,8 +689,15 @@ impl Sender {
                 return Err(Stop::Failed(format!("move {from} to {to}: {e}")));
             }
         }
+        self.talk(&entry.computer, |talk| talk.has_moved = true);
         fsutil::step_done("send.moved");
         Ok(())
+    }
+
+    /// The lock of the computer for the main thread.
+    fn lock_soon(&self, computer: &ComputerName) -> Result<Lock, Stop> {
+        let lock = locks::computer_until(&self.bridge, computer, Instant::now() + LOCK_WAIT)?;
+        lock.ok_or_else(|| Stop::Failed("another program has the lock of this computer".to_owned()))
     }
 
     /// A file was found, and something will rely on it.
@@ -642,6 +712,7 @@ impl Sender {
     /// at the next look.
     pub fn look(&self, rules: Option<&Rules>, clock: &dyn Fn() -> Timestamp) -> Vec<Ready> {
         let mut seen = locked(&self.seen);
+        let seen = &mut *seen;
         let mut names = BTreeSet::new();
         let (mut all, mut problems) = (Vec::new(), BTreeSet::new());
         for folder in [Folder::Outbox, Folder::Sent] {
@@ -657,7 +728,11 @@ impl Sender {
                 }
             }
         }
-        let mut there = BTreeSet::new();
+        // What is gone needs no memory.
+        if problems.is_empty() {
+            seen.computers.retain(|computer, _| names.contains(computer));
+        }
+        let (mut there, mut full) = (BTreeSet::new(), BTreeSet::new());
         for computer in names {
             let mut look = Look {
                 of: self,
@@ -665,12 +740,15 @@ impl Sender {
                 rules,
                 clock,
                 now: clock(),
-                seen: &mut seen,
+                known: seen.computers.entry(computer.clone()).or_default(),
                 there: &mut there,
+                full: &mut full,
+                unread: BTreeSet::new(),
                 problems: Vec::new(),
                 lines: Vec::new(),
             };
             let result = look.look();
+            look.known.unread = look.unread;
             let (lines, mut found) = (look.lines, look.problems);
             lines.iter().for_each(|line| self.log.line(line));
             match result {
@@ -686,14 +764,9 @@ impl Sender {
                 problems.insert(why);
             }
         }
-        let waiting = seen.notices.values().filter_map(|w| w.problem.clone());
-        problems.extend(waiting);
+        let waiting = seen.computers.values().flat_map(|k| k.notices.values());
+        problems.extend(waiting.filter_map(|w| w.problem.clone()));
         seen.problems = problems;
-        // What is gone needs no memory. A folder that could not be listed is
-        // looked at anew.
-        seen.entries.retain(|id| there.contains(id));
-        seen.done.retain(|id| there.contains(id));
-        seen.notices.retain(|id, _| there.contains(id));
         locked(&self.stuck).retain(|id| there.contains(id));
         all
     }
@@ -726,10 +799,10 @@ impl Sender {
         for id in self.ids(Folder::Sent, computer)? {
             let path = self.bridge.transfer(Folder::Sent, computer, &id);
             // One that cannot be read stays, for the owner.
-            if !bridge::read(&path).is_ok_and(|e| is_old(&e)) {
+            if !bridge::read_once(&path).is_ok_and(|e| is_old(&e)) {
                 continue;
             }
-            let _lock = locks::computer(&self.bridge, computer)?;
+            let _lock = self.lock_soon(computer)?;
             if !read(&path)?.is_some_and(|e| is_old(&e)) {
                 continue;
             }
@@ -793,9 +866,13 @@ struct Look<'a> {
     clock: &'a dyn Fn() -> Timestamp,
     /// As of the last lock.
     now: Timestamp,
-    seen: &'a mut Seen,
-    /// Every entry that was found, of all computers.
+    known: &'a mut Known,
+    /// Every entry in `outbox/`, of all computers.
     there: &'a mut BTreeSet<TransferId>,
+    /// The sessions that can get no notice now because of a limit.
+    full: &'a mut BTreeSet<String>,
+    /// For `known`, after this look.
+    unread: BTreeSet<TransferId>,
     problems: Vec<String>,
     lines: Vec<String>,
 }
@@ -803,49 +880,82 @@ struct Look<'a> {
 impl Look<'_> {
     fn look(&mut self) -> Result<Option<Ready>, Stop> {
         self.of.check_folders(self.computer)?;
-        let sent = self.of.ids(Folder::Sent, self.computer)?;
-        self.there.extend(sent.iter().cloned());
+        self.list_sent()?;
         let waiting = self.of.ids(Folder::Outbox, self.computer)?;
         self.there.extend(waiting.iter().cloned());
-        let (entries, problems) = self.of.entries(self.computer, &sent)?;
-        self.problems.extend(problems);
-        let needs_step = |e: &Entry| {
-            e.state.is_final()
-                || changed(e, self.rules, self.now).is_some()
-                || (notice::is_due(e) && self.is_time_for_notice(e))
-        };
-        let mut is_changed = false;
-        // Without the lock this finds only that there may be something.
-        if !waiting.is_disjoint(&sent) || entries.iter().any(needs_step) {
-            let _lock = self.lock()?;
-            for id in &waiting {
-                let result = self.step(id);
-                self.note(result);
-            }
-            is_changed = true;
+        let mut entries = Vec::new();
+        for id in &waiting {
+            entries.extend(self.look_at(id)?);
         }
+        // With what went there just now.
+        self.list_sent()?;
+        let Known {
+            ready,
+            notices,
+            sent,
+            ..
+        } = &mut *self.known;
+        ready.retain(|id| waiting.contains(id));
+        notices.retain(|id, _| waiting.contains(id) || sent.all.contains(id));
         self.look_at_sent()?;
-        let entries = if is_changed {
-            let sent = self.of.ids(Folder::Sent, self.computer)?;
-            self.of.entries(self.computer, &sent)?.0
-        } else {
-            entries
-        };
         self.ready(&entries)
     }
 
-    /// The lock of the computer, and the time when it was there.
+    /// The lock of the computer, and the time when it was there. Each entry
+    /// has its own, so that `cq` and the connection wait for one at most.
     fn lock(&mut self) -> Result<Lock, Stop> {
-        let lock = locks::computer(&self.of.bridge, self.computer)?;
+        let lock = self.of.lock_soon(self.computer)?;
         self.now = (self.clock)();
         Ok(lock)
     }
 
     /// One entry that fails does not hold up the others.
-    fn note(&mut self, result: Result<(), Stop>) {
-        if let Err(Stop::Failed(why)) = result {
+    fn note(&mut self, stop: Stop) {
+        if let Stop::Failed(why) = stop {
             self.problems.push(why);
         }
+    }
+
+    /// One try, because the next look comes soon. Another program can have
+    /// the file open for a moment: that is a problem only the second time.
+    fn read(&mut self, folder: Folder, id: &TransferId) -> Option<Entry> {
+        let path = self.of.bridge.transfer(folder, self.computer, id);
+        let e = match bridge::read_once(&path) {
+            Ok(entry) => return Some(entry),
+            Err(ReadError::Missing) => return None,
+            Err(e) => e,
+        };
+        if matches!(e, ReadError::Failed(_)) {
+            self.unread.insert(id.clone());
+            if !self.known.unread.contains(id) {
+                return None;
+            }
+        }
+        self.note(unreadable(&path, e));
+        None
+    }
+
+    fn list_sent(&mut self) -> Result<(), Stop> {
+        let of = self.of;
+        // Before the listing: what changes after this is for the next time.
+        let has_moved = of.talk(self.computer, |talk| mem::take(&mut talk.has_moved));
+        let dir = fs::metadata(of.folder(Folder::Sent, self.computer));
+        let changed = dir.and_then(|m| m.modified()).ok();
+        let now = self.now.as_second();
+        let sent = &mut self.known.sent;
+        let is_known = sent.listed.is_some_and(|(at, time)| {
+            time == changed && (0..LIST_EVERY).contains(&now.saturating_sub(at))
+        });
+        if is_known && !has_moved {
+            return Ok(());
+        }
+        sent.listed = None;
+        let all = of.ids(Folder::Sent, self.computer)?;
+        sent.open.retain(|id| all.contains(id));
+        sent.open.extend(all.difference(&sent.all).cloned());
+        sent.all = all;
+        sent.listed = Some((now, changed));
+        Ok(())
     }
 
     fn ready(&mut self, entries: &[Entry]) -> Result<Option<Ready>, Stop> {
@@ -859,8 +969,12 @@ impl Look<'_> {
         for entry in ready(entries, rules, may_send, self.now) {
             if !stuck.contains(&entry.transfer_id) {
                 is_ready = true;
-                is_new |= self.seen.entries.insert(entry.transfer_id.clone());
+                is_new |= self.known.ready.insert(entry.transfer_id.clone());
             }
+        }
+        if is_new {
+            // It may have to go before others in the line.
+            of.talk(self.computer, |talk| talk.line.clear());
         }
         Ok(is_ready.then(|| Ready {
             computer: self.computer.clone(),
@@ -868,70 +982,88 @@ impl Look<'_> {
         }))
     }
 
-    /// What one entry in `outbox/` needs, with the lock of the computer held.
-    fn step(&mut self, id: &TransferId) -> Result<(), Stop> {
-        let bridge = &self.of.bridge;
-        let path = bridge.transfer(Folder::Outbox, self.computer, id);
-        let sent = bridge.transfer(Folder::Sent, self.computer, id);
-        if read::<Entry>(&sent)?.is_some() {
-            // The first final state wins, and it must stay when this one goes.
-            self.of.make_durable(&sent)?;
-            fsutil::remove_durable(&path, &bridge.folder(Folder::Tmp))
-                .map_err(failed("remove", &path))?;
-            fsutil::step_done("send.removed");
-            return Ok(());
+    /// Give one entry in `outbox/` what it needs, and say what is there then.
+    /// An error means that there is no lock, so the others get nothing
+    /// either.
+    fn look_at(&mut self, id: &TransferId) -> Result<Option<Entry>, Stop> {
+        let is_sent = self.known.sent.all.contains(id);
+        let mut entry = if is_sent {
+            None
+        } else {
+            self.read(Folder::Outbox, id)
+        };
+        let needs_step = |e: &Entry| {
+            e.state.is_final()
+                || changed(e, self.rules, self.now).is_some()
+                || (notice::is_due(e) && self.is_time_for_notice(e))
+        };
+        // Without the lock this finds only that there may be something.
+        if is_sent || entry.as_ref().is_some_and(needs_step) {
+            let _lock = self.lock()?;
+            match self.step(id) {
+                Ok(new) => entry = new,
+                Err(stop) => self.note(stop),
+            }
         }
-        // `entries` has said why one cannot be read.
-        let Ok(mut entry) = bridge::read::<Entry>(&path) else {
-            return Ok(());
+        Ok(entry)
+    }
+
+    /// The same with the lock of the computer held.
+    fn step(&mut self, id: &TransferId) -> Result<Option<Entry>, Stop> {
+        let of = self.of;
+        let path = of.bridge.transfer(Folder::Outbox, self.computer, id);
+        let sent = of.bridge.transfer(Folder::Sent, self.computer, id);
+        if sent.try_exists().map_err(failed("look for", &sent))? {
+            // The first final state wins, and it must stay when this one goes.
+            if self.read(Folder::Sent, id).is_some() {
+                of.make_durable(&sent)?;
+                fsutil::remove_durable(&path, &of.bridge.folder(Folder::Tmp))
+                    .map_err(failed("remove", &path))?;
+                fsutil::step_done("send.removed");
+            }
+            return Ok(None);
+        }
+        let Some(mut entry) = self.read(Folder::Outbox, id) else {
+            return Ok(None);
         };
         if let Some(new) = changed(&entry, self.rules, self.now) {
-            self.of.write(&new)?;
+            of.write(&new)?;
             fsutil::step_done("send.changed");
             if new.state != entry.state {
                 self.lines.push(line(&new));
             }
             entry = new;
         } else if entry.state.is_final() {
-            self.of.make_durable(&path)?;
+            of.make_durable(&path)?;
         }
         if entry.state.is_final() {
             // Its notice comes from there.
-            return self.of.move_to_sent(&entry);
+            return of.move_to_sent(&entry).map(|()| None);
         }
-        self.give_notice(Folder::Outbox, entry)
+        self.give_notice(Folder::Outbox, entry.clone())?;
+        Ok(Some(entry))
     }
 
     /// Only the notices: nothing else changes there.
     fn look_at_sent(&mut self) -> Result<(), Stop> {
-        for id in self.of.ids(Folder::Sent, self.computer)? {
-            if self.seen.done.contains(&id) {
+        for id in self.known.sent.open.clone() {
+            if self.is_put_off(&id) {
                 continue;
             }
-            let path = self.of.bridge.transfer(Folder::Sent, self.computer, &id);
-            let entry = match read::<Entry>(&path) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => continue,
-                Err(stop) => {
-                    self.note(Err(stop));
-                    continue;
-                }
+            let Some(entry) = self.read(Folder::Sent, &id) else {
+                continue;
             };
-            self.there.insert(id.clone());
             if !notice::is_due(&entry) {
-                self.seen.done.insert(id);
-                continue;
-            }
-            if !self.is_time_for_notice(&entry) {
+                self.known.sent.open.remove(&id);
                 continue;
             }
             let _lock = self.lock()?;
-            let result = match read::<Entry>(&path) {
-                Ok(Some(entry)) => self.give_notice(Folder::Sent, entry),
-                Ok(None) => Ok(()),
-                Err(stop) => Err(stop),
+            let Some(entry) = self.read(Folder::Sent, &id) else {
+                continue;
             };
-            self.note(result);
+            if let Err(stop) = self.give_notice(Folder::Sent, entry) {
+                self.note(stop);
+            }
         }
         Ok(())
     }

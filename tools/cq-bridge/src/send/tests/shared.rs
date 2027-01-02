@@ -1,6 +1,6 @@
 //! What the owner and `cq` change while the sender works.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
@@ -295,7 +295,8 @@ fn nothing_changes_while_cq_has_the_computer() {
         let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
         std::thread::scope(|scope| {
             let bridge = scope.spawn(|| step(&pc, &sent));
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            // Less than `look` waits.
+            std::thread::sleep(Duration::from_millis(300));
             assert!(!bridge.is_finished(), "{state:?}");
             pc.put(&in_state(entry(1), State::Stored));
             drop(held);
@@ -315,7 +316,7 @@ fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Ti
     let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
     std::thread::scope(|scope| {
         let bridge = scope.spawn(|| step(&clock));
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
         assert!(!bridge.is_finished());
         is_late.store(true, SeqCst);
         drop(held);
@@ -328,10 +329,18 @@ fn while_locked(pc: &Pc, step: impl FnOnce(&dyn Fn() -> Timestamp) + Send) -> Ti
 fn a_long_wait_for_the_lock_counts() {
     let mut pc = Pc::new();
     pc.put(&entry(1));
-    while_locked(&pc, |clock| {
-        let request = pc.sender.take_next(&pc.caller("mac"), &|| Ok(()), clock);
-        assert!(request.unwrap().is_none());
-    });
+    // The live check comes when the lock is there.
+    let has_lock = Cell::new(false);
+    let check_live = || {
+        has_lock.set(true);
+        Ok(())
+    };
+    let clock = || {
+        let wait = if has_lock.get() { 3 * DAY } else { 0 };
+        in_seconds(pc.now, wait).get()
+    };
+    let request = pc.sender.take_next(&pc.caller("mac"), &check_live, &clock);
+    assert!(request.unwrap().is_none());
     pc.is(&id(1), State::Waiting, None);
 
     let request = pc.next().unwrap();
@@ -352,6 +361,179 @@ fn a_long_wait_for_the_lock_counts() {
     });
     pc.is(&id(1), State::Expired, Some(Code::Limit));
     assert_eq!(pc.entry(&id(1)).finished_at, Some(late.into()));
+}
+
+/// `cq` and the connection can have the lock between two entries.
+#[test]
+fn a_look_has_the_lock_for_one_entry_at_a_time() {
+    let mut pc = Pc::new();
+    for n in 1..=4 {
+        pc.put(&entry(n));
+    }
+    pc.after(2 * DAY);
+    // The clock is read when the lock is there.
+    let calls = Cell::new(0);
+    let clock = || {
+        calls.set(calls.get() + 10);
+        in_seconds(pc.now, calls.get()).get()
+    };
+    pc.sender.look(Some(&pc.setup.read_accepted()), &clock);
+    let times: BTreeSet<_> = (1..=4).map(|n| pc.entry(&id(n)).finished_at).collect();
+    assert_eq!(times.len(), 4, "{times:?}");
+}
+
+/// A program hangs with the lock of one computer.
+#[test]
+fn a_lock_that_never_comes_stops_only_its_computer() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    pc.put(&to_nas(&pc, 2));
+    let mut old = in_state(entry(3), State::Stored);
+    old.finished_at = Some(pc.now.into());
+    pc.put_in(Folder::Sent, &old);
+    pc.after(20 * DAY);
+    let held = locks::computer(&pc.bridge, &value("mac")).unwrap();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..2 {
+                pc.look();
+            }
+            assert_eq!(pc.sender.delete_old(pc.now), 0);
+        });
+    });
+    assert!(start.elapsed() < Duration::from_secs(30));
+    pc.is(&id(1), State::Waiting, None);
+    assert_eq!(pc.notices().len(), 1, "that of the other computer");
+    let is_about = |line: &String| {
+        line.starts_with("outbox failed computer=mac ") && line.contains("another program")
+    };
+    let count = |log: Vec<String>| log.iter().filter(|l| is_about(l)).count();
+    assert_eq!(count(pc.log()), 1, "{:?}", pc.log());
+    drop(held);
+    pc.look();
+    pc.is(&id(1), State::Expired, None);
+    assert_eq!(pc.sender.delete_old(pc.now), 1);
+    assert_eq!(count(pc.log()), 1);
+}
+
+/// The line of what goes next was made before all of this.
+#[test]
+fn what_changes_behind_the_line_counts() {
+    let (pc, mac) = (Pc::new(), Mac::new());
+    for n in 1..=7 {
+        pc.put(&entry(n));
+    }
+    pc.deliver(&mac).unwrap();
+    let second = value(&id(2));
+    let second = pc.bridge.transfer(Folder::Outbox, &value("mac"), &second);
+    fs::remove_file(second).unwrap();
+    // Two copies, as after a crash.
+    pc.put_in(Folder::Sent, &in_state(entry(3), State::Stored));
+    pc.put(&in_state(entry(4), State::Stored));
+    let mut overdue = entry(5);
+    overdue.expires_at = overdue.queued_at;
+    pc.put(&overdue);
+    pc.deliver(&mac).unwrap();
+    assert_eq!(mac.subjects(), ["Task 1", "Task 6"]);
+    pc.forbid();
+    assert!(pc.next().is_none());
+    pc.is(&id(7), State::Waiting, None);
+}
+
+/// The time of `sent/` can be the same after a change, when both came in one
+/// tick of the clock of the disk. Here it is the same as at the last look.
+fn make_time_the_same(pc: &Pc) {
+    let mac = value("mac");
+    let folder = fs::metadata(pc.sender.folder(Folder::Sent, &mac)).unwrap();
+    let mut seen = locked(&pc.sender.seen);
+    let sent = &mut seen.computers.get_mut(&mac).unwrap().sent;
+    sent.listed.as_mut().unwrap().1 = Some(folder.modified().unwrap());
+}
+
+#[test]
+fn what_the_bridge_moves_to_sent_is_found_at_once() {
+    let pc = Pc::new();
+    pc.put_in(Folder::Sent, &in_state(entry(1), State::Stored));
+    pc.put(&entry(2));
+    pc.look();
+    let request = pc.next().unwrap();
+    let refused = a_receipt(&id(2), Outcome::Refused, Some(Code::NoRule));
+    pc.answer(&request, &refused);
+    make_time_the_same(&pc);
+    pc.look();
+    assert_eq!(pc.notices().len(), 1);
+}
+
+#[test]
+fn an_entry_in_sent_is_found_within_a_minute() {
+    let mut pc = Pc::new();
+    pc.put_in(Folder::Sent, &in_state(entry(1), State::Stored));
+    pc.look();
+    pc.put_in(Folder::Sent, &in_state(entry(2), State::Expired));
+    make_time_the_same(&pc);
+    pc.look();
+    assert!(pc.notices().is_empty());
+    pc.after(LIST_EVERY);
+    pc.look();
+    assert_eq!(pc.notices().len(), 1);
+}
+
+/// What needs nothing is not read again, so thousands of entries cost next to
+/// nothing.
+#[test]
+fn a_finished_entry_is_read_once() {
+    let mut pc = Pc::new();
+    for n in 1..=3 {
+        pc.put_in(Folder::Sent, &in_state(entry(n), State::Stored));
+    }
+    let open = |pc: &Pc| {
+        let seen = locked(&pc.sender.seen);
+        seen.computers[&value("mac")].sent.open.len()
+    };
+    pc.look();
+    assert_eq!(open(&pc), 0);
+    pc.put_in(Folder::Sent, &in_state(entry(4), State::Expired));
+    pc.after(LIST_EVERY);
+    pc.look();
+    // Its notice was given, and the next look finds that.
+    assert_eq!((open(&pc), pc.notices().len()), (1, 1));
+    pc.look();
+    assert_eq!((open(&pc), pc.notices().len()), (0, 1));
+}
+
+/// A virus scanner, for example. Only Windows keeps others out of a file.
+#[cfg(windows)]
+#[test]
+fn a_file_that_is_in_use_for_a_moment_is_no_problem() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let pc = Pc::new();
+    pc.put(&entry(1));
+    pc.put(&entry(2));
+    let path = pc
+        .bridge
+        .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
+    let open = || {
+        let mut alone = fs::OpenOptions::new();
+        alone.read(true).share_mode(0).open(&path).unwrap()
+    };
+    let file = open();
+    assert_eq!(pc.look().len(), 1);
+    assert!(pc.log().is_empty());
+    // It holds up no other.
+    assert_eq!(pc.next_id(), Some(id(2)));
+    drop(file);
+    pc.look();
+    assert!(pc.log().is_empty());
+    let file = open();
+    for _ in 0..3 {
+        pc.look();
+    }
+    let log = pc.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("outbox failed computer=mac problem="));
+    drop(file);
+    assert_eq!(pc.next_id(), Some(id(1)));
 }
 
 /// `clean` removes the entry while its request is on the way.
@@ -402,7 +584,12 @@ fn the_owner_and_the_bridge_work_at_the_same_time() {
     pc.after(60);
     let (pc, mac) = (&pc, &mac);
     std::thread::scope(|scope| {
-        scope.spawn(|| while pc.deliver(mac).is_some() {});
+        scope.spawn(|| {
+            let mut round = rounds();
+            while pc.deliver(mac).is_some() {
+                round();
+            }
+        });
         scope.spawn(|| (0..20).for_each(|_| drop(pc.look())));
         for n in (1..=ENTRIES).rev() {
             let settled = remote::settle(

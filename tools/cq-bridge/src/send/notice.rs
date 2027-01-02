@@ -7,6 +7,7 @@ use cq::bridge::Folder;
 use cq::bridge::aliases::BRIDGE_NAME;
 use cq::bridge::outgoing::{Content, Entry, State};
 use cq::bridge::receipt::Code;
+use cq::bridge::values::TransferId;
 use cq::fsutil::{self, DurableMoveError, MoveError};
 use cq::message::{Message, MsgType, line_text};
 use cq::pause;
@@ -161,12 +162,18 @@ impl Sender {
 }
 
 impl Look<'_> {
-    /// The last try is long enough ago. A time that is too far ahead comes
-    /// from a clock that was set back.
+    /// The last try is long enough ago.
     pub(super) fn is_time_for_notice(&self, entry: &Entry) -> bool {
-        let wait = self.seen.notices.get(&entry.transfer_id);
+        let wait = self.known.notices.get(&entry.transfer_id);
         wait.filter(|w| w.is_for(entry))
             .is_none_or(|w| !is_ahead(w.until, AGAIN, self.now))
+    }
+
+    /// The same for an entry in `sent/`, without reading it: its state does
+    /// not change any more.
+    pub(super) fn is_put_off(&self, id: &TransferId) -> bool {
+        let wait = self.known.notices.get(id);
+        wait.is_some_and(|w| w.about.0.is_final() && is_ahead(w.until, AGAIN, self.now))
     }
 
     /// Tell the session, when it was not told yet, and then write that down.
@@ -177,7 +184,7 @@ impl Look<'_> {
             return Ok(());
         }
         let id = entry.transfer_id.clone();
-        let wait = self.seen.notices.remove(&id);
+        let wait = self.known.notices.remove(&id);
         let wait = wait.filter(|w| w.is_for(&entry));
         let mut wait = wait.unwrap_or_else(|| Wait::new(&entry));
         let result = self.try_notice(folder, entry, &mut wait.is_given);
@@ -187,24 +194,26 @@ impl Look<'_> {
                 Err(Stop::Failed(why)) => Some(why.clone()),
                 _ => None,
             };
-            self.seen.notices.insert(id, wait);
+            self.known.notices.insert(id, wait);
         }
         result.map(drop)
     }
 
     /// False when a limit or the pause does not let it through now.
     fn try_notice(
-        &self,
+        &mut self,
         folder: Folder,
         mut entry: Entry,
         is_given: &mut bool,
     ) -> Result<bool, Stop> {
         let of = self.of;
         if !*is_given {
-            let root = &of.root;
-            let is_limited =
-                || send::check_limits(root, BRIDGE_NAME, asker(&entry), self.now).is_err();
-            if pause::is_paused(root) || is_limited() {
+            let (root, asker) = (&of.root, asker(&entry));
+            if pause::is_paused(root) || self.full.contains(asker) {
+                return Ok(false);
+            }
+            if send::check_limits(root, BRIDGE_NAME, asker, self.now).is_err() {
+                self.full.insert(asker.to_owned());
                 return Ok(false);
             }
             // The notice must not say more than the disk does.

@@ -275,6 +275,15 @@ fn id_of(frame: &Frame) -> &TransferId {
     transfer_id(frame).unwrap()
 }
 
+/// For a loop whose end is what the test is about.
+fn rounds() -> impl FnMut() {
+    let mut count = 0;
+    move || {
+        count += 1;
+        assert!(count <= 100, "it does not end");
+    }
+}
+
 /// The ID of the entry that `entry(n)` gives.
 fn id(n: u32) -> String {
     format!("{n:032x}")

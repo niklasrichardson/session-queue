@@ -5,13 +5,12 @@ use super::*;
 /// Let the PC look and send until nothing is left to do now.
 #[track_caller]
 fn go_on(pc: &Pc, mac: &Mac) {
-    for _ in 0..20 {
+    let mut round = rounds();
+    pc.look();
+    while pc.deliver(mac).is_some() {
+        round();
         pc.look();
-        if pc.deliver(mac).is_none() {
-            return;
-        }
     }
-    panic!("it does not end");
 }
 
 #[test]
@@ -229,10 +228,13 @@ fn a_limit_of_the_receiver_is_waited_for_and_not_tested() {
     }
     let start = pc.now.as_second();
     let (mut later, mut attempts) = (0, 0);
+    let mut round = rounds();
     while let Some(next) = first_time(&pc) {
+        round();
         pc.now = pc.now.max(next);
         pc.look();
         while let Some(receipt) = pc.deliver(&mac) {
+            round();
             attempts += 1;
             if receipt.outcome == Outcome::Later {
                 assert_eq!(receipt.code, Some(Code::Limit));
@@ -424,6 +426,24 @@ fn a_message_is_new_when_it_can_go_for_the_first_time() {
     assert_eq!(is_new(), Some(false));
 }
 
+/// The line of what goes next has two queries when the message comes.
+#[test]
+fn a_new_message_goes_before_the_queries() {
+    let (pc, mac) = (Pc::new(), Mac::new());
+    for n in 1..=3 {
+        let mut asked = in_state(entry(n), State::Unclear);
+        asked.noticed = true;
+        pc.put(&asked);
+    }
+    pc.look();
+    assert_eq!(pc.next_id(), Some(id(1)));
+    pc.put(&entry(4));
+    pc.look();
+    assert_eq!(pc.deliver(&mac).unwrap().outcome, Outcome::Stored);
+    assert_eq!(mac.subjects(), ["Task 4"]);
+    assert_eq!(pc.next_id(), Some(id(2)));
+}
+
 #[test]
 fn the_oldest_goes_first() {
     let pc = Pc::new();
@@ -436,7 +456,9 @@ fn the_oldest_goes_first() {
     pc.put(&same);
     let mac = Mac::new();
     let mut order = Vec::new();
+    let mut round = rounds();
     while let Some(receipt) = pc.deliver(&mac) {
+        round();
         order.push(receipt.transfer_id.to_string());
     }
     assert_eq!(order, [id(1), "f".repeat(32), id(2), id(3)]);
@@ -455,11 +477,13 @@ fn an_entry_that_never_has_an_answer_holds_up_no_other() {
     pc.put(&asked);
     let never = [id(1), id(2)];
     let mut order = Vec::new();
+    let mut round = rounds();
     // One pass for each connection: what has no answer ends it.
     for _ in 0..7 {
         pc.restart();
         pc.after(10);
         while let Some(request) = pc.next() {
+            round();
             let id = id_of(&request).to_string();
             order.push(id.clone());
             if never.contains(&id) {
