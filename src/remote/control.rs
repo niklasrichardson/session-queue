@@ -282,7 +282,10 @@ mod tests {
             let e = asked.unwrap_err();
             assert_eq!(e.code, exit::ERROR, "{age}: {e}");
             assert!(e.message.contains("nothing was queued"), "{age}: {e}");
-            assert!(e.message.contains(&path.display().to_string()), "{age}: {e}");
+            assert!(
+                e.message.contains(&path.display().to_string()),
+                "{age}: {e}"
+            );
             let outbox = fs::read_dir(path.parent().unwrap()).unwrap();
             assert_eq!(outbox.count(), 1, "{age}");
         }
