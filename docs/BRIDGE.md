@@ -1881,7 +1881,7 @@ The error of the last dial belongs to one of these checks or to `computer.reacha
 
 | Check | How |
 | --- | --- |
-| `listen.port` | Bind each address and port, then close it at once |
+| `listen.port` | Bind each address and port, then close it at once. It does not listen there: on Windows that can ask the user about the firewall, and the answer changes its rules |
 | `computer.reachable` | Open a TCP connection to each address. The checks below use the same connection. |
 | `computer.fingerprint` | Do the TLS handshake. A certificate that is not pinned is a FAIL, and its fingerprint is shown next to the expected one |
 | `computer.key-exchange` | Show the group of this handshake. No common group is a FAIL. Fix: update the older `cq-bridge` |

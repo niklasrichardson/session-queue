@@ -205,7 +205,7 @@ pub fn stopped(r: &mut Report, files: &Files, key: Option<KeyFile>, scope: &Scop
     let port = rules.listen.port;
     for address in &rules.listen.addresses {
         let place = place(&address.to_string(), port);
-        match net::test_listen(address, port) {
+        match net::test_bind(address, port) {
             Ok(()) => r.ok(PORT, Some(&place), "the bridge can listen there"),
             Err(e) => r.fail(
                 PORT,

@@ -14,7 +14,7 @@ use crate::net::fixtures::{CLASSIC, Side};
 use crate::net::session::End;
 use crate::net::socket::Ending;
 use crate::net::tls::{self, Problem};
-use crate::net::{Direction, Event, Failure, Queue, State, Times, hello, test_call, test_listen};
+use crate::net::{Direction, Event, Failure, Queue, State, Times, hello, test_bind, test_call};
 use crate::values::Fingerprint;
 use crate::wire::stream::{Deadline, Reader};
 use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
@@ -563,9 +563,9 @@ fn a_test_of_a_port_keeps_nothing() {
     let free = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = free.local_addr().unwrap().port();
     let at = address("127.0.0.1");
-    assert!(test_listen(&at, port).is_err());
+    assert!(test_bind(&at, port).is_err());
     drop(free);
     for _ in 0..3 {
-        test_listen(&at, port).unwrap();
+        test_bind(&at, port).unwrap();
     }
 }

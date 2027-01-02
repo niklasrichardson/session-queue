@@ -399,8 +399,9 @@ pub fn test_call(
 }
 
 /// Bind this address and port as the bridge does, and give them back at once.
-pub fn test_listen(address: &Address, port: u16) -> io::Result<()> {
-    listen::listen(address, port).map(drop)
+/// It does not listen.
+pub fn test_bind(address: &Address, port: u16) -> io::Result<()> {
+    listen::bind(address, port).map(drop)
 }
 
 /// What there is now, for `state.json` and `status` (section 15.2).
