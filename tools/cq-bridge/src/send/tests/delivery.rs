@@ -546,6 +546,39 @@ fn an_entry_that_never_has_an_answer_holds_up_no_other() {
     assert_eq!(mac.subjects(), ["Task 3", "Task 4"]);
 }
 
+/// A new message is ready before each request. Those that had no answer get
+/// their turn all the same, also behind one that never has an answer.
+#[test]
+fn new_messages_without_end_hold_up_nothing() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    for n in 1..=2 {
+        pc.put(&entry(n));
+        mac.take(&pc.next().unwrap(), pc.now);
+    }
+    let mut asked = in_state(entry(3), State::Unclear);
+    asked.noticed = true;
+    pc.put(&asked);
+    let mut order = Vec::new();
+    for n in 10..10 + 3 * TURN_AFTER {
+        pc.after(5);
+        pc.put(&entry(n));
+        pc.look();
+        let request = pc.next().unwrap();
+        order.push(id_of(&request).to_string());
+        if order.last() != Some(&id(1)) {
+            pc.answer(&request, &mac.take(&request, pc.now));
+        }
+    }
+    let turns = order.iter().filter(|o| **o < id(10));
+    // The query is the one whose last attempt is the longest ago.
+    assert_eq!(turns.collect::<Vec<_>>(), [&id(3), &id(1), &id(2)]);
+    pc.is(&id(3), State::Expired, None);
+    pc.is(&id(2), State::Stored, None);
+    // The others kept their order.
+    order.retain(|o| *o >= id(10));
+    assert!(order.is_sorted(), "{order:?}");
+}
+
 #[test]
 fn a_clock_that_jumps_loses_nothing() {
     let mut pc = Pc::new();

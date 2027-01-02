@@ -1197,6 +1197,8 @@ The bridge keeps this time for the computer, not only for the entry that got the
 
 Per computer, control commands go first, then messages, then queries. Each group goes in the order of `queued_at`. An entry that must wait does not block later messages. Control commands for one computer always stay in order. Messages have no such promise: one that is still `tried` when the bridge can send again had no answer. It goes after all messages that are `waiting`, and of several the one with the oldest `last_try` goes first. Otherwise one message that never gets an answer would hold up all others to that computer until it expires.
 
+**One request in ten is a turn** for an entry that had no answer: after 10 requests to a computer, the next one is for a `tried` or an `unclear` entry, if one is ready. Of these it is the one whose last attempt, or last query, is the longest ago. So new messages that never stop cannot hold up a repeated attempt or a query, and attempts that never get an answer cannot hold up a query. The count is for each computer, and a restart begins it again.
+
 ### 7.4 Crash points of the sender
 
 | Crash | What is on disk | What happens next |

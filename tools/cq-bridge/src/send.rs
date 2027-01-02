@@ -53,6 +53,9 @@ const MAX_LATER: i64 = 60 * 60 + MARGIN;
 /// attempt.
 const QUERY_EVERY: i64 = 60 * 60;
 const QUERY_FOR: i64 = 30 * DAY;
+/// After this many requests to a computer, one is for an entry that had no
+/// answer. Without it, new messages that never end would hold up the others.
+const TURN_AFTER: u32 = 10;
 
 /// The main thread waits this long for the lock of a computer. A program that
 /// hangs with it must not stop the rules and the end of the bridge.
@@ -87,6 +90,8 @@ struct Talk {
     later: Option<Option<Time>>,
     /// What goes next, as far as it was ready when the line was made.
     line: VecDeque<TransferId>,
+    /// The requests since the last turn of an entry without an answer.
+    since_turn: u32,
     /// An entry went to `sent/`, and `look` has not listed it yet.
     has_moved: bool,
 }
@@ -280,6 +285,18 @@ fn ready<'a>(
     all
 }
 
+/// Of `ready`, the one without an answer whose last attempt, or last query, is
+/// the longest ago.
+fn has_turn<'a>(ready: &[&'a Entry]) -> Option<&'a Entry> {
+    let last = |e: &Entry| {
+        let asked = e.next_try.filter(|_| e.state == State::Unclear);
+        let asked = asked.map(|next| next.get().as_second() - QUERY_EVERY);
+        asked.or(e.last_try.map(|t| t.get().as_second()))
+    };
+    let without_answer = ready.iter().filter(|e| e.state != State::Waiting);
+    without_answer.min_by_key(|e| last(e)).copied()
+}
+
 /// What the time and the rules make of an entry. `None` when it stays as it
 /// is. Without `rules` nothing is in force, and nobody can say which entries
 /// will be allowed.
@@ -437,12 +454,14 @@ impl Sender {
         bridge::read_once(&path(Folder::Outbox)).ok()
     }
 
-    /// What can be sent now, in its order.
+    /// What can be sent now, in its order. When it `is_turn` of an entry
+    /// without an answer, only that one.
     fn line_up(
         &self,
         computer: &ComputerName,
         rules: &Rules,
         may_send: bool,
+        is_turn: bool,
         now: Timestamp,
     ) -> Result<VecDeque<TransferId>, Stop> {
         let ids = self.ids(Folder::Outbox, computer)?;
@@ -451,9 +470,12 @@ impl Sender {
             .filter_map(|id| self.waiting(computer, id))
             .collect();
         let stuck = locked(&self.stuck);
-        let found = ready(&entries, rules, may_send, now).into_iter();
-        let ids = found.map(|entry| entry.transfer_id.clone());
-        Ok(ids.filter(|id| !stuck.contains(id)).collect())
+        let mut found = ready(&entries, rules, may_send, now);
+        found.retain(|e| !stuck.contains(&e.transfer_id));
+        if is_turn {
+            found = has_turn(&found).into_iter().collect();
+        }
+        Ok(found.iter().map(|e| e.transfer_id.clone()).collect())
     }
 
     /// Change what is known of the exchange with `computer`.
@@ -527,6 +549,13 @@ impl Sender {
         let now = clock();
         self.check_folders(computer)?;
         let may_send = !pause::is_paused(&self.root) && !self.is_later(computer, now)?;
+        if self.talk(computer, |talk| talk.since_turn >= TURN_AFTER) {
+            let line = self.line_up(computer, &rules, may_send, true, now)?;
+            self.talk(computer, |talk| {
+                talk.line = line;
+                talk.since_turn = 0;
+            });
+        }
         let mut is_new_line = false;
         loop {
             let Some(id) = self.talk(computer, |talk| talk.line.pop_front()) else {
@@ -534,7 +563,7 @@ impl Sender {
                     return Ok(None);
                 }
                 is_new_line = true;
-                let line = self.line_up(computer, &rules, may_send, now)?;
+                let line = self.line_up(computer, &rules, may_send, false, now)?;
                 self.talk(computer, |talk| talk.line = line);
                 continue;
             };
@@ -605,7 +634,10 @@ impl Sender {
             original: original(entry),
             digest: message.and_then(Result::ok).map(|m| m.digest()),
         };
-        self.talk(computer, |talk| talk.asked = Some(asked));
+        self.talk(computer, |talk| {
+            talk.asked = Some(asked);
+            talk.since_turn += 1;
+        });
         Ok(Some(frame))
     }
 

@@ -575,7 +575,8 @@ fn a_clean_sees_what_the_bridge_has_sent_meanwhile() {
 /// Many of each at once, with real threads: every entry ends once.
 #[test]
 fn the_owner_and_the_bridge_work_at_the_same_time() {
-    const ENTRIES: u32 = 12;
+    // So many requests go in the order of the entries.
+    const ENTRIES: u32 = TURN_AFTER;
     let mac = Mac::new();
     let mut pc = with_list();
     (1..=ENTRIES).for_each(|n| pc.put(&entry(n)));
