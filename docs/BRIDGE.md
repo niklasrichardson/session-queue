@@ -1068,7 +1068,7 @@ A receipt with another transfer ID, or with an outcome or code that does not fit
 | `not-yours` | `refused` | `wake` for a sleep that this computer did not start. |
 | `paused` | `later` | `PAUSE` or a hold is active. `retry_after` is 60. |
 | `limit` | `later` | A rate limit is reached. `retry_after` is in [section 14](#14-limits). |
-| `storage-full` | `later` | The disk is almost full, or the store for held results is. Checked after the count ([section 14](#14-limits)) and before anything of the message is written. `retry_after` is 300. |
+| `storage-full` | `later` | The disk is almost full, or the store for held results is. Checked after the count ([section 14](#14-limits)) and before anything of the message is written. `retry_after` is 300 for the disk and 3600 for that store. |
 | `no-task`, `task-expired`, `second-result`, `result-unclear` | `held` | See [9.2](#92-accepting-a-result). |
 | `crash` | `unclear` | See [8.3](#83-recovery). |
 | `already`, `flag-only`, `still-asleep` | `applied` | See [section 11](#11-control-commands). |
@@ -1184,7 +1184,7 @@ One JSON file, `outbox/<computer>/<transfer ID>.json`:
 
 **After `later`** no message goes to that computer until `next_try`, which is `retry_after` and 2 seconds later ([14](#14-limits)). A limit or a pause there counts for the whole computer, and each attempt counts for the limit. Queries do not wait for it. A `next_try` that is further ahead than any receipt can ask for comes from a clock that was set back, and does not count.
 
-**One `later` is for its entry only:** `storage-full` for a result. It can mean that the store for held results is full there ([14](#14-limits)), and other messages do not need that store. So only that result waits for its `next_try`. The receipt in the entry says so, and after a start the bridge reads it there. If the whole disk is full, the next message gets a `later` of its own, which counts for all.
+**One `later` is for its entry only:** `storage-full` for a result. It can mean that the store for held results is full there ([14](#14-limits)), and other messages do not need that store. So only that result waits for its `next_try`. That is an hour for a full store: only the owner there can empty it, and each attempt counts for the limit of the computer. So a result can arrive up to an hour after the owner made room. The receipt in the entry says so, and after a start the bridge reads it there. If the whole disk is full, the next message gets a `later` of its own, which counts for all.
 
 The bridge keeps this time for the computer, not only for the entry that got the `later`. So it still counts when that entry expires or is gone. After a start the bridge reads it from the entries that are `waiting` or `expired`, and takes the latest. While a file there cannot be read, no message goes to that computer, because that file may have the time, and the next look tries it again. A broken file is skipped. So is a file that was written more than an hour and 2 seconds ago: its time has passed. Four cases leave it on no entry: the entry was final or `unclear` when the `later` came, the write of the entry after the `later` failed, the task became `stored` by its result, or someone deleted its file. Then a restart forgets it, and one message can come too early. The receiver counts that one and answers `later` again.
 

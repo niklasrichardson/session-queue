@@ -434,8 +434,12 @@ fn the_store_for_held_results_has_an_end() {
     assert_eq!(pc.ask(&unknown(TASK_IN)).outcome, Outcome::Held);
     let receipt = pc.ask(&unknown(OTHER));
     assert_is(&receipt, Outcome::Later, Code::StorageFull);
-    assert_eq!(receipt.retry_after, Some(AFTER_FULL));
+    assert_eq!(receipt.retry_after, Some(AFTER_HELD));
     assert!(pc.open().is_empty() && pc.record(OTHER).is_none());
+    // The disk is another reason, and passes sooner.
+    pc.receiver.free_space = |_| Ok(MIN_FREE - 1);
+    assert_eq!(pc.ask(&unknown(OTHER)).retry_after, Some(AFTER_FULL));
+    pc.receiver.free_space = |_| Ok(MIN_FREE);
     // It is for those only, and for this computer.
     assert_eq!(pc.ask(&result()).outcome, Outcome::Stored);
     fs::remove_file(message_file(&dir, &format!("{:032x}", 1))).unwrap();

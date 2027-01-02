@@ -53,6 +53,10 @@ const MIN_FREE: u64 = 100 * 1024 * 1024;
 /// takes longer to change.
 const AFTER_PAUSE: u32 = 60;
 const AFTER_FULL: u32 = 300;
+/// For a full store of held results, which only the owner empties. Each
+/// attempt counts for the limit of the computer, and many results can wait.
+/// It is the most that a receipt can say.
+const AFTER_HELD: u32 = 3600;
 /// Of one computer.
 const MAX_HELD: usize = 100;
 /// How many message IDs are tried, when one is taken.
@@ -638,8 +642,14 @@ impl<'a> Step<'a> {
         }
         let path = self.of.root.path();
         let free = (self.of.free_space)(path).map_err(failed("get the free space of", path))?;
-        let is_full = free < MIN_FREE || place.held.is_some() && self.held()? >= MAX_HELD;
-        Ok(is_full.then(|| No::later(Code::StorageFull, AFTER_FULL)))
+        let wait = if free < MIN_FREE {
+            Some(AFTER_FULL)
+        } else if place.held.is_some() && self.held()? >= MAX_HELD {
+            Some(AFTER_HELD)
+        } else {
+            None
+        };
+        Ok(wait.map(|wait| No::later(Code::StorageFull, wait)))
     }
 
     /// How many results of the computer are held.
