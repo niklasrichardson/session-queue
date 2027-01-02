@@ -3,14 +3,23 @@
 use std::io;
 use std::net::TcpListener;
 
+use cq::bridge::file_bytes;
+use cq::bridge::fixtures::{
+    QUEUED, TASK_IN, TASK_IN_ID, finished, task_in, task_in_prepared, value,
+};
+use cq::bridge::incoming::Finished;
+use cq::bridge::receipt::Outcome;
 use cq::bridge::values::ComputerName;
 use cq::faults::{Disk, Step};
 use cq::message::MsgType;
+use cq::root::message_file;
 
 use super::*;
 use crate::files::EDITED;
 use crate::fixtures::{Setup, as_accepted, edit};
 use crate::init;
+use crate::net::{Caller, Queue, Request};
+use crate::wire::{Frame, Query, QueryKind};
 
 /// Much longer than anything here takes, also on a slow computer.
 const LONG: Duration = Duration::from_secs(60);
@@ -487,6 +496,43 @@ fn a_new_key_is_used_and_a_damaged_one_stops_everything() {
     assert!(!log(&setup).contains(key));
 }
 
+/// Section 8.3: also when the key goes and comes back during a look.
+#[test]
+fn nothing_is_in_force_before_the_recovery() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let mut running = start(&setup).unwrap().unwrap();
+    let path = setup.settings().join("keys").join(keys::CURRENT);
+    let good = fs::read(&path).unwrap();
+    let disk = Disk::watch();
+    // The third look finds no file that has changed.
+    for comes_back in [false, false, true] {
+        let (goes, comes, key) = (path.clone(), path.clone(), good.clone());
+        disk.at_step("run.files", move || fs::write(goes, b"secret").unwrap());
+        if comes_back {
+            disk.at_step("run.key", move || fs::write(comes, key).unwrap());
+        }
+        running.look();
+        assert!(running.in_force.is_none() && !running.is_recovered);
+        assert!(running.pruner.is_none());
+        fs::write(&path, &good).unwrap();
+    }
+    running.look();
+    assert!(running.in_force.is_some() && running.is_recovered);
+    assert!(running.pruner.is_some());
+}
+
+#[test]
+fn a_pruner_that_did_not_start_is_tried_again() {
+    let (_setup, _, mut running) = running();
+    assert!(running.pruner.take().is_some());
+    running.look();
+    assert!(running.pruner.is_none());
+    running.swept = None;
+    running.look();
+    assert!(running.pruner.is_some());
+}
+
 /// Meanwhile the removals are saved once, not every second.
 #[test]
 fn a_key_that_is_away_costs_no_writes() {
@@ -612,13 +658,78 @@ fn a_removal_without_the_lock_is_not_forgotten() {
     fs::create_dir(&lock).unwrap();
     setup.write_edited(&without_result(&text));
     running.look();
-    assert!(running.in_force.is_none() && running.unsaved.is_some());
+    assert!(running.in_force.is_none() && running.receiver.unsaved().is_some());
 
     setup.write_edited(&text);
     fs::remove_dir(&lock).unwrap();
     running.look();
     assert_eq!(types(&running), [MsgType::Task]);
     assert_eq!(state(&setup).rules.waiting, 1);
+}
+
+/// A request reads the rules too. The line is back before the next look.
+#[test]
+fn a_removal_that_only_a_request_saw_is_saved() {
+    let (setup, text, mut running) = at_rest();
+    setup.write_edited(&without_result(&text));
+    let caller = Caller {
+        computer: mac(),
+        fingerprint: running.in_force.as_ref().unwrap().computers[&mac()].fingerprints[0],
+        address: "127.0.0.1:50000".parse().unwrap(),
+    };
+    let frame = Frame::Query(Query {
+        transfer_id: value(TASK_IN),
+        kind: QueryKind::Message,
+        queued_at: value(QUEUED),
+    });
+    let request = Request {
+        caller: &caller,
+        frame: &frame,
+        bytes: 100,
+        check_live: &|| Ok(()),
+    };
+    let answer = running.receiver.answer(&request).unwrap();
+    assert_eq!(answer.outcome, Outcome::Unknown);
+
+    setup.write_edited(&text);
+    running.look();
+    assert!(running.receiver.unsaved().is_none());
+    assert_eq!(types(&running), [MsgType::Task]);
+    assert_eq!(state(&setup).rules.waiting, 1);
+}
+
+/// The last bridge had put a message in the queue and ended before the record
+/// of that. Another record is old.
+#[test]
+fn a_start_finishes_what_was_left_and_removes_old_records() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let bridge = setup.bridge();
+    let inbox = Root::at(setup.root()).inbox("queue-admin");
+    fs::create_dir_all(&inbox).unwrap();
+    fs::write(message_file(&inbox, TASK_IN_ID), file_bytes(&task_in())).unwrap();
+    let prepared = bridge.transfer(Folder::Prepared, &mac(), &value(TASK_IN));
+    fs::create_dir_all(prepared.parent().unwrap()).unwrap();
+    fs::write(&prepared, file_bytes(&task_in_prepared())).unwrap();
+    let mut old = finished(task_in_prepared(), Outcome::Stored, None);
+    old.transfer.transfer_id = value(&"0d".repeat(16));
+    old.stored_at = (timefmt::now() - Duration::from_secs(31 * 24 * 3600)).into();
+    let old_path = bridge.receipt(&old.transfer.transfer_id);
+    fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+    fs::write(&old_path, file_bytes(&old)).unwrap();
+
+    let mut running = start(&setup).unwrap().unwrap();
+    assert!(prepared.exists());
+    running.look();
+    assert!(!prepared.exists());
+    let record: Finished = bridge::read(&bridge.receipt(&value(TASK_IN))).unwrap();
+    assert_eq!(record.outcome, Outcome::Stored);
+    until(|| log(&setup).contains(" receipts pruned count=1\n"));
+    assert!(!old_path.exists());
+    until(|| {
+        running.look();
+        state(&setup).replay.is_some()
+    });
 }
 
 /// Another write than that of the accepted copy.
@@ -664,6 +775,23 @@ fn a_state_that_cannot_be_written_is_one_line_and_is_tried_again() {
     fs::remove_dir(&path).unwrap();
     running.look();
     assert_eq!(state(&setup).pid, std::process::id());
+}
+
+/// The start could not remove it, and the first look cannot replace it.
+#[test]
+fn a_state_that_cannot_go_at_the_start_is_one_line_too() {
+    let (setup, text) = prepared();
+    setup.write_accepted(&text);
+    let path = setup.bridge().state();
+    fs::create_dir_all(&path).unwrap();
+    let mut running = start(&setup).unwrap().unwrap();
+    assert!(running.is_state_failing);
+    running.look();
+    assert!(running.written.is_none());
+    assert_eq!(log(&setup).matches(" state failed problem=").count(), 1);
+    fs::remove_dir(&path).unwrap();
+    running.look();
+    assert!(!running.is_state_failing && state(&setup).pid == std::process::id());
 }
 
 #[test]

@@ -260,9 +260,14 @@ impl Setup {
     /// What `act` returns when somebody takes `bridge.lock` for a moment, as
     /// `cq remote list` does, right before `act` wants it. On a slow computer
     /// the moment can be longer than `bridge_again` waits. Then it does not
-    /// count, and is done again.
-    pub fn during_a_short_look<T>(&self, mut act: impl FnMut() -> T) -> T {
-        loop {
+    /// count, and is done again, a few times.
+    pub fn during_a_short_look<T>(&self, act: impl FnMut() -> T) -> T {
+        self.during_a_look(Duration::from_millis(400), act)
+    }
+
+    fn during_a_look<T>(&self, time: Duration, mut act: impl FnMut() -> T) -> T {
+        const TRIES: u32 = 5;
+        for _ in 0..TRIES {
             let (bridge, look) = (self.bridge(), Rc::new(Cell::new(None)));
             let disk = Disk::watch();
             let held = Rc::clone(&look);
@@ -271,7 +276,7 @@ impl Setup {
                 let lock = locks::bridge(&bridge).unwrap();
                 let lock = lock.expect("nobody has it");
                 held.set(Some(thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(400));
+                    thread::sleep(time);
                     drop(lock);
                     start.elapsed()
                 })));
@@ -282,6 +287,7 @@ impl Setup {
                 return result;
             }
         }
+        panic!("the lock was held too long {TRIES} times: this computer is too slow for the test");
     }
 
     /// Take the rules lock and do the steps of section 2.5.
@@ -295,4 +301,13 @@ impl Setup {
         let lock = Folders::open(&settings, &roots(&self.read(), Some(&self.root())))?;
         update(&settings, &lock)
     }
+}
+
+#[test]
+#[should_panic(expected = "the lock was held too long 5 times")]
+fn a_look_that_is_never_short_ends_the_test() {
+    let setup = Setup::new();
+    let lock = || locks::bridge_again(&setup.bridge()).unwrap().is_some();
+    setup.bridge().make_durable(&[]).unwrap();
+    setup.during_a_look(fsutil::RETRY_DELAY * fsutil::RETRIES, lock);
 }

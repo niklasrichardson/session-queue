@@ -42,9 +42,15 @@ impl Folders {
             fsutil::durable_dir(dir).map_err(|e| failed(dir, e))?;
         }
         private::durable_dir(&keys).map_err(|e| keys::refused(&keys, e))?;
-        let lock = locks::rules(&bridge.join("rules.lock"))?;
+        let lock = rules_lock(settings)?;
         Ok(Self { keys, _lock: lock })
     }
+}
+
+/// The rules lock alone, for a running bridge. It made the folders durable
+/// with `Folders::open`, and it writes nothing in them with this.
+pub fn rules_lock(settings: &Path) -> Result<Lock> {
+    locks::rules(&settings.join("state").join("bridge").join("rules.lock"))
 }
 
 /// The queue roots of both rules files, and `cq`'s own.

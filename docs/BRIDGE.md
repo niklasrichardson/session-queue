@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge run` connects two computers, but it passes no message yet. Built so far: slices 1 to 9b of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge run` connects two computers and can take messages, but it sends none yet. Built so far: slices 1 to 10 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -838,7 +838,7 @@ More about these limits:
 - Each direction has its own connection. A connection carries messages, control commands and queries from the dialler, and the answers to them. The listener never sends a message on it.
 - One live connection per remote computer and direction. The listener makes a new connection the live one under the computer lock. Then it releases the lock, answers the `hello`, and closes the old one with `replaced`. A test connection never does this ([6.4](#64-hello-and-test-connections)).
 
-**The live check.** Before each lookup, recovery, publication or control command, the listener checks under the computer lock that its connection is still the live one, and that the computer's fingerprint and address of this connection are still in force. If not, it does nothing, answers nothing and closes. So a request that was still waiting on an old connection can never act after a new connection was answered.
+**The live check.** Before each lookup, recovery, publication or control command, the listener checks under the computer lock that its connection is still the live one, and that the computer's fingerprint and address of this connection are still in force. If not, it does nothing, answers nothing and closes. When the listener cannot take the computer lock for a new connection, it ends that one without a `hello`, and the old one stays. So a request that was still waiting on an old connection can never act after a new connection was answered.
 
 **When this computer changes.** When the own address or the own key of a connection drops out, it closes with `stopping`, and not with `address` or `removed`. The other side has nothing to change, so it may try again after the short wait. This computer opens the connections again that it had dialled. After a `stopping` from the other side it does not: it dials when an entry needs it.
 
@@ -919,7 +919,7 @@ In the first version, one process does everything, under the owner's account ([s
 | Network part | Listens, dials, TLS, limits before login, reads and writes frames | The key, the addresses and fingerprints in force |
 | Queue part | Rules, receipts, publishing, the outbox | Everything else |
 
-The network part gives the queue part, for each connection: a number, the direction, the fingerprint that TLS proved, both addresses, and the frames. The queue part trusts nothing more. It maps the fingerprint to the computer itself and does the live check ([5.4](#54-dialling)). The network part never sees the queue root or a rule for a session.
+The network part gives the queue part, with each request: the computer and the fingerprint that the login proved, the address of the other side, the frame and its size, and a way to ask whether the connection is still the live one. The queue part trusts nothing more. Under its locks it looks up the fingerprint and the address in the rules itself, and asks that question ([5.4](#54-dialling)). The network part never sees the queue root or a rule for a session.
 
 ## 6. Wire format
 
@@ -1050,7 +1050,7 @@ Any other pair is an error. A `query` for a message is never answered with `appl
 
 A receipt with another transfer ID, or with an outcome or code that does not fit the request, closes the connection with `bad-frame`.
 
-**When a "no" may be said.** `refused`, `later` and `unknown` promise that no earlier attempt was stored or will be. The receiver may say so only in the order of [8.1](#81-steps-for-a-message): live check, recovery, lookup. If it cannot read a record, or if anything fails after it wrote the first file of a transfer, it **closes the connection without an answer**. The sender then keeps the entry as `tried` and asks again.
+**When a "no" may be said.** `refused`, `later` and `unknown` promise that no earlier attempt was stored or will be. The receiver may say so only in the order of [8.1](#81-steps-for-a-message): live check, recovery, lookup. If it cannot read a record, or if anything fails after it wrote the first file of a transfer, it **closes the connection without an answer**, and also without a `close`, because no reason of [6.6](#66-close-reasons) fits. The sender then keeps the entry as `tried` and asks again. The receiver's log says what failed.
 
 | Code | With | Meaning |
 | --- | --- | --- |
@@ -1061,9 +1061,9 @@ A receipt with another transfer ID, or with an outcome or code that does not fit
 | `pruned` | `unclear` | There is no record, but one may have been pruned ([8.4](#84-pruning-receipt-records)). |
 | `not-stored` | `refused` | The owner settled an unclear message or control command this way ([10.6](#106-cq-remote)). |
 | `not-yours` | `refused` | `wake` for a sleep that this computer did not start. |
-| `paused` | `later` | `PAUSE` or a hold is active. |
-| `limit` | `later` | A rate limit is reached. |
-| `storage-full` | `later` | The disk is almost full, or the store for held results is. Checked before the first write. |
+| `paused` | `later` | `PAUSE` or a hold is active. `retry_after` is 60. |
+| `limit` | `later` | A rate limit is reached. `retry_after` is in [section 14](#14-limits). |
+| `storage-full` | `later` | The disk is almost full, or the store for held results is. Checked after the count ([section 14](#14-limits)) and before anything of the message is written. `retry_after` is 300. |
 | `no-task`, `task-expired`, `second-result`, `result-unclear` | `held` | See [9.2](#92-accepting-a-result). |
 | `crash` | `unclear` | See [8.3](#83-recovery). |
 | `already`, `flag-only`, `still-asleep` | `applied` | See [section 11](#11-control-commands). |
@@ -1203,14 +1203,14 @@ If `cq-bridge` is stopped or removed, entries stay in `outbox/`. `cq list --outg
 
 All under the rules lock and the computer lock of the sending computer, from step 1 to step 11. No step waits for the network.
 
-1. **Live check** ([5.4](#54-dialling)). Count the frame for the limits ([section 14](#14-limits)), also when it is refused later.
+1. Read the rules. If nothing is in force, close with `rules`. **Live check** ([5.4](#54-dialling)). Count the frame for the limits ([section 14](#14-limits)), also when it is refused later. If the count cannot be read or written, close without an answer.
 2. **Recovery.** Finish every transfer of this computer in `prepared/` and `staging/` ([8.3](#83-recovery)). Usually there is none. If that fails, close without an answer.
 3. **Lookup** of the transfer ID: first in `prepared/` of every other computer, then in `receipts/`.
-   - A record in `receipts/` with the same computer registration, kind and digest: answer from the record, after making it durable ([3.5](#35-writing-safely)). A query has no digest, so only the first two count.
+   - A record in `receipts/` with the same computer registration, kind and digest: answer from the record, after making it durable ([3.5](#35-writing-safely)). A query has no digest, so only the first two count. The computer can have had another name then.
    - Any other record: `unclear`, `id-reused`.
    - No record, and `queued_at` is not later than the time in `replay.json`: `unclear`, `pruned`.
 4. Read the rules in force. The `from` name must be a registered session of **this** computer, and a rule must allow this `from`, `to` and type. Check `queued_at` and, for a result, [9.2](#92-accepting-a-result). A failed check is `refused`; for a result, 9.2 can decide `held`.
-5. Check the rate limits, `PAUSE`, the holds, the local send limits of `cq` (with the alias as sender) and the storage. A failure here is `later`.
+5. Check the rate limits, `PAUSE`, the holds, the local send limits of `cq` (with the alias as sender) and the storage. A failure here is `later`. Then make the recipient's inbox, if it is missing.
 6. Choose the local ID: this computer's time, the alias and 4 hex digits, as for every `cq` message. Write the message file to `staging/`, durably. **From here on, any failure closes the connection without an answer.**
 7. Write the record to `prepared/`, durably, with the kind, the digest, `queued_at`, `from`, `to`, the type, the alias's registration (it starts with the computer's), the target (the recipient's inbox, or `held`) and the local ID. A result also has `reply_to_transfer`, the task's transfer ID from the frame, and with the target `held` also `held_code`, the code of [9.2](#92-accepting-a-result). The final record of step 10 has the same fields unchanged, and in addition the outcome, its `code` and the time.
 8. Move the file from `staging/` to `inbox/<to>/<local ID>.json`, or to `held/`, with `move_durable`. **This one rename publishes the message.**
@@ -1218,7 +1218,7 @@ All under the rules lock and the computer lock of the sending computer, from ste
 10. Write the final record, `stored` or `held`, to `receipts/`, durably. Then delete the one in `prepared/`.
 11. Release the locks and send the receipt.
 
-If the name is taken in step 8, choose a new ID, write the staging file again, then the prepared record, and repeat step 8.
+If the name is taken in step 8, choose a new ID, write the staging file again, then the prepared record, and repeat step 8. After 20 names that are taken, close without an answer. Recovery goes on from there.
 
 A refusal in step 4 leaves no record. That is safe: the sender never sends a refused entry again, and the live check stops an older attempt that is still waiting. If the refusal is lost, the next attempt is judged by the rules of that moment.
 
@@ -1244,7 +1244,7 @@ The message in the inbox is a normal `cq` message:
 
 ### 8.3 Recovery
 
-Recovery runs for all computers at the start, before the bridge listens or dials, and for one computer in step 2 of 8.1. It needs usable rules; without them it waits. **It looks in the queue first, and in `staging/` second.** One rename moves a message from one to the other, so we assume that it is never in both ([3.5](#35-writing-safely)). If it is, the one in the queue counts.
+Recovery runs for all computers at the start, before the bridge listens or dials, and for one computer in step 2 of 8.1. It needs usable rules; without them it waits. At the start it also covers a computer that is no longer in the rules. When it fails for one computer, the log says so, it goes on with the next one, and the next frame of the failed one tries again. **It looks in the queue first, and in `staging/` second.** One rename moves a message from one to the other, so we assume that it is never in both ([3.5](#35-writing-safely)). If it is, the one in the queue counts.
 
 | Found | Meaning | Action |
 | --- | --- | --- |
@@ -1258,7 +1258,7 @@ Recovery runs for all computers at the start, before the bridge listens or dials
 
 - Recovery makes each file that it found durable before it goes on ([3.5](#35-writing-safely)). The error that ended the last attempt may have been a failed flush.
 - A session can see a message as soon as step 8 has moved it. After a power cut before the flush, the message can come back as new, as a local message can today.
-- A file that has the local ID but cannot be read is no proof. It counts as not found, and stays where it is.
+- A file that has the local ID but is damaged, or is another message, is no proof. It counts as not found, and stays where it is. When the file cannot be read at all, for example because another program has it open, nobody can tell. Then the recovery fails, and the next frame tries again.
 - A staging file that cannot be read, less than 13 days after the local ID in the prepared record and with no such message in the queue, was never published. The bridge deletes its prepared record, then the file, and the retry starts again. From 13 days on, the row for that age applies.
 - If the staging file has another local ID than the prepared record (a crash while a new ID was chosen), the staging file's ID counts. The prepared record is written again first.
 - Apart from the 13 days, recovery does not check the pause, the limits or the time again. The message was accepted before the crash. During a pause, watchers announce nothing new, so no session starts on it (R16).
@@ -1273,9 +1273,9 @@ A computer that breaks the protocol can always send the same text under a new tr
 
 ### 8.4 Pruning receipt records
 
-Once a day the bridge removes records that are more than 30 days old, except `unclear` ones. It compares its own clock with the time in the record, not with the file time, because a file can be written again as it is.
+At its start, after the recovery, and then once a day, the bridge removes records that are more than 30 days old, except `unclear` ones. It compares its own clock with the time in the record, not with the file time, because a file can be written again as it is. This runs in a thread of its own. When the system gives no thread, the log says `receipts not pruned`, and the bridge tries again within an hour. A stop of the bridge ends the look for old records at once, and the removal after the records in hand.
 
-`replay.json` has one field, `time`. A missing file means that nothing was pruned yet. Only the bridge uses it, under the rules lock. The bridge looks for old records without a lock, because a record that is not `unclear` never gets other content. It does both steps under the rules lock and takes no computer lock:
+`replay.json` has one field, `time`. A missing file means that nothing was pruned yet. Only the bridge uses it, under the rules lock. The bridge looks for old records without a lock, because a record that is not `unclear` never gets other content. It does both steps under the rules lock and takes no computer lock. It takes at most 500 records at a time, the ones that were queued first, and then gives the lock back for 100 ms, so that others get it:
 
 1. It takes the latest `queued_at` of the records that it will delete. It writes the later one of that and the present time in `replay.json` to that file, durably, also when nothing changes. So the time never goes back.
 2. Only when that write is durable, it deletes the records. If `replay.json` cannot be read or written, it deletes nothing.
@@ -1862,7 +1862,10 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 
 - Incoming counters use 12 blocks of 5 minutes. They are kept per computer, not per connection, and are written to `limits/<computer>.json` before each answer. So they survive a reconnect and a restart.
 - When less than 100 MiB is free on the volume, a message gets `later` with `storage-full`. A control command gets it only below 10 MiB, so that a `resume` still works on a disk that messages cannot use. If even that fails, the owner has `cq remote lift`.
-- `later` for a rate limit has a `retry_after` that ends when the oldest block leaves the hour.
+- When the clock goes back, a block that is now in the future counts as part of the present one. So it counts for an hour at most, and nothing is forgotten.
+- A file that is damaged starts anew, and the log says so. A file that cannot be read or written gives no answer ([8.1](#81-steps-for-a-message)). So a disk without any free space gives no answer, not `storage-full`: without the count, a computer could ask without a limit.
+- Every message counts, also one that is over the limit. So a sender that does not wait gets nothing through.
+- `later` for a rate limit has a `retry_after` that ends when enough blocks have left the hour: what is left of the count, with the message that has to wait, and the same message once more are within both limits, the number and the bytes. So a sender that sends nothing before that time, and then the same message, gets it through, also with a limit of 1. For the limits of `cq` it is 300, because `cq` does not say when they end. A message over a limit that no rule allows is `refused`, not `later`.
 
 ## 15. Log, status and stuck messages
 
@@ -1873,11 +1876,16 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 ```text
 2026-12-31T10:15:02Z in message stored computer=mac from=mac-admin to=queue-admin type=task transfer=5b0c1a52e4c94f0d8a6be3b1f9d2c847 local=20261231T101502Z-mac-admin-3f9a
 2026-12-31T10:16:40Z in message refused computer=mac from=mac-admin to=queue-admin type=info transfer=77aa03c1d6f24b7e9b2f4c5d6e7f8091 code=no-rule
+2026-12-31T10:16:55Z in message failed computer=mac transfer=0d1e77aa03c1d6f24b7e9b2f4c5d6e7f problem="write D:/queue/bridge/staging/mac/0d1e77aa03c1d6f24b7e9b2f4c5d6e7f.json: Access is denied. (os error 5)"
 2026-12-31T10:17:00Z in connect refused address=192.168.1.99 code=address count=12
 2026-12-31T10:20:11Z rules changed in-force=reduced waiting=2
 ```
 
-- Each accepted or refused message and control command has one line, on both computers.
+- Each accepted or refused message and control command has one line, on both computers. An answer from a record has none, because the record had its line. Queries have none.
+- When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
+- A sender that is not registered shows as `from=? name=builder`. A line with `bad-value`, `id-reused` or `pruned` has no names, because nobody has checked them then.
+- What recovery finishes has the same line with ` recovered` at its end.
+- `in message failed` (or `query`, `control`, `connect`) and `recovery failed` say why there was no answer. They can have a path, but not the content of a file. There are also lines for `receipts pruned count=...`, `receipts not pruned` and `limits damaged`.
 - `rules changed` comes when what is in force, a problem or the number of prepared changes is another one. `in-force` is `yes` (something is, after nothing was), `none`, `same`, `reduced` or `changed` (something new was accepted). `problem` says why nothing is in force. It can have a path, and the line number of an error in a rules file, but not the text of that line.
 - The bridge also logs its start (`bridge started version=... pid=...`) and its end (`bridge stopped by=CTRL_C_EVENT`), a new own key with its fingerprint, each repair of the alias list (`rules repaired`), `state failed` once until the state can be written again, and how many temporary files it has deleted.
 - A line that cannot be written is lost, and the bridge goes on. It says so on the screen, once until a line can be written again.
@@ -1909,6 +1917,8 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 - When it cannot be written, the bridge goes on and tries again every second.
 
 A reader trusts it only while `bridge.lock` is held. A new bridge removes the file of the one before it as soon as it has the lock, before anything that can wait. `status` tries the lock for a second, and reads the file only after that. So it takes a second while a bridge runs, and it does not show a bridge that is about to end, or a program that only looks at the lock, as a running one. The counts of a computer in `status` (`waiting`, `unclear`, `hold`) are not from this file. `status` reads them from the queue.
+
+The line `pruned    up to TIME, ...` comes only when the time in `replay.json` is less than 29 days old ([8.4](#84-pruning-receipt-records)).
 
 ```text
 $ cq-bridge status
@@ -2074,7 +2084,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | # | Slice | Useful alone because | Needs |
 | --- | --- | --- | --- |
 | 1 | `cq` library: `move_durable`, the functions that make a found state durable, and the power-cut layer for tests ([3.5](#35-writing-safely)); split `send` into check, prepare and publish; one function for "paused, by whom", one for "asleep, by whom" in `src/sleep.rs` | No change in behaviour; proven by today's tests | nothing |
-| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` came with slice 9b ([15.2](#152-state-of-the-running-bridge)), and that of `limits/` comes with slice 10. Nothing reads it before | Both programs are written against one tested base | 1 |
+| 2 | `cq` library, shared by both programs: the formats of the files in `bridge/`, registrations, locks and their order, `durable_dir`, the crash hook, the feature `faults` ([17](#17-test-plan)), and test fixtures for each row of the state and recovery tables. The format of `state.json` came with slice 9b ([15.2](#152-state-of-the-running-bridge)), and that of `limits/` with slice 10 ([14](#14-limits)). Nothing read it before | Both programs are written against one tested base | 1 |
 | 3 | `cq`: read `remotes.json`, reserved names, format check, `remote` field, holds in all `PAUSE` places, stop flags in all sleep places, `HOLD` in `list` and `status`, `cq remote list`, `show`, `lift`, the helper that asks in a terminal; cq-top shows both | Can be tested with the fixtures | 2 |
 | 4 | `cq`: outbox entries, `send` and `done` for aliases, `list --outgoing`, `cq remote ask`, `settle`, `clean` | The whole local half works without a network | 3 |
 | 5 | New crate `tools/cq-bridge`: `bridge.toml`, the accepted copy, what is in force (2.5), `check`, `can`; the check-result type in the library. CI builds the crate on Windows and macOS **with the TLS libraries and one handshake test**, and checks their features (5.7) | Rules can be written and checked; build trouble shows before the network code is written | the settings folder function from `feat/tray-app` (#159) |
@@ -2084,7 +2094,7 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
 | 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. 9b starts it | 6, 7b, 8 |
 | 9b | `run` and `status`, the log file, `state.json`, the rules read again in a running bridge (2.7), clean-up of temporary files (3.5) | Two computers connect and show it. No message is passed | 9a |
-| 10 | The hand-over of 5.8 from the network part to the queue part: number, direction, fingerprint, both addresses, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
+| 10 | The hand-over of 5.8 from the network part to the queue part: the computer, the fingerprint, the address of the other side, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 12 and 13, results and control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
 | 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
@@ -2095,13 +2105,16 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 **Notes for later slices, from the reviews of 7a:**
 
 - **7b** is built. The notes for it are now in 2.5 and 2.6.
-- **9a.** It knows no receipts yet, so it cannot say what happened to a transfer (6.5). A `message`, `query` or `control` on an open connection ends it without an answer and without a `close`, because no close reason fits. Slice 10 takes this out.
 - **9a, for 9b and later.** `Network` in `tools/cq-bridge/src/net.rs` is the whole interface: `apply` with what is in force, `wake`, `status`, `stop`, and `Log` for the lines.
 - **9b** is built. `run.rs` has the loop: `look` runs once a second, and `put_in_force` tells the network part. The text of an `Event` is the log line after its time. `Log::log` is called by the threads of the connections, without a lock. It must not call `Network` and wait for it, and it must not panic: that would end the connection that logs. `Network::stop` waits 3 seconds at most. A dialler that is still connecting can outlive it, and then it can call `Log` after `stop` has returned. In that case the last counts of refused connections are not logged.
-- **10 and 11, the rules.** R15 asks for a read of the rules before each step, under the rules lock. `Running::take_rules` does that for the loop and gives the lock back at its end. What publishes or sends needs the lock for longer, and the result that `in_force` has at that moment. An unsaved removal (`update::Unsaved`) must count there too.
+- **10** is built. `tools/cq-bridge/src/receive.rs` has the steps of 8.1, `receive/recovery.rs` those of 8.3, `receive/limits.rs` the counts, and `prune.rs` 8.4. The network part calls it through the trait `Queue` in `net.rs`: `lock` around the moment when a connection becomes the live one, and `answer` for each request.
+- **11, the rules.** R15 asks for a read of the rules before each step, under the rules lock. `Receiver::rules` does that: it gives the lock and the rules in force, and an unsaved removal (`update::Unsaved`) counts. What sends needs the same. `Running::take_rules` is for the loop, and gives the lock back at its end.
 - **11, `wake`.** Whoever finds an entry that is ready calls `wake` for its computer: at the start, when the entry is new, and again when a connection has ended and entries still wait. The network part dials again by itself after a failed attempt, and after a change of the own addresses or key. It does not after a `stopping` from the other side or an idle close. Until then there are no entries to send, so `run` calls `wake` once for each computer that comes into force. Otherwise no connection would show. So after 5 minutes without traffic `status` says `not connected`, and no new dial comes. Slice 11 replaces this call (`put_in_force` in `run.rs`).
-- **10, in the code.** The frames are read in `net/listen.rs` (`answer`) and sent in `net/dial.rs` (`keep_open`). Add the computer lock around `Shared::open`, which makes a connection the live one, and around `Shared::check_live`. The 5 minutes of `keep_open` must then count from the last entry, not from the start. `End::NoAnswer` goes.
-- **10 and 11, large frames.** When a write of a large frame is given up, TLS has sent only a part of it, so the other side cannot read the `close` that follows. "The `close` still has its 1 second" (5.4) holds only for small frames.
+- **11, in the code.** A dialled connection becomes the live one without the computer lock. It needs the lock when it sends requests. The 5 minutes of `keep_open` in `net/dial.rs` count from the start of the connection. They must then count from the last entry.
+- **11, `later`.** A `retry_after` counts for the whole computer, not only for one entry. Each attempt counts for the limit, also one over it, so a sender that tries its entries one after the other would keep itself out.
+- **12, recovery.** A prepared record of a result makes recovery fail for that computer, because nothing writes one yet. Slice 12 replaces that. Slice 12 also adds the count of held results to step 5.
+- **13, control commands.** `Step::answer` in `receive.rs` counts them, looks them up, and then refuses them. Their limit has no effect until then.
+- **11, large frames.** When a write of a large frame is given up, TLS has sent only a part of it, so the other side cannot read the `close` that follows. "The `close` still has its 1 second" (5.4) holds only for small frames.
 - **11, a failed write.** On Windows, a write with a full send buffer fails with `ConnectionReset` when the other side has sent its end, also while that side still reads for its 1 second. So after a failed write, a sender of large frames must still read the `close` of the other side. Otherwise a `removed` gets the short wait and not the 300 seconds.
 - **11, a late part of a frame.** While the dialler waits for its next `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm now.
 - **11, a restart of the other computer.** It closes with `stopping`, and nothing dials again from here until someone calls `wake`. `run` does not call it then, because of 5.4: the other bridge dials here when it starts again, so `status` shows a connection. Entries that wait must lead to that call.

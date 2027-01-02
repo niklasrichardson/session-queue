@@ -1,6 +1,6 @@
 # cq-bridge
 
-> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, and connects two computers. It passes no message yet.
+> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, connects two computers, and takes messages from the other one. It sends none yet, so nothing arrives from another `cq-bridge`.
 
 `cq-bridge` will pass messages between the `cq` queues of two computers of one owner. The [specification](../../docs/BRIDGE.md) says how, and the [threat model](../../SECURITY.md#cq-bridge-threat-model) says what it protects. The work is tracked in [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
@@ -28,7 +28,7 @@
 | `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error or the alias list cannot be used |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
-| `cq-bridge run` | Connects to the computers in the accepted rules, until Ctrl+C or a stop signal. It reads changed rules again within about a second. Before the first `accept` it waits. **It passes no message yet** | 0, 3 without a valid key or with an accepted copy or queue root that cannot be used, 5 when a bridge runs already or when others have access to the key |
+| `cq-bridge run` | Connects to the computers in the accepted rules, until Ctrl+C or a stop signal. It reads changed rules again within about a second. Before the first `accept` it waits. **It takes messages, and sends none yet** | 0, 3 without a valid key or with an accepted copy or queue root that cannot be used, 5 when a bridge runs already or when others have access to the key |
 | `cq-bridge status [--json]` | Shows the running bridge, its connections and how many changes wait for `accept` | 0 when it runs, 10 when it does not |
 
 All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can`, `status` and the two `list` commands write nothing.
@@ -51,7 +51,7 @@ Nothing is in force either when a rules file is really inside a queue root (also
 
 ## The running bridge
 
-`cq-bridge run` runs in the foreground. It listens on the addresses in `bridge.toml`, dials each computer in the accepted rules, and logs in with the pinned keys. Two computers stay connected only while there is something to send. There is nothing to send yet, so the connection ends after 5 minutes, and `status` then says `not connected`. Start `run` again to connect again.
+`cq-bridge run` runs in the foreground. It listens on the addresses in `bridge.toml`, dials each computer in the accepted rules, and logs in with the pinned keys. Two computers stay connected only while there is something to send. This version sends nothing, so the connection ends after 5 minutes, and `status` then says `not connected`. Start `run` again to connect again.
 
 ```text
 $ cq-bridge status
@@ -61,7 +61,9 @@ rules     valid, 2 changes wait for cq-bridge accept
 mac       connected, X25519MLKEM768, last contact 12 seconds ago, clock +1 s, waiting 0, unclear 0, hold no
 ```
 
-- **The log** is `bridge/bridge.log` in the queue root: one line for each connection, refusal and change of the rules. At 1 MiB it becomes `bridge.log.old` ([section 15.1](../../docs/BRIDGE.md#151-log)).
+- **A message from another computer** is stored once in the inbox of the local session that the rules name, from the alias of its sender. `bridge/receipts/` has a record of each, so that the same message is never stored again, also after a crash ([section 8](../../docs/BRIDGE.md#8-receiving-the-receipt-record)). Results and control commands are still refused.
+- **Old records** are removed after 30 days. When a clock jumped, `status` shows a line `pruned`: then the bridge cannot tell whether an older message was here, and answers `unclear`.
+- **The log** is `bridge/bridge.log` in the queue root: one line for each connection, message, refusal and change of the rules. At 1 MiB it becomes `bridge.log.old` ([section 15.1](../../docs/BRIDGE.md#151-log)).
 - **The state** is `bridge/state.json`, for `status`. It is replaced on every change and every 10 seconds ([section 15.2](../../docs/BRIDGE.md#152-state-of-the-running-bridge)).
 - **Something is wrong with the rules, a key or the queue root.** Then nothing is in force and every connection ends, but the bridge goes on. `status` says why. It continues by itself after the repair.
 - **`A removal is not saved yet`.** Something was taken out of `bridge.toml`, and the disk refused the write. Do not restart the bridge until `status` does not say that any more.
@@ -100,7 +102,8 @@ A plain `cargo build` or `cargo test` in the repository leaves this crate out.
 - `tests/cli.rs` runs the program with temporary folders. It also ends the program after each durable step.
 - `src/net.rs` is the network part ([section 5](../../docs/BRIDGE.md#5-network-and-tls)): `listen.rs` and `dial.rs` make the connections, `tls.rs` has the TLS settings, `limits.rs` the limits before login, and `socket.rs` the time limits. `src/net/tls/tests.rs` does handshakes in memory. `src/net/tests/` connects over 127.0.0.1, with ports that the system chooses, short times, and peers that break the rules.
 - `src/run.rs` is `run`: it looks at the rules files once a second and tells the network part what is in force. `src/log.rs`, `src/state.rs` and `src/sweep.rs` are the log, `state.json` and the clean-up of temporary files. `src/status.rs` is `status`. The tests of `run.rs` call one look after the other, also with writes that fail.
-- `tests/run.rs` starts two real programs that connect over 127.0.0.1, changes their rules, and ends them as the owner does. It ends every program that it started, also when a test fails, and on Windows also when somebody kills the test.
+- `src/receive.rs` takes the messages: each step of [section 8.1](../../docs/BRIDGE.md#81-steps-for-a-message) under the rules lock and the lock of the other computer. `src/receive/recovery.rs` finishes what a crash has left, `src/receive/limits.rs` counts, and `src/prune.rs` removes old records. The tests end these after each durable step and cut the power on a pretend disk.
+- `tests/run.rs` starts two real programs that connect over 127.0.0.1, changes their rules, and ends them as the owner does. It also sends a message with a small dialler of its own (`tests/dialler/`), which is written from the specification. It ends every program that it started, also when a test fails, and on Windows also when somebody kills the test.
 - `tests/dependencies.rs` checks what is really built: `cq` has only the crates of a fixed list, and none is for TLS or the network. A new dependency of `cq` fails this test until you add it to the list. `cq-bridge` itself has a list too. It also checks that there are only the agreed features in `rustls` and `rcgen`.
 
 `rcgen` makes the certificates, `rustls` does TLS and `socket2` opens the sockets. The first two need a C compiler, as `cq` does, and no NASM.

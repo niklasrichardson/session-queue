@@ -6,13 +6,17 @@ use std::fs::{self, File};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use cq::fsutil;
 use cq::root::Root;
-use serde_json::Value;
+use cq::{claim, faults, fsutil, timefmt};
+use dialler::{Dialler, MESSAGE, QUERY, RECEIPT};
+use serde_json::{Value, json};
 use tempfile::TempDir;
+
+mod dialler;
 
 /// Longer than the third dial after two that failed, also on a slow computer.
 const LONG: Duration = Duration::from_secs(120);
@@ -85,10 +89,21 @@ mod job {
     }
 }
 
-/// A port that nobody had a moment ago.
+/// A port that nobody had a moment ago, and that no other test here gets: a
+/// bridge that starts again needs the same one. The system gives ports of this
+/// range to nobody who does not ask for one.
 fn free_port() -> u16 {
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    socket.local_addr().unwrap().port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..1000 {
+        let next = NEXT.fetch_add(1, SeqCst);
+        // Another run at the same time starts elsewhere.
+        let port = 20_000 + (std::process::id() % 1200 * 10 + next) % 12_000;
+        let port = u16::try_from(port).unwrap();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no port is free");
 }
 
 #[track_caller]
@@ -182,6 +197,11 @@ fingerprints = ["{}"]
 {session}
 computer = "{peer}"
 remote_name = "admin"
+
+[[allow]]
+from = "{peer}-admin"
+to = "queue-admin"
+types = ["task"]
 "#,
             self.port, other.port, other.fingerprint
         )
@@ -211,10 +231,15 @@ remote_name = "admin"
     }
 
     fn start(&self) -> Bridge {
+        self.start_with(|_| {})
+    }
+
+    fn start_with(&self, change: impl FnOnce(&mut Command)) -> Bridge {
         let screen = self.path("screen.txt");
         let out = File::create(&screen).unwrap();
         let mut command = self.command(&["run"]);
         command.stderr(out.try_clone().unwrap()).stdout(out);
+        change(&mut command);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -264,7 +289,7 @@ impl Bridge {
     }
 
     /// End it as the owner does, and return the exit code.
-    fn stop(mut self) -> i32 {
+    fn stop(self) -> i32 {
         let id = self.child.id();
         #[cfg(unix)]
         // SAFETY: a signal to a child that was not waited for yet.
@@ -276,6 +301,11 @@ impl Bridge {
             unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id) != 0 }
         };
         assert!(is_sent, "{}", std::io::Error::last_os_error());
+        self.exit_code()
+    }
+
+    /// Wait for the end.
+    fn exit_code(mut self) -> i32 {
         let mut code = None;
         until("the end of the bridge", || {
             code = self.child.try_wait().unwrap();
@@ -328,7 +358,11 @@ fn two_bridges_connect_and_status_shows_it() {
     let state = mac.state().unwrap();
     let login = &state["computers"]["pc"]["last_login"];
     assert_eq!(login["version"], env!("CARGO_PKG_VERSION"), "{state}");
-    assert!(pc_bridge.screen().contains("It passes no message yet"));
+    assert!(
+        pc_bridge
+            .screen()
+            .contains("It takes messages, and sends none yet")
+    );
 
     let (code, text) = pc.run(&["run"]);
     assert!(code == 5 && text.contains("runs already"), "{text}");
@@ -424,4 +458,118 @@ fn before_the_first_accept_it_waits_and_writes_nothing() {
         1
     );
     assert_eq!(bridge.stop(), 0);
+}
+
+/// The PC, which listens, and the keys of a Mac, where no bridge runs: the
+/// test dials as the Mac.
+fn listening(change: impl Fn(&mut Command)) -> ([Side; 2], Bridge) {
+    for _ in 0..5 {
+        let [pc, mac] = [Side::new("pc"), Side::new("mac")];
+        pc.write_edited(&mac);
+        pc.write_accepted(&mac);
+        let bridge = pc.start_with(&change);
+        let mut listening = Value::Null;
+        until("a state with the port", || {
+            let state = pc.state().unwrap_or_default();
+            listening = state["listening"][0].clone();
+            listening.is_object()
+        });
+        if !listening["problem"].is_string() {
+            return ([pc, mac], bridge);
+        }
+    }
+    panic!("no free port");
+}
+
+const BODY: &str = "Please run the tests on main.";
+
+/// A message as `cq-bridge` sends it, written from section 6.3 of the spec.
+fn task() -> Value {
+    let now = timefmt::now();
+    json!({
+        "transfer_id": "77aa03c1d6f24b7e9b2f4c5d6e7f8091",
+        "type": "task",
+        "from": "admin",
+        "to": "queue-admin",
+        "subject": "Run the tests",
+        "body": BODY,
+        "hops": 0,
+        "original_id": format!("{}-admin-c04d", timefmt::id_stamp(now)),
+        "created": timefmt::rfc3339(now),
+        "queued_at": timefmt::rfc3339(now),
+    })
+}
+
+/// The IDs of the messages for `queue-admin` that nobody has claimed.
+fn waiting(pc: &Side) -> Vec<String> {
+    let inbox = Root::at(pc.path("queue")).inbox("queue-admin");
+    fsutil::json_stems(&inbox, |_| true)
+}
+
+#[test]
+fn a_message_from_another_computer_is_in_the_queue_once() {
+    let ([pc, mac], bridge) = listening(|_| {});
+    let task = task();
+    let mut dialler = Dialler::connect(&mac, &pc);
+    let (kind, receipt) = dialler.ask(MESSAGE, &task).expect("an answer");
+    assert_eq!((kind, &receipt["outcome"]), (RECEIPT, &json!("stored")));
+    let id = receipt["local_id"].as_str().unwrap();
+    assert_eq!(waiting(&pc), [id]);
+
+    // What `cq claim` prints.
+    let root = Root::at(pc.path("queue"));
+    let claimed = claim::claim(&root, "queue-admin", id).unwrap();
+    let claimed: Value = serde_json::from_slice(&claimed).unwrap();
+    assert_eq!(claimed["from"], "mac-admin");
+    assert_eq!(claimed["body"], BODY);
+    assert_eq!(claimed["remote"]["transfer_id"], task["transfer_id"]);
+
+    // Again, and on a new connection.
+    let same = Some((RECEIPT, receipt.clone()));
+    assert_eq!(dialler.ask(MESSAGE, &task), same);
+    let mut dialler = Dialler::connect(&mac, &pc);
+    assert_eq!(dialler.ask(MESSAGE, &task), same);
+    let query = json!({
+        "transfer_id": task["transfer_id"],
+        "kind": "message",
+        "queued_at": task["queued_at"],
+    });
+    assert_eq!(dialler.ask(QUERY, &query), same);
+    assert!(waiting(&pc).is_empty());
+
+    assert_eq!(bridge.stop(), 0);
+    let log = pc.log();
+    let line = format!(
+        " in message stored computer=mac from=mac-admin to=queue-admin type=task transfer={} local={id}\n",
+        task["transfer_id"].as_str().unwrap()
+    );
+    assert_eq!(log.matches(&line).count(), 1, "{log}");
+    assert!(
+        !log.contains(BODY) && !log.contains("Run the tests"),
+        "{log}"
+    );
+}
+
+/// The program ends, as with `kill`, when the message is prepared and not in
+/// the queue yet. The next start finishes it.
+#[test]
+fn a_bridge_that_ends_during_a_message_finishes_it_at_the_next_start() {
+    let step = "receive.prepared";
+    let ([pc, mac], bridge) = listening(|command| {
+        command.env(faults::ENV_CRASH_AFTER, step);
+    });
+    let task = task();
+    assert_eq!(Dialler::connect(&mac, &pc).ask(MESSAGE, &task), None);
+    assert_eq!(bridge.exit_code(), faults::CRASHED);
+    assert!(waiting(&pc).is_empty());
+
+    let bridge = pc.start();
+    until("the recovery", || waiting(&pc).len() == 1);
+    until("a state", || pc.state().is_some());
+    let (_, receipt) = Dialler::connect(&mac, &pc).ask(MESSAGE, &task).unwrap();
+    assert_eq!(receipt["outcome"], "stored");
+    assert_eq!(receipt["local_id"], waiting(&pc)[0]);
+    assert_eq!(waiting(&pc).len(), 1);
+    assert_eq!(bridge.stop(), 0);
+    assert_eq!(pc.log().matches(" recovered\n").count(), 1, "{}", pc.log());
 }

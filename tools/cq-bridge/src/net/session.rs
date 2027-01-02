@@ -24,9 +24,10 @@ pub enum End {
     /// The other side sent this reason.
     Theirs(CloseReason),
     Tls(Problem),
-    /// A request came that this version cannot answer. No `close` is sent,
-    /// because its reasons would say something that is not true.
-    NoAnswer,
+    /// This computer could not finish a request, and its own line in the log
+    /// says why. No `close` is sent, because its reasons would say something
+    /// that is not true.
+    Failed,
     /// It broke, or the other side left without a `close`.
     Lost(io::ErrorKind),
 }
@@ -37,7 +38,7 @@ impl End {
         match self {
             End::Ours(reason) | End::Theirs(reason) => Some(*reason),
             End::Broken(broken) => Some(broken.reason),
-            End::Tls(_) | End::NoAnswer | End::Lost(_) => None,
+            End::Tls(_) | End::Failed | End::Lost(_) => None,
         }
     }
 }
@@ -51,7 +52,7 @@ impl fmt::Display for End {
             }
             End::Theirs(reason) => write!(f, "code={} by=other", reason.name()),
             End::Tls(problem) => write!(f, "code={problem}"),
-            End::NoAnswer => f.write_str("code=no-answer"),
+            End::Failed => f.write_str("code=failed"),
             End::Lost(kind) => write!(f, "code=lost problem=\"{kind}\""),
         }
     }
@@ -139,6 +140,11 @@ impl Session {
             Err(ReadError::TimedOut) => Err(self.end_of(io::ErrorKind::TimedOut.into(), over)),
             Err(ReadError::Io(e)) => Err(self.end_of(e, over)),
         }
+    }
+
+    /// The bytes of the last frame that `next` gave.
+    pub fn size(&self) -> usize {
+        self.reader.size()
     }
 
     /// What comes now belongs to the next frame.

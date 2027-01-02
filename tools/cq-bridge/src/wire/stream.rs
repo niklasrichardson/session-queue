@@ -188,6 +188,8 @@ pub struct Reader {
     /// When this frame must be complete. Set at its first byte.
     until: Option<Instant>,
     broken: Option<Broken>,
+    /// Of the last frame.
+    size: usize,
 }
 
 impl Reader {
@@ -198,6 +200,11 @@ impl Reader {
     /// A part of a frame is there, so the time limit for one frame runs.
     pub fn started(&self) -> bool {
         self.until.is_some()
+    }
+
+    /// The bytes of the last complete frame, with its header.
+    pub fn size(&self) -> usize {
+        self.size
     }
 
     /// The time that is left for a call with this deadline, for the time-out
@@ -243,7 +250,10 @@ impl Reader {
                 self.got = 0;
                 let done = match self.payload.take() {
                     None => self.start_payload(expected).map(|()| None),
-                    Some((kind, payload)) => Frame::parse(kind, &payload).map(Some),
+                    Some((kind, payload)) => {
+                        self.size = HEADER + payload.len();
+                        Frame::parse(kind, &payload).map(Some)
+                    }
                 };
                 match done {
                     Ok(None) => continue,

@@ -612,14 +612,14 @@ fn request() -> Frame {
     })
 }
 
-/// Section 6.5: this version cannot say what happened to a transfer.
+/// Section 6.5: nobody can say what happened to the transfer.
 #[test]
-fn a_request_ends_the_connection_without_an_answer() {
+fn a_request_that_fails_ends_the_connection_without_an_answer() {
     let (pc, mac) = for_mac(times());
     let mut peer = pc.hostile(&mac).logged_in(Purpose::Queue);
     peer.send(&request());
     assert_eq!(peer.next(), None);
-    assert_eq!(pc.notes.end(), End::NoAnswer);
+    assert_eq!(pc.notes.end(), End::Failed);
 }
 
 /// A listener with a short time for a frame, and a connection to it. The time

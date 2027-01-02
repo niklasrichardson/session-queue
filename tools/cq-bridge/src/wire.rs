@@ -7,8 +7,6 @@
 //! `Broken`. Only a bad name, length or hop count does not: `check_values`
 //! finds it, and the answer is a receipt `refused` with `bad-value`.
 
-// For the receipts of slice 10.
-#[allow(dead_code)]
 mod digest;
 #[cfg(test)]
 mod fuzz;
@@ -275,7 +273,7 @@ pub struct MessageValues<'a> {
     pub hops: u32,
 }
 
-// Slices 10 and 11 send and answer requests.
+// Slice 11 sends requests.
 #[allow(dead_code)]
 impl Message {
     /// `message` as it is sent. `to` is the name on the other computer, not
@@ -368,7 +366,7 @@ pub struct ControlValues<'a> {
     pub target: Option<&'a str>,
 }
 
-// Slices 10 and 11 send and answer requests.
+// Slice 11 sends requests.
 #[allow(dead_code)]
 impl Control {
     /// `target` is the name on the other computer, not the alias. `encode`
@@ -432,7 +430,7 @@ pub struct Query {
     pub queued_at: Time,
 }
 
-// Slices 10 and 11 send and answer requests.
+// Slice 11 sends requests.
 #[allow(dead_code)]
 impl Query {
     /// `receipt` can be the answer to this query. `original` is what the

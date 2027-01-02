@@ -22,6 +22,10 @@ use crate::{force, keys};
 pub const EDITED: &str = "bridge.toml";
 /// What is wrong with a `bridge.toml` that is not there.
 const MISSING: &str = "does not exist";
+/// `status` says it too.
+pub const NOTHING_ACCEPTED: &str = "nothing is accepted yet";
+const MOVED: &str =
+    "the accepted queue root is another one now. It counts after a restart of cq-bridge run";
 
 /// The accepted copy.
 pub enum Accepted {
@@ -155,6 +159,40 @@ impl Files {
             Accepted::Copy(rules) => rules.queue_root.path != root.path(),
             _ => false,
         }
+    }
+
+    /// What is in force for a bridge that runs for the queue in `root`, or why
+    /// nothing is.
+    pub fn usable(&self, root: &Root) -> Result<Rules, String> {
+        match &self.accepted {
+            Accepted::Missing => return Err(NOTHING_ACCEPTED.to_owned()),
+            Accepted::Unusable(problems) => return Err(unusable(problems)),
+            Accepted::Copy(_) if self.is_elsewhere(root) => return Err(MOVED.to_owned()),
+            Accepted::Copy(_) => {}
+        }
+        if let Err(problems) = &self.edited {
+            return Err(trouble(problems).0);
+        }
+        if let Some(e) = self
+            .not_followed
+            .as_ref()
+            .or(self.unknown_removals.as_ref())
+        {
+            return Err(e.message.clone());
+        }
+        if let Some(p) = self.accepted_root.first() {
+            return Err(format!("the accepted queue root {}", p.rule));
+        }
+        Ok(self.in_force.clone().expect("nothing is against it"))
+    }
+}
+
+/// What is wrong with the accepted copy. Without the content, because it goes
+/// into the log.
+pub fn unusable(problems: &[Problem]) -> String {
+    match problems[0].line {
+        Some(n) => format!("the accepted copy has an error in line {n}"),
+        None => format!("the accepted copy cannot be used ({})", problems[0]),
     }
 }
 

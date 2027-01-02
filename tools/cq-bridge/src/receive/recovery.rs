@@ -1,0 +1,192 @@
+//! Recovery (`docs/BRIDGE.md`, section 8.3): finish what an earlier step has
+//! left, before anything else happens for that computer. It looks in the
+//! queue first and in `staging/` second, because one rename moves a message
+//! from there into the queue.
+
+use std::io::ErrorKind;
+
+use cq::bridge::incoming::Origin;
+
+use super::*;
+
+/// How often it looks for a message that a session is moving.
+const LOOKS: usize = 3;
+/// `cq` removes a message that is done after 14 days. Before that, its file
+/// proves that it was published.
+const PROOF: i64 = 13 * DAY;
+
+/// Far more than a message has.
+const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The file in `staging/`.
+enum Staged {
+    No,
+    /// Nobody can read it, or it is not the message of the record.
+    Damaged,
+    Yes(Box<Received>),
+}
+
+impl Step<'_> {
+    pub(super) fn recover(&mut self) -> Result<(), Stop> {
+        let folders = [Folder::Staging, Folder::Prepared];
+        let folders = folders.map(|f| self.bridge.folder(f).join(self.computer.as_str()));
+        let mut ids = Vec::new();
+        for dir in &folders {
+            let found = fsutil::try_json_stems(dir, |_| true).map_err(failed("list", dir))?;
+            // Another name is not a file of the bridge.
+            ids.extend(found.into_iter().flat_map(TransferId::try_from));
+        }
+        ids.sort();
+        ids.dedup();
+        if !ids.is_empty() {
+            for dir in &folders {
+                fsutil::durable_dir(dir).map_err(failed("make durable", dir))?;
+            }
+        }
+        ids.iter().try_for_each(|id| self.recover_one(id))
+    }
+
+    fn recover_one(&mut self, id: &TransferId) -> Result<(), Stop> {
+        let receipt = self.bridge.receipt(id);
+        if read::<Finished>(&receipt)?.is_some() {
+            self.make_durable(&receipt)?;
+            return self.clear(id);
+        }
+        let path = self.prepared(id);
+        let Some(mut record) = read::<Prepared>(&path)? else {
+            // It was not published, and the sender got no answer.
+            return self.clear(id);
+        };
+        self.make_durable(&path)?;
+        let (kind, to, local_id) = match &record.content {
+            Content::Message {
+                kind, to, local_id, ..
+            } => (*kind, to.clone(), local_id.clone()),
+            // Nobody can tell whether it was carried out.
+            Content::Control { .. } => return self.give_up(record),
+        };
+        if kind == MsgType::Result {
+            let path = path.display();
+            return Err(Stop::Failed(format!(
+                "{path} is for a result, and this version takes none"
+            )));
+        }
+        let staged = self.read_staged(&record, kind, &to)?;
+        // That of the staging file counts, when a new one was being chosen.
+        let id_now = match &staged {
+            Staged::Yes(received) => received.message.id.clone(),
+            _ => local_id.clone(),
+        };
+        for local_id in [&id_now, &local_id] {
+            if self.is_published(id, &to, local_id)? {
+                set_local_id(&mut record, local_id);
+                return self.end(record, Outcome::Stored, None);
+            }
+        }
+        match staged {
+            Staged::No => self.give_up(record),
+            _ if self.is_old(&id_now) => self.give_up(record),
+            Staged::Damaged => {
+                // Not published. In this order, the next attempt finds no
+                // record without a file, which would be unclear.
+                self.remove(&path)?;
+                fsutil::step_done("receive.unprepared");
+                self.remove(&self.staged(id))
+            }
+            Staged::Yes(received) => {
+                self.make_durable(&self.staged(id))?;
+                if id_now != local_id {
+                    set_local_id(&mut record, &id_now);
+                    self.prepare(&record)?;
+                    fsutil::step_done("receive.reprepared");
+                }
+                if !self.is_in_force(&record, &received.message.from, &to, kind) {
+                    return self.end(record, Outcome::Refused, Some(Code::NoRule));
+                }
+                self.make_inbox(&to)?;
+                let record = self.publish(record, *received)?;
+                self.end(record, Outcome::Stored, None)
+            }
+        }
+    }
+
+    fn end(&mut self, record: Prepared, outcome: Outcome, code: Option<Code>) -> Result<(), Stop> {
+        let record = self.finish(record, outcome, code)?;
+        self.say_finished(&record, " recovered");
+        Ok(())
+    }
+
+    /// A person has to look.
+    fn give_up(&mut self, record: Prepared) -> Result<(), Stop> {
+        self.end(record, Outcome::Unclear, Some(Code::Crash))
+    }
+
+    fn read_staged(&self, record: &Prepared, kind: MsgType, to: &str) -> Result<Staged, Stop> {
+        let path = self.staged(&record.transfer_id);
+        Ok(match bridge::read::<Received>(&path) {
+            Ok(r)
+                if r.message.kind == kind
+                    && r.message.to == to
+                    && r.remote.registration == record.registration =>
+            {
+                Staged::Yes(Box::new(r))
+            }
+            Ok(_) | Err(ReadError::Damaged(_)) => Staged::Damaged,
+            Err(ReadError::Missing) => Staged::No,
+            Err(e) => return Err(unreadable(&path, e)),
+        })
+    }
+
+    /// The message of the transfer `id` is in the queue, and now on the disk.
+    /// Sessions move it while this looks, mostly in the order of the folders.
+    fn is_published(&self, id: &TransferId, to: &str, local_id: &str) -> Result<bool, Stop> {
+        let root = &self.of.root;
+        let staging = self.bridge.folder(Folder::Staging);
+        let staging = staging.join(self.computer.as_str());
+        for look in 0..LOOKS {
+            if look > 0 {
+                fsutil::step("receive.look_again");
+            }
+            for dir in [
+                root.inbox(to),
+                root.processing(to),
+                root.done(to),
+                root.rejected(to),
+                root.dlq(to),
+            ] {
+                let path = message_file(&dir, local_id);
+                let bytes = match fsutil::read_regular(&path, MAX_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(failed("read", &path)(e)),
+                };
+                if !matches!(Origin::of(&bytes), Origin::Remote(r) if r.transfer_id == *id) {
+                    continue;
+                }
+                match fsutil::flush_moved(&staging, &path) {
+                    Ok(()) => return Ok(true),
+                    // It was moved on.
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(failed("make durable", &path)(e)),
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Its proof in the queue may be gone. An ID from the future is not old.
+    fn is_old(&self, local_id: &str) -> bool {
+        let stamp = cq::names::id_parts(local_id).map(|(stamp, _)| stamp);
+        let time = stamp.and_then(timefmt::parse_id_stamp);
+        time.is_none_or(|t| self.now.as_second() - t.as_second() >= PROOF)
+    }
+
+    /// The sender is still registered as it was, and a rule still allows its
+    /// message.
+    fn is_in_force(&self, record: &Prepared, alias: &str, to: &str, kind: MsgType) -> bool {
+        let session = self.rules.sessions.get(alias);
+        session.is_some_and(|s| {
+            s.computer == *self.computer && s.registration.as_ref() == Some(&record.registration)
+        }) && self.allows(alias, to, kind)
+    }
+}
