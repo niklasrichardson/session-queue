@@ -58,6 +58,11 @@ struct Broken {
     problem: String,
 }
 
+type Read<T> = std::result::Result<T, ReadError>;
+
+/// The files of a folder by name, and those that could not be used.
+type Files<T> = (Vec<(String, T)>, Vec<Broken>);
+
 /// Everything about one computer.
 struct Computer {
     name: ComputerName,
@@ -90,7 +95,12 @@ struct View {
 
 /// Every file in `dir` that ends in `.json`, read as a `T`, by name. One that
 /// goes away meanwhile is left out.
-fn read_all<T: Record>(dir: &Path) -> (Vec<(String, T)>, Vec<Broken>) {
+fn read_all<T: Record>(dir: &Path) -> Files<T> {
+    read_all_with(dir, bridge::read)
+}
+
+/// `read_all`, with `read` for each file.
+fn read_all_with<T>(dir: &Path, read: impl Fn(&Path) -> Read<T>) -> Files<T> {
     let (mut found, mut broken) = (Vec::new(), Vec::new());
     let mut fail = |file: PathBuf, problem: &str| {
         broken.push(Broken {
@@ -103,7 +113,7 @@ fn read_all<T: Record>(dir: &Path) -> (Vec<(String, T)>, Vec<Broken>) {
         Ok(stems) => {
             for stem in stems {
                 let path = message_file(dir, &stem);
-                match bridge::read::<T>(&path) {
+                match read(&path) {
                     Ok(record) => found.push((stem, record)),
                     Err(ReadError::Missing) => {}
                     Err(ReadError::Failed(e)) => fail(path, &e.to_string()),
@@ -150,15 +160,21 @@ fn not_only_of(computer: &ComputerName, path: &Path) -> CqError {
 
 impl View {
     fn of(root: &Root) -> Self {
+        let receipts = read_all(&Bridge::of(root).folder(Folder::Receipts));
+        Self::with(root, receipts, pause::holds(root))
+    }
+
+    /// With the files in `receipts/` and `holds/`.
+    fn with(root: &Root, receipts: Files<Finished>, holds: Vec<Held>) -> Self {
         let bridge = Bridge::of(root);
-        let (records, broken_receipts) = read_all::<Finished>(&bridge.folder(Folder::Receipts));
+        let (records, broken_receipts) = receipts;
         // In this order: what leaves the list is in the history before.
         let aliases = Aliases::of(root);
         let history = History::usable(&bridge).ok().flatten();
         Self {
             aliases,
             history: history.unwrap_or_default(),
-            holds: pause::holds(root),
+            holds,
             unclear: records
                 .into_iter()
                 .map(|(_, record)| record)

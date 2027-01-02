@@ -2,6 +2,9 @@
 //! (`docs/BRIDGE.md`, section 13). It only reads, like `cq remote list`, and
 //! gives no subject and no text of a message.
 
+use std::cell::Cell;
+use std::thread::sleep;
+
 use super::*;
 use crate::bridge::incoming::{Prepared, Replay};
 
@@ -26,8 +29,8 @@ pub struct Trouble {
     pub waiting: usize,
     /// When the oldest of them was queued.
     pub oldest: Option<Time>,
-    /// The latest time of one that was queued later than now, by the clock of
-    /// this computer.
+    /// The latest time of one that was queued more than a minute later than
+    /// now, by the clock of this computer.
     pub ahead: Option<Time>,
     /// Entries of this computer with an unknown outcome.
     pub unclear_sent: usize,
@@ -49,77 +52,156 @@ pub struct StopFlag {
     pub since: Option<Time>,
 }
 
+/// A time that is this far ahead of the clock shows that it was set back.
+/// Control commands that are asked for quickly have times of some seconds
+/// ahead, because each is later than the one before.
+const AHEAD: Duration = Duration::from_secs(60);
+
+/// A file that another program has open for a moment is looked at again. All
+/// wait together, so many that cannot be read take no longer than one.
 pub fn troubles(root: &Root) -> Troubles {
-    let view = View::of(root);
-    let bridge = &view.bridge;
-    let mut out = Troubles {
-        strays: view.strays().count(),
-        ..Troubles::default()
-    };
-    let mut broken = view.broken_receipts.clone();
-    for name in view.computers() {
-        let computer = view.computer(&name);
-        let open = |e: &&Entry| matches!(shown_state(e, view.now), State::Waiting | State::Tried);
-        let mut trouble = Trouble {
-            waiting: computer.waiting(view.now),
-            unclear_sent: computer.count(view.now, &[State::Unclear]),
-            unclear_received: computer.unclear.len(),
-            held: computer.held.len(),
-            ..Trouble::default()
+    for _ in 0..fsutil::RETRIES {
+        let look = Look::default();
+        let found = look.troubles(root);
+        if !look.has_failed.get() {
+            return found;
+        }
+        sleep(fsutil::RETRY_DELAY);
+    }
+    Look::default().troubles(root)
+}
+
+/// One look, which reads every file once and with one try.
+#[derive(Default)]
+struct Look {
+    /// A file could not be read.
+    has_failed: Cell<bool>,
+}
+
+impl Look {
+    fn troubles(&self, root: &Root) -> Troubles {
+        let bridge = Bridge::of(root);
+        let receipts = self.read_all(&bridge.folder(Folder::Receipts));
+        let (holds, mut broken) = self.read_all::<Hold>(&bridge.folder(Folder::Holds));
+        let holds = holds.into_iter().map(|(registration, hold)| Held {
+            path: message_file(&bridge.folder(Folder::Holds), &registration),
+            hold: Some(hold),
+        });
+        let view = View::with(root, receipts, holds.collect());
+        broken.extend(view.broken_receipts.iter().cloned());
+        // By folder, so that one of a computer that nothing names counts too.
+        let outgoing = self.by_computer::<Entry>(&bridge, Folder::Outbox, &mut broken);
+        let held = self.by_computer::<Received>(&bridge, Folder::Held, &mut broken);
+        self.by_computer::<Entry>(&bridge, Folder::Sent, &mut broken);
+        self.by_computer::<Prepared>(&bridge, Folder::Prepared, &mut broken);
+        let replay = bridge.replay();
+        if let Err(e @ (ReadError::Failed(_) | ReadError::Damaged(_))) =
+            self.read::<Replay>(&replay)
+        {
+            broken.push(Broken {
+                file: replay,
+                problem: problem_of(&e),
+            });
+        }
+        let of = |name: &ComputerName| {
+            let entries = outgoing.get(name.as_str()).map_or(&[][..], |all| all);
+            let held = held.get(name.as_str()).map_or(0, Vec::len);
+            trouble(&view, name, entries, held)
         };
-        // They are in the order of their times.
-        let mut times = computer.outgoing.iter().filter(open).map(|e| e.queued_at);
-        trouble.oldest = times.next();
-        let newest = times.next_back().or(trouble.oldest);
-        trouble.ahead = newest.filter(|t| *t > view.now);
-        out.computers.insert(name, trouble);
+        let computers = view.computers().into_iter();
+        let mut out = Troubles {
+            computers: computers.map(|name| (name.clone(), of(&name))).collect(),
+            strays: view.strays().count(),
+            stops: self.stops(&view, &mut broken),
+            broken: broken.into_iter().map(|b| (b.file, b.problem)).collect(),
+        };
+        out.broken.sort();
+        out
     }
-    // By folder, so that one of a computer that nothing names counts too.
-    for folder in [Folder::Outbox, Folder::Sent] {
-        broken.extend(broken_in::<Entry>(bridge, folder));
+
+    fn stops(&self, view: &View, broken: &mut Vec<Broken>) -> Vec<StopFlag> {
+        let mut out = Vec::new();
+        for folder in subfolders(&view.bridge.folder(Folder::Stops), broken) {
+            let (found, bad) = self.read_all::<Stop>(&folder);
+            let registered = folder
+                .file_name()
+                .and_then(|stem| view.registered_name(&stem.to_string_lossy()));
+            // An alias starts with its computer.
+            let of =
+                |stop: &Stop| ComputerName::try_from(stop.by.split('-').next()?.to_owned()).ok();
+            out.extend(found.iter().map(|(name, stop)| StopFlag {
+                name: name.clone(),
+                path: message_file(&folder, name),
+                computer: of(stop).or_else(|| registered.clone()),
+                since: Some(stop.time),
+            }));
+            // The folder itself is no flag, when it cannot be listed.
+            let files = bad.iter().filter(|b| b.file != folder);
+            let unread = files.filter_map(|b| {
+                let name = b.file.file_stem()?.to_str()?.to_owned();
+                is_valid_name(&name).then(|| StopFlag {
+                    name,
+                    path: b.file.clone(),
+                    computer: registered.clone(),
+                    since: None,
+                })
+            });
+            out.extend(unread);
+            broken.extend(bad);
+        }
+        out
     }
-    broken.extend(broken_in::<Received>(bridge, Folder::Held));
-    broken.extend(broken_in::<Prepared>(bridge, Folder::Prepared));
-    broken.extend(read_all::<Hold>(&bridge.folder(Folder::Holds)).1);
-    let replay = bridge.replay();
-    if let Err(e @ (ReadError::Failed(_) | ReadError::Damaged(_))) = bridge::read::<Replay>(&replay)
-    {
-        broken.push(Broken {
-            file: replay,
-            problem: problem_of(&e),
-        });
+
+    fn read<T: Record>(&self, path: &Path) -> Read<T> {
+        let read = bridge::read_once(path);
+        if matches!(read, Err(ReadError::Failed(_))) {
+            self.has_failed.set(true);
+        }
+        read
     }
-    for folder in subfolders(&bridge.folder(Folder::Stops), &mut broken) {
-        let (found, bad) = read_all::<Stop>(&folder);
-        let registered = folder
-            .file_name()
-            .and_then(|stem| view.registered_name(&stem.to_string_lossy()));
-        // An alias starts with its computer.
-        let of = |stop: &Stop| ComputerName::try_from(stop.by.split('-').next()?.to_owned()).ok();
-        out.stops.extend(found.iter().map(|(name, stop)| StopFlag {
-            name: name.clone(),
-            path: message_file(&folder, name),
-            computer: of(stop).or_else(|| registered.clone()),
-            since: Some(stop.time),
-        }));
-        // The folder itself is no flag, when it cannot be listed.
-        let files = bad.iter().filter(|b| b.file != folder);
-        let unread = files.filter_map(|b| {
-            let name = b.file.file_stem()?.to_str()?.to_owned();
-            is_valid_name(&name).then(|| StopFlag {
-                name,
-                path: b.file.clone(),
-                computer: registered.clone(),
-                since: None,
-            })
-        });
-        out.stops.extend(unread);
-        broken.extend(bad);
+
+    fn read_all<T: Record>(&self, dir: &Path) -> Files<T> {
+        read_all_with(dir, |path| self.read(path))
     }
-    out.broken = broken.into_iter().map(|b| (b.file, b.problem)).collect();
-    out.broken.sort();
-    out.broken.dedup();
-    out
+
+    /// The records in each subfolder of `folder`, by the name of the subfolder.
+    fn by_computer<T: Record>(
+        &self,
+        bridge: &Bridge,
+        folder: Folder,
+        broken: &mut Vec<Broken>,
+    ) -> BTreeMap<String, Vec<T>> {
+        let mut out = BTreeMap::new();
+        for dir in subfolders(&bridge.folder(folder), broken) {
+            let (found, bad) = self.read_all(&dir);
+            broken.extend(bad);
+            let name = dir.file_name().unwrap_or_default().to_string_lossy();
+            let records = found.into_iter().map(|(_, record)| record).collect();
+            out.insert(name.into_owned(), records);
+        }
+        out
+    }
+}
+
+fn trouble(view: &View, name: &ComputerName, outgoing: &[Entry], held: usize) -> Trouble {
+    let in_state = |states: &'static [State]| {
+        let now = view.now;
+        let is = move |e: &&Entry| states.contains(&shown_state(e, now));
+        outgoing.iter().filter(is)
+    };
+    let times = || in_state(&[State::Waiting, State::Tried]).map(|e| e.queued_at);
+    let is_ahead = |t: &Time| t.get() > view.now.get() + AHEAD;
+    let unclear = view.unclear.iter();
+    Trouble {
+        waiting: times().count(),
+        oldest: times().min(),
+        ahead: times().max().filter(is_ahead),
+        unclear_sent: in_state(&[State::Unclear]).count(),
+        unclear_received: unclear
+            .filter(|r| view.computer_of(r).as_ref() == Some(name))
+            .count(),
+        held,
+    }
 }
 
 fn problem_of(e: &ReadError) -> String {
@@ -129,14 +211,6 @@ fn problem_of(e: &ReadError) -> String {
         ReadError::Damaged(e) => e.clone(),
     };
     line_text(&text, PROBLEM_MAX)
-}
-
-fn broken_in<T: Record>(bridge: &Bridge, folder: Folder) -> Vec<Broken> {
-    let mut broken = Vec::new();
-    for dir in subfolders(&bridge.folder(folder), &mut broken) {
-        broken.extend(read_all::<T>(&dir).1);
-    }
-    broken
 }
 
 /// The folders in `dir`, and a line in `broken` when it cannot be listed.
@@ -209,6 +283,63 @@ mod tests {
             (mac.unclear_sent, mac.unclear_received, mac.held),
             (1, 1, 1)
         );
+    }
+
+    /// Each gets a later time than the one before.
+    #[test]
+    fn commands_in_the_same_second_are_no_clock_that_was_set_back() {
+        let fx = fx();
+        fx.outbox(&queued(control_out(), -5));
+        let t = troubles(&fx.root);
+        let mac = &t.computers[&value::<ComputerName>("mac")];
+        assert_eq!((mac.waiting, mac.ahead), (1, None));
+    }
+
+    /// Nobody else can open the file.
+    #[cfg(windows)]
+    fn lock(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut alone = fs::OpenOptions::new();
+        alone.read(true).share_mode(0).open(path).unwrap()
+    }
+
+    /// Each with its own tries would take 30 seconds and more.
+    #[cfg(windows)]
+    #[test]
+    fn many_files_that_cannot_be_read_take_no_longer_than_one() {
+        let fx = fx();
+        let dir = fx.bridge.folder(Folder::Outbox).join("mac");
+        fs::create_dir_all(&dir).unwrap();
+        let files: Vec<fs::File> = (0..30)
+            .map(|n| {
+                let path = message_file(&dir, &format!("{n}"));
+                fs::write(&path, "{}").unwrap();
+                lock(&path)
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        assert_eq!(troubles(&fx.root).broken.len(), 30);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(15), "{took:?}");
+        drop(files);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_is_in_use_for_a_moment_is_not_broken() {
+        let fx = fx();
+        fx.outbox(&queued(task_out(), 60));
+        let file = fx
+            .bridge
+            .transfer(Folder::Outbox, &value("mac"), &value(TASK_OUT));
+        let in_use = lock(&file);
+        let root = fx.root.clone();
+        let look = std::thread::spawn(move || troubles(&root));
+        sleep(Duration::from_millis(100));
+        drop(in_use);
+        let t = look.join().unwrap();
+        assert_eq!(t.broken, []);
+        assert_eq!(t.computers[&value::<ComputerName>("mac")].waiting, 1);
     }
 
     #[test]
