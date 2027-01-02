@@ -36,7 +36,7 @@ pub const MAX_OUTBOX_BYTES: u64 = 8 * 1024 * 1024;
 /// How long a result may wait. The work is done, so its answer may be late.
 const RESULT_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long a control command may wait. An old one would surprise the owner.
-const CONTROL_LIFE: Duration = Duration::from_secs(10 * 60);
+pub const CONTROL_LIFE: Duration = Duration::from_secs(10 * 60);
 
 /// The target of an entry. The registration is the one of the first look at
 /// the alias list, and the entry gets it, never one from a later look.

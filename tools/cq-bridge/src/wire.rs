@@ -364,8 +364,6 @@ pub struct ControlValues<'a> {
     pub target: Option<&'a str>,
 }
 
-// Slice 13 sends control commands.
-#[allow(dead_code)]
 impl Control {
     /// `target` is the name on the other computer, not the alias. `encode`
     /// checks that it fits the command.

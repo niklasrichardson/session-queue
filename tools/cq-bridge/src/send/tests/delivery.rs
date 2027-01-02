@@ -661,18 +661,6 @@ fn a_receipt_that_comes_after_the_expiry_counts() {
     pc.is(&id(1), State::Stored, None);
 }
 
-/// Slice 13 sends it. Until then the other side would refuse it.
-#[test]
-fn a_command_waits_until_it_expires() {
-    use cq::bridge::fixtures::{CONTROL_OUT, control_out};
-    let mut pc = Pc::new();
-    pc.put(&control_out());
-    assert!(pc.look().is_empty() && pc.next().is_none());
-    pc.after(8 * DAY);
-    pc.look();
-    pc.is(CONTROL_OUT, State::Expired, None);
-}
-
 /// An entry that no frame can carry. `cq` makes none, so the test says that
 /// this was found.
 #[test]
