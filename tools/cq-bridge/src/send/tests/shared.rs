@@ -417,6 +417,27 @@ fn a_lock_that_never_comes_stops_only_its_computer() {
     assert_eq!(count(pc.log()), 1);
 }
 
+#[test]
+fn a_lock_that_never_comes_has_a_line_for_each_computer() {
+    let mut pc = Pc::new();
+    pc.put(&entry(1));
+    pc.put(&to_nas(&pc, 2));
+    pc.after(2 * DAY);
+    let held = ["mac", "nas"].map(|name| {
+        let file = fsutil::open_lock_file(&pc.bridge.computer_lock(&value(name))).unwrap();
+        file.lock().unwrap();
+        file
+    });
+    (0..2).for_each(|_| drop(pc.look()));
+    drop(held);
+    let log = pc.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    for (line, name) in log.iter().zip(["mac", "nas"]) {
+        let start = format!("outbox failed computer={name} problem=");
+        assert!(line.starts_with(&start) && line.contains("another program"));
+    }
+}
+
 /// The line of what goes next was made before all of this.
 #[test]
 fn what_changes_behind_the_line_counts() {

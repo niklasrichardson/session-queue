@@ -109,8 +109,9 @@ struct Asked {
 #[derive(Default)]
 struct Seen {
     computers: BTreeMap<ComputerName, Known>,
-    /// The problems of the last time. Each has one line in the log.
-    problems: BTreeSet<String>,
+    /// The problems of the last time, each with its computer, if it has one.
+    /// Each has one line in the log.
+    problems: BTreeSet<(Option<ComputerName>, String)>,
 }
 
 /// The same for one computer.
@@ -757,11 +758,11 @@ impl Sender {
             match fsutil::try_folders(&dir) {
                 Ok(found) => names.extend(found.into_iter().flat_map(ComputerName::try_from)),
                 Err(e) => {
-                    let why = format!("list {}: {e}", dir.display());
-                    if !seen.problems.contains(&why) {
-                        self.log.problem("outbox failed", &why);
+                    let problem = (None, format!("list {}: {e}", dir.display()));
+                    if !seen.problems.contains(&problem) {
+                        self.log.problem("outbox failed", &problem.1);
                     }
-                    problems.insert(why);
+                    problems.insert(problem);
                 }
             }
         }
@@ -795,15 +796,18 @@ impl Sender {
                 Err(Stop::End(_)) => {}
             }
             for why in found {
-                if !seen.problems.contains(&why) && !problems.contains(&why) {
+                let problem = (Some(computer.clone()), why);
+                if !seen.problems.contains(&problem) && !problems.contains(&problem) {
                     let event = format!("outbox failed computer={computer}");
-                    self.log.problem(&event, &why);
+                    self.log.problem(&event, &problem.1);
                 }
-                problems.insert(why);
+                problems.insert(problem);
             }
         }
-        let waiting = seen.computers.values().flat_map(|k| k.notices.values());
-        problems.extend(waiting.filter_map(|w| w.problem.clone()));
+        for (computer, known) in &seen.computers {
+            let waiting = known.notices.values().filter_map(|w| w.problem.clone());
+            problems.extend(waiting.map(|why| (Some(computer.clone()), why)));
+        }
         seen.problems = problems;
         locked(&self.stuck).retain(|id| there.contains(id));
         all
