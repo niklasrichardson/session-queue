@@ -2,6 +2,8 @@
 //! nobody else. It only reads, without administrator rights, so it cannot
 //! always know. Then it says so.
 
+// Only Windows has such rules, but the tests of their text run everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows;
 
 use std::net::IpAddr;
@@ -21,12 +23,10 @@ const MAX: usize = 5;
 
 /// What could be read.
 pub enum Found {
+    #[cfg_attr(not(windows), allow(dead_code))]
     Windows(Box<Windows>),
     /// What the tool prints about the firewall, and about this program.
-    Mac {
-        state: String,
-        app: String,
-    },
+    Mac { state: String, app: String },
     /// Why nothing was read.
     Unknown(String),
 }

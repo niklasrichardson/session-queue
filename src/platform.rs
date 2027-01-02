@@ -771,14 +771,15 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         #[cfg(target_os = "macos")]
-        return Ok(Some(info.f_flags & libc::MNT_LOCAL as u32 == 0));
+        let is_network = Some(info.f_flags & libc::MNT_LOCAL as u32 == 0);
         // The size of this number is not the same on every system, and some
         // give it a sign. Each of these has 32 bits.
         #[cfg(target_os = "linux")]
         #[allow(clippy::unnecessary_cast)]
-        return Ok(super::network_type(info.f_type as u32));
+        let is_network = super::network_type(info.f_type as u32);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        Ok(None)
+        let is_network = None;
+        Ok(is_network)
     }
 
     /// The addresses of the network interfaces that are up, each with its
