@@ -364,8 +364,6 @@ pub struct ControlValues<'a> {
     pub target: Option<&'a str>,
 }
 
-// Slice 13 sends control commands.
-#[allow(dead_code)]
 impl Control {
     /// `target` is the name on the other computer, not the alias. `encode`
     /// checks that it fits the command.
@@ -514,6 +512,16 @@ const VALUE: &str = "has a wrong type or value";
 const WITH_TYPE: &str = "does not fit the type";
 
 impl Frame {
+    /// Only a request has one here.
+    pub fn transfer_id(&self) -> Option<&TransferId> {
+        match self {
+            Self::Message(message) => Some(&message.transfer_id),
+            Self::Control(control) => Some(&control.transfer_id),
+            Self::Query(query) => Some(&query.transfer_id),
+            _ => None,
+        }
+    }
+
     pub fn kind(&self) -> Kind {
         match self {
             Frame::Hello(_) => Kind::Hello,

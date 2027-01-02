@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::ask::{self, Terminal};
-use crate::bridge::aliases::{Alias, AliasList, State as InForce, THIS_CQ};
+use crate::bridge::aliases::{Alias, AliasError, AliasList, State as InForce, THIS_CQ};
 use crate::bridge::flags::{Hold, Stop};
 use crate::bridge::history::History;
 use crate::bridge::incoming::{self, Finished, Received};
@@ -860,6 +860,8 @@ struct Seen {
     held: Held,
     /// `None` when it cannot be read now.
     bytes: Option<Vec<u8>>,
+    /// Only without `bytes`. Another `pause` writes a hold again as it is,
+    /// and that is no change.
     modified: Option<SystemTime>,
 }
 
@@ -902,18 +904,17 @@ fn see(path: PathBuf) -> Option<Seen> {
     };
     Some(Seen {
         held: Held { path, hold },
+        modified: modified.filter(|_| bytes.is_none()),
         bytes,
-        modified,
     })
 }
 
 /// Remove the holds that the owner saw, durably. The caller holds the lock of
-/// the typed computer. A hold that cannot be read can be of another computer,
-/// whose bridge may replace it under a lock that nobody can name. So each file
-/// is compared again directly before its removal. What stays is the moment
-/// between that look and the removal: a hold that another computer sets in it
-/// is lost, and that computer must pause again. An error names every hold that
-/// is left or may come back. Exit 70 wins over exit 5: it asks for another run.
+/// the typed computer, and the hold lock since it compared them: so no program
+/// has changed one, also not one of another computer that cannot be read. Each
+/// file is compared again all the same, because somebody can change it by
+/// hand. An error names every hold that is left or may come back. Exit 70 wins
+/// over exit 5: it asks for another run.
 fn remove(seen: &[Seen], tmp: &Path) -> Result<()> {
     let mut failed: Option<CqError> = None;
     for old in seen {
@@ -943,23 +944,45 @@ fn remove(seen: &[Seen], tmp: &Path) -> Result<()> {
     failed.map_or(Ok(()), Err)
 }
 
+/// What `lift` goes by, and which file it has to do without. A hold must have
+/// an end also when nothing can repair the alias list or its history: then the
+/// holds themselves say whose they are. Another format is refused (exit 5),
+/// because an update ends that, also when the history is damaged too.
+fn view_to_lift(root: &Root) -> Result<(View, Option<PathBuf>)> {
+    let mut view = View::of(root);
+    let Aliases::Unreadable { path, .. } = &view.aliases else {
+        view.aliases.usable(root)?;
+        return Ok((view, None));
+    };
+    let unusable = path.clone();
+    // It still says whose a registration is when only the history is damaged.
+    match AliasList::read(&view.bridge) {
+        Ok(list) => view.aliases = Aliases::List(list),
+        Err(AliasError::Format(fixed)) => {
+            return Err(CqError::refused(format_problem(&fixed, THIS_CQ)));
+        }
+        Err(AliasError::File(_)) => {}
+    }
+    Ok((view, Some(unusable)))
+}
+
 /// Remove the holds of the computer `name`, after the owner has typed its
 /// name. Returns what to print. Exit 5, with nothing changed, without a
 /// terminal, for another answer, or when a hold changed meanwhile. Only a
-/// change in the last moment, in `remove`, can leave a part removed. Exit 70
-/// when a removal may not last.
+/// change by hand in the last moment, in `remove`, can leave a part removed.
+/// Exit 70 when a removal may not last.
 pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<String> {
     ask::need(terminal, "cq remote lift")?;
     let bridge = Bridge::of(root);
-    Aliases::of(root).usable(root)?;
     let tmp = bridge.folder(Folder::Tmp);
-    let view = View::of(root);
+    let (view, unusable) = view_to_lift(root)?;
+    let all_known = unusable.is_none() && !matches!(view.aliases, Aliases::Missing);
     let computer = known(&view, name).or_else(|e| {
-        // Without an alias list, nobody can tell which computers are known.
-        // The owner must still be able to remove a hold that cannot be read,
-        // and to run this again after exit 70.
+        // Without the alias list or its history, nobody can tell which
+        // computers are known. The owner must still be able to remove a hold
+        // that cannot be read, and to run this again after exit 70.
         match ComputerName::try_from(name.to_owned()) {
-            Ok(computer) if matches!(view.aliases, Aliases::Missing) => Ok(computer),
+            Ok(computer) if !all_known => Ok(computer),
             _ => Err(e),
         }
     })?;
@@ -988,6 +1011,12 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
     if seen.iter().any(|s| s.held.hold.is_none()) {
         effect.push_str("A hold with by=? cannot be read, so it can be of another computer.\n");
     }
+    if let Some(path) = unusable {
+        effect.push_str(&format!(
+            "{} cannot be used, so this goes by what the holds say.\n",
+            path.display()
+        ));
+    }
     effect.push_str(&format!(
         "It does not wake a session that {computer} stopped: cq wake NAME does that.\n"
     ));
@@ -995,14 +1024,14 @@ pub fn lift(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Stri
 
     bridge.make_durable(&[Folder::Holds, Folder::Locks])?;
     let lock = locks::computer(&bridge, &computer)?;
-    Aliases::of(root).usable(root)?;
-    if to_lift(&View::of(root), &computer)? != seen {
+    let holds_lock = locks::holds(&bridge)?;
+    if to_lift(&view_to_lift(root)?.0, &computer)? != seen {
         return Err(CqError::refused(format!(
             "the holds of {computer} changed while you were reading. Nothing was changed. Run cq remote lift {computer} again."
         )));
     }
     let removed = remove(&seen, &tmp);
-    drop(lock);
+    drop((holds_lock, lock));
     removed?;
     Ok(format!(
         "{computer} does not pause the queue any more\n{}",

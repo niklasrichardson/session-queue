@@ -1,6 +1,7 @@
 //! The sender without a network. The entries go from the example for the PC
 //! to that for the Mac, and the clock is the one of the example files.
 
+mod control;
 mod delivery;
 mod notices;
 mod results;
@@ -336,27 +337,24 @@ fn a_receipt(id: &str, outcome: Outcome, code: Option<Code>) -> Receipt {
     }
 }
 
-/// The request whose answer the event of a row is. Slice 13 sends the
-/// commands, so `next` does not give those.
+/// The request whose answer the event of a row is.
 fn request(pc: &Pc, entry: &Entry, outcome: Outcome) -> Frame {
-    let message = message(entry, &pc.setup.read_accepted()).map(|m| m.unwrap());
+    let (frame, digest) = frame(entry, &pc.setup.read_accepted()).unwrap().unwrap();
     let asked = Asked {
         transfer_id: entry.transfer_id.clone(),
         original: original(entry),
-        digest: message.as_ref().map(|m| m.digest()),
+        digest: Some(digest),
     };
     let mut talks = locked(&pc.sender.talks);
     talks.entry(entry.computer.clone()).or_default().asked = Some(asked);
-    match message {
+    match entry.state {
         // `later` never answers a query: it is late for an attempt.
-        Some(message) if entry.state != State::Unclear || outcome == Outcome::Later => {
-            Frame::Message(message)
-        }
-        _ => Frame::Query(Query {
+        State::Unclear if outcome != Outcome::Later => Frame::Query(Query {
             transfer_id: entry.transfer_id.clone(),
             kind: original(entry).kind(),
             queued_at: entry.queued_at,
         }),
+        _ => frame,
     }
 }
 
@@ -397,7 +395,10 @@ fn every_row_of_the_table_of_states_holds() {
             Event::ResultArrived => {
                 assert_eq!(results::arrive(&pc, TASK_OUT), Outcome::Stored, "{name}");
             }
-            Event::Sending => assert!(matches!(pc.next(), Some(Frame::Message(_))), "{name}"),
+            Event::Sending => {
+                let frame = pc.next().unwrap();
+                assert!(!matches!(frame, Frame::Query(_)), "{name}");
+            }
             Event::TimePassed | Event::NoAnswer => {}
             Event::RuleRemoved => pc.forbid(),
             Event::RegistrationRemoved => {

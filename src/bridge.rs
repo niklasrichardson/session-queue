@@ -10,6 +10,7 @@
 //! bridge/bridge.lock
 //! bridge/state.json                     of the running bridge, for `cq-bridge` only
 //! bridge/bridge.log                     its log, with `.lock` and `.old`
+//! bridge/holds.lock
 //! bridge/locks/<computer>.lock
 //! bridge/tmp/                           temporary files
 //! bridge/outbox/<computer>/<tid>.json   entries that are not finished (`outgoing`)
@@ -186,6 +187,10 @@ impl Bridge {
 
     pub fn remotes_lock(&self) -> PathBuf {
         self.dir.join("remotes.lock")
+    }
+
+    pub fn holds_lock(&self) -> PathBuf {
+        self.dir.join("holds.lock")
     }
 
     pub fn bridge_lock(&self) -> PathBuf {

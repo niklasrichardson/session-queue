@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use crate::bridge::aliases::{AliasError, AliasList};
 use crate::bridge::flags::Hold;
 use crate::bridge::names::Aliases;
 use crate::bridge::{self, Bridge, Folder, ReadError};
@@ -118,7 +119,7 @@ pub fn holders(root: &Root) -> String {
 }
 
 /// How the owner ends a pause by a remote computer. `cq remote lift` needs a
-/// folder that can be listed, and an alias list that can be used or none.
+/// folder that can be listed, and no alias list in another format.
 pub fn how_to_lift(root: &Root, held: &Held) -> String {
     let bridge = Bridge::of(root);
     if held.path == bridge.folder(Folder::Holds) {
@@ -137,25 +138,19 @@ pub fn how_to_lift(root: &Root, held: &Held) -> String {
             "run cq remote lift COMPUTER, which also removes such a hold unless its file name or its contents name another computer".to_owned(),
         ),
     };
+    // `Aliases` does not say so when the history is damaged too.
+    let has_other_format = matches!(AliasList::read(&bridge), Err(AliasError::Format(_)));
     match (Aliases::of(root), &held.hold) {
-        (Aliases::Format(_), _) => format!(
+        _ if has_other_format => format!(
             "queue paused by {by}: the owner must first update cq or cq-bridge so that both support the same format of the bridge files, and can then {lift}"
         ),
-        (Aliases::Unreadable { path, .. }, _) => {
-            let first = if *path == bridge.names() {
-                "make it readable or bring back an undamaged copy"
-            } else {
-                "start cq-bridge, which repairs it"
-            };
-            format!(
-                "queue paused by {by}: {} cannot be read, so the owner must first {first}, and can then {lift}",
-                path.display()
-            )
+        // The bridge takes nothing from that computer without a usable list.
+        (Aliases::Unreadable { .. }, _) | (_, None) => {
+            format!("queue paused by {by}: the owner can {lift}")
         }
         (_, Some(_)) => {
             format!("queue paused by {by}: the owner can {lift}, or resume it from {by}")
         }
-        (_, None) => format!("queue paused by {by}: the owner can {lift}"),
     }
 }
 
@@ -283,34 +278,31 @@ mod tests {
         }
     }
 
-    /// `cq remote lift` is refused in these states, so it is not the first
-    /// thing to do.
+    /// `cq remote lift` is refused for another format and for a folder that
+    /// cannot be listed, so it is not the first thing to do then. A damaged
+    /// list or history does not stop it, but the remote `resume`.
     #[test]
     fn the_hint_says_what_must_come_before_the_lift() {
         let (_dir, root) = root();
         hold(&root, MAC, "mac");
         let hint = || check(&root, "send").unwrap_err().message;
-        for (list, first) in [
-            (
-                r#"{"format":2,"written_by":"x","reserved":[]}"#,
-                "first update cq or cq-bridge",
-            ),
-            ("{", "first start cq-bridge"),
-        ] {
-            fs::write(Bridge::of(&root).remotes(), list).unwrap();
-            let e = hint();
-            assert!(e.starts_with("queue paused by mac: "), "{e}");
-            assert!(e.contains(first), "{e}");
-            assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
-        }
         let bridge = Bridge::of(&root);
+        let list = r#"{"format":2,"written_by":"x","reserved":[]}"#;
+        fs::write(bridge.remotes(), list).unwrap();
+        let e = hint();
+        assert!(e.starts_with("queue paused by mac: "), "{e}");
+        assert!(e.contains("first update cq or cq-bridge"), "{e}");
+        assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
+        fs::write(bridge.names(), "").unwrap();
+        assert_eq!(hint(), e);
+        fs::remove_file(bridge.names()).unwrap();
+        let only_lift = "queue paused by mac: the owner can run cq remote lift mac";
+        fs::write(bridge.remotes(), "{").unwrap();
+        assert_eq!(hint(), only_lift);
         bridge.write(&bridge.remotes(), &alias_list()).unwrap();
         fs::write(bridge.names(), "").unwrap();
-        let e = hint();
-        assert!(e.contains("names.json cannot be read"), "{e}");
-        assert!(e.contains("first make it readable"), "{e}");
-        assert!(e.ends_with("can then run cq remote lift mac"), "{e}");
-        let dir = Bridge::of(&root).folder(Folder::Holds);
+        assert_eq!(hint(), only_lift);
+        let dir = bridge.folder(Folder::Holds);
         fs::remove_dir_all(&dir).unwrap();
         fs::write(&dir, "").unwrap();
         let e = hint();

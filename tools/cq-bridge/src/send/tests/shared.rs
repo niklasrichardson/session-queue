@@ -573,14 +573,19 @@ fn a_file_that_is_in_use_keeps_no_lock_at_the_start() {
         .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
     let mut alone = fs::OpenOptions::new();
     let file = alone.read(true).share_mode(0).open(&path).unwrap();
-    // A busy computer can be slow once, but not each time.
-    let quickest = (0..5).map(|_| {
-        let start = Instant::now();
-        assert!(pc.next().is_none());
-        start.elapsed()
-    });
+    // A busy computer can be slow once, but not each time. When it is slow
+    // each time, a look without that file is too.
+    let quickest = |pc: &Pc| {
+        let looks = (0..5).map(|_| {
+            let start = Instant::now();
+            assert!(pc.next().is_none());
+            start.elapsed()
+        });
+        looks.min().unwrap()
+    };
+    let usual = quickest(&Pc::new());
     let waits = fsutil::RETRY_DELAY * fsutil::RETRIES;
-    assert!(quickest.min().unwrap() < waits);
+    assert!(quickest(&pc) < usual + waits / 2);
     drop(file);
     assert_eq!(pc.next_id(), Some(id(1)));
 }

@@ -469,21 +469,13 @@ fn lift_says_when_the_removal_may_not_last() {
 fn lift_without_a_usable_alias_list() {
     let fx = fx();
     let hold = fx.hold(MAC, "mac", NOON);
-    for text in [r#"{"format":2,"written_by":"x","reserved":[]}"#, "{"] {
-        fs::write(fx.bridge.remotes(), text).unwrap();
-        let mut t = Pretend::typing("mac");
-        assert_eq!(fx.lift(&mut t).unwrap_err().code, exit::REFUSED);
-        assert_eq!(t.shown, "");
-        assert!(hold.exists());
-    }
-    // Lost, and the history shows that there was one.
-    fs::remove_file(fx.bridge.remotes()).unwrap();
-    let names = fx.bridge.names();
-    fx.bridge.write(&names, &History::default()).unwrap();
-    let e = fx.lift(&mut Pretend::typing("mac")).unwrap_err();
-    assert_eq!(e.code, exit::REFUSED);
-    fs::remove_file(names).unwrap();
-    fs::write(fx.bridge.remotes(), "{").unwrap();
+    // Only an update helps, and it always does.
+    let text = r#"{"format":2,"written_by":"x","reserved":[]}"#;
+    fs::write(fx.bridge.remotes(), text).unwrap();
+    let mut t = Pretend::typing("mac");
+    assert_eq!(fx.lift(&mut t).unwrap_err().code, exit::REFUSED);
+    assert_eq!(t.shown, "");
+    assert!(hold.exists());
     // Without one: the hold itself names the computer.
     fs::remove_file(fx.bridge.remotes()).unwrap();
     fx.lift(&mut Pretend::typing("mac")).unwrap();
@@ -498,6 +490,147 @@ fn lift_without_a_usable_alias_list() {
     assert_eq!(t.shown, "");
     let e = lift(&fx.root, &mut t, "../mac").unwrap_err();
     assert_eq!(e.code, exit::NOT_FOUND);
+}
+
+/// `cq-bridge` can refuse to repair the list, and nothing repairs the history.
+/// A hold has an end all the same.
+#[test]
+fn lift_works_with_a_damaged_list_or_history() {
+    const UNKNOWN: &str = "bb000000000000000000000000000001";
+    type Damage = fn(&Fx);
+    let damages: [(&str, Damage); 5] = [
+        ("remotes.json", |fx| {
+            fs::write(fx.bridge.remotes(), "{").unwrap()
+        }),
+        // Lost, and the history shows that there was one.
+        ("remotes.json", |fx| {
+            fs::remove_file(fx.bridge.remotes()).unwrap();
+            let names = fx.bridge.names();
+            fx.bridge.write(&names, &History::default()).unwrap();
+        }),
+        ("names.json", |fx| fs::write(fx.bridge.names(), "").unwrap()),
+        // No regular file, so nobody can read it.
+        ("names.json", |fx| {
+            fs::create_dir_all(fx.bridge.names()).unwrap()
+        }),
+        ("remotes.json", |fx| {
+            fs::write(fx.bridge.remotes(), "{").unwrap();
+            fs::write(fx.bridge.names(), "{").unwrap();
+        }),
+    ];
+    for (file, damage) in damages {
+        let fx = fx();
+        fx.register_lab();
+        damage(&fx);
+        let mine = [fx.hold(MAC, "mac", NOON), fx.hold(OLD, "mac", NOON)];
+        let broken = fx.bridge.hold(&value(UNKNOWN));
+        fs::write(&broken, "").unwrap();
+        let lab = fx.hold("cc000000000000000000000000000001", "lab", NOON);
+        fs::write(fx.root.pause(), "").unwrap();
+
+        let mut wrong = Pretend::typing("lab");
+        assert_eq!(fx.lift(&mut wrong).unwrap_err().code, exit::REFUSED);
+        assert!(mine[0].exists() && broken.exists());
+
+        let mut t = Pretend::typing("mac");
+        let out = fx.lift(&mut t).unwrap();
+        assert_eq!(
+            out,
+            "mac does not pause the queue any more\nThe queue is still paused by PAUSE and lab.\n"
+        );
+        assert!(
+            t.shown.contains(&format!("{file} cannot be used")),
+            "{}",
+            t.shown
+        );
+        assert!(mine.iter().chain([&broken]).all(|path| !path.exists()));
+        assert!(lab.exists() && fx.root.pause().exists());
+
+        // A computer that nothing names, as in another run after exit 70.
+        let mut t = Pretend::typing("pc");
+        let out = lift(&fx.root, &mut t, "pc").unwrap();
+        assert!(out.starts_with("pc does not pause the queue\n"), "{out}");
+        let e = lift(&fx.root, &mut t, "../mac").unwrap_err();
+        assert_eq!(e.code, exit::NOT_FOUND);
+    }
+}
+
+/// A damaged history does not hide that the list has another format, neither
+/// at first nor while the owner types.
+#[test]
+fn lift_refuses_another_format_next_to_a_damaged_history() {
+    const OTHER: &str = r#"{"format":2,"written_by":"x","reserved":[]}"#;
+    for is_late in [false, true] {
+        let fx = fx();
+        let hold = fx.hold(MAC, "mac", NOON);
+        fs::write(fx.bridge.names(), "{").unwrap();
+        let mut t = Pretend::typing("mac");
+        let list = fx.bridge.remotes();
+        if is_late {
+            t.meanwhile = Box::new(move || fs::write(&list, OTHER).unwrap());
+        } else {
+            fs::write(&list, OTHER).unwrap();
+        }
+        let e = fx.lift(&mut t).unwrap_err();
+        assert_eq!(e.code, exit::REFUSED, "{is_late}: {e}");
+        assert!(e.message.contains("format"), "{is_late}: {e}");
+        assert_eq!(!t.shown.is_empty(), is_late);
+        assert!(hold.exists(), "{is_late}");
+    }
+}
+
+/// The list still says whose a registration is when only the history is
+/// damaged.
+#[test]
+fn lift_with_a_damaged_history_goes_by_the_list() {
+    let fx = fx();
+    fx.register_lab();
+    fs::write(fx.bridge.names(), "").unwrap();
+    let mine = fx.hold(MAC, "mac", NOON);
+    let of_lab = fx.bridge.hold(&value(LAB));
+    fs::write(&of_lab, "").unwrap();
+    fx.lift(&mut Pretend::typing("mac")).unwrap();
+    assert!(!mine.exists() && of_lab.exists());
+}
+
+/// Another computer's bridge replaces a hold that could not be read while the
+/// owner types. It does not use the lock of `mac`, but the hold lock.
+#[test]
+fn lift_looks_again_under_the_hold_lock() {
+    let fx = fx();
+    let broken = fx.bridge.hold(&value(LAB));
+    fs::write(&broken, "").unwrap();
+    let mut t = Pretend::typing("mac");
+    let root = fx.root.clone();
+    let writer = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let started = writer.clone();
+    t.meanwhile = Box::new(move || {
+        let root = root.clone();
+        let (locked, wait) = std::sync::mpsc::channel();
+        *started.borrow_mut() = Some(std::thread::spawn(move || {
+            let bridge = Bridge::of(&root);
+            let held = (
+                locks::computer(&bridge, &value("lab")).unwrap(),
+                locks::holds(&bridge).unwrap(),
+            );
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let hold = Hold {
+                computer: value("lab"),
+                by: "lab-admin".to_owned(),
+                time: value(NOON),
+                transfer_id: value(CONTROL_IN),
+            };
+            bridge.write(&bridge.hold(&value(LAB)), &hold).unwrap();
+            drop(held);
+        }));
+        wait.recv().unwrap();
+    });
+    let e = fx.lift(&mut t).unwrap_err();
+    writer.borrow_mut().take().unwrap().join().unwrap();
+    assert_eq!(e.code, exit::REFUSED);
+    assert!(e.message.contains("Nothing was changed"), "{e}");
+    assert!(bridge::read::<Hold>(&broken).is_ok());
 }
 
 #[test]
@@ -542,8 +675,30 @@ fn lift_looks_again_under_the_computer_lock() {
     assert!(hold.exists() && newer.exists());
 }
 
-/// The bridge of another computer can replace a hold that could not be read
-/// under a lock that `lift` does not hold.
+/// The computer asks for a `pause` again while the owner types. Its bridge
+/// writes the hold again as it is, so it is the one that the owner saw.
+#[test]
+fn lift_removes_a_hold_that_was_written_again_as_it_is() {
+    for text in [None, Some("{")] {
+        let fx = fx();
+        let hold = fx.hold(MAC, "mac", NOON);
+        if let Some(text) = text {
+            fs::write(&hold, text).unwrap();
+        }
+        let mut t = Pretend::typing("mac");
+        let (path, tmp) = (hold.clone(), fx.bridge.folder(Folder::Tmp));
+        t.meanwhile = Box::new(move || {
+            fsutil::rewrite_durable(&path, &tmp).unwrap();
+            let later = SystemTime::now() + std::time::Duration::from_secs(60);
+            fsutil::set_modified(&path, later).unwrap();
+        });
+        fx.lift(&mut t).unwrap();
+        assert!(!hold.exists(), "{text:?}");
+    }
+}
+
+/// The hold lock keeps the programs out. Somebody can still change a hold by
+/// hand.
 #[test]
 fn lift_removes_no_hold_that_changed_in_the_last_moment() {
     let fx = fx();

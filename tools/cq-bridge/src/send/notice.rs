@@ -95,7 +95,13 @@ fn text(entry: &Entry) -> (String, String) {
             )
         }
     };
+    let is_control = matches!(entry.content, Content::Control { .. });
     let (start, meaning) = match entry.state {
+        State::Unclear if is_control => (
+            "Delivery unclear",
+            "The other computer may have done it. Do not send it again without asking.",
+        ),
+        _ if is_control => ("Not delivered", "The other computer did not do it."),
         State::Unclear => (
             "Delivery unclear",
             "The other session may have it. Do not send it again without asking.",

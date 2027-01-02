@@ -15,6 +15,34 @@ These were not tested by `cargo test`, or not yet tested live:
 
 Tested live in the desktop app on Windows: re-arming after each 30-minute watcher exit (hundreds of re-arms across 10 sessions), the rejoin hook after `/clear`, replies, rejections and multi-hop forwarding.
 
+## Control commands through cq-bridge on Windows, 2 January 2027
+
+Slice 13 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): `cq remote ask` pauses or resumes the queue of another computer, or stops or wakes one of its sessions, when a control rule on both computers allows it.
+
+Checked on Windows 11 (Rust 1.98.1) with `cargo build --workspace`, `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` (1636 tests passed with cq-top and cq-bridge, 0 failed, 1 ignored). Clippy for all targets and the library tests also ran with `--features faults`, as in CI. The 17 tests with real programs ran five times in a row without a failure.
+
+- `receive/tests/control.rs` (27 tests): each line of the tables in [BRIDGE.md 11.3](BRIDGE.md#113-pause-resume-stop) and [11.4](BRIDGE.md#114-wake), and each reason to refuse: no rule, a removed rule, another command, another target, too old, too early, over the limit, a full disk. Each command twice, also after a restart. An end after each step, with a power cut on the pretend disk, and somebody here who does the opposite before the command comes again. Each write that fails or may not last. `stop` and `wake` next to a local `cq sleep` in every order. A computer that was added again. A damaged hold or flag, and a folder in its place. A look at a flag that fails once. What the owner settles. Two computers and the owner at the same time in threads.
+- `send/tests/control.rs` (18 tests): commands go before messages and turns and through a pause here, in their own order; the two kinds of `later`; a command without a rule, for an earlier registration, or older than 10 minutes; an end after each step of the sender; a file in the outbox that cannot be read, also for good and with a time in the future; a command that expires while the files are read.
+- `src/remote/tests.rs` and `src/remote/clean/tests.rs` have 7 new tests for the lock of the holds, for a hold that is written again or changed meanwhile, and for `cq remote lift` with an alias list or a history that is damaged, cannot be read or has another format.
+- `src/remote/control.rs` has 3 new tests for the order of commands: two in one second, one after the clock was set back, and one next to an entry that cannot be read.
+- `tests/run.rs` has 4 new tests with two real programs over 127.0.0.1. Each computer pauses, stops, resumes and wakes the other one, next to a `PAUSE` and a sleep of the owner there. The receiver ends at three steps and the sender at three. And both are killed in turn while twelve commands are on their way: each one is `applied`, or `unclear` with `crash`.
+
+Each of 58 checks and steps was taken out or changed once, and each time at least one test failed (for one of these only after a better test).
+
+Three reviews found faults that are repaired here, each with a test: the order of commands from the same second, `cq remote lift` with two faults at once, files that held up commands without an end or too short, and an old time for the last check before a command goes.
+
+A look at a file while another program removes it, in a loop for 10 seconds on NTFS: 112 of 8860 looks gave "access denied", none of them after the removal had returned. So `wake` looks a second time.
+
+The tests with two programs found a fault in a repair of this slice. After a break, the sender could wait 5 minutes although the request that had failed before had its answer by then. It is repaired and has a test.
+
+Not verified:
+
+- **macOS and Linux: the code was not compiled or run there locally.** The tests run in CI.
+- **Two computers,** and a session that is really stopped or woken. The tests look at the flag and the hold. They ask through the functions of the library, not with the built `cq`. So a `wake` while a real watcher is still ending ([BRIDGE.md 11.4](BRIDGE.md#114-wake)) was not seen either.
+- **A file whose time cannot be read.** The tests use a missing file and a time in the future, which take the same way.
+- **The 10 minutes, the hour and the limit of 30 an hour in real time.** The tests set the clock.
+- **A disk that is really full, and a real power cut.**
+
 ## Results through cq-bridge on Windows, 2 January 2027
 
 Slice 12 of [#157](https://github.com/niklasrichardson/session-queue/issues/157): the answer of `cq done --reply` or `--reject` to a task from another computer goes back to the session that sent the task, once. Control commands do not cross yet.

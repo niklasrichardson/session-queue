@@ -28,6 +28,7 @@ use cq::bridge::values::{ComputerName, Digest, Time, TransferId};
 use cq::bridge::{self, Bridge, Folder, ReadError};
 use cq::fsutil::{self, DurableMoveError, MoveError};
 use cq::message::MsgType;
+use cq::outbox::CONTROL_LIFE;
 use cq::root::Root;
 use cq::send::{self, Recent};
 use cq::timefmt::Timestamp;
@@ -38,7 +39,7 @@ use crate::net::session::End;
 use crate::net::{Caller, Queue, Request};
 use crate::receive::{Receiver, Stop, check_caller, failed, read, unreadable, word};
 use crate::rules::{Rules, Session};
-use crate::wire::{Frame, Message, Original, Query};
+use crate::wire::{Control, Frame, Message, Original, Query};
 
 const DAY: i64 = 24 * 60 * 60;
 /// A finished entry is kept this long, in seconds.
@@ -46,8 +47,13 @@ const KEEP: i64 = 14 * DAY;
 /// Added to the `retry_after` of a receipt, in seconds. The receiver counts
 /// an attempt that comes too early, and its clock is not this one.
 const MARGIN: i64 = 2;
+/// No control command waits longer than this for another one, in seconds.
+const CONTROL_WAIT: i64 = CONTROL_LIFE.as_secs().cast_signed();
 /// The longest wait that a receipt can ask for.
 const MAX_LATER: i64 = 60 * 60 + MARGIN;
+/// A command or a file may be this far ahead of the clock, in seconds. It is
+/// the most that the receiver allows for a command.
+const MAX_AHEAD: i64 = 60 * 60;
 /// Between two queries about one entry, and for how long after its last
 /// attempt.
 const QUERY_EVERY: i64 = 60 * 60;
@@ -84,13 +90,49 @@ pub struct Sender {
 struct Talk {
     /// The last request. Only the thread of the connection uses it.
     asked: Option<Asked>,
-    /// Until then no message may go there, because of a `later`. The outer
-    /// `None` is for a bridge that has not looked into its files yet.
-    later: Option<Option<Time>>,
-    /// What goes next, as far as it was ready when the line was made.
+    later: Later,
+    /// What the last bridge has left in the files is in `later` too.
+    has_looked: bool,
+    /// What goes next, as far as it was ready when the line was made. Of the
+    /// control commands only the first one.
     line: VecDeque<TransferId>,
     /// The requests since the last turn of an entry that was sent before.
     since_turn: u32,
+    /// The files that could not be read, each with the second when that was
+    /// seen first.
+    unread: BTreeMap<PathBuf, i64>,
+}
+
+/// Until then no message, and no control command, may go to a computer,
+/// because of a `later`. Each has its own limit there.
+#[derive(Debug, Clone, Copy, Default)]
+struct Later {
+    messages: Option<Time>,
+    control: Option<Time>,
+}
+
+impl Later {
+    /// The one that counts for an entry like `original`.
+    fn of(&mut self, original: Original) -> &mut Option<Time> {
+        match original {
+            Original::Message(_) => &mut self.messages,
+            Original::Control(_) => &mut self.control,
+        }
+    }
+}
+
+/// What may go to a computer now, apart from queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct May {
+    messages: bool,
+    control: bool,
+}
+
+impl May {
+    const ALL: Self = Self {
+        messages: true,
+        control: true,
+    };
 }
 
 /// What the receipt is compared with.
@@ -161,6 +203,14 @@ fn must_wait(until: Option<Time>, most: i64, now: Timestamp) -> bool {
     until.is_some_and(|at| is_ahead(at.get().as_second(), most, now))
 }
 
+/// The second when the file at `path` was written. `None` when nobody can
+/// tell, or when it is too far ahead: then the clock was set back.
+fn written(path: &Path, now: Timestamp) -> Option<i64> {
+    let at = fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let at = Timestamp::try_from(at).ok()?.as_second();
+    (at - now.as_second() <= MAX_AHEAD).then_some(at)
+}
+
 fn in_seconds(now: Timestamp, seconds: i64) -> Time {
     let at = Timestamp::from_second(now.as_second() + seconds);
     at.unwrap_or(Timestamp::MAX).into()
@@ -173,12 +223,19 @@ fn original(entry: &Entry) -> Original {
     }
 }
 
-/// The session that the entry was made for, when it is in force.
+fn is_control(entry: &Entry) -> bool {
+    matches!(entry.content, Content::Control { .. })
+}
+
+/// The session that the entry was made for, when it is in force. `pause` and
+/// `resume` have none.
 fn session<'a>(entry: &Entry, rules: &'a Rules) -> Option<&'a Session> {
-    let Content::Message { message, .. } = &entry.content else {
-        return None;
+    let alias = match &entry.content {
+        Content::Message { message, .. } => &message.to,
+        Content::Control { control } if control.command.for_session() => &control.target,
+        Content::Control { .. } => return None,
     };
-    rules.sessions.get(&message.to).filter(|s| {
+    rules.sessions.get(alias).filter(|s| {
         s.computer == entry.computer && s.registration.as_ref() == Some(&entry.registration)
     })
 }
@@ -190,18 +247,32 @@ fn has_computer(entry: &Entry, rules: &Rules) -> bool {
     registration == Some(&entry.registration.computer())
 }
 
-/// Why the rules in force do not let a message go.
+/// Why the rules in force do not let a message or a control command go.
 fn barred(entry: &Entry, rules: &Rules) -> Option<Code> {
-    let Content::Message { message, .. } = &entry.content else {
-        // Slice 13 sends control commands, and has their rules.
-        return (!has_computer(entry, rules)).then_some(Code::Removed);
+    let (is_in_force, is_allowed) = match &entry.content {
+        Content::Message { message, .. } => {
+            let (from, to, kind) = (&message.from, &message.to, &message.kind);
+            let mut allow = rules.allow.iter();
+            let is_allowed =
+                allow.any(|r| r.from == *from && r.to == *to && r.types.contains(kind));
+            (session(entry, rules).is_some(), is_allowed)
+        }
+        Content::Control { control } => {
+            let is_in_force = if control.command.for_session() {
+                session(entry, rules).is_some()
+            } else {
+                control.target == entry.computer.as_str() && has_computer(entry, rules)
+            };
+            let (from, command, target) = (&control.from, control.command, &control.target);
+            let mut all = rules.control.iter();
+            let is_allowed =
+                all.any(|r| r.from == *from && r.command == command && r.target == *target);
+            (is_in_force, is_allowed)
+        }
     };
-    if session(entry, rules).is_none() {
+    if !is_in_force {
         return Some(Code::Removed);
     }
-    let mut allow = rules.allow.iter();
-    let is_allowed = allow
-        .any(|r| r.from == message.from && r.to == message.to && r.types.contains(&message.kind));
     (!is_allowed).then_some(Code::NoRule)
 }
 
@@ -209,61 +280,75 @@ fn barred(entry: &Entry, rules: &Rules) -> Option<Code> {
 fn transfer_id(request: &Frame) -> Option<&TransferId> {
     match request {
         Frame::Message(message) => Some(&message.transfer_id),
+        Frame::Control(control) => Some(&control.transfer_id),
         Frame::Query(query) => Some(&query.transfer_id),
         _ => None,
     }
-}
-
-/// Slice 13 sends the control commands. Until then the other side would refuse
-/// them for good, so they wait.
-fn is_sent_yet(entry: &Entry) -> bool {
-    matches!(entry.content, Content::Message { .. })
 }
 
 fn is_result(entry: &Entry) -> bool {
     original(entry) == Original::Message(MsgType::Result)
 }
 
-/// A `later` is about the whole computer, but for this one: the store for
+/// A `later` is about all messages, or all control commands, for the computer,
+/// but for this one: the store for
 /// held results can be full there, and that is nothing to other messages.
 fn is_only_for_it(original: Original, receipt: &Receipt) -> bool {
     original == Original::Message(MsgType::Result) && receipt.code == Some(Code::StorageFull)
 }
 
-/// The entry as the message that is sent.
-fn message(entry: &Entry, rules: &Rules) -> Option<Result<Message, String>> {
-    let Content::Message {
-        message,
-        reply_to_transfer,
-        ..
-    } = &entry.content
-    else {
-        return None;
+/// The entry as the message or the control command that is sent, with its
+/// digest. `None` when the session that it was made for is not in force.
+fn frame(entry: &Entry, rules: &Rules) -> Option<Result<(Frame, Digest), String>> {
+    let to = session(entry, rules).map(|s| &*s.remote_name);
+    let id = entry.transfer_id.clone();
+    let made = match &entry.content {
+        Content::Message {
+            message,
+            reply_to_transfer,
+            ..
+        } => {
+            let reply_to = reply_to_transfer.clone();
+            Message::new(id, message, to?, reply_to, entry.queued_at)
+                .map(|message| (message.digest(), Frame::Message(message)))
+                .map_err(|e| e.to_string())
+        }
+        Content::Control { control } => {
+            if control.command.for_session() && to.is_none() {
+                return None;
+            }
+            let control = Control::new(id, control.command, &control.from, to, entry.queued_at);
+            Ok((control.digest(), Frame::Control(control)))
+        }
     };
-    let to = &session(entry, rules)?.remote_name;
-    let message = Message::new(
-        entry.transfer_id.clone(),
-        message,
-        to,
-        reply_to_transfer.clone(),
-        entry.queued_at,
-    );
-    Some(message.map_err(|e| e.to_string()))
+    Some(made.map(|(digest, frame)| (frame, digest)))
 }
 
-/// The entries that can be sent now, in their order: the messages, then those
-/// whose last attempt had no answer, then those to ask about. So an entry that
-/// never gets an answer holds up no other. Without `may_send` only those.
-fn ready<'a>(
-    entries: &'a [Entry],
-    rules: &Rules,
-    may_send: bool,
-    now: Timestamp,
-) -> Vec<&'a Entry> {
+/// The first control command that is neither finished nor too late. None goes
+/// before it, whatever it waits for: a `pause` that is sent after the `resume`
+/// that followed it would stay.
+fn first_command(entries: &[Entry], now: Timestamp) -> Option<&Entry> {
+    entries
+        .iter()
+        .filter(|e| is_control(e) && matches!(e.state, State::Waiting | State::Tried))
+        .filter(|e| !is_overdue(e, now))
+        .min_by_key(|e| (e.queued_at, &e.transfer_id))
+}
+
+/// The entries that can be sent now, in their order: the first control
+/// command, the messages, then those whose last attempt had no answer, then
+/// those to ask about. So a message that never gets an answer holds up no
+/// other entry.
+fn ready<'a>(entries: &'a [Entry], rules: &Rules, may: May, now: Timestamp) -> Vec<&'a Entry> {
+    let first = first_command(entries, now).map(|e| &e.transfer_id);
     let can_send = |e: &&Entry| {
-        may_send
+        let may_go = if is_control(e) {
+            may.control && first == Some(&e.transfer_id)
+        } else {
+            may.messages
+        };
+        may_go
             && matches!(e.state, State::Waiting | State::Tried)
-            && is_sent_yet(e)
             && !is_overdue(e, now)
             && !must_wait(e.next_try, MAX_LATER, now)
             && barred(e, rules).is_none()
@@ -281,11 +366,12 @@ fn ready<'a>(
         .collect();
     all.sort_by_key(|e| {
         let (place, last_try) = match e.state {
+            State::Waiting | State::Tried if is_control(e) => (0, None),
             // A result that had to wait goes behind the others, so that it
             // cannot stop them again and again.
-            State::Waiting => (0, e.last_try.filter(|_| is_result(e))),
-            State::Tried => (1, e.last_try),
-            _ => (2, None),
+            State::Waiting => (1, e.last_try.filter(|_| is_result(e))),
+            State::Tried => (2, e.last_try),
+            _ => (3, None),
         };
         (place, last_try, e.queued_at, &e.transfer_id)
     });
@@ -470,39 +556,59 @@ impl Sender {
     }
 
     /// The entry in `outbox/`, unless it is in `sent/` too. `look` says what
-    /// cannot be read. It does not hold up the others.
-    fn waiting(&self, computer: &ComputerName, id: &TransferId) -> Option<Entry> {
+    /// cannot be read. An error is for one that may be readable soon.
+    fn waiting(&self, computer: &ComputerName, id: &TransferId) -> Result<Option<Entry>, ()> {
         let path = |folder| self.bridge.transfer(folder, computer, id);
-        let is_sent = path(Folder::Sent).try_exists().unwrap_or(true);
-        if is_sent {
-            return None;
+        if path(Folder::Sent).try_exists().map_err(drop)? {
+            return Ok(None);
         }
-        bridge::read_once(&path(Folder::Outbox)).ok()
+        match bridge::read_once(&path(Folder::Outbox)) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(ReadError::Failed(_)) => Err(()),
+            Err(_) => Ok(None),
+        }
     }
 
-    /// What can be sent now, in its order. When it `is_turn` of an entry that
-    /// was sent before, that one goes first.
+    /// Put what can be sent now into the line, in its order. After
+    /// `TURN_AFTER` requests an entry that was sent before goes first, but
+    /// for a control command.
     fn line_up(
         &self,
         computer: &ComputerName,
         rules: &Rules,
-        may_send: bool,
-        is_turn: bool,
+        mut may: May,
         now: Timestamp,
-    ) -> Result<VecDeque<TransferId>, Stop> {
-        let ids = self.ids(Folder::Outbox, computer)?;
-        let entries: Vec<_> = ids
-            .iter()
-            .filter_map(|id| self.waiting(computer, id))
-            .collect();
-        let stuck = locked(&self.stuck);
-        let mut found = ready(&entries, rules, may_send, now);
-        found.retain(|e| !stuck.contains(&e.transfer_id));
-        if is_turn && let Some(turn) = has_turn(&found) {
-            found.retain(|e| e.transfer_id != turn.transfer_id);
-            found.insert(0, turn);
+    ) -> Result<(), Stop> {
+        let mut entries = Vec::new();
+        for id in self.ids(Folder::Outbox, computer)? {
+            let path = self.bridge.transfer(Folder::Outbox, computer, &id);
+            match self.waiting(computer, &id) {
+                Ok(entry) => {
+                    self.was_read(computer, &path);
+                    entries.extend(entry);
+                }
+                // It can be a control command that goes before the others. A
+                // file that is older than that is none that can still go.
+                Err(()) => may.control &= self.unread_for(computer, &path, now) > CONTROL_WAIT,
+            }
         }
-        Ok(found.iter().map(|e| e.transfer_id.clone()).collect())
+        let stuck = locked(&self.stuck);
+        entries.retain(|e| !stuck.contains(&e.transfer_id));
+        let mut found = ready(&entries, rules, may, now);
+        let has_command = found
+            .first()
+            .is_some_and(|e| is_control(e) && e.state != State::Unclear);
+        self.talk(computer, |talk| {
+            if talk.since_turn >= TURN_AFTER && !has_command {
+                talk.since_turn = 0;
+                if let Some(turn) = has_turn(&found) {
+                    found.retain(|e| e.transfer_id != turn.transfer_id);
+                    found.insert(0, turn);
+                }
+            }
+            talk.line = found.iter().map(|e| e.transfer_id.clone()).collect();
+        });
+        Ok(())
     }
 
     /// Change what is known of the exchange with `computer`.
@@ -510,46 +616,78 @@ impl Sender {
         change(locked(&self.talks).entry(computer.clone()).or_default())
     }
 
-    /// No message may go to this computer now: a limit or a pause there
-    /// counts for all of them, whatever became of the one that heard of it.
-    fn is_later(&self, computer: &ComputerName, now: Timestamp) -> Result<bool, Stop> {
-        let until = match self.talk(computer, |talk| talk.later) {
-            Some(until) => until,
-            None => match self.find_later(computer, now)? {
-                Some(found) => self.talk(computer, |talk| *talk.later.get_or_insert(found)),
-                // Nobody can tell, so this looks again before a message goes.
-                None => return Ok(true),
-            },
-        };
-        Ok(must_wait(until, MAX_LATER, now))
+    /// For how many seconds the file at `path`, which cannot be read, can have
+    /// held up others: since it was written, or since this bridge saw it
+    /// first when its time says nothing. So that has an end for every file.
+    fn unread_for(&self, computer: &ComputerName, path: &Path, now: Timestamp) -> i64 {
+        let written = written(path, now);
+        let now = now.as_second();
+        let first = self.talk(computer, |talk| {
+            let first = talk.unread.entry(path.to_owned()).or_insert(now);
+            if *first - now > MAX_AHEAD {
+                *first = now;
+            }
+            *first
+        });
+        now - written.unwrap_or(first)
     }
 
-    /// The time that the last bridge has left in an entry that waits, or that
-    /// expired meanwhile. The outer `None` is for an entry that cannot be read
-    /// now: it may have the time.
-    fn find_later(
-        &self,
-        computer: &ComputerName,
-        now: Timestamp,
-    ) -> Result<Option<Option<Time>>, Stop> {
-        let mut found = None;
+    fn was_read(&self, computer: &ComputerName, path: &Path) {
+        self.talk(computer, |talk| talk.unread.remove(path));
+    }
+
+    /// What may go to this computer now. A limit there, or for messages a
+    /// pause, counts for all of them, whatever became of the one that heard of
+    /// it. A pause here holds the messages only.
+    fn may(&self, computer: &ComputerName, now: Timestamp) -> Result<May, Stop> {
+        let mut known = May::ALL;
+        if !self.talk(computer, |talk| talk.has_looked) {
+            let found;
+            (found, known) = self.find_later(computer, now)?;
+            self.talk(computer, |talk| {
+                talk.later.messages = talk.later.messages.max(found.messages);
+                talk.later.control = talk.later.control.max(found.control);
+                // Else this looks again before something goes.
+                talk.has_looked = known == May::ALL;
+            });
+        }
+        let later = self.talk(computer, |talk| talk.later);
+        Ok(May {
+            messages: known.messages
+                && !pause::is_paused(&self.root)
+                && !must_wait(later.messages, MAX_LATER, now),
+            control: known.control && !must_wait(later.control, MAX_LATER, now),
+        })
+    }
+
+    /// The times that the last bridge has left in an entry that waits, or that
+    /// expired meanwhile, and what they are known for. An entry that cannot be
+    /// read now may have such a time. Control commands wait for it only as
+    /// long as one of them lives: the receiver counts one that comes too
+    /// early, and that is better than none.
+    fn find_later(&self, computer: &ComputerName, now: Timestamp) -> Result<(Later, May), Stop> {
+        let (mut found, mut known) = (Later::default(), May::ALL);
         for folder in [Folder::Outbox, Folder::Sent] {
             for id in self.ids(folder, computer)? {
                 let path = self.bridge.transfer(folder, computer, &id);
                 // The time was written less than `MAX_LATER` before it. So a
                 // file that can never be read holds up nothing after that.
-                let age = fs::metadata(&path).and_then(|m| m.modified());
-                let age = age.map(|at| at.elapsed().unwrap_or_else(|e| e.duration()));
-                if age.is_ok_and(|age| age.as_secs() > MAX_LATER.unsigned_abs()) {
+                if written(&path, now).is_some_and(|at| now.as_second() - at > MAX_LATER) {
                     continue;
                 }
                 // `look` says what cannot be read. Both locks are held, so
                 // this does not wait for it.
                 let entry = match bridge::read_once::<Entry>(&path) {
                     Ok(entry) => entry,
-                    Err(ReadError::Failed(_)) => return Ok(None),
+                    Err(ReadError::Failed(_)) => {
+                        let unread_for = self.unread_for(computer, &path, now);
+                        known.messages &= unread_for > MAX_LATER;
+                        known.control &= unread_for > CONTROL_WAIT;
+                        continue;
+                    }
                     Err(_) => continue,
                 };
+                self.was_read(computer, &path);
                 // That of another state is for a query.
                 let counts = matches!(entry.state, State::Waiting | State::Expired)
                     && !entry
@@ -557,11 +695,12 @@ impl Sender {
                         .as_ref()
                         .is_some_and(|r| is_only_for_it(original(&entry), r));
                 if counts && must_wait(entry.next_try, MAX_LATER, now) {
-                    found = found.max(entry.next_try);
+                    let until = found.of(original(&entry));
+                    *until = (*until).max(entry.next_try);
                 }
             }
         }
-        Ok(Some(found))
+        Ok((found, known))
     }
 
     /// Steps 1 to 3 of section 7.3, or the query. What the frame needs on the
@@ -577,16 +716,11 @@ impl Sender {
         let computer = &to.computer;
         let _lock = locks::computer(&self.bridge, computer)?;
         check_live()?;
-        let now = clock();
         self.check_folders(computer)?;
-        let may_send = !pause::is_paused(&self.root) && !self.is_later(computer, now)?;
+        let may = self.may(computer, clock())?;
         let is_turn = self.talk(computer, |talk| talk.since_turn >= TURN_AFTER);
         if is_turn {
-            let line = self.line_up(computer, &rules, may_send, true, now)?;
-            self.talk(computer, |talk| {
-                talk.line = line;
-                talk.since_turn = 0;
-            });
+            self.line_up(computer, &rules, may, clock())?;
         }
         let mut is_new_line = is_turn;
         loop {
@@ -595,15 +729,16 @@ impl Sender {
                     return Ok(None);
                 }
                 is_new_line = true;
-                let line = self.line_up(computer, &rules, may_send, false, now)?;
-                self.talk(computer, |talk| talk.line = line);
+                self.line_up(computer, &rules, may, clock())?;
                 continue;
             };
             // Much can have changed since the line was made.
-            let Some(entry) = self.waiting(computer, &id) else {
+            let Ok(Some(entry)) = self.waiting(computer, &id) else {
                 continue;
             };
-            if ready(slice::from_ref(&entry), &rules, may_send, now).is_empty() {
+            // To look into every file can have taken long.
+            let now = clock();
+            if ready(slice::from_ref(&entry), &rules, may, now).is_empty() {
                 continue;
             }
             if let Some(frame) = self.request(&entry, &rules, now)? {
@@ -616,7 +751,9 @@ impl Sender {
     /// when no frame can carry it.
     fn request(&self, entry: &Entry, rules: &Rules, now: Timestamp) -> Result<Option<Frame>, Stop> {
         let (computer, id) = (&entry.computer, &entry.transfer_id);
-        let message = message(entry, rules);
+        let sent = frame(entry, rules);
+        let digest = sent.as_ref().and_then(|sent| sent.as_ref().ok());
+        let digest = digest.map(|(_, digest)| digest.clone());
         let (frame, new) = if entry.state == State::Unclear {
             let query = Query {
                 transfer_id: id.clone(),
@@ -630,15 +767,13 @@ impl Sender {
             };
             (Ok(Frame::Query(query)), asked)
         } else {
-            let message = message
-                .clone()
-                .expect("only a message with a session is ready");
+            let sent = sent.expect("only an entry with a session is ready");
             let tried = Entry {
                 tries: entry.tries.saturating_add(1),
                 last_try: Some(now.into()),
                 ..with_state(entry, State::Tried, None, now)
             };
-            (message.map(Frame::Message), tried)
+            (sent.map(|(frame, _)| frame), tried)
         };
         // First, because an entry that says `tried` may have arrived.
         let encoded = frame.and_then(|frame| match frame.encode() {
@@ -648,8 +783,9 @@ impl Sender {
         let frame = match encoded {
             Ok(frame) => frame,
             Err(why) => {
+                let kind = word(original(entry).kind());
                 self.log.problem(
-                    &format!("out message failed computer={computer} transfer={id}"),
+                    &format!("out {kind} failed computer={computer} transfer={id}"),
                     &why,
                 );
                 locked(&self.stuck).insert(id.clone());
@@ -664,11 +800,16 @@ impl Sender {
         let asked = Asked {
             transfer_id: id.clone(),
             original: original(entry),
-            digest: message.and_then(Result::ok).map(|m| m.digest()),
+            digest,
         };
         self.talk(computer, |talk| {
             talk.asked = Some(asked);
             talk.since_turn += 1;
+            // The next command goes before what is in the line, and this one
+            // too when it gets no answer.
+            if matches!(frame, Frame::Control(_)) {
+                talk.line.clear();
+            }
         });
         Ok(Some(frame))
     }
@@ -688,6 +829,7 @@ impl Sender {
         let asked = asked.ok_or_else(|| Stop::Failed("nothing was asked".to_owned()))?;
         let fits = match request {
             Frame::Message(message) => message.check_answer(receipt),
+            Frame::Control(control) => control.check_answer(receipt),
             Frame::Query(query) => query.check_answer(asked.original, receipt),
             _ => return Err(Stop::Failed("the request has no receipt".to_owned())),
         };
@@ -701,7 +843,7 @@ impl Sender {
         {
             let until = in_seconds(now, i64::from(wait) + MARGIN);
             self.talk(computer, |talk| {
-                talk.later = Some(Some(until));
+                *talk.later.of(asked.original) = Some(until);
                 talk.line.clear();
             });
         }
@@ -956,7 +1098,7 @@ impl Look<'_> {
         ready.retain(|id| waiting.contains(id));
         notices.retain(|id, _| waiting.contains(id) || sent.all.contains(id));
         self.look_at_sent()?;
-        self.ready(&entries)
+        self.ready(&mut entries)
     }
 
     /// The lock of the computer, and the time when it was there. Each entry
@@ -1016,21 +1158,23 @@ impl Look<'_> {
         Ok(())
     }
 
-    fn ready(&mut self, entries: &[Entry]) -> Result<Option<Ready>, Stop> {
+    fn ready(&mut self, entries: &mut Vec<Entry>) -> Result<Option<Ready>, Stop> {
         let Some(rules) = self.rules else {
             return Ok(None);
         };
         let of = self.of;
-        let may_send = !pause::is_paused(&of.root) && !of.is_later(self.computer, self.now)?;
-        let (mut is_ready, mut is_new) = (false, false);
-        let stuck = locked(&of.stuck);
-        for entry in ready(entries, rules, may_send, self.now) {
-            if !stuck.contains(&entry.transfer_id) {
-                is_ready = true;
-                is_new |= self.known.ready.insert(entry.transfer_id.clone());
-            }
+        let may = of.may(self.computer, self.now)?;
+        let (mut is_ready, mut is_new, mut has_command) = (false, false, false);
+        {
+            let stuck = locked(&of.stuck);
+            entries.retain(|e| !stuck.contains(&e.transfer_id));
         }
-        if is_new {
+        for entry in ready(entries, rules, may, self.now) {
+            is_ready = true;
+            is_new |= self.known.ready.insert(entry.transfer_id.clone());
+            has_command |= is_control(entry) && entry.state != State::Unclear;
+        }
+        if is_new || has_command {
             // It may have to go before others in the line.
             of.talk(self.computer, |talk| talk.line.clear());
         }

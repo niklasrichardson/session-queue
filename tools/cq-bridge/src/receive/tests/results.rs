@@ -2,7 +2,6 @@
 
 use std::io;
 
-use cq::ask::Terminal;
 use cq::bridge::file_bytes;
 use cq::bridge::fixtures::{
     CONTROL_OUT, MAC_BUILDER, RESULT_IN, RESULT_IN_DIGEST, RESULT_OUT, TASK_OUT_ID, alias_list,
@@ -679,23 +678,6 @@ fn recovery_does_not_replace_another_note() {
     assert_eq!((note.transfer_id.as_str(), note.unclear), (RESULT_IN, true));
 }
 
-/// The owner at a terminal, who types the name of the computer.
-struct Owner;
-
-impl Terminal for Owner {
-    fn is_there(&self) -> bool {
-        true
-    }
-
-    fn show(&mut self, _: &str) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn read_line(&mut self) -> io::Result<String> {
-        Ok("mac\n".to_owned())
-    }
-}
-
 #[track_caller]
 fn settled(pc: &Pc, id: &str, outcome: Settled) {
     pc.bridge
@@ -761,6 +743,7 @@ fn a_held_result_with_a_damaged_file_is_for_the_owner() {
     pc.fail(&result());
     assert_eq!(pc.open().len(), 1);
     fs::write(&path, "{").unwrap();
+    pc.pass(5);
     assert_is(&pc.ask(&result()), Outcome::Unclear, Code::Crash);
     assert!(pc.note().is_none());
     fs::write(&path, good).unwrap();
@@ -811,11 +794,13 @@ fn another_held_result_with_the_same_transfer_id_stays_and_proves_nothing() {
         for when in ["a retry", "another retry"] {
             assert!(pc.fail(&result()).starts_with("move "), "{when}");
             stays(&pc, when);
+            pc.pass(5);
         }
         pc.restart();
         pc.recover().unwrap_err();
         stays(&pc, "a restart");
         fs::remove_file(&path).unwrap();
+        pc.pass(5);
         let receipt = pc.ask(&result());
         let held = is_held(&pc, RESULT_IN, &receipt, Code::NoTask, "");
         assert_eq!(held, new);
@@ -886,6 +871,27 @@ fn a_result_that_cannot_be_finished_stops_no_other_kind_of_message() {
         }
         assert_eq!(pc.ask(&result()).outcome, outcome, "{case}");
         assert!(pc.open().is_empty(), "{case}");
+    }
+}
+
+/// Each try can hold both locks for a second, and every frame would bring one.
+#[test]
+fn a_result_that_cannot_be_finished_is_left_alone_for_a_moment() {
+    for (passed, is_tried) in [(0, false), (4, false), (5, true), (-1, true)] {
+        let (mut pc, path) = stuck("a file in its way");
+        let why = pc.fail(&result());
+        // From here on a try would work.
+        fs::remove_file(&path).unwrap();
+        pc.pass(passed);
+        assert_eq!(pc.ask(&task()).outcome, Outcome::Stored);
+        assert_eq!(pc.open().is_empty(), is_tried, "{passed}");
+        if !is_tried {
+            assert_eq!(pc.fail(&result()), why);
+            // A new bridge knows nothing of the last try.
+            pc.restart();
+        }
+        assert_eq!(pc.ask(&result()).outcome, Outcome::Held, "{passed}");
+        assert!(pc.open().is_empty() && pc.receiver.open().is_empty());
     }
 }
 

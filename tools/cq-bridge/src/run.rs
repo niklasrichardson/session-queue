@@ -229,6 +229,8 @@ impl Running {
             Folder::Limits,
             Folder::Outbox,
             Folder::Sent,
+            Folder::Holds,
+            Folder::Stops,
         ];
         let folders = used.iter().chain(&[Folder::Tmp]);
         bridge.check_not_redirected(folders.map(|f| bridge.folder(*f)))?;

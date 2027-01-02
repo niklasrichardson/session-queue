@@ -619,6 +619,49 @@ fn clean_waits_for_a_lock_that_is_held_for_a_moment() {
     second.borrow_mut().take().unwrap().join().unwrap();
 }
 
+/// The bridge waits for the hold lock with the rules lock held. So `clean`
+/// has it only while it looks at a hold again and removes it.
+#[test]
+fn clean_holds_the_hold_lock_only_for_a_hold() {
+    let full = Full::new();
+    let is_held = |bridge: &Bridge| {
+        let file = fsutil::open_lock_file(&bridge.holds_lock()).unwrap();
+        matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+    };
+    let looked = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let disk = Disk::watch();
+    let (bridge, seen) = (full.fx.bridge.clone(), looked.clone());
+    disk.at(Step::Rename, &full.fx.bridge.remotes(), move || {
+        seen.borrow_mut().push(("mark", is_held(&bridge)));
+        Ok(())
+    });
+    let (bridge, seen) = (full.fx.bridge.clone(), looked.clone());
+    disk.at_step("clean.hold", move || {
+        seen.borrow_mut().push(("hold", is_held(&bridge)));
+    });
+    full.clean().unwrap();
+    assert_eq!(*looked.borrow(), [("mark", false), ("hold", true)]);
+    assert!(!is_held(&full.fx.bridge));
+}
+
+/// It stays, and the owner learns of it. The rest goes.
+#[test]
+fn clean_leaves_a_hold_that_changed_in_the_last_moment() {
+    let full = Full::new();
+    let hold = full.fx.bridge.hold(&value(MAC));
+    assert!(hold.exists());
+    let disk = Disk::watch();
+    let path = hold.clone();
+    disk.at_step("clean.hold", move || fs::write(&path, "another").unwrap());
+    let e = full.clean().unwrap_err();
+    assert_eq!(e.code, exit::ERROR, "{e}");
+    let line = format!("{}: it changed meanwhile", hold.display());
+    assert!(e.message.ends_with(&line), "{e}");
+    assert_eq!(fs::read(&hold).unwrap(), b"another");
+    full.clean().unwrap();
+    full.assert_cleaned();
+}
+
 /// What is about others may change.
 #[test]
 fn a_change_of_another_computer_does_not_stop_clean() {

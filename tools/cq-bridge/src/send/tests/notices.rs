@@ -44,6 +44,7 @@ fn a_session_hears_what_was_not_delivered() {
 fn the_notice_says_what_is_not_known_and_never_has_the_body() {
     let mut pc = Pc::new();
     pc.put(&entry(1));
+    pc.next().unwrap();
     pc.put(&control_out());
     pc.next().unwrap();
     pc.after(DAY);
@@ -64,11 +65,16 @@ fn the_notice_says_what_is_not_known_and_never_has_the_body() {
             .body
             .contains("Do not send it again without asking.")
     );
-    let command = find("Not delivered: stop mac-builder");
+    let command = find("Delivery unclear: stop mac-builder");
     assert!(
         command
             .body
             .starts_with("Your command stop for mac-builder\n")
+    );
+    assert!(
+        command
+            .body
+            .contains("may have done it. Do not send it again without asking.\n")
     );
     assert!(command.body.contains("To see more: cq remote show mac\n"));
     assert_eq!(notices.len(), 2);
