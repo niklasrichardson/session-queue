@@ -14,7 +14,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 
@@ -111,16 +111,24 @@ pub fn check_rule(list: &AliasList, from: &str, to: &str, kind: MsgType) -> Resu
     )))
 }
 
-/// The file at `path`, which cannot be read, can be a control command that can
-/// still go: its time does not say that the command is over, or so far ahead
-/// that the receiver would refuse it.
-fn can_be_command(path: &Path, now: Time) -> bool {
-    let written = fs::metadata(path).and_then(|m| m.modified()).ok();
-    let Some(written) = written.and_then(|at| Timestamp::try_from(at).ok()) else {
-        return true;
+/// What ends the wait for a file that cannot be read, was written at `written`
+/// and can be a control command that can still go. `None` when its time says
+/// that the command is over, or is so far ahead that the receiver would refuse
+/// it.
+fn way_out(written: io::Result<SystemTime>, now: Time) -> Option<&'static str> {
+    let Ok(written) = written else {
+        return Some(
+            "If that does not help, this does not end by itself, because the time of the file cannot be read either: \
+             give your own user access to the file, or look at what it holds and move it out of bridge/",
+        );
     };
-    let written = Time::from(written).get();
-    written + CONTROL_LIFE >= now.get() && written <= now.get() + RECEIVER_AHEAD
+    // A time that no `Time` can have is far from now.
+    let written = Time::from(Timestamp::try_from(written).ok()?).get();
+    let can_go = written + CONTROL_LIFE >= now.get() && written <= now.get() + RECEIVER_AHEAD;
+    can_go.then_some(
+        "If that does not help, the file holds up others for 10 minutes after it was written, \
+         and for up to 1 hour and 10 minutes when the clock was set back",
+    )
 }
 
 /// The content of an entry for `message`: with no session IDs, because they
@@ -234,12 +242,15 @@ impl Outbox {
                         && matches!(entry.state, State::Waiting | State::Tried);
                     times.extend(can_go.then_some(entry.queued_at));
                 }
-                Err(ReadError::Failed(e)) if can_be_command(&path, now) => {
+                Err(ReadError::Failed(e)) => {
+                    let written = fs::metadata(&path).and_then(|m| m.modified());
+                    let Some(way_out) = way_out(written, now) else {
+                        continue;
+                    };
                     return Err(CqError::io(
                         format!(
                             "nothing was queued: {} cannot be read, and it can be a control command that goes first. \
-                             Run the same command again. If that does not help, the file holds up others for 10 minutes after it was written, \
-                             and for up to 1 hour and 10 minutes when the clock was set back",
+                             Run the same command again. {way_out}",
                             path.display()
                         ),
                         e,
