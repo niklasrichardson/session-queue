@@ -124,6 +124,39 @@ fn a_message_that_is_in_staging_too_is_not_stored_again() {
     pc.has_it_once_after_a_retry();
 }
 
+/// It can still be read, but it is not what the sender sent. So it is not
+/// published, and the retry brings the right text.
+#[test]
+fn a_staging_file_with_other_content_is_not_published() {
+    type Change = fn(&mut Received);
+    let changes: [(&str, Change); 5] = [
+        ("body", |r| {
+            r.message.body = r.message.body.replace('a', "b")
+        }),
+        ("subject", |r| r.message.subject.push('.')),
+        ("from", |r| r.remote.from.push('2')),
+        ("original_id", |r| {
+            r.remote.original_id = TASK_IN_ID.to_owned()
+        }),
+        ("created", |r| r.remote.created = value(SOON)),
+    ];
+    for (field, change) in changes {
+        let row = rows().into_iter().find(|r| r.name == "not published yet");
+        let mut pc = with(&row.unwrap());
+        let mut received = task_in();
+        change(&mut received);
+        assert!(received != task_in(), "{field}");
+        let path = pc.file_of(Folder::Staging, TASK_IN);
+        fs::write(&path, file_bytes(&received)).unwrap();
+        assert!(bridge::read::<Received>(&path).is_ok(), "{field}");
+        pc.recover().unwrap();
+        pc.has_nothing();
+        pc.has_it_once_after_a_retry();
+        let (_, message) = pc.only_message();
+        assert_eq!(message.message.body, task_in().message.body, "{field}");
+    }
+}
+
 /// The alias is still there, with another registration: another session.
 #[test]
 fn a_sender_that_was_registered_again_is_not_in_force() {
