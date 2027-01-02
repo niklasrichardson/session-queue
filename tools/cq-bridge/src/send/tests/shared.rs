@@ -576,9 +576,13 @@ fn the_owner_and_the_bridge_work_at_the_same_time() {
     const ENTRIES: u32 = 12;
     let mac = Mac::new();
     let mut pc = with_list();
+    (1..=ENTRIES).for_each(|n| pc.put(&entry(n)));
     for n in 1..=ENTRIES {
-        pc.put(&entry(n));
-        mac.take(&pc.next().unwrap(), pc.now);
+        let request = pc.next().unwrap();
+        assert_eq!(id_of(&request).as_str(), id(n));
+        mac.take(&request, pc.now);
+    }
+    for n in 1..=ENTRIES {
         pc.put(&in_state(entry(n), State::Unclear));
     }
     pc.after(60);
