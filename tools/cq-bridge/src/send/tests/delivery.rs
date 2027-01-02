@@ -338,6 +338,51 @@ fn a_wait_outlives_the_entry_that_had_to_wait() {
     }
 }
 
+/// Only this entry has the time, and the new bridge cannot read it at first.
+#[test]
+fn a_wait_that_cannot_be_read_yet_counts() {
+    for state in [State::Waiting, State::Expired] {
+        let mut pc = Pc::new();
+        let mut short = entry(1);
+        short.expires_at = in_seconds(pc.now, 30);
+        pc.put(&short);
+        pc.put(&entry(2));
+        let mut asked = in_state(entry(3), State::Unclear);
+        asked.noticed = true;
+        pc.put(&asked);
+        let request = pc.next().unwrap();
+        let later = a_receipt(&id(1), Outcome::Later, Some(Code::Limit));
+        pc.answer(&request, &later);
+        let folder = if state == State::Expired {
+            pc.after(31);
+            pc.look();
+            Folder::Sent
+        } else {
+            Folder::Outbox
+        };
+        pc.is(&id(1), state, Some(Code::Limit));
+        pc.restart();
+
+        let path = pc.bridge.transfer(folder, &value("mac"), &value(&id(1)));
+        let aside = pc.setup.root().join("aside");
+        fs::rename(&path, &aside).unwrap();
+        // No system reads a file that is this long.
+        fs::write(&path, vec![b' '; 5 << 20]).unwrap();
+        // A query has no such limit.
+        assert_eq!(pc.next_id(), Some(id(3)), "{state:?}");
+        for _ in 0..2 {
+            assert!(pc.look().is_empty() && pc.next().is_none(), "{state:?}");
+        }
+        let log = pc.log();
+        let failed = log.iter().filter(|l| l.starts_with("outbox failed "));
+        assert_eq!(failed.count(), 1, "{log:?}");
+        fs::rename(&aside, &path).unwrap();
+        assert!(pc.look().is_empty() && pc.next().is_none(), "{state:?}");
+        pc.after(62);
+        assert_eq!(pc.next_id(), Some(id(2)), "{state:?}");
+    }
+}
+
 /// It expired while its request was on the way, and so did its `later`.
 #[test]
 fn a_later_that_comes_after_the_expiry_counts_for_the_others() {

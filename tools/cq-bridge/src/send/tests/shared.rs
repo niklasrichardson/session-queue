@@ -510,6 +510,8 @@ fn a_file_that_is_in_use_for_a_moment_is_no_problem() {
     let pc = Pc::new();
     pc.put(&entry(1));
     pc.put(&entry(2));
+    // Now it knows that no entry has a time to wait for.
+    assert_eq!(pc.look().len(), 1);
     let path = pc
         .bridge
         .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));

@@ -466,30 +466,39 @@ impl Sender {
     fn is_later(&self, computer: &ComputerName, now: Timestamp) -> Result<bool, Stop> {
         let until = match self.talk(computer, |talk| talk.later) {
             Some(until) => until,
-            None => {
-                let found = self.find_later(computer, now)?;
-                self.talk(computer, |talk| *talk.later.get_or_insert(found))
-            }
+            None => match self.find_later(computer, now)? {
+                Some(found) => self.talk(computer, |talk| *talk.later.get_or_insert(found)),
+                // Nobody can tell, so this looks again before a message goes.
+                None => return Ok(true),
+            },
         };
         Ok(must_wait(until, MAX_LATER, now))
     }
 
     /// The time that the last bridge has left in an entry that waits, or that
-    /// expired meanwhile.
-    fn find_later(&self, computer: &ComputerName, now: Timestamp) -> Result<Option<Time>, Stop> {
+    /// expired meanwhile. The outer `None` is for an entry that cannot be read
+    /// now: it may have the time.
+    fn find_later(
+        &self,
+        computer: &ComputerName,
+        now: Timestamp,
+    ) -> Result<Option<Option<Time>>, Stop> {
         let mut found = None;
         for folder in [Folder::Outbox, Folder::Sent] {
             for id in self.ids(folder, computer)? {
                 let path = self.bridge.transfer(folder, computer, &id);
-                // The time was written less than `MAX_LATER` before it.
+                // The time was written less than `MAX_LATER` before it. So a
+                // file that can never be read holds up nothing after that.
                 let age = fs::metadata(&path).and_then(|m| m.modified());
-                let age = age.ok().and_then(|at| at.elapsed().ok());
-                if age.is_some_and(|age| age.as_secs() > MAX_LATER.unsigned_abs()) {
+                let age = age.map(|at| at.elapsed().unwrap_or_else(|e| e.duration()));
+                if age.is_ok_and(|age| age.as_secs() > MAX_LATER.unsigned_abs()) {
                     continue;
                 }
                 // `look` says what cannot be read.
-                let Ok(entry) = bridge::read::<Entry>(&path) else {
-                    continue;
+                let entry = match bridge::read::<Entry>(&path) {
+                    Ok(entry) => entry,
+                    Err(ReadError::Failed(_)) => return Ok(None),
+                    Err(_) => continue,
                 };
                 // That of another state is for a query.
                 if matches!(entry.state, State::Waiting | State::Expired)
@@ -499,7 +508,7 @@ impl Sender {
                 }
             }
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// Steps 1 to 3 of section 7.3, or the query. What the frame needs on the
