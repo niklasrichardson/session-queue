@@ -35,10 +35,12 @@ use crate::timefmt;
 mod clean;
 mod control;
 mod settle;
+mod trouble;
 
 pub use clean::clean;
 pub use control::ask;
 pub use settle::{Settled, settle};
+pub use trouble::{StopFlag, Trouble, Troubles, troubles};
 
 /// How long `cq list --outgoing` shows an entry after its end.
 const FINISHED_FOR: Duration = Duration::from_secs(24 * 3600);

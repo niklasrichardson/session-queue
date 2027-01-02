@@ -80,6 +80,7 @@ impl Fx {
                 started: platform::start_token(pid),
                 target: None,
                 session: None,
+                bridge_formats: Vec::new(),
             };
             self.write(&format!("root/heartbeat/{name}.watcher"), &record.text());
         }
