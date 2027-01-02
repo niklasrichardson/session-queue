@@ -579,6 +579,36 @@ fn new_messages_without_end_hold_up_nothing() {
     assert!(order.is_sorted(), "{order:?}");
 }
 
+/// The line that was made for a turn has the others too, so the next request
+/// does not read the whole outbox again.
+#[test]
+fn a_turn_keeps_the_others_in_the_line() {
+    let (mut pc, mac) = (Pc::new(), Mac::new());
+    pc.put(&entry(1));
+    pc.next().unwrap();
+    let last = TURN_AFTER + 5;
+    for n in 2..=last {
+        pc.put(&entry(n));
+    }
+    pc.restart();
+    let line = || pc.sender.talk(&value("mac"), |talk| talk.line.clone());
+    let mut order = Vec::new();
+    for _ in 1..=last {
+        let request = pc.next().unwrap();
+        let id = id_of(&request).to_string();
+        if id == self::id(1) {
+            let rest = (TURN_AFTER + 2..=last).map(|n| value(&self::id(n)));
+            assert!(line().into_iter().eq(rest), "{:?}", line());
+        }
+        order.push(id);
+        pc.answer(&request, &mac.take(&request, pc.now));
+    }
+    let (before, after) = (2..=TURN_AFTER + 1, TURN_AFTER + 2..=last);
+    let expected = before.chain([1]).chain(after).map(id);
+    assert!(expected.eq(order));
+    assert!(pc.next().is_none());
+}
+
 #[test]
 fn a_clock_that_jumps_loses_nothing() {
     let mut pc = Pc::new();

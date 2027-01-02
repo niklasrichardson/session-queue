@@ -484,7 +484,7 @@ impl Sender {
     }
 
     /// What can be sent now, in its order. When it `is_turn` of an entry that
-    /// was sent before, only that one.
+    /// was sent before, that one goes first.
     fn line_up(
         &self,
         computer: &ComputerName,
@@ -501,8 +501,9 @@ impl Sender {
         let stuck = locked(&self.stuck);
         let mut found = ready(&entries, rules, may_send, now);
         found.retain(|e| !stuck.contains(&e.transfer_id));
-        if is_turn {
-            found = has_turn(&found).into_iter().collect();
+        if is_turn && let Some(turn) = has_turn(&found) {
+            found.retain(|e| e.transfer_id != turn.transfer_id);
+            found.insert(0, turn);
         }
         Ok(found.iter().map(|e| e.transfer_id.clone()).collect())
     }
@@ -582,14 +583,15 @@ impl Sender {
         let now = clock();
         self.check_folders(computer)?;
         let may_send = !pause::is_paused(&self.root) && !self.is_later(computer, now)?;
-        if self.talk(computer, |talk| talk.since_turn >= TURN_AFTER) {
+        let is_turn = self.talk(computer, |talk| talk.since_turn >= TURN_AFTER);
+        if is_turn {
             let line = self.line_up(computer, &rules, may_send, true, now)?;
             self.talk(computer, |talk| {
                 talk.line = line;
                 talk.since_turn = 0;
             });
         }
-        let mut is_new_line = false;
+        let mut is_new_line = is_turn;
         loop {
             let Some(id) = self.talk(computer, |talk| talk.line.pop_front()) else {
                 if is_new_line {
