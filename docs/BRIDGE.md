@@ -1591,7 +1591,7 @@ An older `cq` also takes no `remotes.lock`. So it could make the inbox of a name
 | Code | New use |
 | --- | --- |
 | 4 | `done`: the outbox entry could not be written after the move |
-| 5 | Reserved name, prepared or removed alias, no outgoing rule, outbox full, hold, format mismatch, no terminal for a command that needs one, something changed since it was shown, `clean` of an active computer |
+| 5 | Reserved name, prepared or removed alias, no outgoing rule, outbox full, hold, format mismatch, `cq remote ask` while an earlier command is more than 10 minutes ahead of the clock ([11.1](#111-asking)), no terminal for a command that needs one, something changed since it was shown, `clean` of an active computer |
 | 6 | `remote`: the computer or transfer ID is not known |
 | 12 | **New:** `doctor` found a problem (at least one FAIL) |
 
