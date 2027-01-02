@@ -1653,6 +1653,8 @@ That is all it does. It starts no session and sends no message to one. The recei
 | `flag-only` | The flag is removed, but no watcher runs. A session that polls goes on at its next run. Any other one must be started by somebody at that computer. |
 | `still-asleep` | The flag is removed, but the owner, a local session or another computer put the session to sleep too. Also when that cannot be read ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)). |
 
+**A flag that goes at the same moment.** `cq wake` there removes the other flags without a lock. Windows can refuse a look at a file while it is removed. So a look that fails gets one more try after 50 milliseconds. Only then the flag counts as one that cannot be read.
+
 **Why nobody is told to start the session.** The usual way is `/cq-start`, which runs `cq wake` and so ends every sleep. A sleep that the owner set after the check would be lost. A way that keeps the flags exists in part: `cq watch` never removes one, and exits 7 when the name is asleep. But it needs a changed skill on every computer and a session that follows it, and no program can check either. So a message that asks for it is left out of the first version.
 
 ## 12. cq-bridge commands

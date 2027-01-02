@@ -2,6 +2,9 @@
 //! hold or a stop flag of the computer that asks. `PAUSE`, the sleep flag of
 //! a session and what another computer set stay as they are.
 
+use std::thread;
+use std::time::Duration;
+
 use cq::bridge::aliases::Command;
 use cq::bridge::flags::{Hold, Stop as StopFlag};
 use cq::sleep;
@@ -14,10 +17,26 @@ use crate::wire::{Control, ControlValues};
 /// that the other computer can still pause this one.
 const MIN_FREE: u64 = 10 * 1024 * 1024;
 const HOUR: i64 = 60 * 60;
+/// More than a removal takes.
+const MOMENT: Duration = Duration::from_millis(50);
+
+/// What `look` finds. `cq wake` removes a flag without a lock, and Windows
+/// can refuse a look at a file at the moment of its removal. So a look that
+/// fails for another reason than "not found" gets one more try.
+pub(super) fn look_twice<T>(mut look: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match look() {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            fsutil::step("receive.look_again");
+            thread::sleep(MOMENT);
+            look()
+        }
+        found => found,
+    }
+}
 
 /// Whether `path` is a file. Anything else with that name is a failure.
 fn is_there(path: &Path) -> Result<bool, Stop> {
-    match fs::symlink_metadata(path) {
+    match look_twice(|| fs::symlink_metadata(path)) {
         Ok(meta) if meta.is_file() => Ok(true),
         Ok(_) => Err(Stop::Failed(format!("{} is no file", path.display()))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -191,8 +210,11 @@ impl Step<'_> {
         let was_there = is_there(&path)?;
         self.remove(&path)?;
         let root = &self.of.root;
-        // Its own flag is gone, so this is about the others.
-        Ok(match (was_there, sleep::is_asleep(root, name)) {
+        fsutil::step("receive.flag_gone");
+        // Its own flag is gone, so this is about the others. What nobody can
+        // tell counts as one.
+        let asleep = !matches!(look_twice(|| sleep::look(root, name)), Ok(None));
+        Ok(match (was_there, asleep) {
             (false, true) => (Outcome::Refused, Some(Code::NotYours)),
             (false, false) => (Outcome::Applied, Some(Code::Already)),
             (true, true) => (Outcome::Applied, Some(Code::StillAsleep)),

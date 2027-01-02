@@ -13,6 +13,7 @@ use cq::sleep;
 use cq::timefmt::rfc3339;
 
 use super::*;
+use crate::receive::control::look_twice;
 use crate::wire::Control;
 use Command::{Pause, Resume, Stop as StopIt, Wake};
 
@@ -238,6 +239,51 @@ fn wake_says_whether_a_watcher_runs() {
         pc.asks(1, StopIt, APPLIED, None);
         watcher(&pc, seconds);
         pc.asks(2, Wake, APPLIED, code);
+    }
+}
+
+/// A flag that `cq wake` removes at that moment can give "access denied" on
+/// Windows.
+#[test]
+fn a_look_that_fails_gets_one_more_try() {
+    let looks = |found: &[Option<ErrorKind>]| {
+        let mut found = found.iter();
+        let result = look_twice(|| match found.next().unwrap() {
+            Some(kind) => Err((*kind).into()),
+            None => Ok(()),
+        });
+        (result.map_err(|e| e.kind()), found.len())
+    };
+    let (gone, denied) = (ErrorKind::NotFound, ErrorKind::PermissionDenied);
+    assert_eq!(looks(&[None, None]), (Ok(()), 1));
+    assert_eq!(looks(&[Some(gone), None]), (Err(gone), 1));
+    assert_eq!(looks(&[Some(denied), None]), (Ok(()), 0));
+    assert_eq!(looks(&[Some(denied), Some(gone)]), (Err(gone), 0));
+    assert_eq!(looks(&[Some(denied), Some(denied), None]), (Err(denied), 1));
+}
+
+/// For a moment nobody can tell whether there are other flags.
+#[test]
+fn a_wake_looks_twice_for_other_flags() {
+    for (ends, outcome, code) in [
+        (true, APPLIED, Code::FlagOnly),
+        (false, APPLIED, Code::StillAsleep),
+    ] {
+        let mut pc = pc();
+        pc.asks(1, StopIt, APPLIED, None);
+        let stops = pc.bridge.folder(Folder::Stops);
+        let disk = Disk::watch();
+        let dir = stops.clone();
+        disk.at_step("receive.flag_gone", move || {
+            fs::remove_dir_all(&dir).unwrap();
+            fs::write(&dir, "").unwrap();
+        });
+        disk.at_step("receive.look_again", move || {
+            if ends {
+                fs::remove_file(&stops).unwrap();
+            }
+        });
+        pc.asks(2, Wake, outcome, Some(code));
     }
 }
 
