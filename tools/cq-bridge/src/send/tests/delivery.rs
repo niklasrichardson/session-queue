@@ -631,20 +631,16 @@ fn a_receipt_that_comes_after_the_expiry_counts() {
     pc.is(&id(1), State::Stored, None);
 }
 
-/// Slices 12 and 13 send these. Until then the other side would refuse them.
+/// Slice 13 sends it. Until then the other side would refuse it.
 #[test]
-fn a_result_and_a_command_wait_until_they_expire() {
-    use cq::bridge::fixtures::{control_out, result_out};
+fn a_command_waits_until_it_expires() {
+    use cq::bridge::fixtures::{CONTROL_OUT, control_out};
     let mut pc = Pc::new();
-    for entry in [result_out(), control_out()] {
-        pc.put(&entry);
-    }
+    pc.put(&control_out());
     assert!(pc.look().is_empty() && pc.next().is_none());
     pc.after(8 * DAY);
     pc.look();
-    for entry in [result_out(), control_out()] {
-        pc.is(entry.transfer_id.as_str(), State::Expired, None);
-    }
+    pc.is(CONTROL_OUT, State::Expired, None);
 }
 
 /// An entry that no frame can carry. `cq` makes none, so the test says that

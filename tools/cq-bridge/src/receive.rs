@@ -9,6 +9,7 @@
 
 mod limits;
 mod recovery;
+mod results;
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +44,7 @@ use crate::rules::{Rules, Session};
 use crate::update::{Unsaved, remember};
 use crate::wire::{CloseReason, Frame, Message, MessageValues, QueryKind};
 use limits::{Asked, Counters};
+use results::Place;
 
 const DAY: i64 = 24 * 60 * 60;
 /// Below this, the disk takes no message.
@@ -51,6 +53,8 @@ const MIN_FREE: u64 = 100 * 1024 * 1024;
 /// takes longer to change.
 const AFTER_PAUSE: u32 = 60;
 const AFTER_FULL: u32 = 300;
+/// Of one computer.
+const MAX_HELD: usize = 100;
 /// How many message IDs are tried, when one is taken.
 pub const MAX_IDS: usize = 20;
 
@@ -356,6 +360,9 @@ impl<'a> Step<'a> {
             folder(Folder::Limits),
             folder(Folder::Staging).join(computer.as_str()),
             folder(Folder::Prepared).join(computer.as_str()),
+            folder(Folder::Held).join(computer.as_str()),
+            folder(Folder::Outbox).join(computer.as_str()),
+            folder(Folder::Sent).join(computer.as_str()),
         ])?;
         Ok(Self {
             of,
@@ -560,10 +567,14 @@ impl<'a> Step<'a> {
             Ok(sender) => sender,
             Err(no) => return Ok(self.refuse(transfer.id, &no, &about)),
         };
-        if let Some(no) = self.cannot_now(sender.alias, values.to)? {
+        let place = match &message.reply_to {
+            Some(task) => self.place(task, values.to, &sender)?,
+            None => Place::default(),
+        };
+        if let Some(no) = self.cannot_now(sender.alias, values.to, &place)? {
             return Ok(self.refuse(transfer.id, &no, &about));
         }
-        let record = self.store(message, &values, transfer, &sender)?;
+        let record = self.store(message, &values, transfer, &sender, place)?;
         self.say_finished(&record, "");
         Ok(receipt_of(&record))
     }
@@ -581,7 +592,7 @@ impl<'a> Step<'a> {
         rules.any(|r| r.from == from && r.to == to && r.types.contains(&kind))
     }
 
-    /// Step 4, but for the values.
+    /// Step 4, but for the values and the task of a result.
     fn check(
         &self,
         message: &Message,
@@ -590,8 +601,7 @@ impl<'a> Step<'a> {
     ) -> Result<Sender<'a>, No> {
         let (alias, session) = session.ok_or(Code::NoRule)?;
         let registration = session.registration.as_ref().ok_or(Code::NoRule)?;
-        // Nothing can take a result yet: section 9.2 comes with slice 12.
-        if message.kind == MsgType::Result || !self.allows(alias, values.to, message.kind) {
+        if !self.allows(alias, values.to, message.kind) {
             return Err(Code::NoRule.into());
         }
         if is_over_a_day_ahead(message.queued_at, self.now) {
@@ -604,7 +614,7 @@ impl<'a> Step<'a> {
     }
 
     /// Step 5, but for the limit of the computer.
-    fn cannot_now(&self, alias: &str, to: &str) -> Result<Option<No>, Stop> {
+    fn cannot_now(&self, alias: &str, to: &str, place: &Place) -> Result<Option<No>, Stop> {
         if pause::is_paused(&self.of.root) {
             return Ok(Some(No::later(Code::Paused, AFTER_PAUSE)));
         }
@@ -613,26 +623,39 @@ impl<'a> Step<'a> {
         }
         let path = self.of.root.path();
         let free = (self.of.free_space)(path).map_err(failed("get the free space of", path))?;
-        Ok((free < MIN_FREE).then(|| No::later(Code::StorageFull, AFTER_FULL)))
+        let is_full = free < MIN_FREE || place.held.is_some() && self.held()? >= MAX_HELD;
+        Ok(is_full.then(|| No::later(Code::StorageFull, AFTER_FULL)))
+    }
+
+    /// How many results of the computer are held.
+    fn held(&self) -> Result<usize, Stop> {
+        let dir = self.held_dir();
+        let held = fsutil::try_json_stems(&dir, |_| true).map_err(failed("list", &dir))?;
+        Ok(held.len())
     }
 
     /// Steps 6 to 10.
     fn store(
-        &self,
+        &mut self,
         message: &Message,
         values: &MessageValues,
         transfer: &Transfer,
         sender: &Sender,
+        place: Place,
     ) -> Result<Finished, Stop> {
+        let target = match place.held {
+            Some(_) => Target::Held,
+            None => Target::Inbox,
+        };
         // Before anything is written, because without it no attempt can end.
-        make_inbox(&self.of.root, values.to)?;
+        self.make_target(target, values.to)?;
         let outgoing = Outgoing {
             from: sender.alias.to_owned(),
             to: values.to.to_owned(),
             kind: message.kind,
             subject: values.subject.to_owned(),
             body: values.body.to_owned(),
-            reply_to: None,
+            reply_to: place.reply_to,
             parent: None,
             status: message.status,
         };
@@ -662,10 +685,10 @@ impl<'a> Step<'a> {
             content: Content::Message {
                 kind: message.kind,
                 to: values.to.to_owned(),
-                target: Target::Inbox,
+                target,
                 local_id,
-                reply_to_transfer: None,
-                held_code: None,
+                reply_to_transfer: message.reply_to.clone(),
+                held_code: place.held,
             },
         };
         self.stage(&received)?;
@@ -673,7 +696,24 @@ impl<'a> Step<'a> {
         self.prepare(&record)?;
         fsutil::step_done("receive.prepared");
         let record = self.publish(record, received)?;
-        self.finish(record, Outcome::Stored, None)
+        self.note(&record, false)?;
+        let (outcome, code) = published(&record);
+        self.finish(record, outcome, code)
+    }
+
+    fn held_dir(&self) -> PathBuf {
+        self.bridge
+            .folder(Folder::Held)
+            .join(self.computer.as_str())
+    }
+
+    /// The folder that a message for `to` goes to, on the disk.
+    fn make_target(&self, target: Target, to: &str) -> Result<(), Stop> {
+        if target == Target::Inbox {
+            return make_inbox(&self.of.root, to);
+        }
+        let dir = self.held_dir();
+        fsutil::durable_dir(&dir).map_err(failed("make durable", &dir))
     }
 
     fn staged(&self, id: &TransferId) -> PathBuf {
@@ -700,16 +740,22 @@ impl<'a> Step<'a> {
     /// the ID that the message has in the end.
     fn publish(&self, mut record: Prepared, mut received: Received) -> Result<Prepared, Stop> {
         let staged = self.staged(&record.transfer_id);
+        let is_held = is_held(&record);
         for _ in 0..MAX_IDS {
             let message = &received.message;
-            let inbox = self.of.root.inbox(&message.to);
-            let path = message_file(&inbox, &message.id);
+            let path = if is_held {
+                self.bridge
+                    .transfer(Folder::Held, self.computer, &record.transfer_id)
+            } else {
+                message_file(&self.of.root.inbox(&message.to), &message.id)
+            };
             match fsutil::move_durable(&staged, &path) {
                 Ok(()) => {
                     fsutil::step_done("receive.moved");
                     return Ok(record);
                 }
-                Err(DurableMoveError::NotMoved(MoveError::Exists)) => {}
+                // Another ID gives a held file no other name.
+                Err(DurableMoveError::NotMoved(MoveError::Exists)) if !is_held => {}
                 Err(e) => {
                     let (from, to) = (staged.display(), path.display());
                     return Err(Stop::Failed(format!("move {from} to {to}: {e}")));
@@ -820,6 +866,21 @@ impl<'a> Step<'a> {
             transfer.transfer_id,
             code.unwrap_or_default()
         ));
+    }
+}
+
+fn is_held(record: &Prepared) -> bool {
+    matches!(&record.content, Content::Message { target, .. } if *target == Target::Held)
+}
+
+/// The outcome for a message that was published, and its code.
+fn published(record: &Prepared) -> (Outcome, Option<Code>) {
+    match &record.content {
+        Content::Message {
+            held_code: Some(code),
+            ..
+        } => (Outcome::Held, Some(*code)),
+        _ => (Outcome::Stored, None),
     }
 }
 

@@ -53,8 +53,8 @@ const MAX_LATER: i64 = 60 * 60 + MARGIN;
 /// attempt.
 const QUERY_EVERY: i64 = 60 * 60;
 const QUERY_FOR: i64 = 30 * DAY;
-/// After this many requests to a computer, one is for an entry that had no
-/// answer. Without it, new messages that never end would hold up the others.
+/// After this many requests to a computer, one is for an entry that was sent
+/// before. Without it, new messages that never end would hold up the others.
 const TURN_AFTER: u32 = 10;
 
 /// The main thread waits this long for the lock of a computer. A program that
@@ -90,7 +90,7 @@ struct Talk {
     later: Option<Option<Time>>,
     /// What goes next, as far as it was ready when the line was made.
     line: VecDeque<TransferId>,
-    /// The requests since the last turn of an entry without an answer.
+    /// The requests since the last turn of an entry that was sent before.
     since_turn: u32,
     /// An entry went to `sent/`, and `look` has not listed it yet.
     has_moved: bool,
@@ -205,8 +205,7 @@ fn barred(entry: &Entry, rules: &Rules) -> Option<Code> {
     let mut allow = rules.allow.iter();
     let is_allowed = allow
         .any(|r| r.from == message.from && r.to == message.to && r.types.contains(&message.kind));
-    // Slice 12 sends results, which need no message rule.
-    (!is_allowed && message.kind != MsgType::Result).then_some(Code::NoRule)
+    (!is_allowed).then_some(Code::NoRule)
 }
 
 /// What the request is about.
@@ -218,13 +217,20 @@ fn transfer_id(request: &Frame) -> Option<&TransferId> {
     }
 }
 
-/// This slice can send it. The other side would refuse the rest for good, so
-/// that waits.
+/// Slice 13 sends the control commands. Until then the other side would refuse
+/// them for good, so they wait.
 fn is_sent_yet(entry: &Entry) -> bool {
-    matches!(
-        original(entry),
-        Original::Message(MsgType::Task | MsgType::Info)
-    )
+    matches!(entry.content, Content::Message { .. })
+}
+
+fn is_result(entry: &Entry) -> bool {
+    original(entry) == Original::Message(MsgType::Result)
+}
+
+/// A `later` is about the whole computer, but for this one: the store for
+/// held results can be full there, and that is nothing to other messages.
+fn is_only_for_it(original: Original, receipt: &Receipt) -> bool {
+    original == Original::Message(MsgType::Result) && receipt.code == Some(Code::StorageFull)
 }
 
 /// The entry as the message that is sent.
@@ -262,6 +268,7 @@ fn ready<'a>(
             && matches!(e.state, State::Waiting | State::Tried)
             && is_sent_yet(e)
             && !is_overdue(e, now)
+            && !must_wait(e.next_try, MAX_LATER, now)
             && barred(e, rules).is_none()
     };
     let can_ask = |e: &&Entry| {
@@ -277,7 +284,9 @@ fn ready<'a>(
         .collect();
     all.sort_by_key(|e| {
         let (place, last_try) = match e.state {
-            State::Waiting => (0, None),
+            // A result that had to wait goes behind the others, so that it
+            // cannot stop them again and again.
+            State::Waiting => (0, e.last_try.filter(|_| is_result(e))),
             State::Tried => (1, e.last_try),
             _ => (2, None),
         };
@@ -286,16 +295,16 @@ fn ready<'a>(
     all
 }
 
-/// Of `ready`, the one without an answer whose last attempt, or last query, is
-/// the longest ago.
+/// Of `ready`, the one whose last attempt, or last query, is the longest ago.
+/// One without an attempt needs no turn.
 fn has_turn<'a>(ready: &[&'a Entry]) -> Option<&'a Entry> {
     let last = |e: &Entry| {
         let asked = e.next_try.filter(|_| e.state == State::Unclear);
         let asked = asked.map(|next| next.get().as_second() - QUERY_EVERY);
         asked.or(e.last_try.map(|t| t.get().as_second()))
     };
-    let without_answer = ready.iter().filter(|e| e.state != State::Waiting);
-    without_answer.min_by_key(|e| last(e)).copied()
+    let tried = ready.iter().filter(|e| e.last_try.is_some());
+    tried.min_by_key(|e| last(e)).copied()
 }
 
 /// What the time and the rules make of an entry. `None` when it stays as it
@@ -329,7 +338,7 @@ fn changed(entry: &Entry, rules: Option<&Rules>, now: Timestamp) -> Option<Entry
 
 /// The entry in another state, or with another code. A new state that the
 /// session must know of has no notice yet.
-fn with_state(entry: &Entry, state: State, code: Option<Code>, now: Timestamp) -> Entry {
+pub fn with_state(entry: &Entry, state: State, code: Option<Code>, now: Timestamp) -> Entry {
     let is_new = state != entry.state;
     // The other messages wait for it too, also after a restart.
     let is_later = entry.state == State::Waiting && state == State::Expired;
@@ -377,7 +386,7 @@ fn answered(
 }
 
 /// The line for a new state. The names were checked when `cq` made the entry.
-fn line(entry: &Entry) -> String {
+pub fn line(entry: &Entry) -> String {
     let computer = &entry.computer;
     let about = match &entry.content {
         Content::Message { message, .. } => format!(
@@ -405,6 +414,25 @@ fn line(entry: &Entry) -> String {
         line += &format!(" code={}", word(code));
     }
     line
+}
+
+/// Step 6 of section 7.3, for an entry whose final state is on the disk.
+pub fn move_to_sent(bridge: &Bridge, entry: &Entry) -> Result<(), Stop> {
+    let path = |folder| bridge.transfer(folder, &entry.computer, &entry.transfer_id);
+    let (from, to) = (path(Folder::Outbox), path(Folder::Sent));
+    let dir = bridge.folder(Folder::Sent).join(entry.computer.as_str());
+    fsutil::durable_dir(&dir).map_err(failed("make durable", &dir))?;
+    match fsutil::move_durable(&from, &to) {
+        Ok(()) => {}
+        // `look` deletes the one that is left.
+        Err(DurableMoveError::NotMoved(MoveError::Exists)) => {}
+        Err(e) => {
+            let (from, to) = (from.display(), to.display());
+            return Err(Stop::Failed(format!("move {from} to {to}: {e}")));
+        }
+    }
+    fsutil::step_done("send.moved");
+    Ok(())
 }
 
 impl Sender {
@@ -455,8 +483,8 @@ impl Sender {
         bridge::read_once(&path(Folder::Outbox)).ok()
     }
 
-    /// What can be sent now, in its order. When it `is_turn` of an entry
-    /// without an answer, only that one.
+    /// What can be sent now, in its order. When it `is_turn` of an entry that
+    /// was sent before, only that one.
     fn line_up(
         &self,
         computer: &ComputerName,
@@ -524,9 +552,12 @@ impl Sender {
                     Err(_) => continue,
                 };
                 // That of another state is for a query.
-                if matches!(entry.state, State::Waiting | State::Expired)
-                    && must_wait(entry.next_try, MAX_LATER, now)
-                {
+                let counts = matches!(entry.state, State::Waiting | State::Expired)
+                    && !entry
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|r| is_only_for_it(original(&entry), r));
+                if counts && must_wait(entry.next_try, MAX_LATER, now) {
                     found = found.max(entry.next_try);
                 }
             }
@@ -665,7 +696,9 @@ impl Sender {
         let _lock = locks::computer(&self.bridge, computer)?;
         let now = clock();
         // Also when the entry is gone or final by now.
-        if let Some(wait) = receipt.retry_after {
+        if let Some(wait) = receipt.retry_after
+            && !is_only_for_it(asked.original, receipt)
+        {
             let until = in_seconds(now, i64::from(wait) + MARGIN);
             self.talk(computer, |talk| {
                 talk.later = Some(Some(until));
@@ -709,26 +742,9 @@ impl Sender {
         self.write_in(Folder::Outbox, entry)
     }
 
-    /// Step 6, for an entry whose final state is on the disk.
     fn move_to_sent(&self, entry: &Entry) -> Result<(), Stop> {
-        let path = |folder| {
-            self.bridge
-                .transfer(folder, &entry.computer, &entry.transfer_id)
-        };
-        let (from, to) = (path(Folder::Outbox), path(Folder::Sent));
-        let dir = self.folder(Folder::Sent, &entry.computer);
-        fsutil::durable_dir(&dir).map_err(failed("make durable", &dir))?;
-        match fsutil::move_durable(&from, &to) {
-            Ok(()) => {}
-            // `look` deletes the one that is left.
-            Err(DurableMoveError::NotMoved(MoveError::Exists)) => {}
-            Err(e) => {
-                let (from, to) = (from.display(), to.display());
-                return Err(Stop::Failed(format!("move {from} to {to}: {e}")));
-            }
-        }
+        move_to_sent(&self.bridge, entry)?;
         self.talk(&entry.computer, |talk| talk.has_moved = true);
-        fsutil::step_done("send.moved");
         Ok(())
     }
 
