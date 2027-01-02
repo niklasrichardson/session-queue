@@ -407,7 +407,17 @@ mod imp {
             let can_write = !DENY_TYPES.contains(&ace.kind) && ace.mask & WRITE_BITS != 0;
             can_write && !is_ours(&ace.sid)
         });
-        Ok(other.map(|ace| format!("{} can write there", ace.sid)))
+        Ok(other.map(|ace| format!("{} can write there", in_words(&ace.sid))))
+    }
+
+    /// The name in English for a group that every Windows has.
+    fn in_words(sid: &str) -> &str {
+        match sid {
+            "S-1-1-0" => "Everyone",
+            "S-1-5-11" => "the group Authenticated Users",
+            "S-1-5-32-545" => "the group Users",
+            other => other,
+        }
     }
 
     /// True unless the owner is `user`, or the administrators, whose place
@@ -670,7 +680,7 @@ mod tests {
             assert_eq!(others_can_write(&path).unwrap(), None);
             open_up(&path);
             let why = others_can_write(&path).unwrap().unwrap();
-            assert_eq!(why, "S-1-1-0 can write there");
+            assert_eq!(why, "Everyone can write there");
         }
         assert!(others_can_write(&keys.join("missing")).is_err());
     }
