@@ -196,16 +196,20 @@ fn an_answer_makes_the_next_wait_short_again() {
 }
 
 /// The last request has no answer, but the one before it had. So the other
-/// side works, for example after a start in between. But when that happens
-/// again, the last one always fails, and then the wait grows.
+/// side works, for example after a start in between. The wait grows only when
+/// the same request fails again, whatever is answered before it.
 #[test]
-fn an_answer_before_the_last_request_makes_the_wait_short_only_once() {
+fn a_request_that_fails_again_makes_the_wait_longer() {
     let short = Times {
         after_failure: [ms(10), LONG, LONG, LONG],
         ..times()
     };
     let (trap, asker) = asking(short, &["a", "b", "c", "d"]);
-    for (n, answers) in [&["a", "b"][..], &["c"]].into_iter().enumerate() {
+    let start = Instant::now();
+    for (n, answers) in [&["a", "b"][..], &["c"], &["e"]].into_iter().enumerate() {
+        if answers == ["e"] {
+            locked(&asker.0.ready).push_front(message("e", "a body"));
+        }
         let mut mac = trap.open();
         let before = asker.receipts();
         for id in answers {
@@ -218,6 +222,7 @@ fn an_answer_before_the_last_request_makes_the_wait_short_only_once() {
         assert_eq!(asker.receipts(), before + answers.len());
         trap.pc.network.want(&name("mac"));
     }
+    assert!(start.elapsed() < LONG, "{:?}", start.elapsed());
     trap.stays_quiet();
 }
 
