@@ -105,13 +105,16 @@ fn is_overdue(entry: &Entry, now: Timestamp) -> bool {
     Time::from(now) > entry.expires_at
 }
 
-/// `next_try` is in the future. One that is over `most` seconds ahead comes
-/// from a clock that was set back, and counts for nothing.
+/// The second `at` is still to come. One that is over `most` seconds ahead
+/// comes from a clock that was set back, and counts for nothing.
+fn is_ahead(at: i64, most: i64, now: Timestamp) -> bool {
+    let now = now.as_second();
+    now < at && at <= now.saturating_add(most)
+}
+
 fn must_wait(entry: &Entry, most: i64, now: Timestamp) -> bool {
-    entry.next_try.is_some_and(|at| {
-        let left = at.get().as_second() - now.as_second();
-        left > 0 && left <= most
-    })
+    let at = entry.next_try.map(|at| at.get().as_second());
+    at.is_some_and(|at| is_ahead(at, most, now))
 }
 
 fn in_seconds(now: Timestamp, seconds: i64) -> Time {

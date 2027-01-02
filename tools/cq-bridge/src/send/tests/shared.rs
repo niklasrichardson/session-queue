@@ -184,6 +184,44 @@ fn the_receipt_comes_after_the_owner_has_settled_it() {
     assert_eq!(pc.notices().len(), 2);
 }
 
+/// The note of a notice failed. The next state is another one, and the
+/// session hears of it at once.
+#[test]
+fn a_new_state_has_a_notice_of_its_own() {
+    type Next = fn(&Pc, &Mac);
+    let refused: Next = |pc, _| {
+        let receipt = a_receipt(&id(1), Outcome::Refused, Some(Code::NotStored));
+        pc.answer(&pc.next().unwrap(), &receipt);
+    };
+    let settled: Next = |pc, _| settle(pc, &mut Owner::at_once(), Settled::NotStored).unwrap();
+    // The same state with a code says something else too.
+    let crashed: Next = |pc, _| {
+        let receipt = a_receipt(&id(1), Outcome::Unclear, Some(Code::Crash));
+        pc.answer(&pc.next().unwrap(), &receipt);
+    };
+    for (next, state) in [
+        (refused, "State: refused, code not-stored\n"),
+        (settled, "State: expired\n"),
+        (crashed, "State: unclear, code crash\n"),
+    ] {
+        let (mut pc, mac) = (with_list(), Mac::new());
+        pc.after(DAY);
+        pc.put(&in_state(entry(1), State::Unclear));
+        let disk = Disk::watch();
+        fail_the_note(&disk, &pc, Folder::Outbox);
+        pc.look();
+        drop(disk);
+        assert_eq!(pc.notices().len(), 1);
+        assert!(!pc.entry(&id(1)).noticed);
+        next(&pc, &mac);
+        pc.look();
+        let notices = pc.notices();
+        assert_eq!(notices.len(), 2, "{state}");
+        assert!(notices.iter().any(|n| n.body.contains(state)), "{state}");
+        assert!(pc.entry(&id(1)).noticed);
+    }
+}
+
 /// The other way round: the owner has read something that is not true any
 /// more.
 #[test]

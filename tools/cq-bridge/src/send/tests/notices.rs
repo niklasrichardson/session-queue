@@ -1,7 +1,6 @@
 //! What a session hears of its message (section 15.3).
 
 use cq::bridge::fixtures::control_out;
-use cq::faults::Step;
 
 use super::*;
 
@@ -132,17 +131,8 @@ fn a_bridge_that_ends_while_an_entry_expires_goes_on() {
 #[test]
 fn a_note_that_cannot_be_written_makes_no_second_notice() {
     let mut pc = refused();
-    let path = pc
-        .bridge
-        .transfer(Folder::Sent, &value("mac"), &value(&id(1)));
     let disk = Disk::watch();
-    // The first write makes the state durable, before the notice.
-    disk.at(Step::Rename, &path, || Ok(()));
-    for _ in 0..=fsutil::RETRIES {
-        disk.at(Step::Rename, &path, || {
-            Err(io::Error::other("the disk fails"))
-        });
-    }
+    fail_the_note(&disk, &pc, Folder::Sent);
     pc.look();
     drop(disk);
     assert_eq!(pc.notices().len(), 1);

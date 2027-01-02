@@ -1,7 +1,5 @@
 //! Messages on their way to the real receiver, over simulated time.
 
-use cq::faults::Step;
-
 use super::*;
 
 /// Let the PC look and send until nothing is left to do now.
@@ -445,15 +443,6 @@ fn an_entry_that_cannot_be_sent_does_not_hold_up_the_others() {
     assert_eq!(mac.subjects(), ["Task 2"]);
     let after = pc.entry(&id(1));
     assert_eq!((after.state, after.tries), (State::Waiting, 0));
-}
-
-/// Every try of the next rename to `path` fails.
-fn fail_renames(disk: &Disk, path: &Path) {
-    for _ in 0..=fsutil::RETRIES {
-        disk.at(Step::Rename, path, || {
-            Err(io::Error::other("the disk fails"))
-        });
-    }
 }
 
 /// The write that says `tried` fails, so nothing may be sent.

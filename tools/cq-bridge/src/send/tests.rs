@@ -9,7 +9,7 @@ use cq::bridge::fixtures::{
     Event, MAC_ADMIN, SOON, TASK_OUT, in_state, receipt_for, state_rows, task_out, value,
 };
 use cq::bridge::receipt;
-use cq::faults::Disk;
+use cq::faults::{Disk, Step};
 use cq::message;
 use cq::root::message_file;
 
@@ -350,6 +350,23 @@ fn request(pc: &Pc, entry: &Entry, outcome: Outcome) -> Frame {
             queued_at: entry.queued_at,
         }),
     }
+}
+
+/// Every try of the next rename to `path` fails.
+fn fail_renames(disk: &Disk, path: &Path) {
+    for _ in 0..=fsutil::RETRIES {
+        disk.at(Step::Rename, path, || {
+            Err(io::Error::other("the disk fails"))
+        });
+    }
+}
+
+/// Entry 1 of the Mac gets its notice, but cannot say so.
+fn fail_the_note(disk: &Disk, pc: &Pc, folder: Folder) {
+    let path = pc.bridge.transfer(folder, &value("mac"), &value(&id(1)));
+    // The first write makes the state durable, before the notice.
+    disk.at(Step::Rename, &path, || Ok(()));
+    fail_renames(disk, &path);
 }
 
 /// Section 7.2. What `cq` and a result do is tested in `cq` and in slice 12.

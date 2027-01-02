@@ -6,6 +6,7 @@ use std::fs;
 use cq::bridge::Folder;
 use cq::bridge::aliases::BRIDGE_NAME;
 use cq::bridge::outgoing::{Content, Entry, State};
+use cq::bridge::receipt::Code;
 use cq::fsutil::{self, DurableMoveError, MoveError};
 use cq::message::{Message, MsgType, line_text};
 use cq::pause;
@@ -13,7 +14,7 @@ use cq::root::message_file;
 use cq::send::{self, Outgoing};
 use cq::timefmt::Timestamp;
 
-use super::{Look, Sender};
+use super::{Look, Sender, is_ahead};
 use crate::receive::{MAX_IDS, Stop, failed, make_inbox, word};
 
 /// Before a notice that could not be given is tried again, in seconds.
@@ -22,14 +23,30 @@ const AGAIN: i64 = 60;
 const MAX_SUBJECT: usize = 200;
 
 /// A notice that is not finished.
-#[derive(Default)]
 pub struct Wait {
+    /// What the notice is about. Another state needs a notice of its own.
+    about: (State, Option<Code>),
     /// In seconds.
     until: i64,
     /// The session has it, and only the entry does not say so yet.
     is_given: bool,
     /// Why, unless it is a limit or a pause. It had its line in the log.
     pub problem: Option<String>,
+}
+
+impl Wait {
+    fn new(entry: &Entry) -> Self {
+        Self {
+            about: (entry.state, entry.code),
+            until: i64::MIN,
+            is_given: false,
+            problem: None,
+        }
+    }
+
+    fn is_for(&self, entry: &Entry) -> bool {
+        self.about == (entry.state, entry.code)
+    }
 }
 
 /// A session must know of this state.
@@ -148,7 +165,8 @@ impl Look<'_> {
     /// from a clock that was set back.
     pub(super) fn is_time_for_notice(&self, entry: &Entry) -> bool {
         let wait = self.seen.notices.get(&entry.transfer_id);
-        wait.is_none_or(|w| !(1..=AGAIN).contains(&(w.until - self.now.as_second())))
+        wait.filter(|w| w.is_for(entry))
+            .is_none_or(|w| !is_ahead(w.until, AGAIN, self.now))
     }
 
     /// Tell the session, when it was not told yet, and then write that down.
@@ -159,7 +177,9 @@ impl Look<'_> {
             return Ok(());
         }
         let id = entry.transfer_id.clone();
-        let mut wait = self.seen.notices.remove(&id).unwrap_or_default();
+        let wait = self.seen.notices.remove(&id);
+        let wait = wait.filter(|w| w.is_for(&entry));
+        let mut wait = wait.unwrap_or_else(|| Wait::new(&entry));
         let result = self.try_notice(folder, entry, &mut wait.is_given);
         if !matches!(result, Ok(true)) {
             wait.until = self.now.as_second() + AGAIN;
