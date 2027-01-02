@@ -649,7 +649,11 @@ impl Sender {
             match fsutil::try_folders(&dir) {
                 Ok(found) => names.extend(found.into_iter().flat_map(ComputerName::try_from)),
                 Err(e) => {
-                    problems.insert(format!("list {}: {e}", dir.display()));
+                    let why = format!("list {}: {e}", dir.display());
+                    if !seen.problems.contains(&why) {
+                        self.log.problem("outbox failed", &why);
+                    }
+                    problems.insert(why);
                 }
             }
         }

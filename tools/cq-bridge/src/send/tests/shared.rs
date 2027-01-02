@@ -487,6 +487,25 @@ fn a_file_that_cannot_be_read_holds_up_nothing() {
 }
 
 #[test]
+fn a_folder_that_cannot_be_listed_has_one_line() {
+    let pc = Pc::new();
+    for folder in [Folder::Outbox, Folder::Sent] {
+        let dir = pc.bridge.folder(folder);
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, "").unwrap();
+    }
+    for _ in 0..3 {
+        assert!(pc.look().is_empty());
+    }
+    let log = pc.log();
+    assert_eq!(log.len(), 2, "{log:?}");
+    for (line, folder) in log.iter().zip(["outbox", "sent"]) {
+        assert!(line.starts_with("outbox failed problem="), "{line}");
+        assert!(line.contains(folder), "{line}");
+    }
+}
+
+#[test]
 fn a_folder_that_leads_elsewhere_is_left_alone() {
     let pc = Pc::new();
     pc.put(&entry(1));
