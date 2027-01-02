@@ -477,6 +477,7 @@ CQ_ROOT/bridge/
   names.json                     the history: reserved names, removed registrations, and which accepted copy the queue follows (section 3.3)
   remotes.lock                   locked while the alias list or the history changes
   bridge.lock                    locked by the running cq-bridge
+  holds.lock                     the hold lock (section 3.5)
   state.json                     the running bridge's state (section 15.2)
   bridge.log, .lock, .old        the log
   tmp/                           temporary files
@@ -624,7 +625,7 @@ The running bridge updates it after each change. The commands that change rules,
 - `cq-bridge` never changes an existing number by itself. A later format must describe its own upgrade step.
 - When the file exists but cannot be read, or its history cannot ([3.3](#33-alias-list-remotesjson)), `cq` refuses to send to any name that is not in use here, and as one. A name is in use when it has a folder in `inbox/`. An empty one counts only when the name is in `members/`, because a command that crashed can leave it for an alias ([10.1](#101-reserved-names)). That of a session that has started is never empty: it has `.processing/`. So no message for a remote session can go to a local inbox by mistake, and no local session can act as one. Names in use keep working.
 - `cq claim`, `done`, `requeue`, `watch` and `dispatch` are then refused (exit 5) for such a name too, because they would create folders for it. The names that can still be read stay reserved. With a format number that `cq` does not support, the fixed part and the history have all reserved names, so only those are refused.
-- In both cases `cq remote lift` is refused (exit 5), because `cq` cannot tell which computers are known. To end a hold, the owner first makes the list usable. For a damaged list, a start of `cq-bridge` repairs it, or says why it cannot ([3.3](#33-alias-list-remotesjson)). For another format, the owner updates the older program. The error that a hold causes names this step.
+- A hold must always have an end. So `cq remote lift` works also when the list or the history cannot be read, because `cq-bridge` can refuse to repair the list and never repairs the history. It then goes by what the holds themselves say, and by what it can still read of the two files, and it takes every valid computer name ([10.6](#106-cq-remote)). With a format number that `cq` does not support, `lift` is refused (exit 5), and the owner updates the older program first. The error that a hold causes names this step.
 
 ### 3.5 Writing safely
 
@@ -713,7 +714,8 @@ Locks, always taken in this order, and never held while waiting for the network 
    - Pruning uses the rules lock instead ([8.4](#84-pruning-receipt-records)).
    - The sender looks at all entries once a second without the lock, and so does the clean-up of `sent/`. This only finds that an entry may need a step ([7.3](#73-one-attempt-and-one-query)).
    - `cq remote list`, `cq remote show`, and every check for a pause or a sleep only read, and do so without the lock. Each file is replaced in one step, so they see a whole file, but not one moment for all files. A command that changes something looks again under the lock.
-4. `bridge/remotes.lock`, for the alias list, and for the first folder of a new local name ([10.1](#101-reserved-names)).
+4. The hold lock `bridge/holds.lock`. Everyone who replaces or removes a file in `holds/` takes it next to the computer lock: the bridge, `cq remote lift` and `cq remote clean`. They can meet at the hold of a computer that none of them locks, when nobody can read whose it is.
+5. `bridge/remotes.lock`, for the alias list, and for the first folder of a new local name ([10.1](#101-reserved-names)).
 
 `bridge.lock` is separate. A second `cq-bridge run` for the same root finds it locked and exits 5. `cq remote list` and `show` hold it for a moment too, to see whether a bridge runs. So `cq-bridge run` tries again for a short time before it exits 5.
 
@@ -1513,9 +1515,7 @@ The owner removed `mac`. A session still holds a task from `mac-admin`.
 
 "Terminal needed": the plan leaves these three to the owner (R7, R10, D2b). Without a terminal they exit 5 at once, change nothing and do not wait for input. In a terminal they show the effect and ask the owner to type the computer's name. After the answer they take the locks and look again. If anything that they showed has changed, or anything new is there, they exit 5 and change nothing. So nobody removes something that the owner did not see. As in [2.6](#26-accepting), this is a guard and not a boundary.
 
-**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is, unless its file name or its contents name another computer. A hold that names two computers, or a `holds/` that is a link or a junction, is refused (exit 5). Whose an earlier registration is, `cq` reads from the list, and else from `removed` in the history. Such a file can be of another computer, whose bridge writes under another lock. So `cq` compares each file again directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. Else it exits 70, also when another file changed, and names both. When the computer has no hold, it says so and exits 0. Without an alias list that holds for every valid computer name, so that the same command can run again after exit 70. With a damaged list, or another format, it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
-
-**Limit of `lift`.** One gap stays: another computer's bridge can replace an unreadable hold between that last look and the deletion. Then the new hold is lost. No program writes holds yet. Before the first one does (slice 13), one lock must cover both replacing and removing a hold file, and both sides must take it.
+**`lift`** removes the holds of that computer, also of an earlier registration. It also shows and removes a hold file that cannot be read, because nobody can tell whose it is, unless its file name or its contents name another computer. A hold that names two computers, or a `holds/` that is a link or a junction, is refused (exit 5). Whose an earlier registration is, `cq` reads from the list, and else from `removed` in the history. Such a file can be of another computer, whose files have another computer lock. So everyone who replaces or removes a file in `holds/` also takes the hold lock ([3.5](#35-writing-safely)): the bridge, `lift` and `clean`. `lift` looks again under both locks, and no program can change a hold between that look and the deletion. A change by hand still can. So `cq` compares each file once more directly before it deletes it. It leaves one that changed, deletes the others and exits 5. It exits 0 only when each deletion is durable. Else it exits 70, also when another file changed, and names both. When the computer has no hold, it says so and exits 0. Without an alias list, or when the list or the history cannot be read, that holds for every valid computer name, so that the same command can run again after exit 70. When a file cannot be read, `lift` says so before it asks. Then a hold that cannot be read, of an unknown registration, can be one of another computer: the owner sees its file name. With another format it is refused ([3.4](#34-format-version)). It does not touch stop flags: `cq wake NAME` ends those.
 
 **`settle`** changes records only. It never sends or publishes.
 
@@ -1574,7 +1574,7 @@ Update cq or cq-bridge so that both support the same format.
 Nothing was moved; the message is still claimed.
 ```
 
-It applies to `cq send` to a reserved name, to `cq done --reply` and `--reject` of a remote message, and to `cq remote ask`, `lift`, `settle` and `clean`. `cq remote show` exits 5 too, because it cannot say what the files hold. `cq remote list` prints the mismatch and the reserved names. Everything local keeps working, and so does plain `cq done`.
+It applies to `cq send` to a reserved name, to `cq done --reply` and `--reject` of a remote message, and to `cq remote ask`, `lift`, `settle` and `clean`. A damaged list or history stops the same commands, but not `lift` ([3.4](#34-format-version)). `cq remote show` exits 5 too, because it cannot say what the files hold. `cq remote list` prints the mismatch and the reserved names. Everything local keeps working, and so does plain `cq done`.
 
 **Limit:** a `cq` that is older than this feature does not know `bridge/` at all. It would send to an alias as a local name, and its running watchers would not see a hold or a stop flag. A format number cannot stop that. So `cq-bridge doctor` checks the version of the installed `cq` and of each running watcher (`heartbeat/<name>.watcher`), and looks for a folder `inbox/<alias>/`. The bridge logs the same finding at its start.
 

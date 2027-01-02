@@ -619,6 +619,28 @@ fn clean_waits_for_a_lock_that_is_held_for_a_moment() {
     second.borrow_mut().take().unwrap().join().unwrap();
 }
 
+/// From the last look on, no bridge can replace or remove a hold.
+#[test]
+fn clean_holds_the_hold_lock_while_it_removes() {
+    let full = Full::new();
+    let bridge = full.fx.bridge.clone();
+    let looked = Rc::new(std::cell::Cell::new(false));
+    let disk = Disk::watch();
+    let seen = looked.clone();
+    disk.at(Step::Rename, &full.fx.bridge.remotes(), move || {
+        let file = fsutil::open_lock_file(&bridge.holds_lock()).unwrap();
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        seen.set(true);
+        Ok(())
+    });
+    full.clean().unwrap();
+    assert!(looked.get());
+    drop(locks::holds(&full.fx.bridge).unwrap());
+}
+
 /// What is about others may change.
 #[test]
 fn a_change_of_another_computer_does_not_stop_clean() {

@@ -479,6 +479,7 @@ pub fn clean(root: &Root, terminal: &mut dyn Terminal, name: &str) -> Result<Str
         None
     };
     let _lock = locks::computer(&bridge, &computer)?;
+    let _holds = locks::holds(&bridge)?;
     let (_, now, _) = look(root, name)?;
     if now != left {
         return Err(changed(&computer));

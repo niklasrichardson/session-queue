@@ -5,7 +5,10 @@
 //!    result` needs it.
 //! 3. The computer lock, for every lookup and change in the files of one
 //!    remote computer, by both programs, with the exceptions below.
-//! 4. The lock of the alias list. It also covers the first folder of a new
+//! 4. The hold lock, for replacing or removing a file in `holds/`, next to the
+//!    computer lock. `cq remote lift` can remove a hold of another computer
+//!    than the one that it locks, when nobody can read whose it is.
+//! 5. The lock of the alias list. It also covers the first folder of a new
 //!    local name (`names::make_local`).
 //!
 //! These need no computer lock:
@@ -49,6 +52,7 @@ enum Kind {
     Rules,
     Claim,
     Computer,
+    Holds,
     Aliases,
 }
 
@@ -108,6 +112,12 @@ pub fn computer_until(
         }
     };
     take_with(Kind::Computer, &path, try_it)
+}
+
+/// The lock for replacing or removing any file in `holds/`, from the last look
+/// at it on. `bridge/` must exist.
+pub fn holds(bridge: &Bridge) -> Result<Lock> {
+    take(Kind::Holds, &bridge.holds_lock())
 }
 
 /// The lock for replacing the alias list, from reading the old one on.
@@ -209,12 +219,19 @@ mod tests {
                 Kind::Rules => rules(&self.rules),
                 Kind::Claim => claim(&self.root, "a"),
                 Kind::Computer => computer(&self.bridge, &value("mac")),
+                Kind::Holds => holds(&self.bridge),
                 Kind::Aliases => aliases(&self.bridge),
             }
         }
     }
 
-    const ALL: [Kind; 4] = [Kind::Rules, Kind::Claim, Kind::Computer, Kind::Aliases];
+    const ALL: [Kind; 5] = [
+        Kind::Rules,
+        Kind::Claim,
+        Kind::Computer,
+        Kind::Holds,
+        Kind::Aliases,
+    ];
 
     /// Every pair: only a later kind can be taken, and at once.
     #[test]
@@ -234,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn all_four_can_be_held_and_a_released_one_taken_again() {
+    fn all_can_be_held_and_a_released_one_taken_again() {
         let fx = fx();
         let mut held: Vec<Lock> = ALL.iter().map(|k| fx.take(*k).unwrap()).collect();
         // Released out of turn: the later ones still count.
