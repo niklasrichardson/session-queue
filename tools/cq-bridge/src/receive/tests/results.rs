@@ -365,6 +365,13 @@ fn a_damaged_entry_is_no_task_and_one_that_cannot_be_read_is_asked_again() {
     let receipt = pc.ask(&result());
     is_held(&pc, RESULT_IN, &receipt, Code::NoTask, "");
     assert_eq!(fs::read(&path).unwrap(), b"{");
+    // A good copy does not help: the one in `sent/` may say something else.
+    let mut pc = with_task(State::Tried);
+    let sent = pc.file_of(Folder::Sent, TASK_OUT);
+    fs::create_dir_all(sent.parent().unwrap()).unwrap();
+    fs::write(&sent, "{").unwrap();
+    let receipt = pc.ask(&result());
+    is_held(&pc, RESULT_IN, &receipt, Code::NoTask, "two copies");
 }
 
 /// A result needs its own rule, also when it answers a task that was allowed.
@@ -714,6 +721,27 @@ fn a_held_result_that_was_dropped_stays_held_for_the_sender() {
     assert_eq!(pc.ask(&result()), receipt);
     assert!(pc.messages().is_empty());
     pc.recover().unwrap();
+}
+
+/// The bridge cannot tell whether a held result is there, and the owner says
+/// so once its file is good again.
+#[test]
+fn a_held_result_with_a_damaged_file_is_for_the_owner() {
+    let mut pc = ended_after("receive.moved", Pc::new(), &result());
+    let path = pc.file_of(Folder::Held, RESULT_IN);
+    let good = fs::read(&path).unwrap();
+    // Over the size that is read: nobody can tell, so nothing is decided.
+    fs::write(&path, vec![b' '; 5 << 20]).unwrap();
+    pc.fail(&result());
+    assert_eq!(pc.open().len(), 1);
+    fs::write(&path, "{").unwrap();
+    assert_is(&pc.ask(&result()), Outcome::Unclear, Code::Crash);
+    assert!(pc.note().is_none());
+    fs::write(&path, good).unwrap();
+    assert_is(&pc.ask(&result()), Outcome::Unclear, Code::Crash);
+    settled(&pc, RESULT_IN, Settled::Held);
+    let receipt = pc.ask(&result());
+    is_held(&pc, RESULT_IN, &receipt, Code::NoTask, "");
 }
 
 /// Its file has the name of the transfer, so no other ID helps.
