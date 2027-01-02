@@ -273,8 +273,6 @@ pub struct MessageValues<'a> {
     pub hops: u32,
 }
 
-// Slice 11 sends requests.
-#[allow(dead_code)]
 impl Message {
     /// `message` as it is sent. `to` is the name on the other computer, not
     /// the alias, and `reply_to` the transfer ID of the task. The session IDs
@@ -366,7 +364,7 @@ pub struct ControlValues<'a> {
     pub target: Option<&'a str>,
 }
 
-// Slice 11 sends requests.
+// Slice 13 sends control commands.
 #[allow(dead_code)]
 impl Control {
     /// `target` is the name on the other computer, not the alias. `encode`
@@ -430,8 +428,6 @@ pub struct Query {
     pub queued_at: Time,
 }
 
-// Slice 11 sends requests.
-#[allow(dead_code)]
 impl Query {
     /// `receipt` can be the answer to this query. `original` is what the
     /// outbox entry holds; the query does not say it.

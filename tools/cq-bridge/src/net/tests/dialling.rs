@@ -14,7 +14,7 @@ use crate::net::fixtures::{CLASSIC, Side};
 use crate::net::session::End;
 use crate::net::socket::Ending;
 use crate::net::tls::{self, Problem};
-use crate::net::{Direction, Event, Failure, State, Times, hello};
+use crate::net::{Direction, Event, Failure, Queue, State, Times, hello};
 use crate::values::Fingerprint;
 use crate::wire::stream::{Deadline, Reader};
 use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
@@ -103,17 +103,21 @@ fn an_open_connection_has_pings_and_ends_when_it_is_idle() {
 }
 
 /// A listener of the test, and a `pc` that dials it as `mac`.
-struct Trap {
-    pc: Node,
-    mac: Side,
-    listener: TcpListener,
+pub struct Trap {
+    pub pc: Node,
+    pub mac: Side,
+    pub listener: TcpListener,
 }
 
-type Accepted = (StreamOwned<ServerConnection, TcpStream>, Reader);
+pub type Accepted = (StreamOwned<ServerConnection, TcpStream>, Reader);
 
 impl Trap {
     fn new(times: Times) -> Self {
-        let (pc, mac) = (Node::new(times), Side::new());
+        Self::with_queue(times, Nothing)
+    }
+
+    pub fn with_queue(times: Times, queue: impl Queue) -> Self {
+        let (pc, mac) = (Node::with_queue(times, queue), Side::new());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         pc.apply(access(&[("mac", peer(&mac, port))]));
@@ -133,7 +137,7 @@ impl Trap {
 
     /// Nobody dials it any more.
     #[track_caller]
-    fn stays_quiet(&self) {
+    pub fn stays_quiet(&self) {
         self.listener.set_nonblocking(true).unwrap();
         thread::sleep(ms(100));
         assert!(self.listener.accept().is_err());
@@ -142,7 +146,7 @@ impl Trap {
 
     /// Take a connection and its `hello`.
     #[track_caller]
-    fn accept(&self) -> Accepted {
+    pub fn accept(&self) -> Accepted {
         self.greeted().unwrap()
     }
 
@@ -158,20 +162,20 @@ impl Trap {
     }
 
     /// The same, and answer it.
-    fn open(&self) -> Accepted {
+    pub fn open(&self) -> Accepted {
         let mut accepted = self.accept();
         send(&mut accepted, &Frame::Hello(hello(Purpose::Queue)));
         accepted
     }
 }
 
-fn send((tls, _): &mut Accepted, frame: &Frame) {
+pub fn send((tls, _): &mut Accepted, frame: &Frame) {
     let deadline = Deadline::after(LONG);
     frame.encode().unwrap().write_to(tls, &deadline).unwrap();
 }
 
 #[track_caller]
-fn next((tls, reader): &mut Accepted) -> Frame {
+pub fn next((tls, reader): &mut Accepted) -> Frame {
     let deadline = Deadline::after(LONG);
     reader.read(tls, &Kind::ALL, &deadline).unwrap()
 }

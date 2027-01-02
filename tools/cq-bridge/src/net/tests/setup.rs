@@ -42,6 +42,7 @@ pub fn times() -> Times {
         connect: LONG,
         answer: LONG,
         frame: LONG,
+        receipt: LONG,
         ping: LONG,
         pong: LONG,
         idle: LONG,
