@@ -454,7 +454,7 @@ fn write(
                 .and_then(|()| fsutil::move_durable(&path, &sent).map_err(|e| e.to_string()));
             Ok(moved.err().map(|e| {
                 format!(
-                    "the outcome is recorded, but the entry could not be moved to sent/ ({e}). cq-bridge moves it at its next start"
+                    "the outcome is recorded, but the entry could not be moved to sent/ ({e}). cq-bridge moves it when it runs"
                 )
             }))
         }
