@@ -180,7 +180,7 @@ impl Other<'_> {
         }
         if let Some(login) = &now.last_login {
             if failed != Some(KEY_EXCHANGE) {
-                r.ok(KEY_EXCHANGE, subject, safe(&login.group));
+                r.ok(KEY_EXCHANGE, subject, exchange(&login.group));
             }
             clock(r, self.name, login.clock_ahead);
         }
@@ -311,7 +311,7 @@ impl Other<'_> {
                     FINGERPRINT,
                     "it has the key that is in the rules".to_owned(),
                 );
-                ok(KEY_EXCHANGE, group.clone());
+                ok(KEY_EXCHANGE, exchange(group));
             }
             match (&tested.result, found) {
                 (Ok(greeting), _) => {
@@ -498,6 +498,10 @@ fn place(address: &str, port: u16) -> String {
 fn quoted(rest: &str) -> &str {
     let text = rest.strip_prefix("problem=").unwrap_or(rest);
     text.trim_matches('"')
+}
+
+fn exchange(group: &str) -> String {
+    format!("the key exchange is {}", safe(group))
 }
 
 fn clock(r: &mut Report, name: &str, ahead: i64) {

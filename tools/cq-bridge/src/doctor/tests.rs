@@ -594,6 +594,10 @@ fn a_transfer_that_cannot_be_finished_names_the_file() {
         assert_eq!(found.status, FAIL);
         let file = path.file_name().unwrap().to_str().unwrap();
         assert!(found.detail.contains(file), "case {i}: {found:?}");
+        // The start of a bridge looks at it too when its computer is gone.
+        let text = t.pc();
+        t.write_edited(&text[..text.find("[computers.").unwrap()]);
+        says(&look(&t), "queue.stuck", FAIL, file);
     }
 }
 

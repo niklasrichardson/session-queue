@@ -528,23 +528,27 @@ impl Unfinished {
 }
 
 /// With a stopped bridge, a transfer on its way is normal: the next start
-/// finishes it. Then only one with a reason counts.
+/// finishes it. Then only one with a reason counts. The start also finishes
+/// those of computers that are not in the rules any more.
 fn unfinished(root: &Root, files: &Files, is_running: bool) -> Vec<Unfinished> {
     let bridge = Bridge::of(root);
     let mut out = Vec::new();
-    let computers = files.in_force.iter().flat_map(|r| r.computers.keys());
-    for computer in computers {
-        let dir = bridge.folder(Folder::Prepared).join(computer.as_str());
-        // One that cannot be listed is a broken folder already.
+    let prepared = bridge.folder(Folder::Prepared);
+    // One that cannot be listed is a broken folder already.
+    let computers = fsutil::try_folders(&prepared).unwrap_or_default();
+    // Without usable rules the recovery waits, and that is said elsewhere.
+    let is_running = is_running && files.in_force.is_some();
+    for computer in computers.into_iter().flat_map(ComputerName::try_from) {
+        let dir = prepared.join(computer.as_str());
         let ids = fsutil::try_json_stems(&dir, |_| true).unwrap_or_default();
         for id in ids.into_iter().flat_map(TransferId::try_from) {
-            let path = bridge.transfer(Folder::Prepared, computer, &id);
+            let path = bridge.transfer(Folder::Prepared, &computer, &id);
             let is_slow = is_running && is_older_than(&path, SLOW);
             // So is a broken one.
             let Ok(record) = bridge::read::<Prepared>(&path) else {
                 continue;
             };
-            let reason = reason(&bridge, computer, &record);
+            let reason = reason(&bridge, &computer, &record);
             // It can be finished since.
             if (reason.is_some() || is_slow) && path.exists() {
                 out.push(Unfinished {
