@@ -545,8 +545,9 @@ impl Sender {
                 if age.is_ok_and(|age| age.as_secs() > MAX_LATER.unsigned_abs()) {
                     continue;
                 }
-                // `look` says what cannot be read.
-                let entry = match bridge::read::<Entry>(&path) {
+                // `look` says what cannot be read. Both locks are held, so
+                // this does not wait for it.
+                let entry = match bridge::read_once::<Entry>(&path) {
                     Ok(entry) => entry,
                     Err(ReadError::Failed(_)) => return Ok(None),
                     Err(_) => continue,

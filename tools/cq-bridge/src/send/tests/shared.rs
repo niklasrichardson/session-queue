@@ -544,6 +544,31 @@ fn a_file_that_is_in_use_for_a_moment_is_no_problem() {
     assert_eq!(pc.next_id(), Some(id(1)));
 }
 
+/// The first look needs the time in every entry, and asks again a second
+/// later. Until then the others get the locks.
+#[cfg(windows)]
+#[test]
+fn a_file_that_is_in_use_keeps_no_lock_at_the_start() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let pc = Pc::new();
+    pc.put(&entry(1));
+    let path = pc
+        .bridge
+        .transfer(Folder::Outbox, &value("mac"), &value(&id(1)));
+    let mut alone = fs::OpenOptions::new();
+    let file = alone.read(true).share_mode(0).open(&path).unwrap();
+    // A busy computer can be slow once, but not each time.
+    let quickest = (0..5).map(|_| {
+        let start = Instant::now();
+        assert!(pc.next().is_none());
+        start.elapsed()
+    });
+    let waits = fsutil::RETRY_DELAY * fsutil::RETRIES;
+    assert!(quickest.min().unwrap() < waits);
+    drop(file);
+    assert_eq!(pc.next_id(), Some(id(1)));
+}
+
 /// `clean` removes the entry while its request is on the way.
 #[test]
 fn nothing_comes_back_after_a_clean() {
