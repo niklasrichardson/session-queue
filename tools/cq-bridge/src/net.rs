@@ -18,7 +18,7 @@
 pub mod access;
 mod dial;
 #[cfg(test)]
-mod fixtures;
+pub mod fixtures;
 mod limits;
 mod listen;
 mod poll;

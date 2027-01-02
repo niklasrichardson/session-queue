@@ -34,7 +34,7 @@ toml_edit = { version = "0.25.16", default-features = false, features = ["displa
 libc = "0.2.191"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinSock", "Win32_System_Registry"] }
 
 # The feature `faults` of cq is for the crash and power-cut tests (section 17).
 [dev-dependencies]

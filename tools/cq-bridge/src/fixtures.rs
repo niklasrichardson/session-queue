@@ -223,7 +223,7 @@ impl Setup {
     }
 
     /// Every file and folder of the setup, with the content of the files. Do
-    /// not print it: it has keys.
+    /// not print it: it has keys. Windows lets nobody read a lock that is held.
     pub fn content(&self) -> Vec<(PathBuf, Vec<u8>)> {
         let mut out = Vec::new();
         let mut open = vec![self.dir.path().to_owned()];
@@ -234,7 +234,11 @@ impl Setup {
                     open.push(path.clone());
                     out.push((path, Vec::new()));
                 } else {
-                    let bytes = std::fs::read(&path).unwrap();
+                    let is_lock = path.extension().is_some_and(|e| e == "lock");
+                    let bytes = match std::fs::read(&path) {
+                        Err(_) if is_lock => Vec::new(),
+                        read => read.unwrap(),
+                    };
                     out.push((path, bytes));
                 }
             }
