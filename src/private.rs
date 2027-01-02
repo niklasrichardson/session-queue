@@ -68,6 +68,14 @@ pub fn check_dir(dir: &Path) -> Result<()> {
     imp::check(&open(dir, imp::LOOK, Kind::Folder)?, dir)
 }
 
+/// Why somebody else can change this file or what is in this folder, for
+/// `cq-bridge doctor`. Links are followed. `None` when only the owner, the
+/// system and its administrators can. Nothing is refused because of it.
+pub fn others_can_write(path: &Path) -> io::Result<Option<String>> {
+    let path = path.canonicalize()?;
+    imp::others_can_write(&imp::open(&path, imp::LOOK)?, &path)
+}
+
 /// `fsutil::write_tmp` for a file of the owner only.
 pub fn write_tmp(dir: &Path, stem: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     fsutil::write_tmp_in(dir, stem, bytes, |path| {
@@ -250,8 +258,8 @@ mod imp {
     use super::{PrivateError, of_another_user};
     use crate::exchange::imp::{
         ACCESS_ALLOWED_ACE_TYPE, Ace, DENY_TYPES, Descriptor, INHERIT,
-        SECURITY_DESCRIPTOR_REVISION, SYSTEM_SID, allow, build_acl, current_user, descriptor,
-        parse_sid, reopen,
+        SECURITY_DESCRIPTOR_REVISION, SYSTEM_SID, WRITE_BITS, allow, build_acl, current_user,
+        descriptor, parse_sid, reopen,
     };
 
     /// BUILTIN\Administrators, the owner of what an elevated shell makes.
@@ -375,6 +383,31 @@ mod imp {
             Some(why) => Err(PrivateError::Open(format!("{} {why}", path.display()))),
             None => Ok(()),
         }
+    }
+
+    pub fn others_can_write(f: &File, _path: &Path) -> io::Result<Option<String>> {
+        /// No other person: the creator and the owner of the file, and the
+        /// account that has the files of Windows.
+        const NOBODY: [&str; 3] = [
+            "S-1-3-0",
+            "S-1-3-4",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+        ];
+        let d = descriptor(&OwnedHandle::from(f.try_clone()?))?;
+        let user = current_user()?;
+        let is_ours =
+            |sid: &str| [&user, SYSTEM_SID, ADMINISTRATORS].contains(&sid) || NOBODY.contains(&sid);
+        if !is_ours(&d.owner) {
+            return Ok(Some(format!("it belongs to {}", d.owner)));
+        }
+        let Some(dacl) = &d.dacl else {
+            return Ok(Some("it has no access list".to_owned()));
+        };
+        let other = dacl.iter().find(|ace| {
+            let can_write = !DENY_TYPES.contains(&ace.kind) && ace.mask & WRITE_BITS != 0;
+            can_write && !is_ours(&ace.sid)
+        });
+        Ok(other.map(|ace| format!("{} can write there", ace.sid)))
     }
 
     /// True unless the owner is `user`, or the administrators, whose place
@@ -518,6 +551,24 @@ mod imp {
         Ok(())
     }
 
+    pub fn others_can_write(f: &File, path: &Path) -> io::Result<Option<String>> {
+        let m = f.metadata()?;
+        if m.uid() != euid() && m.uid() != 0 {
+            return Ok(Some(format!("it belongs to user number {}", m.uid())));
+        }
+        let mode = m.mode() & 0o7777;
+        if mode & 0o022 != 0 {
+            return Ok(Some(format!("its mode is {mode:04o}")));
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(e) = macos_acl::check_acl(&OwnedFd::from(f.try_clone()?), path, false) {
+            return Ok(Some(e.to_string()));
+        }
+        // Only macOS names it.
+        let _ = path;
+        Ok(None)
+    }
+
     pub fn protect(f: &File) -> io::Result<()> {
         let mode = if f.metadata()?.is_dir() { 0o700 } else { 0o600 };
         f.set_permissions(Permissions::from_mode(mode))?;
@@ -583,6 +634,45 @@ mod tests {
 
     fn protect(path: &Path) -> Result<bool> {
         super::protect(&open_to_change(path)?, path)
+    }
+
+    /// What is open to read only is no reason.
+    #[test]
+    fn who_can_write_is_said() {
+        let (_parent, keys) = setup();
+        durable_dir(&keys).unwrap();
+        let path = write_tmp(&keys, "key", b"key").unwrap();
+        for path in [&keys, &path] {
+            assert_eq!(others_can_write(path).unwrap(), None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            open_up(&path);
+            assert_eq!(others_can_write(&path).unwrap(), None);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+            let why = others_can_write(&path).unwrap().unwrap();
+            assert_eq!(why, "its mode is 0620");
+        }
+        #[cfg(windows)]
+        {
+            use crate::exchange::imp as acl;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ALL_ACCESS, FILE_GENERIC_READ, WRITE_DAC,
+            };
+            let f = imp::open(&path, imp::LOOK | WRITE_DAC).unwrap();
+            let user = acl::current_user().unwrap();
+            let aces = [
+                acl::allow(FILE_ALL_ACCESS, 0, &user),
+                acl::allow(FILE_GENERIC_READ, 0, EVERYONE),
+            ];
+            acl::set_dacl(&f.into(), &aces, true).unwrap();
+            assert_eq!(others_can_write(&path).unwrap(), None);
+            open_up(&path);
+            let why = others_can_write(&path).unwrap().unwrap();
+            assert_eq!(why, "S-1-1-0 can write there");
+        }
+        assert!(others_can_write(&keys.join("missing")).is_err());
     }
 
     /// A junction needs no special right.
