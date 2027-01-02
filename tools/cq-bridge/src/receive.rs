@@ -498,6 +498,14 @@ impl<'a> Step<'a> {
             self.make_durable(&path)?;
             return Ok(Some(receipt_of(&record)));
         }
+        // For `cq remote`, an ID of this computer stands for what it sent.
+        for folder in [Folder::Outbox, Folder::Sent] {
+            let path = self.bridge.transfer(folder, self.computer, transfer.id);
+            let is_there = path.try_exists().map_err(failed("look for", &path))?;
+            if is_there {
+                return Ok(Some(no(transfer.id, &Code::IdReused.into())));
+            }
+        }
         fsutil::step("receive.no_record");
         let replay = read::<Replay>(&self.bridge.replay())?;
         let is_pruned = replay.is_some_and(|r| transfer.queued_at <= r.time);

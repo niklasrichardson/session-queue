@@ -375,6 +375,28 @@ fn a_damaged_entry_is_no_task_and_one_that_cannot_be_read_is_asked_again() {
 }
 
 /// A result needs its own rule, also when it answers a task that was allowed.
+/// `cq remote` would find the task under that ID, never the result.
+#[test]
+fn a_result_with_the_id_of_an_entry_here_is_unclear() {
+    for state in [State::Tried, State::Stored] {
+        let mut pc = with_task(state);
+        let task = pc.task_entry(TASK_OUT);
+        let frames = [
+            answer(TASK_OUT, TASK_OUT, |_| {}),
+            answer(TASK_OUT, CONTROL_OUT, |_| {}),
+            query(TASK_OUT, QueryKind::Message),
+        ];
+        for frame in frames {
+            assert_is(&pc.ask(&frame), Outcome::Unclear, Code::IdReused);
+        }
+        let line = format!("in message unclear computer=mac transfer={TASK_OUT} code=id-reused");
+        assert_eq!(pc.lines, [line.clone(), line]);
+        pc.has_nothing();
+        assert_eq!(pc.task_entry(TASK_OUT), task);
+        assert_eq!(pc.ask(&result()).outcome, Outcome::Stored);
+    }
+}
+
 #[test]
 fn a_rule_that_goes_before_the_result_counts() {
     let mut pc = with_task(State::Stored);

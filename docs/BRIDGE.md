@@ -1062,7 +1062,7 @@ A receipt with another transfer ID, or with an outcome or code that does not fit
 | `no-rule` | `refused` | No rule allows it. Also used for a name that is not registered, so that the answer does not show which names exist. The receiver's log tells them apart. |
 | `bad-value` | `refused` | A value breaks a queue rule: `from`, `to`, `target`, the length of `subject` or `body`, or a hop count within the integer range. Every other wrong value closes the connection with `bad-frame`. |
 | `time` | `refused` | A message whose `queued_at` is more than 1 day in the future. A control command whose `queued_at` is more than 1 hour old or 1 hour in the future. Both by the receiver's clock. |
-| `id-reused` | `unclear` | The transfer ID is known with other content or from another computer. Nothing new is stored. The earlier record stays as it is. |
+| `id-reused` | `unclear` | The transfer ID is known with other content or from another computer, or the receiver sent something to this computer under it. Nothing new is stored. The earlier record stays as it is. |
 | `pruned` | `unclear` | There is no record, but one may have been pruned ([8.4](#84-pruning-receipt-records)). |
 | `not-stored` | `refused` | The owner settled an unclear message or control command this way ([10.6](#106-cq-remote)). |
 | `not-yours` | `refused` | `wake` for a sleep that this computer did not start. |
@@ -1228,9 +1228,10 @@ All under the rules lock and the computer lock of the sending computer, from ste
 
 1. Read the rules. If nothing is in force, close with `rules`. **Live check** ([5.4](#54-dialling)). Count the frame for the limits ([section 14](#14-limits)), also when it is refused later. If the count cannot be read or written, close without an answer.
 2. **Recovery.** Finish every transfer of this computer in `prepared/` and `staging/` ([8.3](#83-recovery)). Usually there is none. If that fails, close without an answer.
-3. **Lookup** of the transfer ID: first in `prepared/` of every other computer, then in `receipts/`.
+3. **Lookup** of the transfer ID: first in `prepared/` of every other computer, then in `receipts/`, then in `outbox/` and `sent/` of this computer.
    - A record in `receipts/` with the same computer registration, kind and digest: answer from the record, after making it durable ([3.5](#35-writing-safely)). A query has no digest, so only the first two count. The computer can have had another name then.
    - Any other record: `unclear`, `id-reused`.
+   - No record, but an entry in `outbox/` or `sent/`: `unclear`, `id-reused`. The IDs are random, so this is an error or an attack. `cq remote show` and `settle` look for the transfer among the entries first, so the owner could not get at a result that is held under that ID.
    - No record, and `queued_at` is not later than the time in `replay.json`: `unclear`, `pruned`.
 4. Read the rules in force. The `from` name must be a registered session of **this** computer, and a rule must allow this `from`, `to` and type. Check `queued_at` and, for a result, [9.2](#92-accepting-a-result). A failed check is `refused`; for a result, 9.2 can decide `held`.
 5. Check the rate limits, `PAUSE`, the holds, the local send limits of `cq` (with the alias as sender) and the storage. For a result that will be held, the storage includes the count of held results ([14](#14-limits)). A failure here is `later`. Then make the recipient's inbox, if it is missing.
@@ -1317,6 +1318,7 @@ All computers share one `receipts/` folder and one `replay.json`. The lookup als
 | --- | --- | --- |
 | Outgoing `unclear` with an `unclear` answer or no answer, or the computer is gone | `cq list --outgoing`, `cq remote show`, a notice | Ask the other computer's session, then `cq remote settle` |
 | Incoming `unclear` after a crash | `cq remote show`, `doctor` | Look for the message, then `cq remote settle` |
+| Incoming `unclear`, `id-reused` or `pruned` | The log | Nothing here: there is no record and no text. The sender's side settles it. |
 | A result that was `held` | `cq remote show` on the receiving side; state `held` on the sending side | Read it with `cq remote show`, then `cq remote settle` |
 | A broken file in `bridge/` | `doctor`, the log | The bridge skips that file and never deletes it, with these exceptions. Recovery deletes a broken staging file ([8.3](#83-recovery)). A broken prepared record makes recovery fail, and a broken receipt record or `replay.json` makes a lookup fail. Then the bridge closes without an answer. |
 
