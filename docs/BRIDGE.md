@@ -1199,7 +1199,7 @@ The bridge keeps these two times for the computer, not only for the entry that g
 
 Per computer, control commands go first, then messages, then queries. Each group goes in the order of `queued_at`. An entry that must wait does not block later messages.
 
-**Control commands for one computer always stay in order.** Only the oldest one that is `waiting` or `tried` and has not expired can go, and the others wait for it, whatever it waits for: an answer, a `later`, or a rule that was removed. Else a `pause` could arrive after the `resume` that was asked for after it, and would stay. They wait for 10 minutes at most, because then it has expired. Three cases:
+**Control commands for one computer always stay in order.** Only the oldest one that is `waiting` or `tried` and has not expired can go, and the others wait for it, whatever it waits for: an answer, a `later`, or a rule that was removed. Else a `pause` could arrive after the `resume` that was asked for after it, and would stay. No two have the same `queued_at` ([11.1](#111-asking)). They wait for 10 minutes at most, because then it has expired. Three cases:
 
 - One that is `unclear` is never sent again, so the others do not wait for it.
 - While a file in the outbox cannot be read and was written less than 10 minutes ago, no control command goes: it can be the oldest one.
@@ -1606,7 +1606,9 @@ cq remote ask pause pc --as admin
 cq remote ask stop mac-builder --as queue-admin
 ```
 
-`cq` checks the format, the target and the list of outgoing control rules. As in [10.2](#102-cq-send-to-an-alias), it takes the target's registration once, at the first look. Under the computer lock it compares it with a fresh alias list (exit 5 if it differs), checks the limits of the outbox, and moves an entry of kind `control` with that registration into the outbox. It prints the transfer ID and exits 0. Errors of that move are handled as in 10.2. It works during `PAUSE` and holds. The entry is shown by `cq list --as NAME --outgoing`, with `type=control` and the command as subject. It expires after 10 minutes.
+`cq` checks the format, the target and the list of outgoing control rules. As in [10.2](#102-cq-send-to-an-alias), it takes the target's registration once, at the first look. Under the computer lock it compares it with a fresh alias list (exit 5 if it differs), checks the limits of the outbox, and moves an entry of kind `control` with that registration into the outbox. It prints the transfer ID and exits 0. Errors of that move are handled as in 10.2. It works during `PAUSE` and holds. The entry is shown by `cq list --as NAME --outgoing`, with `type=control` and the command as subject. It expires 10 minutes after it was asked for.
+
+**`queued_at` keeps the order.** The bridge sends the control commands of a computer in the order of `queued_at` ([7.3](#73-one-attempt-and-one-query)), which has whole seconds, and the clock can be set back. So under the computer lock `cq` looks at the control commands for that computer that are `waiting` or `tried`. If the newest `queued_at` of them is this second or later, the new entry gets one second more than that. A file that cannot be read counts as one from this second. `queued_at` may be at most 10 minutes ahead of the clock, far less than the hour that the receiver allows ([11.2](#112-steps-at-the-receiver)). If it had to be further ahead, the clock was set back, and the command is refused (exit 5) until the earlier one is finished.
 
 Each command needs a rule on both computers: an outgoing one here and an incoming one there. The receiver never relies on the asking side's rules.
 
@@ -1894,6 +1896,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Held results per computer | 100 | When full, `later` |
 | `queued_at` of a message | 1 day in the future | A clock that is further off is broken |
 | `queued_at` of a control command | 1 hour old, 1 hour in the future | The sender drops it after 10 minutes; the rest is room for a clock difference |
+| `queued_at` of a control command that `cq` makes | At most 10 minutes ahead of the clock | It keeps the order of the commands ([11.1](#111-asking)) |
 | Finished entries, result window | 14 days | As for `done/` |
 | Publishing by recovery | Less than 13 days after the local ID was chosen | 1 day less than the prune of `done/` ([8.3](#83-recovery)) |
 | Connections that are not open yet, and test connections | 8 in total, 2 per address | Enough for 16 computers that connect at different times. With one live connection per computer, there are never more than 24. |

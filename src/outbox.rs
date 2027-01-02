@@ -22,7 +22,7 @@ use crate::bridge::aliases::{AliasList, Computer, MessageRule, State as InForce}
 use crate::bridge::locks::{self, Lock};
 use crate::bridge::names::Aliases;
 use crate::bridge::outgoing::{Content, Entry, State};
-use crate::bridge::values::{ComputerName, Registration, TransferId};
+use crate::bridge::values::{ComputerName, Registration, Time, TransferId};
 use crate::bridge::{self, Bridge, Folder, ReadError, Record};
 use crate::error::{CqError, Result};
 use crate::fsutil::{self, DurableMoveError, MoveError};
@@ -37,6 +37,9 @@ pub const MAX_OUTBOX_BYTES: u64 = 8 * 1024 * 1024;
 const RESULT_LIFE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long a control command may wait. An old one would surprise the owner.
 pub const CONTROL_LIFE: Duration = Duration::from_secs(10 * 60);
+/// How far ahead of the clock `queued_at` of a control command may be. That is
+/// far less than the hour that the receiver allows.
+const MAX_AHEAD: Duration = CONTROL_LIFE;
 
 /// The target of an entry. The registration is the one of the first look at
 /// the alias list, and the entry gets it, never one from a later look.
@@ -195,6 +198,44 @@ impl Outbox {
             receipt: None,
             noticed: false,
         })
+    }
+
+    /// The `queued_at` of a control command that is asked for at `now`: later
+    /// than that of every other one that can still go, because the bridge
+    /// sends them in this order. Times have whole seconds, and the clock can
+    /// have been set back. Refused (exit 5) when that is too far ahead.
+    pub fn control_time(&self, now: Timestamp) -> Result<Time> {
+        let now = Time::from(now);
+        let dir = self.bridge.folder(Folder::Outbox);
+        let dir = dir.join(self.route.computer.as_str());
+        let stems = fsutil::try_json_stems(&dir, |_| true)
+            .map_err(|e| CqError::io(format!("read {}", dir.display()), e))?;
+        let times = stems.iter().filter_map(|stem| {
+            match bridge::read::<Entry>(&message_file(&dir, stem)) {
+                Ok(entry) => {
+                    let can_go = matches!(entry.content, Content::Control { .. })
+                        && matches!(entry.state, State::Waiting | State::Tried);
+                    can_go.then_some(entry.queued_at)
+                }
+                // It can be one from this second.
+                Err(ReadError::Failed(_)) => Some(now),
+                Err(_) => None,
+            }
+        });
+        let Some(newest) = times.max().filter(|newest| *newest >= now) else {
+            return Ok(now);
+        };
+        let next = newest.get() + Duration::from_secs(1);
+        if next > now.get() + MAX_AHEAD {
+            return Err(CqError::refused(format!(
+                "a control command that was asked for before, and is not finished, has the time {}, which is too far ahead: \
+                 the clock of this computer was set back. Nothing was sent, because the two could arrive in the wrong order. \
+                 Ask again when that one is finished: cq remote show {}",
+                String::from(newest),
+                self.route.computer
+            )));
+        }
+        Ok(next.into())
     }
 
     fn path(&self, entry: &Entry) -> PathBuf {

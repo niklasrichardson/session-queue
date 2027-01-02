@@ -417,7 +417,7 @@ A crash of `cq done` leaves one of these states:
 
 ### Ask a remote computer
 
-`cq remote ask pause mac --as A` asks `mac` to pause its queue, and `resume` ends that pause. `cq remote ask stop mac-builder --as A` puts that session to sleep, and `wake` ends that sleep. The command goes into the outbox as a message does, so it works only once the bridge delivers it. It prints the transfer ID. `--json` prints an object with `transfer_id`, `computer`, `command`, `target`, `state` and `expires_at`.
+`cq remote ask pause mac --as A` asks `mac` to pause its queue, and `resume` ends that pause. `cq remote ask stop mac-builder --as A` puts that session to sleep, and `wake` ends that sleep. The command goes into the outbox as a message does, so it works only once the bridge delivers it. Commands for one computer arrive in the order in which they were asked for. When the clock was set back by more than 10 minutes, and a command from before that is not finished, a new one is refused (exit 5). It prints the transfer ID. `--json` prints an object with `transfer_id`, `computer`, `command`, `target`, `state` and `expires_at`.
 
 It works also while this queue is paused. It needs a rule for this command, else it exits 5. An unknown computer or session is exit 6. A session for `pause`, or a computer for `stop`, is exit 64.
 

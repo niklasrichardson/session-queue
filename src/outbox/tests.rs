@@ -75,7 +75,7 @@ impl Fx {
     }
 
     /// Put `entry` where its state belongs. Returns its file.
-    fn entry(&self, entry: &Entry) -> PathBuf {
+    pub fn entry(&self, entry: &Entry) -> PathBuf {
         let folder = if entry.state.is_final() {
             Folder::Sent
         } else {
