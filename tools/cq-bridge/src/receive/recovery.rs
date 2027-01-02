@@ -3,8 +3,6 @@
 //! queue first and in `staging/` second, because one rename moves a message
 //! from there into the queue.
 
-use std::io::ErrorKind;
-
 use cq::bridge::values::Digest;
 
 use super::*;

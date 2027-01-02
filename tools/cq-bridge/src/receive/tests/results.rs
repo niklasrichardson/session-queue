@@ -2,7 +2,6 @@
 
 use std::io;
 
-use cq::ask::Terminal;
 use cq::bridge::file_bytes;
 use cq::bridge::fixtures::{
     CONTROL_OUT, MAC_BUILDER, RESULT_IN, RESULT_IN_DIGEST, RESULT_OUT, TASK_OUT_ID, alias_list,
@@ -677,23 +676,6 @@ fn recovery_does_not_replace_another_note() {
     pc.recover().unwrap();
     let note = pc.note().unwrap();
     assert_eq!((note.transfer_id.as_str(), note.unclear), (RESULT_IN, true));
-}
-
-/// The owner at a terminal, who types the name of the computer.
-struct Owner;
-
-impl Terminal for Owner {
-    fn is_there(&self) -> bool {
-        true
-    }
-
-    fn show(&mut self, _: &str) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn read_line(&mut self) -> io::Result<String> {
-        Ok("mac\n".to_owned())
-    }
 }
 
 #[track_caller]

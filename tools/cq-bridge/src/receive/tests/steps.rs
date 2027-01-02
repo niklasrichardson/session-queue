@@ -304,22 +304,6 @@ fn a_time_more_than_a_day_ahead_is_refused() {
 }
 
 #[test]
-fn a_control_command_is_refused_until_something_carries_it_out() {
-    let mut pc = Pc::new();
-    for (from, code) in [("admin", Code::NoRule), ("bad name", Code::BadValue)] {
-        assert_is(&pc.ask(&control(from)), Outcome::Refused, code);
-        pc.has_nothing();
-        let line = format!(
-            "in control refused computer=mac command=stop transfer={CONTROL_IN} code={}",
-            word(code)
-        );
-        assert_eq!(pc.lines.pop(), Some(line));
-    }
-    let stops = pc.bridge.folder(Folder::Stops);
-    assert!(!stops.exists());
-}
-
-#[test]
 fn another_message_with_a_used_id_is_unclear() {
     let mut pc = Pc::new();
     let first = pc.ask(&task());

@@ -1,6 +1,7 @@
 //! The receiver without a network: the requests come from `mac` and `nas` of
 //! the rules, and the clock is that of the example files.
 
+mod control;
 mod power;
 mod recovering;
 mod results;
@@ -9,6 +10,7 @@ mod steps;
 use std::fs;
 use std::net::SocketAddr;
 
+use cq::ask::Terminal;
 use cq::bridge::fixtures::{
     MAC, MAC_ADMIN, QUEUED, SOON, TASK_IN, TASK_IN_DIGEST, TASK_IN_ID, TASK_OUT, task_in, value,
 };
@@ -54,6 +56,8 @@ impl Pc {
             Folder::Limits,
             Folder::Outbox,
             Folder::Sent,
+            Folder::Holds,
+            Folder::Stops,
         ];
         bridge.make_durable(&used).unwrap();
         Self {
@@ -284,6 +288,23 @@ fn stored(local_id: &str, like: &Receipt) -> Receipt {
 #[track_caller]
 fn assert_is(receipt: &Receipt, outcome: Outcome, code: Code) {
     assert_eq!((receipt.outcome, receipt.code), (outcome, Some(code)));
+}
+
+/// The owner at a terminal, who types the name of the computer.
+struct Owner;
+
+impl Terminal for Owner {
+    fn is_there(&self) -> bool {
+        true
+    }
+
+    fn show(&mut self, _: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> io::Result<String> {
+        Ok("mac\n".to_owned())
+    }
 }
 
 /// The example files have the digest that the two sides agree on.

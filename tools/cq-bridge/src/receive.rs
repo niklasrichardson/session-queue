@@ -7,6 +7,7 @@
 //! something and then fails has no answer: the sender asks again, and the
 //! recovery finds out how far it came.
 
+mod control;
 mod limits;
 mod recovery;
 mod results;
@@ -15,7 +16,8 @@ mod tests;
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -458,18 +460,7 @@ impl<'a> Step<'a> {
         }
         match frame {
             Frame::Message(message) => self.take_message(message, &transfer, later),
-            Frame::Control(control) => {
-                // Nothing carries out a command yet, so no rule allows one.
-                let code = control.check_values().err().unwrap_or(Code::NoRule);
-                self.say(format!(
-                    "in control refused computer={} command={} transfer={} code={}",
-                    self.computer,
-                    word(control.command),
-                    transfer.id,
-                    word(code)
-                ));
-                Ok(no(transfer.id, &code.into()))
-            }
+            Frame::Control(control) => self.take_control(control, &transfer, later),
             _ => Ok(receipt(transfer.id, Outcome::Unknown, None)),
         }
     }
@@ -586,21 +577,19 @@ impl<'a> Step<'a> {
         transfer: &Transfer,
         later: Option<No>,
     ) -> Result<Receipt, Stop> {
+        let kind = QueryKind::Message;
         let values = match message.check_values() {
             Ok(values) => values,
             Err(code) => {
                 // Not the names: one of them can be what is wrong.
                 let about = format!("type={} transfer={}", message.kind.as_str(), transfer.id);
-                return Ok(self.refuse(transfer.id, &code.into(), &about));
+                return Ok(self.refuse(kind, transfer.id, &code.into(), &about));
             }
         };
         let session = self.session(values.from);
-        let from = match session {
-            Some((alias, _)) => format!("from={alias}"),
-            None => format!("from=? name={}", values.from),
-        };
         let about = format!(
-            "{from} to={} type={} transfer={}",
+            "{} to={} type={} transfer={}",
+            self.who(values.from),
             values.to,
             message.kind.as_str(),
             transfer.id
@@ -612,14 +601,14 @@ impl<'a> Step<'a> {
         });
         let sender = match allowed {
             Ok(sender) => sender,
-            Err(no) => return Ok(self.refuse(transfer.id, &no, &about)),
+            Err(no) => return Ok(self.refuse(kind, transfer.id, &no, &about)),
         };
         let place = match &message.reply_to {
             Some(task) => self.place(task, values.to, &sender)?,
             None => Place::default(),
         };
         if let Some(no) = self.cannot_now(sender.alias, values.to, &place)? {
-            return Ok(self.refuse(transfer.id, &no, &about));
+            return Ok(self.refuse(kind, transfer.id, &no, &about));
         }
         let record = self.store(message, &values, transfer, &sender, place)?;
         self.say_finished(&record, "");
@@ -631,6 +620,14 @@ impl<'a> Step<'a> {
         let mut sessions = self.rules.sessions.iter();
         let session = sessions.find(|(_, s)| s.computer == *self.computer && s.remote_name == name);
         session.map(|(alias, session)| (&**alias, session))
+    }
+
+    /// The same for the log. `name` was checked.
+    fn who(&self, name: &str) -> String {
+        match self.session(name) {
+            Some((alias, _)) => format!("from={alias}"),
+            None => format!("from=? name={name}"),
+        }
     }
 
     /// The rules allow a message of this type.
@@ -668,9 +665,7 @@ impl<'a> Step<'a> {
         if send::check_limits(&self.of.root, alias, to, self.now).is_err() {
             return Ok(Some(No::later(Code::Limit, AFTER_FULL)));
         }
-        let path = self.of.root.path();
-        let free = (self.of.free_space)(path).map_err(failed("get the free space of", path))?;
-        let wait = if free < MIN_FREE {
+        let wait = if self.free_space()? < MIN_FREE {
             Some(AFTER_FULL)
         } else if place.held.is_some() && self.held()? >= MAX_HELD {
             Some(AFTER_HELD)
@@ -678,6 +673,11 @@ impl<'a> Step<'a> {
             None
         };
         Ok(wait.map(|wait| No::later(Code::StorageFull, wait)))
+    }
+
+    fn free_space(&self) -> Result<u64, Stop> {
+        let path = self.of.root.path();
+        (self.of.free_space)(path).map_err(failed("get the free space of", path))
     }
 
     /// How many results of the computer are held.
@@ -861,10 +861,11 @@ impl<'a> Step<'a> {
     }
 
     /// The answer `no`, with its line in the log.
-    fn refuse(&mut self, id: &TransferId, no: &No, about: &str) -> Receipt {
+    fn refuse(&mut self, kind: QueryKind, id: &TransferId, no: &No, about: &str) -> Receipt {
         let receipt = self::no(id, no);
         self.say(format!(
-            "in message {} computer={} {about} code={}",
+            "in {} {} computer={} {about} code={}",
+            word(kind),
             word(receipt.outcome),
             self.computer,
             word(no.code)
@@ -906,8 +907,8 @@ impl<'a> Step<'a> {
                     format!(" local={local_id}"),
                 )
             }
-            Content::Control { command, .. } => {
-                let about = format!("command={}", word(command));
+            Content::Control { command, target } => {
+                let about = self.about_control(&transfer.from, *command, target.as_deref());
                 (word(QueryKind::Control), about, String::new())
             }
         };
