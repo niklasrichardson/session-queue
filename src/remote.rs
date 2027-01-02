@@ -860,6 +860,8 @@ struct Seen {
     held: Held,
     /// `None` when it cannot be read now.
     bytes: Option<Vec<u8>>,
+    /// Only without `bytes`. Another `pause` writes a hold again as it is,
+    /// and that is no change.
     modified: Option<SystemTime>,
 }
 
@@ -902,8 +904,8 @@ fn see(path: PathBuf) -> Option<Seen> {
     };
     Some(Seen {
         held: Held { path, hold },
+        modified: modified.filter(|_| bytes.is_none()),
         bytes,
-        modified,
     })
 }
 

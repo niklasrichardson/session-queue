@@ -675,6 +675,28 @@ fn lift_looks_again_under_the_computer_lock() {
     assert!(hold.exists() && newer.exists());
 }
 
+/// The computer asks for a `pause` again while the owner types. Its bridge
+/// writes the hold again as it is, so it is the one that the owner saw.
+#[test]
+fn lift_removes_a_hold_that_was_written_again_as_it_is() {
+    for text in [None, Some("{")] {
+        let fx = fx();
+        let hold = fx.hold(MAC, "mac", NOON);
+        if let Some(text) = text {
+            fs::write(&hold, text).unwrap();
+        }
+        let mut t = Pretend::typing("mac");
+        let (path, tmp) = (hold.clone(), fx.bridge.folder(Folder::Tmp));
+        t.meanwhile = Box::new(move || {
+            fsutil::rewrite_durable(&path, &tmp).unwrap();
+            let later = SystemTime::now() + std::time::Duration::from_secs(60);
+            fsutil::set_modified(&path, later).unwrap();
+        });
+        fx.lift(&mut t).unwrap();
+        assert!(!hold.exists(), "{text:?}");
+    }
+}
+
 /// The hold lock keeps the programs out. Somebody can still change a hold by
 /// hand.
 #[test]
