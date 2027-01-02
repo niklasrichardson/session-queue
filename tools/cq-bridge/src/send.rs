@@ -70,6 +70,7 @@ pub struct Sender {
 
 /// What the receipt is compared with.
 struct Asked {
+    transfer_id: TransferId,
     original: Original,
     /// `None` when the session is no longer in force: then nobody knows the
     /// name that the message was sent to.
@@ -160,6 +161,15 @@ fn barred(entry: &Entry, rules: &Rules) -> Option<Code> {
         .any(|r| r.from == message.from && r.to == message.to && r.types.contains(&message.kind));
     // Slice 12 sends results, which need no message rule.
     (!is_allowed && message.kind != MsgType::Result).then_some(Code::NoRule)
+}
+
+/// What the request is about.
+fn transfer_id(request: &Frame) -> Option<&TransferId> {
+    match request {
+        Frame::Message(message) => Some(&message.transfer_id),
+        Frame::Query(query) => Some(&query.transfer_id),
+        _ => None,
+    }
 }
 
 /// This slice can send it. The other side would refuse the rest for good, so
@@ -465,6 +475,7 @@ impl Sender {
                 _ => "send.tried",
             });
             let asked = Asked {
+                transfer_id: entry.transfer_id.clone(),
                 original: original(&entry),
                 digest: message.and_then(Result::ok).map(|m| m.digest()),
             };
@@ -484,6 +495,7 @@ impl Sender {
         lines: &mut Vec<String>,
     ) -> Result<(), Stop> {
         let asked = locked(&self.asked).remove(computer);
+        let asked = asked.filter(|a| transfer_id(request) == Some(&a.transfer_id));
         let asked = asked.ok_or_else(|| Stop::Failed("nothing was asked".to_owned()))?;
         let fits = match request {
             Frame::Message(message) => message.check_answer(receipt),
@@ -665,12 +677,7 @@ impl Sender {
             Stop::End(end) => end,
             Stop::Failed(why) => {
                 let mut event = format!("out request failed computer={computer}");
-                let id = match request {
-                    Some(Frame::Message(m)) => Some(&m.transfer_id),
-                    Some(Frame::Query(q)) => Some(&q.transfer_id),
-                    _ => None,
-                };
-                if let Some(id) = id {
+                if let Some(id) = request.and_then(transfer_id) {
                     event += &format!(" transfer={id}");
                 }
                 self.log.problem(&event, &why);

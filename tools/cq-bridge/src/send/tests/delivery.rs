@@ -482,3 +482,21 @@ fn a_receipt_that_cannot_be_written_is_asked_for_again() {
     pc.is(&id(1), State::Stored, None);
     assert_eq!(mac.subjects(), ["Task 1"]);
 }
+
+/// A receipt counts only for the request that this computer had last.
+#[test]
+fn a_receipt_for_another_request_changes_nothing() {
+    let pc = Pc::new();
+    let requests = [1, 2].map(|n| {
+        pc.put(&entry(n));
+        pc.next().unwrap()
+    });
+    let receipt = a_receipt(&id(1), Outcome::Refused, Some(Code::NoRule));
+    let mac = value("mac");
+    let result = pc
+        .sender
+        .take_answer(&mac, &requests[0], &receipt, pc.now, &mut Vec::new());
+    assert!(matches!(result, Err(Stop::Failed(why)) if why == "nothing was asked"));
+    pc.is(&id(1), State::Tried, None);
+    pc.is(&id(2), State::Tried, None);
+}

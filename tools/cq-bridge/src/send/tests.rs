@@ -272,11 +272,7 @@ impl Mac {
 }
 
 fn id_of(frame: &Frame) -> &TransferId {
-    match frame {
-        Frame::Message(m) => &m.transfer_id,
-        Frame::Query(q) => &q.transfer_id,
-        other => panic!("{:?}", other.kind()),
-    }
+    transfer_id(frame).unwrap()
 }
 
 /// The ID of the entry that `entry(n)` gives.
@@ -335,6 +331,7 @@ fn a_receipt(id: &str, outcome: Outcome, code: Option<Code>) -> Receipt {
 fn request(pc: &Pc, entry: &Entry, outcome: Outcome) -> Frame {
     let message = message(entry, &pc.setup.read_accepted()).map(|m| m.unwrap());
     let asked = Asked {
+        transfer_id: entry.transfer_id.clone(),
         original: original(entry),
         digest: message.as_ref().map(|m| m.digest()),
     };
