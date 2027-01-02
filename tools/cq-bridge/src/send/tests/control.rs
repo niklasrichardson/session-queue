@@ -1,6 +1,8 @@
 //! Control commands on their way: their order, their rules and their limits.
 //! What the other computer makes of them is tested with the receiver.
 
+use std::cell::Cell;
+
 use cq::bridge::aliases::Command;
 use cq::bridge::fixtures::{MAC, MAC_BUILDER};
 use cq::bridge::outgoing;
@@ -9,6 +11,7 @@ use super::*;
 use crate::wire::QueryKind;
 
 const MINUTE: i64 = 60;
+const HOUR: i64 = 60 * MINUTE;
 
 /// Of `queue-admin`, queued `n` seconds after the message of `entry(0)`.
 fn command(n: u32, command: Command) -> Entry {
@@ -245,7 +248,7 @@ fn a_wait_of_the_messages_is_none_for_the_commands_and_the_other_way_round() {
         // The messages go on a little later.
         pc.after(30);
         pc.sender.talk(&value("mac"), |talk| {
-            let later = talk.later.as_mut().unwrap();
+            let later = &mut talk.later;
             assert!(later.messages.is_some() && later.control.is_some());
             later.messages = None;
         });
@@ -510,4 +513,120 @@ fn a_command_that_cannot_be_read_now_is_not_overtaken() {
     fs::rename(&aside, &path).unwrap();
     pc.look();
     assert_eq!(pc.next_id(), Some(id(1)));
+}
+
+/// Put a file for the entry `n` that no system reads, because it is so long,
+/// with the time `ahead` seconds from now. Returns its path.
+fn put_unreadable(pc: &Pc, n: u32, ahead: i64) -> PathBuf {
+    let path = pc
+        .bridge
+        .transfer(Folder::Outbox, &value("mac"), &value(&id(n)));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, vec![b' '; 5 << 20]).unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    let time = in_seconds(pc.now, ahead).get();
+    file.set_modified(time.into()).unwrap();
+    path
+}
+
+/// It counts from the time of the file, or from when it was seen first when
+/// that time is too far ahead to be true. A new bridge does not know the waits
+/// of the last one, so then messages are held up too.
+#[test]
+fn a_file_that_can_never_be_read_holds_up_others_for_a_while() {
+    // Of no use either: a file whose time cannot be read.
+    assert_eq!(written(Path::new("none.json"), Timestamp::now()), None);
+    for (ahead, from) in [(-300, -300), (30 * MINUTE, 30 * MINUTE), (2 * DAY, 0)] {
+        for is_new in [false, true] {
+            let case = format!("{ahead} {is_new}");
+            let mut pc = pc();
+            if !is_new {
+                assert!(pc.next().is_none());
+            }
+            put_unreadable(&pc, 1, ahead);
+            let mut pause = command(2, Command::Pause);
+            pause.expires_at = in_seconds(pc.now, DAY);
+            pc.put(&pause);
+            assert!(pc.next().is_none(), "{case}");
+            pc.after(from + 10 * MINUTE);
+            assert!(pc.next().is_none(), "{case}");
+            pc.after(1);
+            pc.put(&entry(3));
+            let request = pc.next().unwrap();
+            assert_eq!(id_of(&request).as_str(), id(2), "{case}");
+            // This `later` says nothing about messages.
+            later(&pc, &request, Code::Limit);
+            if is_new {
+                assert!(pc.next().is_none(), "{case}");
+                pc.after(60 * MINUTE + MARGIN - 10 * MINUTE - 1);
+                applied(&pc, &pc.next().unwrap());
+                assert!(pc.next().is_none(), "{case}");
+                pc.after(1);
+            }
+            assert_eq!(pc.next_id(), Some(id(3)), "{case}");
+        }
+    }
+}
+
+/// When it was seen first is forgotten once it was read, and after the clock
+/// was set back.
+#[test]
+fn a_file_that_cannot_be_read_again_counts_anew() {
+    let mut pc = pc();
+    assert!(pc.next().is_none());
+    let mut pause = command(2, Command::Pause);
+    pause.expires_at = in_seconds(pc.now, DAY);
+    pc.put(&pause);
+    put_unreadable(&pc, 1, 2 * DAY);
+    assert!(pc.next().is_none());
+    pc.after(9 * MINUTE);
+    // Too late to go, so nothing waits for it.
+    let mut old = command(1, Command::Pause);
+    old.expires_at = old.queued_at;
+    pc.put(&old);
+    applied(&pc, &pc.next().unwrap());
+    put_unreadable(&pc, 1, 2 * DAY);
+    let resume = Entry {
+        expires_at: in_seconds(pc.now, DAY),
+        ..command(3, Command::Resume)
+    };
+    pc.put(&resume);
+    assert!(pc.next().is_none());
+    pc.after(2 * MINUTE);
+    assert!(pc.next().is_none());
+
+    pc.after(-3 * HOUR);
+    assert!(pc.next().is_none());
+    pc.after(10 * MINUTE);
+    assert!(pc.next().is_none());
+    pc.after(1);
+    assert_eq!(pc.next_id(), Some(id(3)));
+}
+
+/// To look into the files can take long. What counts is the time right before
+/// the entry says `tried`.
+#[test]
+fn a_command_that_expires_while_the_files_are_read_does_not_go() {
+    let pc = pc();
+    let pause = command(1, Command::Pause);
+    pc.put(&pause);
+    let calls = Cell::new(0);
+    let next = |step: i64| {
+        calls.set(0);
+        let clock = || {
+            calls.set(calls.get() + 1);
+            in_seconds(pc.now, (calls.get() - 1) * step).get()
+        };
+        let next = pc
+            .sender
+            .take_next(&pc.caller("mac"), &|| Ok(()), &clock)
+            .unwrap();
+        (next, in_seconds(pc.now, (calls.get() - 1) * step))
+    };
+    assert!(next(20 * MINUTE).0.is_none());
+    assert_eq!(pc.entry(&id(1)), pause);
+    let (sent, last) = next(1);
+    assert!(sent.is_some());
+    assert!(last > pc.now.into());
+    assert_eq!(pc.entry(&id(1)).last_try, Some(last));
 }
