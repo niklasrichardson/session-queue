@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info`, `task` and `result` messages between them. Control commands do not cross yet, and it has run only in tests on one computer. Built so far: slices 1 to 12 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info`, `task` and `result` messages and control commands between them. It has run only in tests on one computer. Built so far: slices 1 to 13 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -1615,10 +1615,12 @@ Each command needs a rule on both computers: an outgoing one here and an incomin
 Control is a frame type of its own. Message text can never become a control command. Under the rules lock and the computer lock:
 
 1. Live check, recovery and lookup, as in steps 1 to 3 of [8.1](#81-steps-for-a-message).
-2. `queued_at`: at most 1 hour old and 1 hour in the future, else `refused`, `time`. The control rule in force for this `from`, `command` and target. The limits. `PAUSE` and holds are **not** checked.
+2. The control rule in force for this `from`, `command` and target, else `refused`, `no-rule`. `queued_at`: at most 1 hour old and 1 hour in the future, else `refused`, `time`. The limits and the free space ([14](#14-limits)). `holds/` and `stops/<registration>/` are not links or junctions, else no answer. `PAUSE` and holds are **not** checked.
 3. Write the record to `prepared/`, durably. It has the kind, the digest, `queued_at` and the registration as in step 7 of 8.1, and `command` and `from` as in the frame. For `stop` and `wake` it also has `target`. For `pause` and `resume` it has none, like the frame.
 4. Carry out the command. Its file change is durable before step 5, also for `already` ([3.5](#35-writing-safely)): a hold that exists is written again as it is, a stop flag that exists is only flushed, and for one that is gone the folder is flushed. If the flag is gone when `stop` opens it to flush it, a local `cq wake` came in between. That counts as the later decision: the flag is not made again, and the answer is still `applied`, `already`.
 5. Write the final record, durably: `applied`, or `refused`, `not-yours` for a `wake` that [11.4](#114-wake) refuses. Delete the prepared one, and send the receipt.
+
+What has the name of the hold or the flag but is no file, for example a folder, is a failure of step 4. Nothing touches it.
 
 A crash or a failure from step 3 on closes the connection without an answer. If the final record is not there, recovery gives `unclear`, and the command is **not** repeated: in the meantime the owner may have lifted the hold. The asking session sees `unclear` and can ask again, with a new transfer ID. The same record makes an old command harmless, also after a restart (R10).
 
@@ -1631,6 +1633,7 @@ A crash or a failure from step 3 on closes the connection without an answer. If 
 | `stop` | Creates `stops/<registration>/<name>.json` with `by` = the alias, `time`, `transfer_id` and the fixed reason `asked by mac` | Its own stop flag exists: nothing changes, code `already` |
 
 - `<registration>` is the computer's. A computer has one hold, whichever of its sessions asked. Any of its sessions with the `resume` right can lift it.
+- **A file that cannot be read.** The name of a hold or a flag says whose it is. So a damaged one counts as existing: it still pauses the queue or stops the session, `pause` and `stop` leave its content as it is and answer `already`, and `resume` and `wake` remove it.
 - A computer that was removed and added again has a new registration. It cannot lift the hold or end the sleep of its earlier stay. The owner does that with `cq remote lift` and `cq wake`.
 - `stop` works like today's sleep flag ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)). The watcher prints `CQ-SLEEP` and exits 7 within a second. It does not interrupt running work.
 - `stop` has no effect on a session that `cq dispatch` serves, because the dispatcher does not check the flag today. The Antigravity session mode sees the flag, but its watcher keeps running. The receipt says `applied` in both cases: it confirms the flag, not that a session stopped.
@@ -1646,7 +1649,7 @@ That is all it does. It starts no session and sends no message to one. The recei
 | --- | --- |
 | none | The flag is removed, and a watcher runs for the session, as `cq status` would say. An Antigravity session goes on by itself. |
 | `flag-only` | The flag is removed, but no watcher runs. A session that polls goes on at its next run. Any other one must be started by somebody at that computer. |
-| `still-asleep` | The flag is removed, but the owner, a local session or another computer put the session to sleep too. |
+| `still-asleep` | The flag is removed, but the owner, a local session or another computer put the session to sleep too. Also when that cannot be read ([10.7](#107-holds-next-to-pause-stop-flags-next-to-sleep)). |
 
 **Why nobody is told to start the session.** The usual way is `/cq-start`, which runs `cq wake` and so ends every sleep. A sleep that the owner set after the check would be lost. A way that keeps the flags exists in part: `cq watch` never removes one, and exits 7 when the name is asleep. But it needs a changed skill on every computer and a session that follows it, and no program can check either. So a message that asks for it is left out of the first version.
 
@@ -1902,7 +1905,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 | Time to read a frame | 10 seconds in total, from the first byte of its first TLS record, also when that byte came together with the record before it. When the frame begins in the same record as the one before it, from the first byte of that record. If this side reads late, it still takes what has arrived by then, up to 256 KiB | 160 KiB on a slow VPN. A total, so a slow drip does not extend it. |
 | Time to write a frame | 10 seconds in total, from **before** the first write | The other side may stop reading, so that not even one byte can be written. No lock is held while writing. |
 | Wait for a receipt | 30 seconds | Several durable writes on a slow disk |
-| Added to a `retry_after` by the sender | 2 seconds | The receiver counts an attempt that comes too early, and the clocks of two computers do not run at the same speed. Both sides use full seconds. The wait counts for all messages to that computer, also after the entry that got it has expired ([7.3](#73-one-attempt-and-one-query)). |
+| Added to a `retry_after` by the sender | 2 seconds | The receiver counts an attempt that comes too early, and the clocks of two computers do not run at the same speed. Both sides use full seconds. The wait counts for all messages to that computer, or for all control commands to it, also after the entry that got it has expired ([7.3](#73-one-attempt-and-one-query)). |
 | Queries of one entry | 1 an hour, for 30 days after the last attempt | Receipt records are kept for 30 days |
 | `ping`, answer to it, idle close | 30 seconds, 10 seconds, 5 minutes | Finds a dead connection soon, and keeps none open for nothing |
 | Test connections per computer | 16 a minute | `doctor` needs one per address, and there can be 8 addresses; this allows two runs in a minute |
@@ -1927,12 +1930,14 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 2026-12-31T10:16:55Z in message failed computer=mac transfer=0d1e77aa03c1d6f24b7e9b2f4c5d6e7f problem="write D:/queue/bridge/staging/mac/0d1e77aa03c1d6f24b7e9b2f4c5d6e7f.json: Access is denied. (os error 5)"
 2026-12-31T10:17:00Z in connect refused address=192.168.1.99 code=address count=12
 2026-12-31T10:18:20Z out message stored computer=mac from=queue-admin to=mac-admin type=info transfer=1c9e6679f4c94f0d8a6be3b1f9d2c8aa local=20261231T101820Z-pc-admin-81c2
+2026-12-31T10:19:02Z in control applied computer=mac from=mac-admin target=admin command=stop transfer=c3a1f0d2e4c94f0d8a6be3b1f9d2c811 code=already
 2026-12-31T10:20:11Z rules changed in-force=reduced waiting=2
 ```
 
 - Each accepted or refused message and control command has one line, on both computers. An answer from a record has none, because the record had its line. Queries have none.
 - When a computer reaches a limit, the log gets `limit reached computer=mac kind=message` (or `control`, `query`), at most once an hour for each kind, also after a restart. The mark that this line was written is saved first. So when the bridge is killed between the two, the line is lost, and the next one comes an hour later at the earliest. Messages and control commands over the limit have no line, whatever their answer is. So the limits also bound the lines that a computer can cause here. What ends the connection has a line each time, and there the limit for connections counts.
 - **What this computer sends** has the lines `out message stored` (or `applied`, `held`, `refused`, `unclear`, `expired`), one for each new state of an entry. Another attempt, `later` and a query that changes nothing have none. `out receipt late` is a receipt for an entry that is already final or gone. `out message failed` is an entry that cannot be a frame, `out request failed` a step that failed here, and `outbox failed` an entry or a folder that cannot be used: one line until it is another problem. There are also `sent entries deleted count=...` and `sent entries not deleted`.
+- **Control commands** have `in control` and `out control` lines with `target` and `command`. The target of `pause` and `resume` is the name of the computer.
 - A sender that is not registered shows as `from=? name=builder`. A line with `bad-value`, `id-reused` or `pruned` has no names, because nobody has checked them then.
 - What recovery finishes has the same line with ` recovered` at its end.
 - `in result not noted computer=... transfer=... task=...` is a result that was published or may have been, while the entry of its task is gone, is damaged or notes another result ([9.2](#92-accepting-a-result)).
@@ -2145,8 +2150,8 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 | 8 | Frame reader and writer, digest, fuzz test | Pure code, no network | 5, for the crate only |
 | 9a | Network part (5.8) as functions: listen, dial with its waits, TLS, the key exchange group, login checks and limits, `hello`, `ping`, `close`, one connection per computer and direction, the end of a connection when the rules change. The handshake test of slice 5 then uses the product's own functions for its TLS settings. See the notes below the table | Two network parts connect in the tests. 9b starts it | 6, 7b, 8 |
 | 9b | `run` and `status`, the log file, `state.json`, the rules read again in a running bridge (2.7), clean-up of temporary files (3.5) | Two computers connect and show it. No message is passed | 9a |
-| 10 | The hand-over of 5.8 from the network part to the queue part: the computer, the fingerprint, the address of the other side, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. Until 13, control commands are answered with `refused`, `no-rule`. The program is not released before 16 | 2, 7b, 9b |
-| 11 | Sender: attempts, receipts, queries, expiry, notices. Until 13, control commands stay `waiting` and expire | First real messages between test queues, `info` and `task` | 4, 10 |
+| 10 | The hand-over of 5.8 from the network part to the queue part: the computer, the fingerprint, the address of the other side, and the frames. Receiver: live check, receipt records, publishing, recovery, pruning | Tested with a test dialler. The program is not released before 16 | 2, 7b, 9b |
+| 11 | Sender: attempts, receipts, queries, expiry, notices | First real messages between test queues, `info` and `task` | 4, 10 |
 | 12 | Results | Tasks get answers | 11 |
 | 13 | Control commands. First, before any program writes a hold: one lock for replacing and removing a hold file, taken by every program that does either (10.6, `lift`) | Pause and stop from the other computer | 11 |
 | 14 | `doctor`. It also tests whether the queue root is on a local volume, where the system tells (2.1) | Setup problems come with a fix | 4, 9b |
@@ -2161,13 +2166,12 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **10** is built. `tools/cq-bridge/src/receive.rs` has the steps of 8.1, `receive/recovery.rs` those of 8.3, `receive/limits.rs` the counts, and `prune.rs` 8.4. The network part calls it through the trait `Queue` in `net.rs`: `lock` around the moment when a connection becomes the live one, and `answer` for each request.
 - **11** is built. `tools/cq-bridge/src/send.rs` has the steps of 7.3, and `send/notice.rs` the notices of 15.3. `Sender` is what the network part gets as its `Queue`: it also has `next` and `take_receipt`, and passes requests from outside on to the `Receiver`. `Sender::look` runs once a second. It writes what the time and the rules change, moves final entries, gives notices, and says which computers have something to send. `run` then calls `wake` for a new entry, which shortens a wait, and `want` for one that still waits, which does not. `Talk` has what is known of the exchange with one computer: the last request, the time after a `later`, and the line of what goes next. Each request takes the first of that line, reads its entry and checks it again. `look` clears the line when something new is ready, so what has to go first does.
 - **12** is built. `tools/cq-bridge/src/receive/results.rs` has the checks of 9.2 (`place`) and step 9 (`note`). `receive.rs` and `receive/recovery.rs` call them under the locks that they have already. The sender treats a result as a message, but for `storage-full` (`is_only_for_it` in `send.rs`) and its place in the line.
-- **13, what is sent.** `is_sent_yet` keeps control commands back. They go before messages, pass a pause here, and stay in order among themselves, so one that waits holds up the next ones. `barred` checks only their computer so far, not their rule. Their notice is written already. A turn ([7.3](#73-one-attempt-and-one-query)) must not put a message or a query before them: today `line_up` puts the entry that has its turn in front of the whole line.
-- **13, control commands.** `Step::answer` in `receive.rs` counts them, looks them up, and then refuses them. Their limit has no effect until then. A result that the recovery cannot finish does not stop them (`Step::recover` gives it back). A prepared control command that cannot be finished does stop the computer.
+- **13** is built. `tools/cq-bridge/src/receive/control.rs` has the steps of 11.2 to 11.4 (`take_control`). In `send.rs`, `barred` checks the control rule, and the line of a computer starts with its oldest control command ([7.3](#73-one-attempt-and-one-query)). The lock for the holds is `locks::holds` in `src/bridge/locks.rs`. `cq remote lift` also works with an alias list or a history that is damaged or cannot be read ([10.6](#106-cq-remote)), so the owner can always end a hold.
 - **A late part of a frame.** While the dialler waits for its next request or `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm: nothing is expected then, and the next request ends the connection before it uses an answer.
 - **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print. `status.rs` finds the running bridge and reads its state for `doctor` too.
 - **14, results.** `doctor` must report each result that the recovery cannot finish, with the file that is the reason: the three cases below the table of [8.5](#85-cases-for-a-person). A prepared record that is still there while the bridge runs, and is older than a few minutes, shows all of them. Only the log says so until then.
-- **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)).
-- **Before 13.** A hold must have an end also when the alias list cannot be repaired. Today `cq remote lift` refuses a damaged list and a history that cannot be read (3.4), and `cq-bridge` can refuse to repair the list and never repairs the history.
+- **14, control commands.** A prepared control command that cannot be finished stops the whole computer: it gets no answer to anything. `doctor` must report it, as for results. It must also show each hold and each stop flag, whose it is and how the owner ends it, also of a computer that is not in the rules any more.
+- **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)). It must also say what `pause` and `stop` from another computer do, and that `cq remote lift` and `cq wake` end them without a bridge.
 
 **At the same time:**
 

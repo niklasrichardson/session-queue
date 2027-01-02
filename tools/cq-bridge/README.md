@@ -1,6 +1,6 @@
 # cq-bridge
 
-> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, connects two computers, and passes messages between them. Control commands do not cross yet, and it has run only in tests on one computer.
+> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, connects two computers, and passes messages and control commands between them. It has run only in tests on one computer.
 
 `cq-bridge` will pass messages between the `cq` queues of two computers of one owner. The [specification](../../docs/BRIDGE.md) says how, and the [threat model](../../SECURITY.md#cq-bridge-threat-model) says what it protects. The work is tracked in [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
@@ -28,7 +28,7 @@
 | `cq-bridge check [--json]` | Checks the rules files, and shows in plain words what is in force and what waits for the owner | 0 without an error (warnings count as 0), 3 when a file has an error or the alias list cannot be used |
 | `cq-bridge can [--json] FROM to TO TYPE` | Says whether this computer allows the message now, and why | 0 yes, 5 no |
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
-| `cq-bridge run` | Connects to the computers in the accepted rules, until Ctrl+C or a stop signal. It reads changed rules again within about a second. Before the first `accept` it waits. It passes tasks, infos and results, and **no control commands yet** | 0, 3 without a valid key or with an accepted copy or queue root that cannot be used, 5 when a bridge runs already or when others have access to the key |
+| `cq-bridge run` | Connects to the computers in the accepted rules, until Ctrl+C or a stop signal. It reads changed rules again within about a second. Before the first `accept` it waits. It passes tasks, infos, results and control commands | 0, 3 without a valid key or with an accepted copy or queue root that cannot be used, 5 when a bridge runs already or when others have access to the key |
 | `cq-bridge status [--json]` | Shows the running bridge, its connections and how many changes wait for `accept` | 0 when it runs, 10 when it does not |
 
 All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can`, `status` and the two `list` commands write nothing.
@@ -61,9 +61,10 @@ rules     valid, 2 changes wait for cq-bridge accept
 mac       connected, X25519MLKEM768, last contact 12 seconds ago, clock +1 s, waiting 0, unclear 0, hold no
 ```
 
-- **A message from another computer** is stored once in the inbox of the local session that the rules name, from the alias of its sender. `bridge/receipts/` has a record of each, so that the same message is never stored again, also after a crash ([section 8](../../docs/BRIDGE.md#8-receiving-the-receipt-record)). Control commands are still refused.
-- **A message to another computer** goes from `bridge/outbox/` to `bridge/sent/` when its receipt is there ([section 7](../../docs/BRIDGE.md#7-sending-the-outbox-entry)). `cq list --outgoing` shows it. While the other computer is off, over a limit or paused, it waits, for 24 hours if the rules do not say otherwise. When it was not delivered, or nobody knows, the sender gets a message from `cq-bridge`. Control commands stay in the outbox until they expire.
+- **A message from another computer** is stored once in the inbox of the local session that the rules name, from the alias of its sender. `bridge/receipts/` has a record of each, so that the same message is never stored again, also after a crash ([section 8](../../docs/BRIDGE.md#8-receiving-the-receipt-record)).
+- **A message to another computer** goes from `bridge/outbox/` to `bridge/sent/` when its receipt is there ([section 7](../../docs/BRIDGE.md#7-sending-the-outbox-entry)). `cq list --outgoing` shows it. While the other computer is off, over a limit or paused, it waits, for 24 hours if the rules do not say otherwise. When it was not delivered, or nobody knows, the sender gets a message from `cq-bridge`.
 - **The answer to a task** goes back to the session that sent the task, and needs a rule for `result` on both computers. A result that fits no task, or comes after another answer, is not delivered. It goes to `bridge/held/`, and the sender gets a message from `cq-bridge`. `cq remote show` shows it ([section 9.2](../../docs/BRIDGE.md#92-accepting-a-result)).
+- **A command from another computer** (`cq remote ask` there) pauses or resumes this queue, or stops or wakes a session, when a control rule on both computers allows it. It changes only the hold or the stop flag of that computer, never `PAUSE` or a sleep that was set here. `cq list` shows both. `cq remote lift` ends a hold and `cq wake` a stop, also when no bridge runs ([section 11](../../docs/BRIDGE.md#11-control-commands)).
 - **Old records** are removed after 30 days. When a clock jumped, `status` shows a line `pruned`: then the bridge cannot tell whether an older message was here, and answers `unclear`.
 - **The log** is `bridge/bridge.log` in the queue root: one line for each connection, message, refusal and change of the rules. At 1 MiB it becomes `bridge.log.old` ([section 15.1](../../docs/BRIDGE.md#151-log)).
 - **The state** is `bridge/state.json`, for `status`. It is replaced on every change and every 10 seconds ([section 15.2](../../docs/BRIDGE.md#152-state-of-the-running-bridge)).
