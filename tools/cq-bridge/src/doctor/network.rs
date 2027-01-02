@@ -512,15 +512,17 @@ fn clock(r: &mut Report, name: &str, ahead: i64) {
     let fix = format!(
         "let both computers, {name} and this one, set the date, the time and the time zone from the network"
     );
-    match apart {
-        0..=CLOCK_WARN => r.ok(CLOCK, Some(name), detail),
-        ..=CLOCK_FAIL => r.warn(CLOCK, Some(name), detail, fix),
-        _ => r.fail(
+    if apart <= CLOCK_WARN {
+        r.ok(CLOCK, Some(name), detail);
+    } else if apart <= CLOCK_FAIL {
+        r.warn(CLOCK, Some(name), detail, fix);
+    } else {
+        r.fail(
             CLOCK,
             Some(name),
             format!("{detail}. With more than an hour, control commands are refused"),
             fix,
-        ),
+        );
     }
 }
 

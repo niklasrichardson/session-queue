@@ -336,9 +336,9 @@ mod registry {
                 let bytes = &data[..data_len as usize];
                 let value = match (kind, bytes) {
                     (REG_SZ, _) => {
-                        let pairs = bytes.chunks_exact(2);
+                        let (pairs, _) = bytes.as_chunks();
                         let units: Vec<u16> =
-                            pairs.map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                            pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
                         let text = String::from_utf16_lossy(&units);
                         Value::Text(text.trim_end_matches('\0').to_owned())
                     }
