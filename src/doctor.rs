@@ -12,7 +12,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -139,7 +139,7 @@ pub fn run(facts: &Facts, only: Option<&str>) -> Report {
         r.group("Messages");
         messages(&mut r, facts, root, only);
         r.group("Pause and locks");
-        pause(&mut r, root);
+        pause(&mut r, "queue.pause", root);
         locks(&mut r, root, stale_after, only);
     }
     r.group("Agent setup");
@@ -159,7 +159,7 @@ fn program(r: &mut Report, facts: &Facts) {
         None,
         format!("cq {VERSION} at {}", exe.display()),
     );
-    match first_on_path(facts) {
+    match facts.vars.get("PATH").and_then(|path| first_on_path(path)) {
         None => r.warn(
             "cq.path",
             None,
@@ -182,13 +182,13 @@ fn program(r: &mut Report, facts: &Facts) {
     }
 }
 
-/// The program that `cq` runs with this `PATH`.
-fn first_on_path(facts: &Facts) -> Option<PathBuf> {
+/// The program that `cq` runs with this `PATH`. `cq-bridge doctor` asks too.
+pub fn first_on_path(path: &OsStr) -> Option<PathBuf> {
     #[cfg(windows)]
     const NAMES: &[&str] = &["cq.com", "cq.exe", "cq.bat", "cq.cmd"];
     #[cfg(not(windows))]
     const NAMES: &[&str] = &["cq"];
-    std::env::split_paths(facts.vars.get("PATH")?)
+    std::env::split_paths(path)
         .filter(|dir| dir.is_absolute())
         .flat_map(|dir| NAMES.iter().map(move |n| dir.join(n)))
         .find(|p| is_program(p))
@@ -571,7 +571,7 @@ fn minutes_or_default(facts: &Facts, var: &str, default: u64) -> u64 {
 // --- watchers ---
 
 /// The names with a watcher's file, a member record or a sleep flag.
-fn known_names(root: &Root) -> BTreeSet<String> {
+pub fn known_names(root: &Root) -> BTreeSet<String> {
     let mut names: BTreeSet<String> = fs::read_dir(root.path().join("heartbeat"))
         .map(|rd| {
             rd.filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -658,7 +658,7 @@ fn watchers(r: &mut Report, root: &Root, only: Option<&str>) {
 
 /// How to start `name`'s watcher or dispatcher again while it runs. A
 /// session that does this for another name takes that name over.
-fn restart(root: &Root, name: &str) -> String {
+pub fn restart(root: &Root, name: &str) -> String {
     let mode = members::mode_of_name(root, name);
     // A dispatcher has no member record, but neither has a watcher that was
     // started without a session key, and a record can be from an earlier
@@ -1233,22 +1233,23 @@ fn left_in_tmp(r: &mut Report, root: &Root) {
 
 // --- PAUSE and locks ---
 
-fn pause(r: &mut Report, root: &Root) {
-    const ID: &str = "queue.pause";
+/// What pauses the queue. `id` is that of the check, which `cq-bridge doctor`
+/// calls by another name.
+pub fn pause(r: &mut Report, id: &'static str, root: &Root) {
     let paused = pause::paused_by(root);
     if paused.is_empty() {
-        r.ok(ID, None, "the queue is not paused");
+        r.ok(id, None, "the queue is not paused");
     }
     for by in paused {
         match by {
             PausedBy::Owner => r.warn(
-                ID,
+                id,
                 None,
                 "the queue is paused: PAUSE exists, so watchers report nothing and sends are refused",
                 "the owner deletes the PAUSE file in the root when the queue may run again",
             ),
             PausedBy::Remote(held) => r.warn(
-                ID,
+                id,
                 None,
                 format!(
                     "the queue is paused by a remote computer ({}), so watchers report nothing and sends are refused",

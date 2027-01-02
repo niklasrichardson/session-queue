@@ -18,7 +18,7 @@
 pub mod access;
 mod dial;
 #[cfg(test)]
-mod fixtures;
+pub mod fixtures;
 mod limits;
 mod listen;
 mod poll;
@@ -369,6 +369,39 @@ impl fmt::Display for Failure {
             Failure::Login(end) => end.fmt(f),
         }
     }
+}
+
+/// What a test connection of `doctor` has shown.
+#[derive(Debug)]
+pub struct Tested {
+    /// The group of the handshake, when that is done on this side. Then the
+    /// other side has proved one of the keys that are wanted.
+    pub group: Option<String>,
+    /// With what its `hello` says, when there was one.
+    pub result: Result<Greeting, Failure>,
+}
+
+/// Dial `address` once and close the connection (section 13). It does not
+/// take the place of another connection on the other side.
+pub fn test_call(
+    own: &[Address],
+    identity: &Identity,
+    address: &Address,
+    port: u16,
+    fingerprints: &[Fingerprint],
+) -> Tested {
+    let target = dial::Target {
+        address,
+        port,
+        fingerprints,
+    };
+    dial::test(own, identity, &target, &Times::default())
+}
+
+/// Bind this address and port as the bridge does, and give them back at once.
+/// It does not listen.
+pub fn test_bind(address: &Address, port: u16) -> io::Result<()> {
+    listen::bind(address, port).map(drop)
 }
 
 /// What there is now, for `state.json` and `status` (section 15.2).

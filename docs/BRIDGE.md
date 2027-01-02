@@ -1,6 +1,6 @@
 # cq-bridge specification
 
-> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info`, `task` and `result` messages and control commands between them. It has run only in tests on one computer. Built so far: slices 1 to 13 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
+> **In development, not ready to use.** `cq-bridge run` connects two computers and passes `info`, `task` and `result` messages and control commands between them. It has run only in tests on one computer. Built so far: slices 1 to 14 of [section 18](#18-build-slices). The rest of this page is the text that the code will be written from. The plan is [issue #157](https://github.com/niklasrichardson/session-queue/issues/157), version 12. Labels such as D2b and R10 are the plan's labels.
 
 `cq-bridge` passes `cq` queue messages between computers of one owner, over mutual TLS. It is a separate, optional program. `cq` works fully without it. Back to [Design decisions](DESIGN.md#bridge-between-computers). The threat model is in [`SECURITY.md`](../SECURITY.md#cq-bridge-threat-model).
 
@@ -101,7 +101,7 @@ It is strict. An unknown field, a duplicate, a wrong type or a value outside its
 
 **Limits of the checks of `queue_root`:**
 
-- The check for a network path looks at the path as it is written and as the system resolves it. It does not look at the volume. So it does not notice a network volume that is mounted under a local path, for example SMB or NFS in a folder on macOS or Linux. The owner must make sure that the queue root is on a local volume.
+- The check for a network path looks at the path as it is written and as the system resolves it. It does not look at the volume. So it does not notice a network volume that is mounted under a local path, for example SMB or NFS in a folder on macOS or Linux. `cq-bridge doctor` asks the system for the kind of the volume ([section 13](#13-doctor)). The commands and the bridge do not, so the owner must make sure that the queue root is on a local volume.
 - The check that the settings folder and the rules files are outside the queue root follows links to their end. It does not notice a path that leads through the queue root and out again.
 
 A computer name has no hyphen, so the part of an alias before the first hyphen is always the computer. An alias must not be `cq-bridge`, and must not match a local session: a name with a folder in `inbox/`, or a name in `members/`. When one of them cannot be read, nothing is in force, because it could hold the name. One empty folder does not count: that of a reserved name that no session has used ([10.1](#101-reserved-names)).
@@ -1202,7 +1202,7 @@ Per computer, control commands go first, then messages, then queries. Each group
 **Control commands for one computer always stay in order.** Only the oldest one that is `waiting` or `tried` and has not expired can go, and the others wait for it, whatever it waits for: an answer, a `later`, or a rule that was removed. Else a `pause` could arrive after the `resume` that was asked for after it, and would stay. No two have the same `queued_at` ([11.1](#111-asking)). They wait for 10 minutes at most, because then it has expired. Three cases:
 
 - One that is `unclear` is never sent again, so the others do not wait for it.
-- While a file in the outbox cannot be read, no control command goes, because it can be the oldest one. That ends 10 minutes after the file was written, or after this bridge first failed to read it when its time does not help, as for a `later` above. A time that is up to an hour ahead comes from a clock that was set back. It is waited for too, so that no command can overtake an earlier one: 1 hour and 10 minutes at most. A command from further ahead would be refused there ([11.2](#112-steps-at-the-receiver)), so nothing can overtake it.
+- While a file in the outbox cannot be read, no control command goes, because it can be the oldest one. That ends 10 minutes after the file was written, or after this bridge first failed to read it when its time does not help, as for a `later` above. A time that is up to an hour ahead comes from a clock that was set back. It is waited for too, so that no command can overtake an earlier one: 1 hour and 10 minutes at most, counted from the first look at it. A time that is too far ahead at that look, and within the hour at a later one, does not make that longer. A command from further ahead would be refused there ([11.2](#112-steps-at-the-receiver)), so nothing can overtake it.
 - **Limit:** a control command that never gets an answer is sent first on each new connection, and a connection ends when an answer does not come. So it can hold up the messages to that computer until it expires.
 
 Messages have no such promise: one that is still `tried` when the bridge can send again had no answer. It goes after all messages that are `waiting`, and of several the one with the oldest `last_try` goes first. Otherwise one message that never gets an answer would hold up all others to that computer until it expires. For the same reason a result that got a `later` goes after the other messages that are `waiting`.
@@ -1329,8 +1329,13 @@ All computers share one `receipts/` folder and one `replay.json`. The lookup als
 | Incoming `unclear` after a crash | `cq remote show`, `doctor` | Look for the message, then `cq remote settle` |
 | Incoming `unclear`, `id-reused` or `pruned` | The log | Nothing here: there is no record and no text. The sender's side settles it. |
 | A result that was `held` | `cq remote show` on the receiving side; state `held` on the sending side | Read it with `cq remote show`, then `cq remote settle` |
-| A broken file in `bridge/` | `doctor`, the log | The bridge skips that file and never deletes it, with these exceptions. Recovery deletes a broken staging file ([8.3](#83-recovery)). A broken prepared record makes recovery fail, and a broken receipt record or `replay.json` makes a lookup fail. Then the bridge closes without an answer. |
+| A broken file in `bridge/` | `doctor`, the log | The bridge skips that file and never deletes it, with these exceptions. Recovery deletes a broken staging file ([8.3](#83-recovery)). A broken prepared record makes recovery fail, and a broken receipt record or `replay.json` makes a lookup fail. Then the bridge closes without an answer. How to repair the last three is below |
 | A result that cannot be finished here, because of one of the files below | The log: `in message failed`, and `recovery failed` at a start. `doctor` | Repair, move or delete the file that the log names |
+
+**A broken `replay.json`, receipt record or prepared record** must not be deleted or moved away without more, because then a transfer that was here already can be published a second time.
+
+- **`replay.json`:** put `{"time": "TIME"}` in the place of its content, with the present time in UTC, for example `2026-12-31T10:15:00Z`. `doctor` prints the line. Every earlier time that the file had is in the past, so the bound of [8.4](#84-pruning-receipt-records) still holds. A copy from a backup can have an earlier time than the last pruned record, so it is no replacement. The price: a message that was sent before that time and has no record here gets `unclear`, `pruned`, also when it never arrived.
+- **A receipt record or a prepared record:** an undamaged copy from a backup, or wait until the other computer does not show the transfer as `waiting` or `tried` any more. Then the file can go.
 
 **A result that cannot be finished** holds up the other results of its computer, but no other messages ([8.3](#83-recovery)). Its sender tries it until it expires there. Then the entry is `unclear`, and queries get no answer either. These files can be the reason:
 
@@ -1582,7 +1587,7 @@ Nothing was moved; the message is still claimed.
 
 It applies to `cq send` to a reserved name, to `cq done --reply` and `--reject` of a remote message, and to `cq remote ask`, `lift`, `settle` and `clean`. A damaged list or history stops the same commands, but not `lift` ([3.4](#34-format-version)). `cq remote show` exits 5 too, because it cannot say what the files hold. `cq remote list` prints the mismatch and the reserved names. Everything local keeps working, and so does plain `cq done`.
 
-**Limit:** a `cq` that is older than this feature does not know `bridge/` at all. It would send to an alias as a local name, and its running watchers would not see a hold or a stop flag. A format number cannot stop that. So `cq-bridge doctor` checks the version of the installed `cq` and of each running watcher (`heartbeat/<name>.watcher`), and looks for a folder `inbox/<alias>/`. The bridge logs the same finding at its start.
+**Limit:** a `cq` that is older than this feature does not know `bridge/` at all. It would send to an alias as a local name, and its running watchers would not see a hold or a stop flag. A format number cannot stop that. So `cq-bridge doctor` checks the version of the installed `cq` and of each running watcher (`heartbeat/<name>.watcher`), and looks for a folder `inbox/<alias>/`. The bridge logs the same about watchers and folders at its start, one line for each: `cq too old watcher=NAME`, `name in use by a local session name=NAME`, and for a folder that was never used `empty inbox with a reserved name name=NAME`. It starts no program for that.
 
 An older `cq` also takes no `remotes.lock`. So it could make the inbox of a name at the moment in which `cq-bridge` gives that name to a remote session ([10.1](#101-reserved-names)). Update `cq` on this computer, and restart its watchers, **before** the first use of `cq-bridge` with a queue.
 
@@ -1591,7 +1596,7 @@ An older `cq` also takes no `remotes.lock`. So it could make the inbox of a name
 | Code | New use |
 | --- | --- |
 | 4 | `done`: the outbox entry could not be written after the move |
-| 5 | Reserved name, prepared or removed alias, no outgoing rule, outbox full, hold, format mismatch, no terminal for a command that needs one, something changed since it was shown, `clean` of an active computer |
+| 5 | Reserved name, prepared or removed alias, no outgoing rule, outbox full, hold, format mismatch, `cq remote ask` while an earlier command is more than 10 minutes ahead of the clock ([11.1](#111-asking)), no terminal for a command that needs one, something changed since it was shown, `clean` of an active computer |
 | 6 | `remote`: the computer or transfer ID is not known |
 | 12 | **New:** `doctor` found a problem (at least one FAIL) |
 
@@ -1608,7 +1613,7 @@ cq remote ask stop mac-builder --as queue-admin
 
 `cq` checks the format, the target and the list of outgoing control rules. As in [10.2](#102-cq-send-to-an-alias), it takes the target's registration once, at the first look. Under the computer lock it compares it with a fresh alias list (exit 5 if it differs), checks the limits of the outbox, and moves an entry of kind `control` with that registration into the outbox. It prints the transfer ID and exits 0. Errors of that move are handled as in 10.2. It works during `PAUSE` and holds. The entry is shown by `cq list --as NAME --outgoing`, with `type=control` and the command as subject. It expires 10 minutes after it was asked for.
 
-**`queued_at` keeps the order.** The bridge sends the control commands of a computer in the order of `queued_at` ([7.3](#73-one-attempt-and-one-query)), which has whole seconds, and the clock can be set back. So under the computer lock `cq` looks at the control commands for that computer that are `waiting` or `tried`. If the newest `queued_at` of them is this second or later, the new entry gets one second more than that. A file that cannot be read counts as one from this second. `queued_at` may be at most 10 minutes ahead of the clock, far less than the hour that the receiver allows ([11.2](#112-steps-at-the-receiver)). If it had to be further ahead, the clock was set back, and the command is refused (exit 5) until the earlier one is finished.
+**`queued_at` keeps the order.** The bridge sends the control commands of a computer in the order of `queued_at` ([7.3](#73-one-attempt-and-one-query)), which has whole seconds, and the clock can be set back. So under the computer lock `cq` looks at the control commands for that computer that are `waiting` or `tried`. If the newest `queued_at` of them is this second or later, the new entry gets one second more than that. A file that cannot be read can be such a command, and nobody knows its time. So nothing is queued then (exit 70), and the session runs the same command again. That has the same end as in 7.3: a file that was written over 10 minutes ago, or that is over an hour ahead of the clock, is no command that can still go, and holds up nothing. When its time cannot be read either, no time ends it, and the message says to give access to that file or to move it out. `queued_at` may be at most 10 minutes ahead of the clock, far less than the hour that the receiver allows ([11.2](#112-steps-at-the-receiver)). If it had to be further ahead, the clock was set back, and the command is refused (exit 5) until the earlier one is finished.
 
 Each command needs a rule on both computers: an outgoing one here and an incoming one there. The receiver never relies on the asking side's rules.
 
@@ -1811,33 +1816,43 @@ With `--json` it prints the check results of `cq doctor`, with `schema` first:
 | Changing a TOML file with comments kept (12.2) | `cq-bridge`; later `cq config set` |
 | Checks of the queue root, format, versions of `cq` and watchers, `PAUSE` and holds | both doctors |
 
-The rules, the keys and the network stay in `cq-bridge`.
+`cq doctor` exists. Shared with `cq-bridge doctor` are now the check results, the text and JSON output, `PAUSE` and holds, how to start a watcher again, the names that a queue knows, and the counts of what waits for a person (`src/remote/trouble.rs`). `cq doctor` does not use these counts yet. The rules, the keys and the network stay in `cq-bridge`.
 
 ## 13. Doctor
 
 `cq-bridge doctor` tests the whole setup. It changes nothing in the settings folder, the queue or the system, and does not disturb a running bridge (R20). It never prints a private key, a subject or a body.
 
 ```text
-OK    settings.folder       only you have access
-OK    key.match             the key and the certificate belong together
-WARN  rules.waiting         2 changes are prepared and not in force
-      fix: the owner runs cq-bridge accept in a terminal
-WARN  firewall              could not read the firewall rules
-      fix: check that port 47810 is open for 192.168.1.20 only
-FAIL  mac.accepts-us        mac closed the connection after our certificate
-      fix: on mac, run cq-bridge computer list and compare with cq-bridge fingerprint here
-1 failed, 2 warnings, 13 OK
+cq-bridge doctor 0.1.0
+
+Settings folder
+  OK    only you can change C:/Users/me/.cq
+  OK    the key and the certificate belong together. The fingerprint of this computer: SHA256:26F0-...
+
+Rules
+  FAIL  nothing was ever accepted, so nothing is in force. Prepared changes: 8
+        fix: the owner runs cq-bridge accept in a terminal
+
+Computers
+  FAIL  mac: the computer at 192.168.1.20 is there, but it refuses connections to port 47810
+        fix: on mac, start the bridge: cq-bridge run. If it runs there, cq-bridge doctor on mac shows its port and its addresses
+
+Summary: 15 OK, 3 WARN, 2 FAIL
 ```
 
-Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3](#123-the-commands-in-detail)). For a check of one computer, `subject` is its name. `--computer NAME` limits the checks per computer to that one.
+This is a part of the output, in the same form as that of `check`. The text does not show the names of the checks, so a fix never uses one. Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3](#123-the-commands-in-detail)), with the names as `id`. For a check of one computer, `subject` is its name. `--computer NAME` limits the checks per computer to that one, and the OK of `queue.stuck` then speaks of that one only. It exits 6 when no computer has this name.
 
-**Is a bridge running?** `doctor` tests `bridge.lock`. A held lock means yes. It then reads `bridge/state.json` ([15.2](#152-state-of-the-running-bridge)). A state file older than 30 seconds is a FAIL `bridge.state`: the process hangs or cannot write.
+- **Not done is not OK.** A check that could not be made is a WARN that says so, or it has no line when an earlier FAIL is the reason. For example, a computer that cannot be reached has no line about its clock.
+- **Every WARN and FAIL has a fix.** It names the command, and the computer when that is the other one. A fix is never cut, and a path in a command is quoted for the shell of that system. No fix gives more access without `accept`, and none switches a firewall off.
+
+**Is a bridge running?** `doctor` looks at `bridge.lock` as `cq-bridge status` does, without keeping it. A held lock means yes. When that is not clear, it counts as yes, so that no test disturbs a bridge. It then reads `bridge/state.json` ([15.2](#152-state-of-the-running-bridge)). No state file, or one of a bridge that has ended, is a WARN `bridge.state`: this bridge has just started, and `doctor` can run again after 10 seconds. A state file older than 30 seconds is a FAIL: the process hangs or cannot write. Nothing that it says is used then. Without a bridge, `bridge.state` is OK and says that none runs.
 
 **On this computer, always:**
 
 | Check | FAIL or WARN when |
 | --- | --- |
-| `settings.folder`, `key.access` | Someone else has access. Fix: `cq-bridge key protect` |
+| `settings.folder` | Somebody else can change the folder, a file in it or the accepted copy, or nobody can tell (WARN). On macOS and Linux, a folder that only you can enter is OK whatever is in it, except a link that leads out of it. So the fix is `chmod 700` for the folder, on macOS after `chmod -N`, which takes an access list away. That stays when a program writes a file in it again with the usual mode, for example `0664` with the umask `002`. The folder does not exist (FAIL) |
+| `key.access` | Somebody else has access to a key (FAIL). Fix: `cq-bridge key protect` |
 | `rules.valid` | `cq-bridge check` has an error, or the accepted copy cannot be read; the warnings of `check` become WARN |
 | `rules.accepted` | The accepted copy has an error, its queue root cannot be used, or the queue follows another copy or a newer one (FAIL) |
 | `rule.reserved` | A rule has a local name that is reserved for a remote session (WARN) |
@@ -1845,13 +1860,14 @@ Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3
 | `rules.waiting` | Prepared changes wait (WARN, with their number), or nothing was ever accepted (FAIL) |
 | `rules.saved` | The running bridge has a removal that it could not save (FAIL). The bridge is stopped, and `bridge.toml` holds less than the accepted copy (WARN; fix: start the bridge, or use the command for the removal) |
 | `key.match` | The key and certificate in `bridge.pem` do not belong together. WARN when a next key is waiting |
-| `listen.address` | An address in `listen.addresses` is not on this computer now |
-| `firewall` | A rule blocks the port, or allows it more widely than the listed addresses (WARN). "Could not read" is a WARN, never OK |
-| `queue.root` | The folder is missing, is no queue, is on a network volume where the system tells, or differs from the root that `cq` uses |
+| `listen.address` | An address in `listen.addresses` is not on this computer now (FAIL, with the addresses that it has) |
+| `firewall` | A rule blocks the port, or allows it more widely than the listed addresses, or the network is of a kind that no rule is for (WARN). "Could not read" is a WARN, never OK. So is a rule with a condition that `doctor` cannot judge |
+| `queue.root` | The folder is missing, is no queue, or is on a network volume (FAIL). The system does not tell the kind of the volume, or `cq` uses another root in this terminal (WARN) |
 | `queue.format` | The format in `remotes.json` is not supported by `cq-bridge` or by the `cq` on `PATH` |
-| `cq.version` | The `cq` on `PATH` or a running watcher is older than bridge support, or `inbox/<alias>/` exists |
-| `queue.paused` | `PAUSE` or a hold is active (WARN, with the holder and age) |
-| `queue.stuck` | Entries are `unclear` or held (WARN), or waiting for more than an hour (WARN). A broken record or `replay.json` is a FAIL. |
+| `cq.version` | The `cq` on `PATH` or a running watcher is older than bridge support, or `inbox/<alias>/` is in use (FAIL). The `cq` on `PATH` supports only formats that `cq-bridge` does not (FAIL). The files of the watchers cannot be read, there is no `cq` on `PATH`, its version is not known, or `inbox/<alias>/` is there and was never used (WARN). The support is known from the bridge format, not from the version number |
+| `queue.paused` | `PAUSE` or a hold is active (WARN, with the holder and age). Also a hold of a computer that is not in the rules any more |
+| `session.stopped` | A stop flag of a remote computer is active (WARN, with the session, the computer and the age, and `cq wake` as the fix). Also of a computer that is not in the rules any more |
+| `queue.stuck` | Entries are `unclear` or held (WARN), or waiting for more than an hour (WARN), or have a `queued_at` more than a minute ahead of the clock (WARN). Commands that are asked for in the same second are some seconds ahead, which is normal ([11.1](#111-asking)). A file in `bridge/` that is broken or cannot be read is a FAIL, with its path: 10 files at most, and the number of the others. So is a transfer that the recovery cannot finish, with the file that is the reason ([8.5](#85-cases-for-a-person)); that file has no other line then. While the bridge runs, a prepared record older than 3 minutes counts as one also when no file shows why; then the fix names the log |
 | `scope.note` | A local session has an incoming rule but no `[scopes]` note (WARN) |
 
 **Bridge running:** the state file gives the answers. `doctor` does not bind the port and opens no connection.
@@ -1859,26 +1875,33 @@ Exit 12 with any FAIL, else 0. `--json` prints the same object as `check` ([12.3
 | Check | From the state file |
 | --- | --- |
 | `listen.port` | Each address is bound, or its last error |
-| `NAME.connection` | Open connections, last contact, last error. WARN when there was no contact since the start |
-| `NAME.accepts-us` | The last dial ended with the other side's `hello`, or its error. WARN "not tried yet" when there was none |
-| `NAME.key-exchange` | The group of the last connection, for example `X25519MLKEM768`. FAIL when the last handshake ended because there was no common group |
-| `NAME.clock` | The clock difference from the last `hello` |
+| `computer.connection` | Open connections, last contact, last error. WARN when there was no contact since the start. No open connection after a contact is normal, and OK |
+| `computer.accepts-us` | The last dial ended with the other side's `hello`, or its error. WARN "not tried yet" when there was none |
+| `computer.key-exchange` | The group of the last connection, for example `X25519MLKEM768`. FAIL when the last handshake ended because there was no common group |
+| `computer.clock` | The clock difference from the last `hello` |
 
-**Bridge stopped:** `doctor` tests by itself, with the time limits of [5.4](#54-dialling) for each address, all computers at the same time, and one address of each computer after the other. It tests only what is in force.
+When the last contact is later than a dial that failed, the other computer has connected since, and the error is a WARN. The error of the last dial belongs to one of these checks or to `computer.reachable` or `computer.fingerprint`, which are described below. It has the same text and fix as with a stopped bridge.
+
+**Bridge stopped:** `doctor` tests by itself, with the time limits of [5.4](#54-dialling) for each address, all computers at the same time, and one address of each computer after the other. It tests only what is in force. A computer that is only prepared is a WARN "not tested". When one address of a computer works, the FAIL of another address is a WARN.
 
 | Check | How |
 | --- | --- |
-| `listen.port` | Bind each address and port, then close it at once |
-| `NAME.reachable` | Open a TCP connection to each address. The checks below use the same connection. |
-| `NAME.fingerprint` | Do the TLS handshake. A certificate that is not pinned is a FAIL, and its fingerprint is shown next to the expected one |
-| `NAME.key-exchange` | Show the group of this handshake. No common group is a FAIL. Fix: update the older `cq-bridge` |
-| `NAME.accepts-us` | Send `hello` with `purpose = "test"` and wait for the answer. A close before it means that the other side refused our certificate |
-| `NAME.clock` | From the other side's `hello`. WARN over 60 seconds, FAIL over 1 hour, because control commands are refused then |
+| `listen.port` | Bind each address and port, then close it at once. It does not listen there: on Windows that can ask the user about the firewall, and the answer changes its rules |
+| `computer.reachable` | Open a TCP connection to each address. The checks below use the same connection. |
+| `computer.fingerprint` | Do the TLS handshake. A certificate that is not pinned is a FAIL, and its fingerprint is shown next to the expected one |
+| `computer.key-exchange` | Show the group of this handshake. No common group is a FAIL. Fix: update the older `cq-bridge` |
+| `computer.accepts-us` | Send `hello` with `purpose = "test"` and wait for the answer. A close before it means that the other side refused our certificate |
+| `computer.clock` | From the other side's `hello`. WARN over 60 seconds, FAIL over 1 hour, because control commands are refused then |
 
 - A test connection does not replace a live one on the other side, and does not count as a refusal there ([6.4](#64-hello-and-test-connections)).
 - `doctor` does not take `bridge.lock`. If a bridge starts during the test, its first bind can fail once, and it tries again after 10 seconds.
-- Firewall: Windows rules could be read without admin rights on one Windows 11 computer. What macOS shows without admin rights must be found out in the build slice.
-- `doctor` starts `cq --version` to read the version of `cq`. That is the only `cq` command it runs. A version of `cq` that supports the bridge prints its bridge format there too.
+- **Firewall on Windows.** `doctor` reads the rules, the profiles, the rules of a group policy and the registered firewalls of other makers from the registry, without admin rights and without a program. It asks the firewall service for the kinds of the networks that the computer is in now (`INetFwPolicy2`, with a limit of 5 seconds), because a rule for private networks has no effect in a public one. It gives no OK when a group policy has rules, when another firewall is on, when the bridge is blocked in one of these networks, or when a rule that allows has a condition or an address that it does not know. Without an answer about the networks, it gives an OK only when the bridge is open in all kinds.
+- **The fixes for Windows** never make a rule for public networks. When the network is Public, the fix says how to look at its kind and that the owner can change it, and for which networks. A rule is disabled only when nothing but `cq-bridge` can need it.
+- **Whom the firewall must let in** comes from what is in force. Before the first `accept` the check is a WARN with no command, because an address that is only prepared gets no access.
+- **Firewall on macOS.** `doctor` asks `/usr/libexec/ApplicationFirewall/socketfilterfw` for the state and for the entry of `cq-bridge`. That firewall cannot limit addresses, and the text says so. An answer with other words is a WARN. Its answers without admin rights were not tested on a Mac yet.
+- **Firewall on Linux.** There are several, and each needs admin rights, so this is always the WARN "could not read".
+- **Queue volume.** Windows tells it with the kind of the drive, macOS with a flag of the file system, Linux with its type. A type that is not known is a WARN.
+- `doctor` starts `cq --version` to read the version of `cq`. That is the only `cq` command it runs, with a limit of 5 seconds. A version of `cq` that supports the bridge prints `bridge format 1` in a second line there. A watcher has the same number in `heartbeat/<name>.watcher`.
 
 ## 14. Limits
 
@@ -1948,7 +1971,7 @@ Values with a field in `bridge.toml` can be changed there. The others are consta
 - A sender that is not registered shows as `from=? name=builder`. A line with `bad-value`, `id-reused` or `pruned` has no names, because nobody has checked them then.
 - What recovery finishes has the same line with ` recovered` at its end.
 - `in result not noted computer=... transfer=... task=...` is a result that was published or may have been, while the entry of its task is gone, is damaged or notes another result ([9.2](#92-accepting-a-result)).
-- `in message failed` (or `query`, `control`, `connect`) and `recovery failed` say why there was no answer. They can have a path, but not the content of a file. There are also lines for `receipts pruned count=...`, `receipts not pruned` and `limits damaged`.
+- `in message failed` (or `query`, `control`, `connect`) and `recovery failed` say why there was no answer. They can have a path, but not the content of a file. At the start, `cq too old watcher=NAME` and `name in use by a local session name=NAME` say what ignores the bridge ([10.8](#108-version-mismatch)), `empty inbox with a reserved name name=NAME` that an older `cq` may have done so, and `watchers not checked problem=...` that this could not be looked at. There are also lines for `receipts pruned count=...`, `receipts not pruned` and `limits damaged`.
 - `rules changed` comes when what is in force, a problem or the number of prepared changes is another one. `in-force` is `yes` (something is, after nothing was), `none`, `same`, `reduced` or `changed` (something new was accepted). `problem` says why nothing is in force. It can have a path, and the line number of an error in a rules file, but not the text of that line.
 - The bridge also logs its start (`bridge started version=... pid=...`) and its end (`bridge stopped by=CTRL_C_EVENT`), a new own key with its fingerprint, each repair of the alias list (`rules repaired`), `state failed` once until the state can be written again, and how many temporary files it has deleted.
 - A line that cannot be written is lost, and the bridge goes on. It says so on the screen, once until a line can be written again.
@@ -2073,7 +2096,7 @@ This was tried with a small workspace of the same shape and Rust 1.98.1: `cargo 
 | Prepared changes that are not in force before `accept` | 2.5, 3.3 | U, P |
 | A file changed between showing and accepting | 2.6 | U |
 | A removal while other changes are prepared | 2.5 | U, P |
-| Each doctor check, with the bridge stopped and running, also the key exchange group | 13 | U, P; firewall and address: C |
+| Each doctor check, with the bridge stopped and running, also the key exchange group | 13 | U, P; firewall, addresses and clocks: U with pretend answers; firewall and address: C |
 | Forged result, late result, bare result without `--reply-to` | 9.2, 10.2 | U, P |
 | Replay | 8.1 | U, P |
 | Replay after the prune; receiver's clock 91 days ahead, prune, clock back; a query after the prune; a new message in the same second as the saved time | 8.4 | U with a set clock |
@@ -2175,10 +2198,9 @@ Small pull requests, in order. Each has its own tests and updates the docs that 
 - **12** is built. `tools/cq-bridge/src/receive/results.rs` has the checks of 9.2 (`place`) and step 9 (`note`). `receive.rs` and `receive/recovery.rs` call them under the locks that they have already. The sender treats a result as a message, but for `storage-full` (`is_only_for_it` in `send.rs`) and its place in the line.
 - **13** is built. `tools/cq-bridge/src/receive/control.rs` has the steps of 11.2 to 11.4 (`take_control`). In `send.rs`, `barred` checks the control rule, and the line of a computer starts with its oldest control command ([7.3](#73-one-attempt-and-one-query)). The lock for the holds is `locks::holds` in `src/bridge/locks.rs`. `cq remote lift` also works with an alias list or a history that is damaged or cannot be read ([10.6](#106-cq-remote)), so the owner can always end a hold.
 - **A late part of a frame.** While the dialler waits for its next request or `ping`, it does not look at a part of a record that came early. It sees that the part is overdue only at its next read, up to 30 seconds later (`keep_open` in `net/dial.rs`). That does no harm: nothing is expected then, and the next request ends the connection before it uses an answer.
-- **14.** `net::dial::call` with the purpose `test` makes one connection for `doctor`. It gives a `Greeting`, whose version text is safe to print. `status.rs` finds the running bridge and reads its state for `doctor` too.
-- **14, results.** `doctor` must report each result that the recovery cannot finish, with the file that is the reason: the three cases below the table of [8.5](#85-cases-for-a-person). A prepared record that is still there while the bridge runs, and is older than a few minutes, shows all of them. Only the log says so until then.
-- **14, control commands.** A prepared control command that cannot be finished stops the whole computer: it gets no answer to anything. `doctor` must report it, as for results. It must also show each hold and each stop flag, whose it is and how the owner ends it, also of a computer that is not in the rules any more.
+- **14** is built. `tools/cq-bridge/src/doctor.rs` has the checks of the settings and the rules, and `doctor/queue.rs`, `doctor/network.rs` and `doctor/firewall.rs` the others. `src/remote/trouble.rs` in the library counts what waits for a person, for `cq doctor` later too. The text form is that of `check` ([12.3](#123-the-commands-in-detail)).
 - **15.** The setup page starts with this step: update `cq` and restart its watchers, before the first `cq-bridge` command that uses the queue ([10.8](#108-version-mismatch)). It must also say what `pause` and `stop` from another computer do, and that `cq remote lift` and `cq wake` end them without a bridge.
+- **15, from 14.** Set up in this order, so that `doctor` can test each step: both computers registered, `accept` on both, the bridge on one of them, then `doctor` on the other one, and the same the other way round. Name the firewall commands that `doctor` prints. On Windows, look at the kind of the network first (`Get-NetConnectionProfile`): a rule for private networks has no effect in a public one. Say that `cq` up to the tag `v1.19.0` has no support for the bridge, and that `doctor` needs the next release. Find out on a real Mac what `socketfilterfw` answers without admin rights, with the firewall on and off.
 
 **At the same time:**
 

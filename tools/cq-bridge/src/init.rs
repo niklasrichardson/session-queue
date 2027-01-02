@@ -165,7 +165,7 @@ fn which_address(name: &str) -> String {
 
 /// Those that `bridge.toml` accepts, as it writes them, without loopback.
 /// IPv4 comes first, and an address with an interface last.
-fn private_addresses(all: &[(IpAddr, String)]) -> Vec<String> {
+pub fn private_addresses(all: &[(IpAddr, String)]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (ip, interface) in all {
         let windows = cfg!(windows);

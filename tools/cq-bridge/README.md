@@ -1,6 +1,6 @@
 # cq-bridge
 
-> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, connects two computers, and passes messages and control commands between them. It has run only in tests on one computer.
+> **In development. Do not use it yet.** This version makes the keys of this computer, changes the rules files, lets the owner accept the rules, connects two computers, passes messages and control commands between them, and tests its setup. It has run only in tests on one computer.
 
 `cq-bridge` will pass messages between the `cq` queues of two computers of one owner. The [specification](../../docs/BRIDGE.md) says how, and the [threat model](../../SECURITY.md#cq-bridge-threat-model) says what it protects. The work is tracked in [issue #157](https://github.com/niklasrichardson/session-queue/issues/157).
 
@@ -30,8 +30,9 @@
 | `cq-bridge can [--json] FROM control COMMAND TARGET` | The same for `pause`, `resume`, `stop` or `wake` | 0 yes, 5 no |
 | `cq-bridge run` | Connects to the computers in the accepted rules, until Ctrl+C or a stop signal. It reads changed rules again within about a second. Before the first `accept` it waits. It passes tasks, infos, results and control commands | 0, 3 without a valid key or with an accepted copy or queue root that cannot be used, 5 when a bridge runs already or when others have access to the key |
 | `cq-bridge status [--json]` | Shows the running bridge, its connections and how many changes wait for `accept` | 0 when it runs, 10 when it does not |
+| `cq-bridge doctor [--computer NAME] [--json]` | Tests the whole setup: the settings folder, the key, the rules, the addresses, the firewall, the queue, and each other computer. It gives each problem with its fix, and changes nothing. While a bridge runs it asks that one, else it makes a test connection to each address ([section 13](../../docs/BRIDGE.md#13-doctor)) | 0 without a FAIL (warnings count as 0), 6 when the computer is not registered, 12 with a FAIL |
 
-All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can`, `status` and the two `list` commands write nothing.
+All of them also exit 64 for a wrong word in the command, and 70 when the settings folder cannot be found, or for another error. With `--json` an error is one JSON object too. `fingerprint`, `check`, `can`, `status`, `doctor` and the two `list` commands write nothing.
 
 Every command except `accept` and `run` takes `--json`. The commands that change a rule also exit 3 when `bridge.toml` is invalid or missing, and 5 when an editor changed it in the meantime or when the queue follows another accepted copy. A removal also exits 5 when the accepted queue root cannot be used: it is saved, but `cq` may not know of it yet. After exit 70, run the command again: it finishes what was left.
 

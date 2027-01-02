@@ -942,7 +942,7 @@ pub(crate) mod imp {
     }
 
     /// Access bits that let a holder change an object or what it holds.
-    const WRITE_BITS: u32 = 0x2 // FILE_WRITE_DATA, FILE_ADD_FILE
+    pub const WRITE_BITS: u32 = 0x2 // FILE_WRITE_DATA, FILE_ADD_FILE
         | 0x4 // FILE_APPEND_DATA, FILE_ADD_SUBDIRECTORY
         | 0x10 // FILE_WRITE_EA
         | 0x40 // FILE_DELETE_CHILD

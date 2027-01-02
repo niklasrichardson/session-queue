@@ -104,8 +104,9 @@ fn queue(root: &Root, route: Route, control: Control) -> Result<(Entry, Vec<Stri
 
 /// Queue `command` for `target`, asked by the local session `from`. Returns
 /// what to print, and notes for stderr. Exit 6 when `target` is not known,
-/// exit 5 when it is not active, no rule allows the command, or the outbox is
-/// full.
+/// exit 5 when it is not active, no rule allows the command, the outbox is
+/// full, or an earlier command is too far ahead of the clock. Exit 70 when
+/// nobody can tell which command goes first.
 pub fn ask(
     root: &Root,
     command: Command,
@@ -144,8 +145,7 @@ mod tests {
     use crate::bridge::aliases::State as InForce;
     use crate::bridge::fixtures::*;
     use crate::bridge::outgoing::State;
-    use crate::bridge::values::{Time, TransferId};
-    use crate::bridge::{self, Folder};
+    use crate::bridge::values::Time;
     use crate::error::exit;
     use crate::faults::Disk;
     use crate::outbox::tests::{Fx, fx};
@@ -255,20 +255,40 @@ mod tests {
         }
     }
 
-    /// A file that cannot be read can be a command from this second.
+    /// A file that cannot be read can be a command that goes first, and nobody
+    /// knows its time. One that is too old, or too far ahead, can be none.
     #[test]
-    fn a_command_goes_behind_one_that_cannot_be_read() {
-        let fx = fx();
-        let path = fx.entry(&control_out());
-        // More than such a file may have.
-        fs::write(path, vec![b' '; 5 * 1024 * 1024]).unwrap();
-        let before = Time::from(timefmt::now());
-        let (text, _) = ask(&fx.root, Command::Pause, "mac", "queue-admin", true).unwrap();
-        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let id: TransferId = serde_json::from_value(json["transfer_id"].clone()).unwrap();
-        let path = fx.bridge.transfer(Folder::Outbox, &value("mac"), &id);
-        let entry: Entry = bridge::read(&path).unwrap();
-        assert!(entry.queued_at > before);
+    fn no_command_ties_with_one_that_cannot_be_read() {
+        for (age, is_asked) in [
+            (0, false),
+            (590, false),
+            (700, true),
+            (-3500, false),
+            (-3700, true),
+        ] {
+            let fx = fx();
+            let path = fx.entry(&control_out());
+            // More than such a file may have.
+            fs::write(&path, vec![b' '; 5 * 1024 * 1024]).unwrap();
+            let written = timefmt::now() - jiff::SignedDuration::from_secs(age);
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(written.into()).unwrap();
+            drop(file);
+            let asked = ask_for(&fx, Command::Pause, "mac");
+            if is_asked {
+                asked.unwrap();
+                continue;
+            }
+            let e = asked.unwrap_err();
+            assert_eq!(e.code, exit::ERROR, "{age}: {e}");
+            assert!(e.message.contains("nothing was queued"), "{age}: {e}");
+            assert!(
+                e.message.contains(&path.display().to_string()),
+                "{age}: {e}"
+            );
+            let outbox = fs::read_dir(path.parent().unwrap()).unwrap();
+            assert_eq!(outbox.count(), 1, "{age}");
+        }
     }
 
     #[test]

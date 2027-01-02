@@ -1040,3 +1040,15 @@ fn nobody_else_gets_the_lock_before_the_entry_is_queued() {
     assert!(free());
     drop(locks::computer(&fx.bridge, &value("mac")).unwrap());
 }
+
+/// Without a time, no number of minutes ends it, so the text may not say one.
+#[test]
+fn a_file_with_no_time_that_can_be_read_has_a_way_out_too() {
+    let now = Time::from(timefmt::now());
+    let text = way_out(Err(std::io::Error::other("no time")), now).unwrap();
+    assert!(text.contains("move it out of bridge/"), "{text}");
+    assert!(!text.contains("minutes"), "{text}");
+    let written = |ago: i64| Ok((now.get() - jiff::SignedDuration::from_secs(ago)).into());
+    assert!(way_out(written(590), now).unwrap().contains("10 minutes"));
+    assert_eq!(way_out(written(700), now), None);
+}

@@ -298,6 +298,15 @@ impl Listener {
 
 /// A listener on this one address, with a port that nobody shares.
 fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
+    let socket = bind(address, port)?;
+    socket.listen(BACKLOG)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// The first half of `listen`. On Windows, the second one can ask the user
+/// about the firewall, and the answer changes its rules.
+pub fn bind(address: &Address, port: u16) -> io::Result<Plain> {
     let at = address.socket(port)?;
     let socket = Plain::new(Domain::for_address(at), Type::STREAM, Some(Protocol::TCP))?;
     if at.is_ipv6() {
@@ -311,9 +320,7 @@ fn listen(address: &Address, port: u16) -> io::Result<TcpListener> {
     #[cfg(not(windows))]
     socket.set_reuse_address(true)?;
     socket.bind(&at.into())?;
-    socket.listen(BACKLOG)?;
-    socket.set_nonblocking(true)?;
-    Ok(socket.into())
+    Ok(socket)
 }
 
 /// An error that Linux gives for the connection that it takes out of the
@@ -610,6 +617,22 @@ mod tests {
         assert!(
             matches!(&events[..], [Event::NotListening { .. }, Event::Listening(a)] if *a == at)
         );
+    }
+
+    /// Nobody can connect before the second half, and a port that somebody
+    /// listens on is found with the first one.
+    #[test]
+    fn to_bind_is_not_to_listen() {
+        let home = address("127.0.0.1");
+        let bound = bind(&home, 0).unwrap();
+        let at = bound.local_addr().unwrap().as_socket().unwrap();
+        assert!(TcpStream::connect(at).is_err());
+        drop(bound);
+        let _taken = listen(&home, at.port()).unwrap();
+        TcpStream::connect(at).unwrap();
+        assert!(bind(&home, at.port()).is_err());
+        let other = bind(&address("10.255.254.253"), 0).unwrap_err();
+        assert_eq!(other.kind(), io::ErrorKind::AddrNotAvailable);
     }
 
     /// It was accepted before the change, and its thread comes after it.

@@ -3,6 +3,7 @@
 //! system.
 
 use std::any::Any;
+use std::fmt::Debug;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -71,6 +72,23 @@ pub fn until(is_done: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_done() {
         assert!(start.elapsed() < LONG, "it does not happen");
+        thread::sleep(ms(2));
+    }
+}
+
+/// Wait until another thread has made this state. A failure shows the last one.
+#[track_caller]
+pub fn until_is<T: PartialEq + Debug>(state: impl Fn() -> T, wanted: &T) {
+    let start = Instant::now();
+    loop {
+        let last = state();
+        if last == *wanted {
+            return;
+        }
+        assert!(
+            start.elapsed() < LONG,
+            "{last:?} does not become {wanted:?}"
+        );
         thread::sleep(ms(2));
     }
 }

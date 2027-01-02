@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use cq::timefmt;
 
 use super::setup::*;
+use crate::net::dial::Called;
 use crate::net::fixtures::{CLASSIC, Side, anonymous};
 use crate::net::session::End;
 use crate::net::tls::{self, Problem};
 use crate::net::{About, Event, Failure, Greeting, Refusal, State, Times, hello};
 use crate::values::Subnet;
-use crate::wire::{CloseReason, Frame, Hello, Purpose};
+use crate::wire::{CloseReason, Frame, Hello, Kind, Purpose};
 
 fn refused_login(end: End) -> Refusal {
     Refusal::Login(None, end)
@@ -485,7 +486,10 @@ fn a_connection_that_is_not_the_live_one_gets_no_answer() {
     assert_eq!(pc.notes.end(), End::Ours(CloseReason::Replaced));
 }
 
-/// Also when one comes after the other at once, from several threads.
+/// Also when one comes after the other at once, from several threads. One can
+/// be replaced while its `hello` is on its way. Then this side has refused it,
+/// and the other side has the `hello` and then the `close`. So this looks at
+/// what is left and does not count the ends.
 #[test]
 fn of_many_connections_at_once_one_stays() {
     let (pc, mac) = for_mac(times());
@@ -497,13 +501,33 @@ fn of_many_connections_at_once_one_stays() {
         all.collect::<Vec<Vec<_>>>()
     });
     // A third one can have been refused while two were closing.
-    let opened = opened.iter().flatten().filter(|c| c.is_ok()).count();
-    assert!(opened >= 2);
-    until(|| pc.notes.ends().len() == opened - 1);
-    assert!(pc.contacts("mac").has_incoming);
+    let mut opened: Vec<Called> = opened.into_iter().flatten().flatten().collect();
+    assert!(opened.len() >= 2);
+    // All have their answer, so no other one comes.
+    let left = || {
+        let state = pc.network.0.state();
+        let live = state.computers[&name("mac")].incoming;
+        let is_open = live.is_some_and(|n| state.links.contains_key(&n));
+        (state.endings.len(), state.links.len(), is_open)
+    };
+    until_is(left, &(1, 1, true));
     for (_, end) in pc.notes.ends() {
         assert_eq!(end, End::Ours(CloseReason::Replaced));
     }
+    let replaced = refused_mac(CloseReason::Replaced);
+    for refusal in pc.notes.refusals() {
+        assert!(refusal == Refusal::TooManyPending || refusal == replaced);
+    }
+    let is_alive = |called: &mut Called| {
+        let (session, until) = (&mut called.session, Instant::now() + LONG);
+        let sent = session.send(&Frame::Ping, until);
+        sent.is_ok()
+            && session
+                .next(&[Kind::Pong], until, CloseReason::Slow)
+                .is_ok()
+    };
+    let alive: Vec<bool> = opened.iter_mut().map(is_alive).collect();
+    assert_eq!(alive.iter().filter(|is| **is).count(), 1, "{alive:?}");
 }
 
 /// Section 6.4.

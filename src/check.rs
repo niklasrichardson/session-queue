@@ -6,8 +6,22 @@ use serde::{Serialize, Serializer};
 
 use crate::message::line_text;
 
-/// The longest detail or fix kept, in characters.
-const TEXT_MAX: usize = 600;
+/// The longest detail kept, in characters. A fix is never cut: it can be a
+/// command, and a part of one can do something else.
+const DETAIL_MAX: usize = 600;
+
+/// `s` in one line, with a mark at the end when it was cut.
+fn detail_text(s: &str) -> String {
+    let text = line_text(s, usize::MAX);
+    match text.char_indices().nth(DETAIL_MAX) {
+        Some((end, _)) => format!("{} [...]", &text[..end]),
+        None => text,
+    }
+}
+
+fn fix_text(s: &str) -> String {
+    line_text(s, usize::MAX)
+}
 
 /// How one check ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -135,8 +149,7 @@ impl Report {
     ) {
         self.warn(id, Some(subject), own.0, own.1);
         if let Some(c) = self.checks.last_mut() {
-            let clean = |s: &str| line_text(s, TEXT_MAX);
-            c.shared = Some((clean(shared.0), clean(shared.1)));
+            c.shared = Some((detail_text(shared.0), fix_text(shared.1)));
         }
     }
 
@@ -166,14 +179,13 @@ impl Report {
         detail: &str,
         fix: Option<&str>,
     ) {
-        let clean = |s: &str| line_text(s, TEXT_MAX);
         self.checks.push(Check {
             id,
             group: self.group,
-            subject: subject.map(clean),
+            subject: subject.map(detail_text),
             status,
-            detail: clean(detail),
-            fix: fix.map(clean),
+            detail: detail_text(detail),
+            fix: fix.map(fix_text),
             shared: None,
         });
     }
@@ -325,6 +337,22 @@ mod tests {
         );
         assert_eq!(v["checks"][1]["subject"], "x");
         assert_eq!(v["checks"][2]["status"], "fail");
+    }
+
+    /// A part of a command can do something else than the command.
+    #[test]
+    fn a_fix_is_never_cut_and_a_cut_detail_says_so() {
+        let mut r = Report::new("demo", "1");
+        let long = "é".repeat(2000);
+        r.warn("a", None, &long, &long);
+        r.warn_shared("b", "x", (long.clone(), long.clone()), (&long, &long));
+        r.warn("c", None, "d".repeat(600), "f");
+        for c in &r.checks()[..2] {
+            assert_eq!(c.fix.as_deref(), Some(&*long));
+            assert_eq!(c.detail, format!("{} [...]", "é".repeat(600)));
+        }
+        assert_eq!(r.checks()[1].shared.as_ref().unwrap().1, long);
+        assert_eq!(r.checks()[2].detail.len(), 600);
     }
 
     #[test]

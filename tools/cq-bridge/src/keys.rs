@@ -76,25 +76,41 @@ impl KeyFile {
     /// The key file `name`, or `None` when it does not exist. Its access
     /// rights are checked first, and those of its folder.
     pub fn read(settings: &Path, name: &str) -> Result<Option<Self>> {
+        let path = settings.join(FOLDER).join(name);
+        Self::look(settings, name).map_err(|e| match e {
+            Unusable::Content(why) => {
+                let fix = instead_of(settings, name);
+                CqError::new(exit::INVALID, format!("{} {why}. {fix}", path.display()))
+            }
+            Unusable::Access(e) => refused(&path, e),
+        })
+    }
+
+    /// `read` for `doctor`, which has its own words for what to do.
+    pub fn look(settings: &Path, name: &str) -> std::result::Result<Option<Self>, Unusable> {
         let folder = settings.join(FOLDER);
-        let path = folder.join(name);
-        let invalid = |why: String| {
-            let fix = instead_of(settings, name);
-            CqError::new(exit::INVALID, format!("{} {why}. {fix}", path.display()))
-        };
-        match private::check_dir(&folder).and_then(|()| private::read(&path, MAX_BYTES)) {
-            Ok(bytes) => Self::parse(bytes).map(Some).map_err(invalid),
+        let bytes =
+            private::check_dir(&folder).and_then(|()| private::read(&folder.join(name), MAX_BYTES));
+        match bytes {
+            Ok(bytes) => Self::parse(bytes).map(Some).map_err(Unusable::Content),
             Err(e) if e.is_missing() => Ok(None),
             Err(PrivateError::Io(e)) if e.kind() == io::ErrorKind::InvalidData => {
-                Err(invalid(format!("is {e}")))
+                Err(Unusable::Content(format!("is {e}")))
             }
-            Err(e) => Err(refused(&path, e)),
+            Err(e) => Err(Unusable::Access(e)),
         }
     }
 }
 
+/// Why a key file cannot be used.
+pub enum Unusable {
+    /// What is wrong with the file, without its name.
+    Content(String),
+    Access(PrivateError),
+}
+
 /// How to get another key in the place of `name`, which is not valid.
-fn instead_of(settings: &Path, name: &str) -> String {
+pub fn instead_of(settings: &Path, name: &str) -> String {
     let there = |path: &Path| path.symlink_metadata().is_ok();
     if !there(&settings.join(EDITED)) {
         format!("{EDITED} does not exist. {WITHOUT_RULES}")
@@ -199,19 +215,25 @@ pub fn fingerprint(settings: &Path, next: bool) -> Result<Fingerprint> {
     let name = if next { NEXT } else { CURRENT };
     let Some(key) = KeyFile::read(settings, name)? else {
         let path = settings.join(FOLDER).join(name);
-        let rules = settings.join(EDITED).exists();
-        let fix = match (rules, next) {
-            (false, _) if has_key(settings) => {
-                &format!("{EDITED} does not exist either. {WITHOUT_RULES}")
-            }
-            (false, _) => "cq-bridge init makes the first key",
-            (true, true) => "cq-bridge key new makes the next key",
-            (true, false) if has_key(settings) => "cq-bridge key use takes the next key into use",
-            (true, false) => "to make a key: cq-bridge key new, then cq-bridge key use",
-        };
-        return Err(missing(&path, fix));
+        return Err(missing(&path, &how_to_get(settings, next)));
     };
     Ok(key.fingerprint)
+}
+
+/// What makes the key file that is missing.
+pub fn how_to_get(settings: &Path, next: bool) -> String {
+    let rules = settings.join(EDITED).exists();
+    match (rules, next) {
+        (false, _) if has_key(settings) => {
+            format!("{EDITED} does not exist either. {WITHOUT_RULES}")
+        }
+        (false, _) => "cq-bridge init makes the first key".to_owned(),
+        (true, true) => "cq-bridge key new makes the next key".to_owned(),
+        (true, false) if has_key(settings) => {
+            "cq-bridge key use takes the next key into use".to_owned()
+        }
+        (true, false) => "to make a key: cq-bridge key new, then cq-bridge key use".to_owned(),
+    }
 }
 
 fn has_key(settings: &Path) -> bool {

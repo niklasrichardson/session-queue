@@ -1,7 +1,7 @@
 //! `cq-bridge`: the bridge between the queues of two computers
 //! (`docs/BRIDGE.md`). So far it makes the rules files and the keys of this
-//! computer, changes and shows the rules, lets the owner accept them, and
-//! connects to the other computers. It takes messages, and sends none yet.
+//! computer, changes and shows the rules, lets the owner accept them, connects
+//! to the other computers, and checks the whole setup.
 
 mod accept;
 mod accepted;
@@ -9,6 +9,7 @@ mod aliases;
 mod can;
 mod change;
 mod check;
+mod doctor;
 mod edit;
 mod files;
 #[cfg(test)]
@@ -63,7 +64,7 @@ const JSON_SCHEMA: u32 = 1;
 #[command(
     name = "cq-bridge",
     version,
-    about = "Bridge between the cq queues of two computers. In development: it connects and takes messages, but it sends none yet"
+    about = "Bridge between the cq queues of two computers. In development, and not ready to use yet"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -209,10 +210,21 @@ enum Cmd {
         json: bool,
     },
     /// Connect to the computers in the accepted rules, until Ctrl+C. It
-    /// takes messages from them, and sends none yet
+    /// takes and sends messages and control commands
     Run,
     /// Show the running bridge and its connections. Exit 10 when none runs
     Status {
+        /// Print one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check the whole setup, and say how to fix what is wrong. It changes
+    /// nothing. Without a running bridge it makes a test connection to each
+    /// computer. Exit 12 when a check fails
+    Doctor {
+        /// Of the checks per computer, only those of this one
+        #[arg(long, value_name = "NAME")]
+        computer: Option<String>,
         /// Print one JSON object
         #[arg(long)]
         json: bool,
@@ -430,6 +442,10 @@ fn main() -> ExitCode {
         }
         Cmd::Run => (false, run_bridge()),
         Cmd::Status { json } => (json, run_status(json)),
+        Cmd::Doctor {
+            computer: name,
+            json,
+        } => (json, run_doctor(name.as_deref(), json)),
     };
     match result {
         Ok(code) => ExitCode::from(code as u8),
@@ -806,6 +822,28 @@ fn print_done(done: &Done, json: bool) {
 }
 
 fn run_check(json: bool) -> Result<i32> {
+    let report = check::report(&read_files()?);
+    print_report(&report, json);
+    Ok(if report.failed() {
+        exit::INVALID
+    } else {
+        exit::OK
+    })
+}
+
+fn run_doctor(name: Option<&str>, json: bool) -> Result<i32> {
+    let only = name.map(computer).transpose()?;
+    let settings = settings_dir::find().map_err(CqError::error)?;
+    let report = doctor::run(&settings, &doctor::Facts::find(), only.as_ref())?;
+    print_report(&report, json);
+    Ok(if report.failed() {
+        exit::CHECK_FAILED
+    } else {
+        exit::OK
+    })
+}
+
+fn print_report(report: &Report, json: bool) {
     /// The object of `cq doctor`, with the version of the format first.
     #[derive(Serialize)]
     struct Out<'a> {
@@ -813,20 +851,14 @@ fn run_check(json: bool) -> Result<i32> {
         #[serde(flatten)]
         report: &'a Report,
     }
-    let report = check::report(&read_files()?);
     if json {
         print_json(&Out {
             schema: JSON_SCHEMA,
-            report: &report,
+            report,
         });
     } else {
         print!("{}", report.text());
     }
-    Ok(if report.failed() {
-        exit::INVALID
-    } else {
-        exit::OK
-    })
 }
 
 /// A wrong word in the question is a usage error: exit 5 would read as "no".

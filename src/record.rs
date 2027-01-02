@@ -8,6 +8,7 @@
 //! started=134085036001234567
 //! socket=\\.\pipe\claude-code-inbox-...
 //! token-sha256=3f1c0a9be2d47e65
+//! bridge-format=1
 //! ```
 //!
 //! `pid` and `version` are those of the process that wrote the file.
@@ -19,6 +20,9 @@
 //! `socket` and `token-sha256` are written by `cq watch --to-inbox` only:
 //! the inbox address it posts to, and the first 16 hex digits of the
 //! SHA-256 of the token it sends. The token itself is never written.
+//! `bridge-format` has the formats of the files in `bridge/` that the program
+//! can read, with a comma between two. Without it, the program knows nothing
+//! of remote computers.
 //!
 //! The file is written before the pid file and is never removed: a reader
 //! trusts it only while its `pid` matches `heartbeat/<name>.pid`, so a record
@@ -32,6 +36,7 @@ use std::io;
 
 use sha2::{Digest, Sha256};
 
+use crate::bridge::aliases::FORMATS;
 use crate::fsutil;
 use crate::inbox::{SOCKET_VAR, TOKEN_VAR};
 use crate::root::Root;
@@ -89,6 +94,8 @@ pub struct Record {
     /// `cq watch --to-agy-session`: the conversation it wakes and the
     /// agentapi binary (a path only; never the address or the token).
     pub session: Option<SessionTarget>,
+    /// The formats of `bridge/` that it supports. None for an older `cq`.
+    pub bridge_formats: Vec<u64>,
 }
 
 /// What a `--to-agy-session` watcher wakes.
@@ -107,6 +114,7 @@ impl Record {
             started: crate::platform::start_token(std::process::id()),
             target,
             session: None,
+            bridge_formats: FORMATS.to_vec(),
         }
     }
 
@@ -138,6 +146,10 @@ impl Record {
                 t.conversation, t.agentapi
             ));
         }
+        if !self.bridge_formats.is_empty() {
+            let formats: Vec<String> = self.bridge_formats.iter().map(u64::to_string).collect();
+            s.push_str(&format!("bridge-format={}\n", formats.join(",")));
+        }
         s
     }
 
@@ -150,6 +162,7 @@ impl Record {
         let mut hash = None;
         let mut conversation = None;
         let mut agentapi = None;
+        let mut bridge_formats = Vec::new();
         for line in text.lines() {
             let Some((key, value)) = line.trim_end_matches('\r').split_once('=') else {
                 continue;
@@ -164,6 +177,9 @@ impl Record {
                 "token-sha256" => hash = Some(value.trim().to_owned()),
                 "conversation" => conversation = Some(value.trim().to_owned()),
                 "agentapi" => agentapi = Some(value.to_owned()),
+                "bridge-format" => {
+                    bridge_formats = value.split(',').filter_map(|f| f.parse().ok()).collect();
+                }
                 _ => {}
             }
         }
@@ -187,6 +203,7 @@ impl Record {
             started,
             target,
             session,
+            bridge_formats,
         })
     }
 
@@ -282,6 +299,7 @@ mod tests {
             started: Some(134_085_036_001_234_567),
             target: Some(target(r"\\.\pipe\inbox-1", "secret-token-123")),
             session: None,
+            bridge_formats: FORMATS.to_vec(),
         };
         let text = rec.text();
         assert!(!text.contains("secret-token-123"), "{text}");
@@ -303,6 +321,7 @@ mod tests {
                 conversation: "conv-1".into(),
                 agentapi: r"C:\x\language_server.exe".into(),
             }),
+            bridge_formats: vec![1, 2],
         };
         let text = rec.text();
         assert!(text.contains("conversation=conv-1\n"), "{text}");
@@ -317,6 +336,7 @@ mod tests {
         let rec = Record::parse("pid=4242\r\nfuture=1\r\n").unwrap();
         assert_eq!(rec.version, None);
         assert_eq!(rec.target, None);
+        assert!(rec.bridge_formats.is_empty());
         assert!(is_outdated(rec.version.as_deref()));
     }
 
@@ -347,6 +367,7 @@ mod tests {
             started: None,
             target: t,
             session: None,
+            bridge_formats: Vec::new(),
         };
         let good = rec(Some(here.clone()), VERSION);
         assert_eq!(restart_reason(Some(&good), Some(&here)), None);

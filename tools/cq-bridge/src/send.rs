@@ -618,7 +618,9 @@ impl Sender {
 
     /// For how many seconds the file at `path`, which cannot be read, can have
     /// held up others: since it was written, or since this bridge saw it
-    /// first when its time says nothing. So that has an end for every file.
+    /// first when its time says nothing. That can change while the clock goes
+    /// on, so a file counts as at most `MAX_AHEAD` ahead of the first look at
+    /// it. So that has an end for every file.
     fn unread_for(&self, computer: &ComputerName, path: &Path, now: Timestamp) -> i64 {
         let written = written(path, now);
         let now = now.as_second();
@@ -629,7 +631,7 @@ impl Sender {
             }
             *first
         });
-        now - written.unwrap_or(first)
+        now - written.map_or(first, |at| at.min(first + MAX_AHEAD))
     }
 
     fn was_read(&self, computer: &ComputerName, path: &Path) {

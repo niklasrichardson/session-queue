@@ -14,7 +14,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use jiff::Timestamp;
 
@@ -40,6 +40,8 @@ pub const CONTROL_LIFE: Duration = Duration::from_secs(10 * 60);
 /// How far ahead of the clock `queued_at` of a control command may be. That is
 /// far less than the hour that the receiver allows.
 const MAX_AHEAD: Duration = CONTROL_LIFE;
+/// How far ahead of the clock the receiver allows `queued_at`.
+const RECEIVER_AHEAD: Duration = Duration::from_secs(3600);
 
 /// The target of an entry. The registration is the one of the first look at
 /// the alias list, and the entry gets it, never one from a later look.
@@ -107,6 +109,26 @@ pub fn check_rule(list: &AliasList, from: &str, to: &str, kind: MsgType) -> Resu
         "no rule lets {from} send a {kind} to {to}, nothing was sent. \
          To prepare one: cq-bridge allow {from} to {to} --types {kind}. The owner then runs cq-bridge accept"
     )))
+}
+
+/// What ends the wait for a file that cannot be read, was written at `written`
+/// and can be a control command that can still go. `None` when its time says
+/// that the command is over, or is so far ahead that the receiver would refuse
+/// it.
+fn way_out(written: io::Result<SystemTime>, now: Time) -> Option<&'static str> {
+    let Ok(written) = written else {
+        return Some(
+            "If that does not help, this does not end by itself, because the time of the file cannot be read either: \
+             give your own user access to the file, or look at what it holds and move it out of bridge/",
+        );
+    };
+    // A time that no `Time` can have is far from now.
+    let written = Time::from(Timestamp::try_from(written).ok()?).get();
+    let can_go = written + CONTROL_LIFE >= now.get() && written <= now.get() + RECEIVER_AHEAD;
+    can_go.then_some(
+        "If that does not help, the file holds up others for 10 minutes after it was written, \
+         and for up to 1 hour and 10 minutes when the clock was set back",
+    )
 }
 
 /// The content of an entry for `message`: with no session IDs, because they
@@ -203,26 +225,41 @@ impl Outbox {
     /// The `queued_at` of a control command that is asked for at `now`: later
     /// than that of every other one that can still go, because the bridge
     /// sends them in this order. Times have whole seconds, and the clock can
-    /// have been set back. Refused (exit 5) when that is too far ahead.
+    /// have been set back. Refused (exit 5) when that is too far ahead. A file
+    /// that cannot be read, and can be such a command, is an error (exit 70):
+    /// nobody knows its time.
     pub fn control_time(&self, now: Timestamp) -> Result<Time> {
         let now = Time::from(now);
         let dir = self.bridge.folder(Folder::Outbox);
         let dir = dir.join(self.route.computer.as_str());
         let stems = fsutil::try_json_stems(&dir, |_| true)
             .map_err(|e| CqError::io(format!("read {}", dir.display()), e))?;
-        let times = stems.iter().filter_map(|stem| {
-            match bridge::read::<Entry>(&message_file(&dir, stem)) {
+        let mut times = Vec::new();
+        for path in stems.iter().map(|stem| message_file(&dir, stem)) {
+            match bridge::read::<Entry>(&path) {
                 Ok(entry) => {
                     let can_go = matches!(entry.content, Content::Control { .. })
                         && matches!(entry.state, State::Waiting | State::Tried);
-                    can_go.then_some(entry.queued_at)
+                    times.extend(can_go.then_some(entry.queued_at));
                 }
-                // It can be one from this second.
-                Err(ReadError::Failed(_)) => Some(now),
-                Err(_) => None,
+                Err(ReadError::Failed(e)) => {
+                    let written = fs::metadata(&path).and_then(|m| m.modified());
+                    let Some(way_out) = way_out(written, now) else {
+                        continue;
+                    };
+                    return Err(CqError::io(
+                        format!(
+                            "nothing was queued: {} cannot be read, and it can be a control command that goes first. \
+                             Run the same command again. {way_out}",
+                            path.display()
+                        ),
+                        e,
+                    ));
+                }
+                Err(_) => {}
             }
-        });
-        let Some(newest) = times.max().filter(|newest| *newest >= now) else {
+        }
+        let Some(newest) = times.into_iter().max().filter(|newest| *newest >= now) else {
             return Ok(now);
         };
         let next = newest.get() + Duration::from_secs(1);
