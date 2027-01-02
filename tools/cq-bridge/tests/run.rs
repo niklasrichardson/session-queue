@@ -833,11 +833,16 @@ fn the_answer_to_a_task_comes_back_in_both_directions() {
         // `hello`, two tasks and two answers.
         from.until_stored(to, 5);
         from.has_answers(to, &["work", "more work"]);
-        let log = from.log();
         let count = |event: &str| {
+            let log = from.log();
             let lines = log.lines().filter(|l| l.contains(event));
             lines.filter(|l| l.contains(" type=result ")).count()
         };
+        // A line comes after the files that it is about.
+        until("the lines in the log", || {
+            count(" in message stored ") >= 2 && count(" out message stored ") >= 2
+        });
+        let log = from.log();
         assert_eq!(count(" in message stored "), 2, "{log}");
         assert_eq!(count(" out message stored "), 2, "{log}");
         assert!(!log.contains(ANSWER) && !log.contains("more work"), "{log}");
