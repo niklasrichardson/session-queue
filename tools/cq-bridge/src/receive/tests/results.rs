@@ -5,9 +5,9 @@ use std::io;
 use cq::ask::Terminal;
 use cq::bridge::file_bytes;
 use cq::bridge::fixtures::{
-    CONTROL_OUT, RESULT_IN, RESULT_IN_DIGEST, RESULT_OUT, TASK_OUT_ID, alias_list, answered_task,
-    control_out, finished, in_state, redirect, result_in, result_in_prepared, result_note,
-    result_out, task_out,
+    CONTROL_OUT, MAC_BUILDER, RESULT_IN, RESULT_IN_DIGEST, RESULT_OUT, TASK_OUT_ID, alias_list,
+    answered_task, control_out, finished, in_state, redirect, result_in, result_in_prepared,
+    result_note, result_out, task_out,
 };
 use cq::bridge::outgoing::State;
 use cq::bridge::receipt::Receipt;
@@ -756,6 +756,44 @@ fn a_file_in_the_way_of_a_held_result_stays() {
     fs::remove_file(&path).unwrap();
     let receipt = pc.ask(&result());
     is_held(&pc, RESULT_IN, &receipt, Code::NoTask, "");
+}
+
+/// Another result with the same transfer ID is no proof that this one is
+/// there. Both texts stay, and nobody hears that the new one was held.
+#[test]
+fn another_held_result_with_the_same_transfer_id_stays_and_proves_nothing() {
+    let changes: [fn(&mut Received); 3] = [
+        |r| r.message.body = "An older answer.".to_owned(),
+        |r| r.message.id = "20270102T000000Z-mac-admin-0000".to_owned(),
+        |r| r.remote.registration = value(MAC_BUILDER),
+    ];
+    for change in changes {
+        // The bridge ended before the move, so the recovery has to do it.
+        let mut pc = ended_after("receive.prepared", Pc::new(), &result());
+        let staged = pc.file_of(Folder::Staging, RESULT_IN);
+        let new: Received = bridge::read(&staged).unwrap();
+        let mut old = new.clone();
+        change(&mut old);
+        let path = pc.file_of(Folder::Held, RESULT_IN);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        pc.bridge.write(&path, &old).unwrap();
+        let stays = |pc: &Pc, when: &str| {
+            assert!(pc.record(RESULT_IN).is_none(), "{when}");
+            assert_eq!(bridge::read::<Received>(&path).unwrap(), old, "{when}");
+            assert_eq!(bridge::read::<Received>(&staged).unwrap(), new, "{when}");
+        };
+        for when in ["a retry", "another retry"] {
+            assert!(pc.fail(&result()).starts_with("move "), "{when}");
+            stays(&pc, when);
+        }
+        pc.restart();
+        pc.recover().unwrap_err();
+        stays(&pc, "a restart");
+        fs::remove_file(&path).unwrap();
+        let receipt = pc.ask(&result());
+        let held = is_held(&pc, RESULT_IN, &receipt, Code::NoTask, "");
+        assert_eq!(held, new);
+    }
 }
 
 /// As for a task: the digest covers the transfer ID of its task too.

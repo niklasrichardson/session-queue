@@ -143,6 +143,25 @@ fn a_message_that_is_in_staging_too_is_not_stored_again() {
     pc.has_it_once_after_a_retry();
 }
 
+/// A file with its name and its transfer ID, but with another text, is not
+/// this message.
+#[test]
+fn another_message_with_its_ids_is_no_proof() {
+    let row = rows().into_iter().find(|r| r.name == "not published yet");
+    let mut pc = with(&row.unwrap());
+    let mut other = task_in();
+    other.message.body.push('!');
+    let inbox = pc.root.inbox("queue-admin");
+    fs::create_dir_all(&inbox).unwrap();
+    let path = message_file(&inbox, TASK_IN_ID);
+    fs::write(&path, file_bytes(&other)).unwrap();
+    pc.recover().unwrap();
+    assert_eq!(bridge::read::<Received>(&path).unwrap(), other);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(pc.only_message().1.message.body, task_in().message.body);
+    pc.has_it_once_after_a_retry();
+}
+
 /// It can still be read, but it is not what the sender sent. So it is not
 /// published, and the retry brings the right text.
 #[test]

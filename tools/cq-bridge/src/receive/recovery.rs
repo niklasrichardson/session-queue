@@ -5,7 +5,6 @@
 
 use std::io::ErrorKind;
 
-use cq::bridge::incoming::Origin;
 use cq::bridge::values::Digest;
 
 use super::*;
@@ -53,6 +52,18 @@ fn digest(received: &Received, record: &Prepared) -> Option<Digest> {
     message.ok().map(|m| m.digest())
 }
 
+/// The message is the one of the record. Its local ID can be another one.
+fn is_of(received: &Received, record: &Prepared) -> bool {
+    let (Content::Message { kind, to, .. }, message) = (&record.content, &received.message) else {
+        return false;
+    };
+    message.kind == *kind
+        && message.to == *to
+        && received.remote.transfer_id == record.transfer_id
+        && received.remote.registration == record.registration
+        && digest(received, record).as_ref() == Some(&record.digest)
+}
+
 impl Step<'_> {
     pub(super) fn recover(&mut self) -> Result<(), Stop> {
         let folders = [Folder::Staging, Folder::Prepared];
@@ -96,14 +107,14 @@ impl Step<'_> {
             // Nobody can tell whether it was carried out.
             Content::Control { .. } => return self.give_up(record),
         };
-        let staged = self.read_staged(&record, kind, &to)?;
+        let staged = self.read_staged(&record)?;
         // That of the staging file counts, when a new one was being chosen.
         let id_now = match &staged {
             Staged::Yes(received) => received.message.id.clone(),
             _ => local_id.clone(),
         };
         for local_id in [&id_now, &local_id] {
-            if self.is_published(id, target, &to, local_id)? {
+            if self.is_published(&record, target, &to, local_id)? {
                 set_local_id(&mut record, local_id);
                 return self.end_published(record);
             }
@@ -162,36 +173,32 @@ impl Step<'_> {
         self.end(record, Outcome::Unclear, Some(Code::Crash))
     }
 
-    fn read_staged(&self, record: &Prepared, kind: MsgType, to: &str) -> Result<Staged, Stop> {
+    fn read_staged(&self, record: &Prepared) -> Result<Staged, Stop> {
         let path = self.staged(&record.transfer_id);
         Ok(match bridge::read::<Received>(&path) {
-            Ok(r)
-                if r.message.kind == kind
-                    && r.message.to == to
-                    && r.remote.registration == record.registration
-                    && digest(&r, record).as_ref() == Some(&record.digest) =>
-            {
-                Staged::Yes(Box::new(r))
-            }
+            Ok(r) if is_of(&r, record) => Staged::Yes(Box::new(r)),
             Ok(_) | Err(ReadError::Damaged(_)) => Staged::Damaged,
             Err(ReadError::Missing) => Staged::No,
             Err(e) => return Err(unreadable(&path, e)),
         })
     }
 
-    /// The message of the transfer `id` is in the queue, or in `held/` when
-    /// that is its `target`, and now on the disk. Sessions move it while this
-    /// looks, mostly in the order of the folders.
+    /// The message of the record is in the queue as `local_id`, or in `held/`
+    /// when that is its `target`, and now on the disk. Sessions move it while
+    /// this looks, mostly in the order of the folders.
     fn is_published(
         &self,
-        id: &TransferId,
+        record: &Prepared,
         target: Target,
         to: &str,
         local_id: &str,
     ) -> Result<bool, Stop> {
         let root = &self.of.root;
         let paths = match target {
-            Target::Held => vec![self.bridge.transfer(Folder::Held, self.computer, id)],
+            Target::Held => {
+                let id = &record.transfer_id;
+                vec![self.bridge.transfer(Folder::Held, self.computer, id)]
+            }
             Target::Inbox => [
                 root.inbox(to),
                 root.processing(to),
@@ -214,7 +221,10 @@ impl Step<'_> {
                     Err(e) if e.kind() == ErrorKind::NotFound => continue,
                     Err(e) => return Err(failed("read", path)(e)),
                 };
-                if !matches!(Origin::of(&bytes), Origin::Remote(r) if r.transfer_id == *id) {
+                // Another message can have the name, in `held/` also one with
+                // the same transfer ID.
+                let found = serde_json::from_slice::<Received>(&bytes);
+                if !found.is_ok_and(|r| r.message.id == local_id && is_of(&r, record)) {
                     continue;
                 }
                 match fsutil::flush_moved(&staging, path) {
