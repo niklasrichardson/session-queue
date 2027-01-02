@@ -20,6 +20,21 @@ use crate::names::is_valid_name;
 pub const FORMATS: [u64; 1] = [1];
 /// This program in `written_by`.
 pub const THIS_CQ: &str = concat!("cq ", env!("CARGO_PKG_VERSION"));
+
+/// What `cq --version` prints after the name. The second line shows
+/// `cq-bridge doctor` that this `cq` knows remote computers, which its version
+/// alone does not say.
+pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\nbridge format 1");
+
+/// The formats in `text`, which `cq --version` has printed. None for a `cq`
+/// that knows nothing of remote computers.
+pub fn formats_of_version(text: &str) -> Vec<u64> {
+    text.lines()
+        .filter_map(|line| line.trim_end().strip_prefix("bridge format "))
+        .flat_map(|formats| formats.split(", "))
+        .filter_map(|format| format.parse().ok())
+        .collect()
+}
 /// Reserved always: the sender of the bridge's own notices.
 pub const BRIDGE_NAME: &str = "cq-bridge";
 

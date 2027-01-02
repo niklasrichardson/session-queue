@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::Output;
 use std::time::{Duration, SystemTime};
 
+use cq::bridge::aliases::{FORMATS, formats_of_version};
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -140,4 +141,25 @@ fn a_bad_name_exits_5() {
     let (env, home) = (Env::new(), tempfile::tempdir().unwrap());
     let out = doctor(&env, &home, env.root(), &["--as", "../x"]);
     assert_eq!(code(&out), 5);
+}
+
+/// `cq-bridge doctor` needs the second line. Scripts read the first one.
+#[test]
+fn the_long_version_has_the_bridge_format() {
+    let env = Env::new();
+    let print = |flag: &str| {
+        let out = env.cmd(&[flag]).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let first = format!("cq {}", env!("CARGO_PKG_VERSION"));
+    let long = print("--version");
+    assert_eq!(
+        long.lines().collect::<Vec<_>>(),
+        [&*first, "bridge format 1"]
+    );
+    assert_eq!(formats_of_version(&long), FORMATS);
+    let short = print("-V");
+    assert_eq!(short.lines().collect::<Vec<_>>(), [&*first]);
+    assert!(formats_of_version(&short).is_empty());
 }

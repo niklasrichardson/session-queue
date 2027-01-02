@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::de::DeserializeOwned;
 
 use cq::agy::AgyTurn;
-use cq::bridge::aliases::Command;
+use cq::bridge::aliases::{Command, LONG_VERSION};
 use cq::bridge::names::check_local;
 use cq::codex::{CHECK_AFTER, CodexQueue};
 use cq::config::{self, Config};
@@ -175,6 +175,7 @@ yet: cq list --as NAME --outgoing shows what became of it.
     name = "cq",
     bin_name = "cq",
     version,
+    long_version = LONG_VERSION,
     about = "File-based message queue for AI coding sessions",
     after_help = exit_help()
 )]
